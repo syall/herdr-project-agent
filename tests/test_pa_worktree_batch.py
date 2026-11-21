@@ -873,14 +873,14 @@ class NoteStops(Standing):
         self.two_on_a_batch("keep", "keep t-004")
         self.assertEqual(self.remove_card()[0], 2)
         self.assertEqual(self.dec("d-wt-batch-1")["status"], "withdrawn")
-        self.refused(self.standing(), "card d-wt-batch-1 carries a note", stop=True)
+        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) carries a note", stop=True)
         self.check()  # asked again on a new card, carrying the note: the rule stays stopped
         self.refused(self.standing(), "the rule stopped", stop=True)
 
     def test_v13_11c_delete_all_with_a_note_then_remove_card_then_standing(self):  # probe B
         self.two_on_a_batch("all", "but keep t-004")
         self.assertEqual(self.remove_card()[0], 2)
-        self.refused(self.standing(), "card d-wt-batch-1 carries a note", stop=True)
+        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) carries a note", stop=True)
 
     def test_v13_11d_standing_before_remove_card(self):  # probe C: both orders end with nothing removed
         self.two_on_a_batch("keep", "keep t-004")
@@ -904,11 +904,11 @@ class NoteStops(Standing):
         pa.keep_previous(card, card["answer"])
         card.update(status="withdrawn", answer=None, answered=pa.now(), answeredBy="pa-worktree remove: withdrawn", note="Withdrawn")
         dump(card, self.path(cid))
-        self.refused(self.standing(), "card d-wt-t-003 carries a note", stop=True)
+        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) carries a note", stop=True)
         write(os.path.join(self.dir, "journal.jsonl"), "")
         card.update(status="open", answer=None, note=None, answered=None, answeredBy=None)  # asked again, the note carried
         dump(card, self.path(cid))
-        self.refused(self.standing(), "card d-wt-t-003 carries a note", stop=True)
+        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) carries a note", stop=True)
 
     def test_v13_11g_a_note_before_the_rule_changed_does_not_stop_it(self):
         self.clean("t-003")
@@ -942,7 +942,7 @@ class NoteStops(Standing):
     def test_v13_11h_keep_all_with_a_note_then_resume(self):  # review r3 probe A, after a resume
         self.two_on_a_batch("keep", "keep t-004")
         self.assertEqual(self.remove_card()[0], 2)
-        self.refused(self.standing(), "card d-wt-batch-1 carries a note", stop=True)
+        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) carries a note", stop=True)
         self.resume()
         self.kept("Removed 0 worktrees", "its card d-wt-batch-1 carries the person's note")
         self.check()  # asked again on d-wt-batch-2, the note carried; still open
@@ -952,7 +952,7 @@ class NoteStops(Standing):
     def test_v13_11i_delete_all_with_a_note_then_resume(self):  # review r3 probe B, after a resume
         self.two_on_a_batch("all", "but keep t-004")
         self.assertEqual(self.remove_card()[0], 2)
-        self.refused(self.standing(), "card d-wt-batch-1 carries a note", stop=True)
+        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) carries a note", stop=True)
         self.resume()
         self.kept("Removed 0 worktrees", "its card d-wt-batch-1 carries the person's note")
         self.check()
@@ -980,7 +980,7 @@ class NoteStops(Standing):
         pa.keep_previous(card, card["answer"])
         card.update(status="withdrawn", answer=None, answered=pa.now(), answeredBy="pa-worktree remove: withdrawn", note="Withdrawn")
         dump(card, self.path(cid))
-        self.refused(self.standing(), "card d-wt-t-003 carries a note", stop=True)
+        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) carries a note", stop=True)
         self.resume()
         self.kept("Removed 0 worktrees", "its card d-wt-t-003 carries the person's note")
         card.update(status="open", answer=None, note=None, answered=None, answeredBy=None)  # asked again, the note carried
@@ -1016,7 +1016,7 @@ class NoteStops(Standing):
     def test_v13_11o_batch_note_then_alone_on_a_single_card(self):  # review r4 P1: batch -> single
         self.two_on_a_batch("keep", "keep t-004")
         self.assertEqual(self.remove_card()[0], 2)
-        self.refused(self.standing(), "card d-wt-batch-1 carries a note", stop=True)
+        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) carries a note", stop=True)
         self.term("t98", "busy", cwd=self.trees["t-003"])  # t-003 stops being a candidate
         self.check()
         self.resume()
@@ -1039,7 +1039,7 @@ class NoteStops(Standing):
         pa.keep_previous(card, card["answer"])
         card.update(status="withdrawn", answer=None, answered=pa.now(), answeredBy="pa-worktree remove: withdrawn", note="Withdrawn")
         dump(card, self.path(cid))
-        self.refused(self.standing(), "card d-wt-t-003 carries a note", stop=True)
+        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) carries a note", stop=True)
         self.clean("t-004")
         self.check()
         self.resume()
@@ -1055,7 +1055,7 @@ class NoteStops(Standing):
         pa.keep_previous(card, card["answer"])
         card.update(status="open", answer=None, note=None, answered=None, answeredBy=None)  # asked again, the note carried
         dump(card, self.path(cid))
-        self.refused(self.standing(), "card d-wt-t-003 carries a note", stop=True)
+        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) carries a note", stop=True)
         self.clean("t-004")
         self.check()  # the open single card is moved to d-wt-batch-1
         self.assertEqual(self.dec(cid)["status"], "withdrawn")

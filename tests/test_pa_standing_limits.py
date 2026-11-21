@@ -301,7 +301,7 @@ class R5Times(Limits):
     def test_r5_a_worktree_note_with_no_readable_time_counts(self):  # t-168's previousAnswered too
         dump({"id": "d-9", "kind": "worktrees", "status": "withdrawn", "previousNote": "keep t-003", "question": "Q?",
               "options": []}, os.path.join(self.dir, "decisions", "d-9.json"))
-        stop = self.stop_of()
+        stop = pa_push.standing_stops(self.dir, self.rule, "worktree")  # t-197: a worktree card counts in its own area
         self.assertIsNotNone(stop)
         self.assertIn("time unreadable", stop[0])
 
