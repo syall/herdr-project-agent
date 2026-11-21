@@ -2135,9 +2135,9 @@ def card_area(card):
         return "unknown"
     if "rule" in card:
         rid = card["rule"]
-        return "rule:" + rid if isinstance(rid, str) and pa.ID.match(rid) and rid.lower().startswith("r-") else "unknown"
+        return "rule:" + rid if isinstance(rid, str) and pa.ID.fullmatch(rid) and rid.lower().startswith("r-") else "unknown"
     task = card.get("task")
-    if task is None or (isinstance(task, str) and pa.ID.match(task)):
+    if task is None or (isinstance(task, str) and pa.ID.fullmatch(task)):  # fullmatch: $ alone lets "t-29\n" through
         return "plain"
     return "unknown"
 
