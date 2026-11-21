@@ -846,14 +846,14 @@ class RuleInForce(Standing):
         self.assertEqual(len(self.stops()), 1, "an existing stop writes no second line")
 
     def test_v13_11_an_other_answer_or_a_panel_note_stops_it(self):
-        dump({"id": "d-x", "status": "answered", "answer": "Other", "other": True, "note": "no", "answered": pa.now(),
-              "answeredBy": PANEL}, self.path("d-x"))
-        self.refused(self.standing(), "card d-x was answered Other", stop=True)
+        dump({"id": "d-x", "worktree": "/elsewhere/t-9/proj", "status": "answered", "answer": "Other", "other": True, "note": "no",
+              "answered": pa.now(), "answeredBy": PANEL}, self.path("d-x"))  # t-197: a card of the rule's area
+        self.refused(self.standing(), "card d-x (a worktree card) was answered Other", stop=True)
         os.unlink(self.path("d-x"))
         self.journal_reset()
-        dump({"id": "d-y", "status": "answered", "answer": "A", "note": "but wait", "answered": pa.now(), "answeredBy": PANEL},
-             self.path("d-y"))
-        self.refused(self.standing(), "card d-y has a note written in the panel", stop=True)
+        dump({"id": "d-y", "kind": "worktrees", "items": [], "status": "answered", "answer": "A", "note": "but wait",
+              "answered": pa.now(), "answeredBy": PANEL}, self.path("d-y"))
+        self.refused(self.standing(), "card d-y (a worktree card) has a note written in the panel", stop=True)
 
     def journal_reset(self):
         write(os.path.join(self.dir, "journal.jsonl"), "")
@@ -884,7 +884,7 @@ class NoteStops(Standing):
 
     def test_v13_11d_standing_before_remove_card(self):  # probe C: both orders end with nothing removed
         self.two_on_a_batch("keep", "keep t-004")
-        self.refused(self.standing(), "card d-wt-batch-1 has a note written in the panel", stop=True)
+        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) has a note written in the panel", stop=True)
         self.assertEqual(self.remove_card()[0], 2)
         self.refused(self.standing(), "the rule stopped", stop=True)
 
@@ -960,7 +960,7 @@ class NoteStops(Standing):
 
     def test_v13_11j_answered_with_a_note_then_resume(self):  # a batch card and a single card, not yet acted on
         self.two_on_a_batch("all", "but keep t-004")
-        self.refused(self.standing(), "card d-wt-batch-1 has a note written in the panel", stop=True)
+        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) has a note written in the panel", stop=True)
         self.resume()
         self.kept("Removed 0 worktrees", "its card d-wt-batch-1 carries the person's note")
 
@@ -968,7 +968,7 @@ class NoteStops(Standing):
         self.clean("t-003")
         self.check()
         self.answer("d-wt-t-003", "Delete", note="wait, keep it")
-        self.refused(self.standing(), "card d-wt-t-003 has a note written in the panel", stop=True)
+        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) has a note written in the panel", stop=True)
         self.resume()
         self.kept("Removed 0 worktrees", "its card d-wt-t-003 carries the person's note")
 
@@ -1189,6 +1189,38 @@ class Caller(Standing):
 
     def test_v14_1d_another_spaces_project_agent(self):
         self.refused(self.standing(env={"CLAUDECODE": "1", "HC_TERMINAL_ID": "t9"}), "not this space's Project Agent terminal")
+
+
+class T197CallerArea(Standing):
+    """t-197 R1, V1: pa-worktree remove --standing checks the cards of the worktree area: a queue card or a plain card
+    answered Other does not stop it; a worktree card answered Other does (the merge-push callers:
+    tests/test_pa_standing_limits.py T197CallerArea)."""
+
+    def setUp(self):
+        super().setUp()
+        self.clean("t-003")
+
+    def other(self, cid, **fields):
+        dump(dict({"id": cid, "status": "answered", "answer": "Other", "other": True, "note": "wait", "answered": pa.now(),
+                   "answeredBy": PANEL, "question": "Q?", "options": []}, **fields), self.path(cid))
+
+    def test_v1_a_queue_card_does_not_stop_the_removal(self):
+        self.other("d-queue-9", kind="queue", queue={})
+        code, out, err = self.standing()
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.isdir(self.trees["t-003"]))
+        self.assertEqual(self.stops(), [])
+
+    def test_v1_a_plain_card_does_not_stop_the_removal(self):  # V3, Q1 A: the reported case
+        self.other("d-059", task="t-003")
+        code, out, err = self.standing()
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.isdir(self.trees["t-003"]))
+        self.assertEqual(self.stops(), [])
+
+    def test_v1_a_worktree_card_stops_the_removal(self):
+        self.other("d-wt-t-009", worktree="/elsewhere/t-009/proj", task="t-009")
+        self.refused(self.standing(), "card d-wt-t-009 (a worktree card) was answered Other", stop=True)
 
 
 class Clean(Standing):

@@ -1034,18 +1034,18 @@ class A13Stops(Standing):
         self.assertEqual(len(self.stops_around_broken_lines()), 1)
         self.assertEqual(self.merged(), [])
 
-    def test_a13_2_an_other_answer_on_any_card(self):
-        dump({"id": "d-8", "task": "t-Z", "status": "answered", "answer": "Other", "other": True, "note": "wait",
+    def test_a13_2_an_other_answer_on_a_queue_card(self):  # t-197: on a card of the rule's area
+        dump({"id": "d-8", "task": "t-Z", "kind": "queue", "status": "answered", "answer": "Other", "other": True, "note": "wait",
               "answered": pa.now(), "question": "Q?", "options": []}, os.path.join(self.dir, "decisions-archive", "d-8.json"))
         self.refused("Other")
 
     def test_a13_3_a_note_written_in_the_panel(self):
-        dump({"id": "d-8", "task": "t-Z", "status": "answered", "answer": "Yes", "note": "but slowly", "answeredBy": "person, in the panel",
+        dump({"id": "d-8", "task": "t-Z", "kind": "queue", "status": "answered", "answer": "Yes", "note": "but slowly", "answeredBy": "person, in the panel",
               "answered": pa.now(), "question": "Q?", "options": []}, os.path.join(self.dir, "decisions", "d-8.json"))
         self.refused("note")
 
     def test_a13_4_cards_before_since_do_not_stop(self):
-        dump({"id": "d-8", "task": "t-Z", "status": "answered", "answer": "Other", "other": True, "note": "wait",
+        dump({"id": "d-8", "task": "t-Z", "kind": "queue", "status": "answered", "answer": "Other", "other": True, "note": "wait",
               "answered": EARLY, "question": "Q?", "options": []}, os.path.join(self.dir, "decisions", "d-8.json"))
         self.rules([person_rule(history=[{"at": EARLY, "by": "person", "change": "created"},
                                           {"at": "2000-06-01T00:00:00Z", "by": "person", "change": "turned on"}])])  # t-163 R6
