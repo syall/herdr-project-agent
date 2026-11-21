@@ -209,6 +209,14 @@ class Areas(Scope):
                 self.card(rule=r)
                 self.both(True, r)
 
+    def test_h9_a_rule_with_a_line_end_counts_for_both(self):  # t-197 round 2: Python's $ matches before a final \n
+        for r in ("r-x\n", WT + "\n", MP + "\n", "R-Other\n", "r-x\r\n", "r-x\r", "r-x\n\n", "\nr-x", "\n",
+                  "r-x\u2028", "r-x\x85", "r-x\x0b", "r-x\x0c", "r-x\t"):
+            with self.subTest(rule=r):
+                self.reset()
+                self.card(rule=r)
+                self.both(True, r)
+
     def test_h10_another_rules_card_counts_for_neither(self):
         self.card(rule="r-other")
         self.both(False)
@@ -294,6 +302,15 @@ class Plain(Scope):
         self.reset()
         self.card(task="-t")
         self.both(False, "'-t' is an id that matches no entry")
+
+    def test_h12_a_task_with_a_line_end_counts_for_both(self):  # t-197 round 2: "t-29\n" passed pa.ID.match
+        for task in ("t-29\n", "t-29\r\n", "t-29\r", "t-29\n\n", "\nt-29", "\n", "", "t-29\u2028", "t-29\x85",
+                     "t-29\x0b", "t-29\t"):
+            with self.subTest(task=task):
+                self.reset()
+                self.queue(entries=[{"task": "t-29", "added": QUEUED}])
+                self.card(task=task)
+                self.both(True, task)
 
     def test_h13_a_symlinked_queue_is_read_as_today(self):
         real = os.path.join(TMP, "elsewhere-queue.json")
