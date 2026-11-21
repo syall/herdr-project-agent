@@ -330,8 +330,10 @@ push it yourself with one click in the panel.
   now**, or past the "Merge up to" you chose) is held from the rule too, until a later card
   approves it. A stacked entry must first be found independent of
   the one it is stacked on: `pa-queue brief` asks that with the entry's other checks, in the same
-  review file as its shared-file review when it has one, and that one file must answer both. A hold, an Other answer or a note on any card, a
-  failed check or gate, a commit after the checked commit, or a refused push stops it and the
+  review file as its shared-file review when it has one, and that one file must answer both. A hold, an Other answer or a note on a card
+  in its area (a queue or push card, a card about this rule, a card the tools cannot classify, or a card of a task while it
+  is in the merge queue or merged and not yet pushed), a failed check or gate, a commit after the checked commit, or a
+  refused push stops it and the
   cards come back; you resume it by turning the rule off and on in the panel.
 - **Turning it off:** set `"enabled": false` on the file or on an entry, run `pa-push-allow off`,
   or delete the file. It applies at the next check: open push cards show the refusal. Nothing
@@ -344,15 +346,18 @@ Delete card (`d-wt-batch-<n>`), one line each; a single one keeps its own card. 
 panel: Delete the ones where nothing is lost, Delete all, or Keep all. `pa-worktree remove --card
 <id>` then removes each one through the same checks and skips any that changed since. A note on your
 answer removes nothing: the card is withdrawn and the Project Agent asks which ones to keep. Files
-git ignores (build output, a local settings file) are not counted on any card.
+git ignores (build output, a local settings file) are never counted on a card.
 
 To let the Project Agent delete clean worktrees without a card (every commit merged into main and
 pushed, nothing uncommitted or untracked, no terminal in it, no keep), write or approve a rule that
 says so, then bind it in your own terminal: `pa-worktree-allow set --space S --standing <rule id>`.
 `pa-worktree-allow show` lists the bindings; `off` stops it. The rule counts only while it is
 active, applies to all, is yours with its text unchanged and is bound in `worktree-allow.json` (in
-the Project Agent's home; only your command writes it). A hold, an Other answer or a note on any
-card, or a failed removal stops it; you resume it by turning the rule off and on in the panel.
+the Project Agent's home; only your command writes it). A hold, an Other answer or a note on a
+worktree card, on a card about this rule or on a card the tools cannot classify, or a failed removal
+stops it; you resume it by turning the rule off and on in the panel. An Other answer or note on
+another card (a design or build card, say) does not stop it; your words there are read by the
+Project Agent as always.
 Merged and pushed are read from local refs, with no fetch: a squash-merged branch is not clean here
 and goes to a card.
 

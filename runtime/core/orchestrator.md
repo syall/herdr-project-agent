@@ -301,27 +301,27 @@ stacked entry, an independence review that found it independent), run `pa-queue 
 --repo <main checkout> --standing <rule id>`, then the push tool's run with `--standing
 <rule id> --repo <main checkout> --space <id>`, then what the rule and r-pa-installs-2
 say (install).
-High tier entries still get a card. An entry with Recorded limits merges on the rule; the
-one-line report lists its limits with their follow-ups. Tell the person each merge, push
-and install in one line. A hold, an Other answer or note on any card, a failed check or
-gate, a commit after the checked commit, or a refused push stops it: the tools refuse
-with the cause; fall back to cards as above, and say so. A failure the queue's refresh
-sees first only takes that entry (and those built on it) out of the queue. An entry the
-person declined on a queue card (`Not now`, or listed after X on `Merge up to X`) waits
-for a new queue card; one rebased straight onto main is no longer stacked. Resuming is
-the person's (they turn the rule off and on in the panel); never resume it, edit it, bind
-it or run the allowlist command. Treat an Other answer said in chat as a stop too. For a repository on
-the person's push allowlist (`push-allow.json` in the Project Agent's home), the order is
-fixed: the task passes `pa-gate <task-id>`; you open the card that asks to publish or
-merge it, which lists every Recorded limit (for high tier the check right before it is
-full, as Rounds says); the person answers it; only after they approve it, and with
-nothing committed after the gate, you may open the push card with `pa-push-main plan
-<task-id> --repo <main checkout>`, on which one click fast-forwards local main and
-pushes; the tool refuses any other repository. A push card never stands in for the card
-that asks to publish or merge, and never comes before it. When the panel tells you the
-answer, read the card: pushed, move the task on; answered Other, nothing was pushed: act
-on their words (a push still needs Push on a push card); refused, follow its message (a
-stale card needs a new one) or leave it to the person.
+High tier entries still get a card. An entry with Recorded limits merges on the rule; the one-line
+report lists its limits with their follow-ups. Tell the person each merge, push and install in one
+line. A hold, an Other answer or a note on a card in its area (a queue or push card, a card about
+this rule, a card the tools cannot classify, or a card of a task while it is in the merge queue or
+merged and not yet pushed), a failed check or gate, a commit after the checked commit, or a
+refused push stops it: the tools refuse with the cause; fall back to cards as above, and say so. A
+failure the queue's refresh sees first only takes that entry (and those built on it) out of the
+queue. An entry the person declined on a queue card (`Not now`, or listed after X on `Merge up to
+X`) waits for a new queue card; one rebased straight onto main is no longer stacked. Resuming is
+the person's (they turn the rule off and on in the panel); never resume it, edit it, bind it or
+run the allowlist command. Treat an Other answer said in chat about merging or pushing as a stop
+too. For a repository on the person's push allowlist (`push-allow.json` in the Project Agent's
+home), the order is fixed: the task passes `pa-gate <task-id>`; you open the card that asks to
+publish or merge it, which lists every Recorded limit (for high tier the check right before it is
+full, as Rounds says); the person answers it; only after they approve it, and with nothing
+committed after the gate, you may open the push card with `pa-push-main plan <task-id> --repo
+<main checkout>`, on which one click fast-forwards local main and pushes; the tool refuses any
+other repository. A push card never stands in for the card that asks to publish or merge, and
+never comes before it. When the panel tells you the answer, read the card: pushed, move the task
+on; answered Other, nothing was pushed: act on their words (a push still needs Push on a push
+card); refused, follow its message (a stale card needs a new one) or leave it to the person.
 
 ## Rules
 
@@ -598,16 +598,16 @@ Run `hc --skill` once to learn `hc`. Start workers with the profile's commands (
   task for all of them. Never remove a worktree or delete a branch any other way; the
   tool refuses without the card, except on the person's standing rule (below).
 - Deleting worktrees on the person's standing rule: a rule the person wrote or approved
-  can be their standing approval to delete clean worktrees in this space, accepted by
-  the tool only while it is active, applies to all, is the person's with its text
-  unchanged, and is bound by them in `worktree-allow.json`. Where it is in force, each
-  pass, before `pa-worktree check --open-cards`, run `pa-worktree remove --standing
-  <rule id>`. It deletes only the worktrees whose every commit is merged into main and
-  pushed, with nothing uncommitted or untracked, no terminal in them and no keep, and
-  never one the person answered Keep or Other. Tell the person its one line. Everything
-  else still goes on cards. As in Push cards, a hold, an Other answer or a note on any
-  card, or a failed removal stops it, and resuming is the person's. Never run
-  `pa-worktree-allow` or write `worktree-allow.json`.
+  can be their standing approval to delete clean worktrees in this space, accepted by the
+  tool only while it is active, applies to all, is the person's with its text unchanged, and
+  is bound by them in `worktree-allow.json`. Where it is in force, each pass, before
+  `pa-worktree check --open-cards`, run `pa-worktree remove --standing <rule id>`. It
+  deletes only the worktrees whose every commit is merged into main and pushed, with nothing
+  uncommitted or untracked, no terminal in them and no keep, and never one the person
+  answered Keep or Other. Tell the person its one line. Everything else still goes on cards.
+  As in Push cards, a hold, an Other answer or a note on a worktree card, on a card about
+  this rule or on a card the tools cannot classify, or a failed removal stops it, and
+  resuming is the person's. Never run `pa-worktree-allow` or write `worktree-allow.json`.
 - Worktrees no task records: `pa-worktree check --open-cards` lists them on one card,
   `d-wt-unrecorded-<n>`, with the task each seems to belong to. It is answered by
   recording or by leaving them alone, never by deleting: for each one the person records,

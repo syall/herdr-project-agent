@@ -615,13 +615,15 @@ PUSH_STANDING = (
     "say (install). "
     "High tier entries still get a card. An entry with Recorded limits merges on the rule; the one-line report lists its "
     "limits with their follow-ups. Tell the person each merge, push and install in one line. A hold, an Other answer or "
-    "note on any card, a failed check or gate, a commit after the checked commit, or a refused push stops it: the tools "
+    "a note on a card in its area (a queue or push card, a card about this rule, a card the tools cannot classify, or a "
+    "card of a task while it is in the merge queue or merged and not yet pushed), a failed check or gate, a commit after "
+    "the checked commit, or a refused push stops it: the tools "
     "refuse with the cause; fall back to cards as above, and say so. A failure the queue's refresh sees first only takes "
     "that entry (and those built on it) out of the queue. An entry the person declined on a queue card (`Not now`, or "
     "listed after X on `Merge up to X`) waits for a new queue card; one rebased straight onto main is no longer "
     "stacked. Resuming is the person's (they turn the rule off "
     "and on in the panel); never resume it, edit it, bind it or run the allowlist command. Treat an Other answer said "
-    "in chat as a stop too.")  # t-140 R16 (3), Q2, Q3, Q4; t-163 R14, d-291 Q1, Q3, Q4
+    "in chat about merging or pushing as a stop too.")  # t-197 R8  # t-140 R16 (3), Q2, Q3, Q4; t-163 R14, d-291 Q1, Q3, Q4
 PUSH_QUEUE_CARD = (
     "There, `pa-queue card` words its merge options \"... and push\": that answer merges the entries that can merge now "
     "and pushes exactly those commits, and a push it could not make opens a push card. Such a card is answered in the "
@@ -1094,7 +1096,8 @@ T168_STANDING = ("- Deleting worktrees on the person's standing rule: a rule the
                  "--standing <rule id>`. It deletes only the worktrees whose every commit is merged into main and pushed, "
                  "with nothing uncommitted or untracked, no terminal in them and no keep, and never one the person answered "
                  "Keep or Other. Tell the person its one line. Everything else still goes on cards. As in Push cards, a "
-                 "hold, an Other answer or a note on any card, or a failed removal stops it, and resuming is the person's. "
+                 "hold, an Other answer or a note on a worktree card, on a card about this rule or on a card the tools "
+                 "cannot classify, or a failed removal stops it, and resuming is the person's. "
                  "Never run `pa-worktree-allow` or write `worktree-allow.json`.")
 README_WORKTREES = ("**Worktree cleanup.** `pa-worktree check --open-cards` puts every worktree whose job is over on one "
                     "Delete card (`d-wt-batch-<n>`), one line each; a single one keeps its own card. You answer it in the "
