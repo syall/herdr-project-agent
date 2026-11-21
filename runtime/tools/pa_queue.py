@@ -2381,7 +2381,7 @@ def cmd_merge_standing(args):
                     rule, binding = pa_push.standing_rule(directory, space_id, ctx.repo, args.standing)
                 except pa_push.Refused as r:
                     raise Refused("the standing rule is not in force: {}; open a queue card".format(r.message))
-                stop = pa_push.standing_stops(directory, rule)
+                stop = pa_push.standing_stops(directory, rule, "merge-push")
                 if stop:
                     if stop[1]:  # a new cause: its stop line; one already written stands until the person resumes
                         pa_push.write_stop(directory, rule["id"], stop[0], task=None)

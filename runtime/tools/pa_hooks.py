@@ -4501,7 +4501,7 @@ def remove_standing(directory, space, agent, profile, rule_id, env=None, ancs=No
                          "space; without it, the person answers a card in the panel ({}). Nothing was removed".format(why))
     with worktree_lock(directory):
         rule, binding = standing_delete_rule(directory, space, rule_id)
-        stop = push.standing_stops(directory, rule)
+        stop = push.standing_stops(directory, rule, "worktree")
         if stop:
             if stop[1]:
                 push.write_stop(directory, rule_id, stop[0])
