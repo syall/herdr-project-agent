@@ -152,7 +152,7 @@ def entry_problem(e):
     why = branch_problem(e["branch"])
     if why:
         return "branch {}".format(why)
-    if not isinstance(e["space"], str) or not pa.ID.match(e["space"]):
+    if not isinstance(e["space"], str) or not pa.ID.fullmatch(e["space"]):
         return "space must be a space id (letters, digits, _ and -)"
     if not isinstance(e["enabled"], bool):
         return "enabled must be true or false"
@@ -172,7 +172,7 @@ def entry_problem(e):
     if "standing" in e:
         b = e["standing"]
         if not isinstance(b, dict) or sorted(b) != sorted(STANDING_KEYS) or not isinstance(b.get("rule"), str) or \
-                not pa.ID.match(b["rule"]) or not isinstance(b.get("textSha"), str) or not re.match(r"^[0-9a-f]{64}$", b["textSha"]):
+                not pa.ID.fullmatch(b["rule"]) or not isinstance(b.get("textSha"), str) or not re.match(r"^[0-9a-f]{64}$", b["textSha"]):
             return "standing must be {\"rule\": <rule id>, \"textSha\": <SHA-256 of its text>} (pa-push-allow set --standing)"
     return None
 
@@ -490,7 +490,7 @@ def allow_change(args, env=None, ancestors=None):
 def binding_for(space, rule_id):
     """({rule, textSha}, None) for the rule of that id in the space's rules.json, or (None, why not): the person binds
     the rule as its text stands now (t-140 R10 (1))."""
-    if not isinstance(rule_id, str) or not pa.ID.match(rule_id):
+    if not isinstance(rule_id, str) or not pa.ID.fullmatch(rule_id):
         return None, "--standing needs a rule id"
     directory = os.path.join(pa.ROOT, "spaces", space)
     rules = space_rules(directory)
@@ -951,9 +951,9 @@ def queue_labels(s, path, remote, commit, merged):
     in_range = set(out.split()) if not code else set()
     for m in merged:
         task, job, tip, frm = m.get("task"), m.get("job"), m.get("tip"), m.get("from")
-        if not (isinstance(task, str) and pa.ID.match(task) and isinstance(tip, str) and HEX.match(tip)):
+        if not (isinstance(task, str) and pa.ID.fullmatch(task) and isinstance(tip, str) and HEX.match(tip)):
             continue
-        job = job if isinstance(job, str) and pa.ID.match(job) else None
+        job = job if isinstance(job, str) and pa.ID.fullmatch(job) else None
         if not s.is_ancestor(path, tip, commit):
             continue
         argv = ["rev-list", tip, "--not", remote] + ([frm] if isinstance(frm, str) and HEX.match(frm) else [])
@@ -1051,7 +1051,7 @@ def card_file(directory, card_id):
 
 def load_card(directory, space, card_id):
     """The push card (C3), or Refused."""
-    if not isinstance(card_id, str) or not pa.ID.match(card_id):
+    if not isinstance(card_id, str) or not pa.ID.fullmatch(card_id):
         raise Refused("C3", "no decision card {}".format(card_id))
     card = pa.read_json(card_file(directory, card_id))
     if not isinstance(card, dict):
@@ -1066,7 +1066,7 @@ def load_card(directory, space, card_id):
     for key in ("path", "url", "branch", "task", "commit"):
         if not isinstance(push.get(key), str):
             raise Refused("C3", "{} is not a push card (its {} is missing)".format(card_id, key))
-    if not pa.ID.match(push["task"]) or not os.path.isabs(push["path"]):
+    if not pa.ID.fullmatch(push["task"]) or not os.path.isabs(push["path"]):
         raise Refused("C3", "{} is not a push card (bad task or path)".format(card_id))
     return card
 
@@ -1347,7 +1347,7 @@ def run_push(space, card_id, answer, note, seen, env, ancs, deadline=None):
     if not space:
         return 1, refused(Refused("C1", "pa-push-main run needs --space <id>"), answer)
     space = pa.local_id(space)
-    directory = os.path.join(pa.ROOT, "spaces", space) if pa.ID.match(space) else None
+    directory = os.path.join(pa.ROOT, "spaces", space) if pa.ID.fullmatch(space) else None
     if not directory or not os.path.isfile(os.path.join(directory, "agent.json")):
         return 1, refused(Refused("C1", "no Project Agent state for space {}".format(space)), answer)
     if is_queue_card(directory, card_id):  # t-140 R3: the queue lock, then the push lock
@@ -1583,7 +1583,7 @@ def queue_card_push(directory, repo):
 
 
 def is_queue_card(directory, card_id):
-    if not isinstance(card_id, str) or not pa.ID.match(card_id):
+    if not isinstance(card_id, str) or not pa.ID.fullmatch(card_id):
         return False
     card = pa.read_json_safe(card_file(directory, card_id))
     return isinstance(card, dict) and card.get("kind") == "queue" and not isinstance(card.get("push"), dict)
@@ -1921,7 +1921,7 @@ def standing_rule(directory, space, repo, rule_id):
     person's command writes; rules.json alone never counts."""
     def no(why):
         raise Refused("standing", why)
-    if not isinstance(rule_id, str) or not pa.ID.match(rule_id):
+    if not isinstance(rule_id, str) or not pa.ID.fullmatch(rule_id):
         no("--standing needs the rule's id")
     data, problem, _sha, _mtime = load_allow()
     if data is None and problem is None:
@@ -2285,7 +2285,7 @@ def run_standing(space, rule_id, repo, env, ancs, cwd=None, deadline=None):
     if not space:
         return 1, refused(Refused("C1", "pa-push-main run --standing needs --space <id>"))
     space = pa.local_id(space)
-    directory = os.path.join(pa.ROOT, "spaces", space) if pa.ID.match(space) else None
+    directory = os.path.join(pa.ROOT, "spaces", space) if pa.ID.fullmatch(space) else None
     if not directory or not os.path.isfile(os.path.join(directory, "agent.json")):
         return 1, refused(Refused("C1", "no Project Agent state for space {}".format(space)))
     why = standing_caller_refusal(env, ancs, cwd or os.getcwd(), directory)
