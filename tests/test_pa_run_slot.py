@@ -534,6 +534,9 @@ class N1Node(Slot):
         folder = os.path.join(self.tmp, "nodebin")
         write(os.path.join(folder, "node"), '#!/bin/sh\nexec "$(dirname "$0")/node_real" "$@"\n')
         write(os.path.join(folder, "node_real"), '#!/bin/sh\nif [ "${1:-}" = --version ]; then echo v24.1.0; exit 0; fi\n'
+                                                  # t-202: as the real wrapper's node, execPath names the wrapper
+                                                  'if [ "${1:-}" = -p ] && [ "${2:-}" = process.execPath ]; then '
+                                                  'echo "$(dirname "$0")/node"; exit 0; fi\n'
                                                   'echo "node_real ran $*"\n')
         for name in ("node", "node_real"):
             os.chmod(os.path.join(folder, name), 0o755)

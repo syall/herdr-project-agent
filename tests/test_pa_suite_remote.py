@@ -27,6 +27,8 @@ in the history, x26a/x26g each refusal's reason, x26c the probe's missing lines,
 Run in 2 shards by tests/run-all.sh (unit_shards).
 t-165: x43 stub-hc's file read takes --offset and --limit after the path (the watcher's form).
 t-180: x44 an unexpected error in the remote run: cleaned there, one record exit 1 (not two), the error raised.
+t-202: x45 the probe asks the login shell (a stub: STUB_HC_SHELL, never the developer's) for its PATH, records each
+tool's real executable and checks it under a moved home (V1-V5, the spec's H1-H8).
 """
 import contextlib
 import fcntl
@@ -106,7 +108,8 @@ def setUpModule():
     for name, target in (("hc", STUB), ("pa-full-suite", os.path.join(REPO, "runtime", "tools", "pa_hooks.py"))):
         if not os.path.lexists(os.path.join(BIN, name)):
             os.symlink(target, os.path.join(BIN, name))
-    write(os.path.join(BIN, "node"), "#!/bin/sh\necho v24.0.0\n")
+    # t-202: the probe asks node for its own executable (-p process.execPath), then its version
+    write(os.path.join(BIN, "node"), '#!/bin/sh\nif [ "${1:-}" = -p ]; then echo "$0"; else echo v24.0.0; fi\n')
     os.chmod(os.path.join(BIN, "node"), 0o755)
 
 
@@ -130,7 +133,8 @@ class Remote(tps.Base):
                     STUB_HC_MACHINES="box-1 box-2", PA_SUITE_REMOTE_POLL="0.2", PA_SUITE_PREFER_WAIT="1",
                     PA_SUITE_LOST_GRACE="1.5", PA_SUITE_HEARTBEAT="60", FAKE_PY=sys.executable)
         for k in ("STUB_HC_FAIL", "STUB_HC_SUB", "FAKE_GO", "FAKE_LINES", "FAKE_REMOTE_EXIT", "FAKE_LOCAL_EXIT",
-                  "FAKE_LOCAL_HOLD", "FAKE_LOCAL_STARTED", "FAKE_EXIT", "FAKE_SLOT_PROBE", "FAKE_MAC_SLOT", "PA_SUITE_SLOT", "PA_SUITE_CAP"):
+                  "FAKE_LOCAL_HOLD", "FAKE_LOCAL_STARTED", "FAKE_EXIT", "FAKE_SLOT_PROBE", "FAKE_MAC_SLOT", "PA_SUITE_SLOT", "PA_SUITE_CAP",
+                  "STUB_HC_SHELL"):
             self.setenv(**{k: None})
         if self.machines is not None:
             self.configure(self.machines)
@@ -1713,7 +1717,8 @@ class X29Generic(unittest.TestCase):
 
 
 class X30NoStepUnchanged(Remote):
-    """Today's remote runs, with no remoteFull: the probe argv byte-equal to t-089's, no step key."""
+    """Today's remote runs, with no remoteFull: the probe argv byte-equal to PROBE (t-202 changed PROBE's text: the
+    login shell's PATH, each tool's real executable), no step key."""
 
     def test_x30_probe_and_record_unchanged(self):
         code, out = self.main()
@@ -2003,11 +2008,13 @@ class X38MergeParts(unittest.TestCase):
 FAKE_PYTHON3 = r"""#!{python}
 # t-103 R13: a python3 that runs the probe's -c code with sys.version_info set to FAKE_PY_VERSION
 import os, sys, types
-if sys.argv[1:2] != ["-c"] or "version_info" not in sys.argv[2]:  # stub-hc itself (env python3), ...
+if sys.argv[1:2] != ["-c"] or not ("version_info" in sys.argv[2] or "executable" in sys.argv[2]):  # stub-hc itself
     os.execv({python!r}, [{python!r}] + sys.argv[1:])
 code = sys.argv[2]
 version = tuple(int(x) for x in os.environ["FAKE_PY_VERSION"].split(".")) + ("final", 0)
-sys.modules["sys"] = types.SimpleNamespace(version_info=version, exit=sys.exit, argv=sys.argv)
+# t-202: the probe asks for sys.executable first: this fake names itself
+sys.modules["sys"] = types.SimpleNamespace(version_info=version, exit=sys.exit, argv=sys.argv,
+                                           executable=os.path.abspath(__file__))
 exec(code, {{"__name__": "__main__"}})
 """
 
@@ -2248,6 +2255,158 @@ class X44Unexpected(Remote):
         self.assertEqual(len(log), 1, self.build_log())
         self.assertIn("-> exit 0 ", log[0])
         self.assertEqual((self.progress(run).get("state"), self.progress(run).get("exit")), ("done", 0))
+
+
+class X45LoginPath(Remote):
+    """t-202: PROBE reads the machine user's login PATH (after a pid marker) ahead of the exec's, records python3's
+    sys.executable and node's process.execPath, and runs every check with HOME and XDG_* at /nonexistent. The login
+    shell is always a stub here (STUB_HC_SHELL; stub-hc's default is a path that does not exist)."""
+
+    def tool(self, folder, name, body):
+        path = os.path.join(self.tmp, folder, name)
+        write(path, "#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+        return path
+
+    def login(self, path=None, before="", after="", body=None):
+        """A login shell stub: prints `before`, runs the probe's command string with PATH=path, prints `after`."""
+        if body is None:
+            body = before + "PATH='{}' /bin/sh -c \"$2\"\n".format(path) + after
+        stub = self.tool("login", "shell-" + str(len(os.listdir(self.tmp))), body)
+        self.setenv(STUB_HC_SHELL=stub)
+        return stub
+
+    def real_python(self, folder="good"):
+        os.makedirs(os.path.join(self.tmp, folder), exist_ok=True)
+        path = os.path.join(self.tmp, folder, "python3")
+        os.symlink(sys.executable, path)
+        return path
+
+    def real_node(self, folder="good"):
+        return self.tool(folder, "node", 'if [ "${1:-}" = -p ]; then echo "$0"; else echo v26.1.0; fi\n')
+
+    def old_python(self):
+        """A python3 3.7 first on the exec's PATH (the stale holder's /usr/bin/python3)."""
+        path = self.tool("old", "python3", 'case "$2" in *version_info*) echo 3.7.16; exit 3 ;; '
+                                           '*executable*) echo "$0"; exit 0 ;; esac\nexec "{}" "$@"\n'.format(sys.executable))
+        self.setenv(PATH=os.path.dirname(path) + os.pathsep + os.environ["PATH"])
+        return path
+
+    def without(self, found):
+        return {k: v for k, v in found.items() if k != "seconds"}
+
+    def test_x45a_v1_login_path_python3_and_node_ahead_of_an_old_exec_python3(self):
+        self.old_python()
+        py, node = self.real_python(), self.real_node()
+        self.login(os.path.dirname(py))
+        found = pa_suite.probe("box-1")
+        self.assertTrue(found["ok"], found)
+        self.assertEqual(found["tools"]["python3"]["path"], py, found)
+        self.assertEqual(found["tools"]["python3"]["version"], "%d.%d.%d" % sys.version_info[:3], found)
+        self.assertEqual(found["tools"]["node"], {"path": node, "version": "v26.1.0"}, found)
+        self.assertEqual(found["tools"]["git"]["path"], shutil.which("git"), found)  # the exec's PATH as a fallback
+
+    def test_x45b_v2_a_shim_naming_a_real_executable_records_and_runs_the_real_one(self):
+        py, node = self.real_python("real"), self.real_node("real")
+        self.tool("shim", "python3", 'case "$2" in *executable*) echo "{}"; exit 0 ;; esac\n'
+                                     'echo shim-ran; exit 1\n'.format(py))
+        self.tool("shim", "node", 'if [ "$1" = -p ]; then echo "{}"; exit 0; fi\necho shim-ran; exit 1\n'.format(node))
+        self.login(os.path.join(self.tmp, "shim"))
+        found = pa_suite.probe("box-1")
+        self.assertTrue(found["ok"], found)
+        self.assertEqual((found["tools"]["python3"]["path"], found["tools"]["node"]["path"]), (py, node), found)
+        code, out = self.main()
+        self.assertEqual(code, 0, out)
+        text = self.output(self.run_id(out))
+        self.assertNotIn("shim-ran", text)
+        ran = re.search(r"python3 ran: (\S+)", text)
+        self.assertTrue(ran, text)
+        self.assertEqual(os.path.realpath(ran.group(1)), os.path.realpath(sys.executable), text)
+        line = self.lines()[-1]
+        self.assertEqual(line.get("machine"), "box-1", out)
+        self.assertEqual((line["tools"]["python3"]["path"], line["tools"]["node"]["path"]), (py, node), line)
+
+    def test_x45c_v3_a_shim_that_needs_the_users_home_is_missing(self):
+        py = self.real_python("real")
+        old = self.tool("old", "python3", 'case "$2" in *version_info*) echo 3.7.16; exit 3 ;; '
+                                          '*executable*) echo "$0"; exit 0 ;; esac\nexit 1\n')
+        needs = 'if [ "$HOME" = /nonexistent ]; then echo "mise ERROR config files are not trusted" >&2; exit 1; fi\n'
+        cases = (
+            ("python3", needs + 'echo "{}"\n'.format(py),
+             "missing python3 ({shim} needs the user's home: mise ERROR config files are not trusted)"),
+            ("python3", 'if [ "$XDG_CONFIG_HOME" = /nonexistent ]; then exec "{}" "$@"; fi\necho "{}"\n'.format(old, py),
+             "missing python3 (3.8 or later; {} is 3.7.16)".format(old)),
+            ("python3", 'echo "python3 is broken" >&2; exit 1\n', "missing python3 ({shim} failed: python3 is broken)"),
+            ("node", 'if [ "$XDG_DATA_HOME" = /nonexistent ]; then echo "mise ERROR node is not a valid shim" >&2; exit 1; fi\n'
+                     'echo "$0"\n', "missing node ({shim} needs the user's home: mise ERROR node is not a valid shim)"),
+        )
+        for n, (tool, body, why) in enumerate(cases):
+            with self.subTest(tool=tool, n=n):
+                folder = "shim{}".format(n)
+                shim = self.tool(folder, tool, body)
+                self.login(os.path.join(self.tmp, folder))
+                found = pa_suite.probe("box-1")
+                self.assertFalse(found["ok"], found)
+                self.assertIn(why.format(shim=shim), found["reason"])
+                self.assertNotIn(tool, found["tools"], found)
+
+    def test_x45d_v4_dotfile_noise_and_fake_markers_are_not_read(self):
+        py, node = self.real_python(), self.real_node()
+        self.login(os.path.dirname(py),
+                   before="echo Darwin-junk; echo 'tool git /x 1'; echo 'missing node'; echo 'pa-login-path:/evil'\n"
+                          "echo 'pa-login-path-1:/evil'; printf 'no newline at the end'\n",
+                   after="echo 'pa-login-path:/evil2'; echo 'tool python3 /evil 9'\n")
+        found = pa_suite.probe("box-1")
+        self.assertTrue(found["ok"], found)
+        self.assertEqual((found["os"], found["arch"]), (os.uname().sysname, os.uname().machine), found)
+        self.assertEqual(found["tools"]["git"]["path"], shutil.which("git"), found)
+        self.assertEqual((found["tools"]["python3"]["path"], found["tools"]["node"]["path"]), (py, node), found)
+        self.assertNotIn("/evil", json.dumps(found))
+
+    def test_x45e_v5_no_login_answer_is_todays_probe(self):
+        self.old_python()
+        base = self.without(pa_suite.probe("box-1"))  # stub-hc's default SHELL: a path that does not exist
+        self.assertFalse(base["ok"], base)
+        self.assertIn("missing python3 (3.8 or later;", base["reason"])
+        good = os.path.dirname(self.real_python())
+        for name, body in (("exits 1", "exit 1\n"), ("no marker", "echo hello; PATH='{}' /bin/sh -c 'echo $PATH'\n".format(good)),
+                           ("empty PATH", "PATH= /bin/sh -c \"$2\"\n"),
+                           ("marker printed to stderr", "PATH='{}' /bin/sh -c \"$2\" >&2\n".format(good))):
+            with self.subTest(name):
+                self.login(body=body)
+                self.assertEqual(self.without(pa_suite.probe("box-1")), base)
+        with self.subTest("a missing file"):
+            self.setenv(STUB_HC_SHELL=os.path.join(self.tmp, "no-such-shell"))
+            self.assertEqual(self.without(pa_suite.probe("box-1")), base)
+        self.assertIn('"${SHELL:-/bin/sh}" -lc', pa_suite.PROBE)  # no SHELL: /bin/sh -l (not run here: ~/.profile)
+
+    def test_x45f_h7_an_answer_that_names_no_executable_is_missing(self):
+        for n, (tool, answer) in enumerate((("python3", ""), ("python3", "relative/python3"),
+                                            ("python3", "{}\n{}".format(sys.executable, sys.executable)),
+                                            ("python3", "/a b/python3"), ("node", ""), ("node", "v26.1.0"))):
+            with self.subTest(tool=tool, answer=answer):
+                folder = "named{}".format(n)
+                os.makedirs(os.path.join(self.tmp, folder))
+                if tool == "node":
+                    self.real_python(folder)
+                p = self.tool(folder, tool, "printf '%s\\n' '{}'\n".format(answer.replace("\n", "' '")))
+                self.login(os.path.join(self.tmp, folder))
+                found = pa_suite.probe("box-1")
+                self.assertFalse(found["ok"], found)
+                self.assertIn("missing {} ({} did not name its executable)".format(tool, p), found["reason"])
+                self.assertNotIn(tool, found["tools"], found)
+
+    def test_x45g_r6_r8_home_is_the_execs_and_the_login_shell_is_never_the_developers(self):
+        py = self.real_python()
+        self.real_node()
+        self.login(os.path.dirname(py), before="HOME=/elsewhere; export HOME\n")
+        found = pa_suite.probe("box-1", home=True)
+        self.assertTrue(found["ok"], found)
+        self.assertEqual(found["home"], os.environ["HOME"], found)
+        self.setenv(STUB_HC_SHELL=None)
+        code, out, _ = pa_suite.hc(["exec", "--on", "box-1", "--", "sh", "-c", 'printf "%s\\n" "$SHELL"'], timeout=60)
+        self.assertEqual((code, out.strip()), (0, os.path.join(self.stub, "box-1", "no-login-shell")))
+        self.assertNotEqual(out.strip(), os.environ.get("SHELL"))
 
 
 if __name__ == "__main__":

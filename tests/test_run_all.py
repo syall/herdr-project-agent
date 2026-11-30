@@ -204,7 +204,9 @@ class RunAll(unittest.TestCase):
         write(os.path.join(self.repo, "tests", "setup-scratch.sh"), "exit 0\n")
         write(os.path.join(self.repo, "tests", "pa_session_check.sh"), CHECK)
         self.node = os.path.join(self.tmp, "node")
-        write(self.node, '#!/bin/sh\nexec sh "$@"\n', 0o755)
+        # t-202: the remote probe asks node for its own executable (-p process.execPath)
+        write(self.node, '#!/bin/sh\nif [ "${1:-}" = -p ] && [ "${2:-}" = process.execPath ]; then echo "$0"; exit 0; fi\n'
+                         'exec sh "$@"\n', 0o755)
         self.events = os.path.join(self.tmp, "events")
         write(self.events, "")
         # t-192 R4: the integration parts' scratch root, a folder of this test's own: never the real /tmp
