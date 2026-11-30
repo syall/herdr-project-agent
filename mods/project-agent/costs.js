@@ -13,6 +13,8 @@
 //           the view was left starts nothing; the space is marked stale and read at once when shown.
 //   days:   Today, Last 7 days and By day are this machine's local days when the summary's days are in its zone (t-036:
 //           the collect passes it, zone.js); else they are the summary's days, named ("(UTC)" for an older summary).
+//           This month and By month (t-201) are calendar months of those same days: byMonth (pa-costs of t-201 on); an
+//           older summary's This month sums its byDay days of the month, and it has no By month card.
 //   scopes: (t-032 J1d) where the summary has them (pa-costs of t-032 on): the account beside Total, or an Accounts section
 //           with two or more; with two or more scopes a By scope section, each scope's "priced from" where it was priced from
 //           another (wider) scope, the scopes of a model in its drill and the scope of each session line. Scopes and prices
@@ -458,6 +460,11 @@ export class CostsPane {
     };
     const day0 = z.local ? daysBefore(localToday, 6) : new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 6)).toISOString().slice(0, 10);
     const week = sum(dayList.filter((d) => d.key >= day0));
+    // t-201: This month: the month of the same today (local, or the summary's UTC day), from byMonth; an older summary
+    // without it sums its byDay days of that month (byDay keeps 92 days, so the month is whole).
+    const month0 = z.local ? localToday.slice(0, 7) : today.toISOString().slice(0, 7);
+    const monthList = Array.isArray(s.byMonth) ? list(s.byMonth).filter((m) => str(m.key) === month0) : dayList.filter((d) => d.key.startsWith(`${month0}-`));
+    const month = sum(monthList);
     // alt: the figure instead of est. (Claude Code's, where there is no est.); cc: Claude Code's line under it.
     const tile = (title, e, small, alt = null, cc = null, big = false) => {
       const figure = alt ?? (priced ? est(e, cur) : `${tokens(e.tokens)} tokens`);
@@ -477,10 +484,12 @@ export class CostsPane {
     const acct = oneAccount(s); // R-A3 (t-032 J1d), t-177 R12: one entry: "account <label>" or "account not recorded" beside Total
     const ccAlt = cc && ccM !== null && noEst ? `Claude Code: ${ccMoney(ccM)} (list price)` : null;
     const ccLine = !cc ? null : ccM === null ? `Claude Code: no figure · ${count}` : noEst ? `Claude Code's figure: ${count}` : `Claude Code: ${ccMoney(ccM)} (list price) · ${count}`;
+    // t-201 (the person's order): Today, Last 7 days, This month (1st of the calendar month to now), then Total.
     return h_flex().gap(6)
-      .child(tile("Total", { money: tot.money, unpricedTokens: tot.unpricedTokens, tokens: all }, `${tokens(all)} tokens${all ? ` · ${Math.round((cr / all) * 100)}% cache read` : ""}${acct ? ` · ${acctWords(acct)}` : ""}`, ccAlt, ccLine, true))
       .child(tile("Today", sum(mine), `${tokens(sum(mine).tokens)} tokens`))
-      .child(tile(z.local ? "Last 7 days" : `Last 7 days (${z.label})`, week, `${tokens(week.tokens)} tokens`));
+      .child(tile(z.local ? "Last 7 days" : `Last 7 days (${z.label})`, week, `${tokens(week.tokens)} tokens`))
+      .child(tile(z.local ? "This month" : `This month (${z.label})`, month, `${tokens(month.tokens)} tokens`))
+      .child(tile("Total", { money: tot.money, unpricedTokens: tot.unpricedTokens, tokens: all }, `${tokens(all)} tokens${all ? ` · ${Math.round((cr / all) * 100)}% cache read` : ""}${acct ? ` · ${acctWords(acct)}` : ""}`, ccAlt, ccLine, true));
   }
 
   // One scope priced from another (A-V3 "always a priced as note", t-032 J1d): said once here, since no line names a scope.
@@ -759,6 +768,16 @@ export class CostsPane {
     const dayCard = card("day", dayHead, dayRows);
     if (days.length > DAYS_SHOWN && !st.moreDays) dayCard.child(div().id("costs-days-more").px(4).text_size(11.5).text_color(t.accent).cursor_pointer().on_click((_e, cx) => { st.moreDays = true; cx.notify(); }).child("Show more"));
     out.child(dayCard);
+    // t-201: By month, newest first; under a filter, the account's part. None for an older summary (no byMonth).
+    if (Array.isArray(s.byMonth)) {
+      const monthsAll = list(s.byMonth).map((m, i) => ({ m, i, v: shownOf(m) })).filter(({ m }) => /^\d{4}-\d{2}$/.test(str(m.key)));
+      const months = monthsAll.filter(({ v }) => v).sort((a, b) => str(b.m.key).localeCompare(str(a.m.key)) || a.i - b.i);
+      const monthHead = titled("month", `${z.local ? "By month" : `By month (${z.label})`}${acctHead}`, fa ? `${months.length} of ${monthsAll.length} months` : null);
+      const monthRows = months.map(({ m, i, v }) => { const chipEl = rowChip("month", i, m); return row("month", i, v, `${str(m.key)}${m.utc ? " (UTC)" : ""}`, null,
+        entryAccounts(m).length > 1 && multi ? () => accountLines(m, at("month", i)) : null, null,
+        { chip: chipEl, chipText: chipEl ? `${entryAccounts(m).length} accounts` : "", base: fa ? base : null }); });
+      out.child(card("month", monthHead, monthRows));
+    }
     return out;
   }
 

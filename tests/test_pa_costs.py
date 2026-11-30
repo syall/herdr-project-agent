@@ -4732,6 +4732,124 @@ class T36_LocalDays(Collecting):
             self.assertEqual(pa_costs.zone_of({"days": z}), z)  # it round-trips through the summary
 
 
+# ---- t-201: costs by calendar month ---------------------------------------------------------------------------------
+
+class T201_Months(Collecting):
+    """R1 --by month and --month YYYY-MM (local or --utc months, refusals), R2 byMonth in --json and the summary."""
+    row, summ = T36_LocalDays.row, T36_LocalDays.summ
+
+    def ts(self, text):
+        return pa_costs.parse_ts(text)
+
+    def test_v1_months_are_the_zone_days_months(self):
+        edge = self.ts("2026-12-01T03:00:00Z")  # 2026-11-30 19:00 PST
+        rows = [self.row(self.ts("2026-11-17T06:30:00Z"), 1, 100), self.row(edge, 2, 50), self.row(self.ts("2026-12-05T12:00:00Z"), 3, 20)]
+        la = self.summ(rows, LA_ZONE, now=self.ts("2026-12-06T00:00:00Z"))
+        self.assertEqual([(m["key"], m["tokens"], m["days"]) for m in la["byMonth"]], [("2026-12", 20, 1), ("2026-11", 150, 2)])
+        utc = self.summ(rows, None, now=self.ts("2026-12-06T00:00:00Z"))
+        self.assertEqual([(m["key"], m["tokens"], m["days"]) for m in utc["byMonth"]], [("2026-12", 70, 2), ("2026-11", 100, 1)])
+        # a month is the sum of its byDay rows (money, tokens, calls)
+        for s in (la, utc):
+            for m in s["byMonth"]:
+                ds = [d for d in s["byDay"] if d["key"].startswith(m["key"])]
+                self.assertEqual(m["tokens"], sum(d["tokens"] for d in ds))
+                self.assertEqual(m["calls"], sum(d["calls"] for d in ds))
+
+    def test_v4_month_rows_carry_byday_keys_and_money(self):
+        self.prices()
+        rows = [self.row(self.ts("2026-11-17T06:30:00Z"), 1, 1000000), self.row(self.ts("2026-11-20T06:30:00Z"), 2, 2000000)]
+        table, _problem, _name = pa_costs.space_prices(self.dir)
+        s = pa_costs.summarize(self.dir, rows, [], table, None, "test", T0 + 10 * 86400, cc=[])
+        self.assertEqual(len(s["byMonth"]), 1)
+        m = s["byMonth"][0]
+        self.assertEqual(m["key"], "2026-11")
+        self.assertAlmostEqual(m["money"], sum(d["money"] for d in s["byDay"]))
+        self.assertAlmostEqual(m["money"], 3.0)
+        for k in ("key", "tokens", "money", "calls", "days"):
+            self.assertIn(k, m)
+        self.assertNotIn("utc", m)
+
+    def test_v1_a_month_with_a_utc_cut_day_is_marked(self):
+        old = self.ts("2026-02-10T07:30:00Z")
+        short = pa_costs.parse_zone("0:-420,1793523600:-480", "America/Los_Angeles", known_from=T0 - 100 * 86400)
+        s = self.summ([self.row(old, 1), self.row(T0 - 1800, 2)], short, now=T0)
+        by = {m["key"]: m for m in s["byMonth"]}
+        self.assertIs(by["2026-02"].get("utc"), True)
+        self.assertNotIn("utc", by["2026-11"])
+
+    def test_v2_an_empty_summary_and_a_gap_month(self):
+        self.assertEqual(self.summ([], LA_ZONE)["byMonth"], [])
+        s = self.summ([self.row(self.ts("2026-09-10T12:00:00Z"), 1), self.row(T0 + 3600, 2)], None, now=T0 + 7200)
+        self.assertEqual([m["key"] for m in s["byMonth"]], ["2026-11", "2026-09"])  # no row for October
+
+    def month_world(self):
+        self.prices()
+        self.record(session=SID, task="t-001", terminal="t5")
+        times = [self.ts("2026-11-17T06:30:00Z"), self.ts("2026-12-01T03:00:00Z"), self.ts("2026-12-05T12:00:00Z")]
+        for n, at in enumerate(times):
+            self.add(self.prompt(at), self.call(at + 1, "m{}".format(n), lines=1, out=10 ** (n + 1)))
+            self.collect(at + 2000)
+        return times[-1] + 2000
+
+    def test_v1_report_month_local_and_utc(self):
+        now = self.month_world()
+        with tz("America/Los_Angeles"):
+            _r, out, _e = self.run_cmd(pa_costs.report, self.dir, by="month", now=now)
+            self.assertIn("By month (PST)", out)
+            self.assertRegex(out, r"By month \(PST\) .*\n  2026-12 .*\n  2026-11 .*\n$")
+            _r, out, _e = self.run_cmd(pa_costs.report, self.dir, by="month", now=now, utc=True)
+            self.assertIn("By month (UTC)", out)
+            self.assertRegex(out, r"By month \(UTC\) .*\n  2026-12 .*\n  2026-11 .*\n$")
+            _r, out, _e = self.run_cmd(pa_costs.report, self.dir, as_json=True, now=now, month="2026-11")
+            s = json.loads(out)
+            self.assertEqual([(m["key"], m["tokens"]) for m in s["byMonth"]], [("2026-11", 114)])  # 10 + 100 out, 2 + 2 in
+            self.assertEqual(sorted(d["key"] for d in s["byDay"]), ["2026-11-16", "2026-11-30"])
+            _r, out, _e = self.run_cmd(pa_costs.report, self.dir, as_json=True, now=now, month="2026-11", utc=True)
+            s = json.loads(out)
+            self.assertEqual([(m["key"], m["tokens"]) for m in s["byMonth"]], [("2026-11", 12)])
+            r, out, _e = self.run_cmd(pa_costs.main, ["report", "--space", "sp1", "--month", "2026-12", "--utc", "--json"])
+            self.assertEqual(r, 0)
+            self.assertEqual([(m["key"], m["tokens"]) for m in json.loads(out)["byMonth"]], [("2026-12", 1104)])
+            _r, out, _e = self.run_cmd(pa_costs.report, self.dir, now=now)  # the plain report has no By month table
+            self.assertNotIn("By month", out)
+
+    def test_v1_month_days_reach_the_months_last_day(self):
+        self.assertEqual(pa_costs.month_days("2028-02"), ("2028-02-01", "2028-02-29"))
+        self.assertEqual(pa_costs.month_days("2027-02"), ("2027-02-01", "2027-02-28"))
+        self.assertEqual(pa_costs.month_days("2026-12"), ("2026-12-01", "2026-12-31"))
+        self.assertEqual(pa_costs.month_days("2026-04"), ("2026-04-01", "2026-04-30"))
+
+    def test_v2_report_an_empty_month(self):
+        now = self.month_world()
+        with tz("UTC"):
+            r, out, _e = self.run_cmd(pa_costs.report, self.dir, as_json=True, now=now, month="2020-01")
+            self.assertEqual(r, 0)
+            s = json.loads(out)
+            self.assertEqual((s["byMonth"], s["byDay"], s["totals"]["tokens"]["all"]), ([], [], 0))
+            r, out, _e = self.run_cmd(pa_costs.report, self.dir, by="month", now=now, month="2020-01")
+            self.assertEqual(r, 0)
+            self.assertEqual(out.split("By month (UTC)")[1].strip().splitlines()[1:], [])
+
+    def test_v3_month_refusals(self):
+        self.month_world()
+        bad = ("2026-13", "2026-00", "2026-1", "26-01", "2026-01x", "2026-01\n", "2026-01-01", "x2026-01", " 2026-01",
+               "\u0662\u0660\u0662\u0666-01", "2026/01", "")
+        for m in bad:
+            with self.subTest(month=m), self.assertRaises(pa.Problem) as cx:
+                self.run_cmd(pa_costs.report, self.dir, month=m)
+            self.assertIn("--month is YYYY-MM", str(cx.exception))
+        for kw in ({"since": "2026-11-01"}, {"until": "2026-11-30"}, {"since": "2026-11-01", "until": "2026-11-30"}):
+            with self.subTest(**kw), self.assertRaises(pa.Problem) as cx:
+                self.run_cmd(pa_costs.report, self.dir, month="2026-11", **kw)
+            self.assertIn("without --since and --until", str(cx.exception))
+        with self.assertRaises(pa.Problem):
+            pa_costs.main(["report", "--space", "sp1", "--month", "2026-11", "--since", "2026-11-02"])
+        with self.assertRaises(pa.Problem):
+            pa_costs.main(["report", "--space", "sp1", "--month", "2026-13"])
+        with self.assertRaises(pa.Problem):
+            pa_costs.main(["report", "--account-wide", "--month", "2026-11"])
+
+
 # ---- t-032 J1a: price scopes and the lookup (R-P1, R-P2, R-A4, A-P1, A-P2, A-P3) ---------------------------------
 
 SAMPLES = os.path.join(HERE, "samples")

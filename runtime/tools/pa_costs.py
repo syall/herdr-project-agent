@@ -3,7 +3,7 @@
 Python standard library only (3.7+). Linked as pa-costs.
 
   pa-costs collect [--space ID] [--quiet] [--resummarize]   read new session bytes into the space's cost ledger
-  pa-costs report [--space ID] [--by KEY] [--since D] [--until D] [--json] [--billed] [--account-wide] [--utc]
+  pa-costs report [--space ID] [--by KEY] [--since D] [--until D] [--month YYYY-MM] [--json] [--billed] [--account-wide] [--utc]
   pa-costs reconstruct [--space ID] [--dry-run]              find the space's sessions from before launch records
   pa-costs prices [--space ID]                               the price table in use, and models seen without a price
   pa-costs billed status|list|remove|disable|enable|fetch|import ...   billed amounts (the person's commands)
@@ -20,6 +20,7 @@ profile declares, which only the person turns on (pa-costs billed enable, in a t
 `pa-costs prices fetch` (the person's): its download is in pa_net.py, loaded only for a fetch (t-032 J2).
 """
 import argparse
+import calendar
 import datetime
 import fcntl
 import hashlib
@@ -41,6 +42,7 @@ CLAUDE_HOME = pa.CLAUDE_HOME
 CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(pa.HOME, ".codex")
 KINDS = ("in", "out", "cw5m", "cw1h", "cr")
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MONTH = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")  # --month (t-201): fullmatch, ASCII digits only
 
 
 def zero():
@@ -2194,6 +2196,18 @@ def summarize(directory, rows, records, table, price_problem, profile_name, now,
               for d in day_list[:DAYS]]
     if day_list[DAYS:]:
         by_day.append(older.out("older", days=len(day_list) - DAYS, **account_fields(older_acc)))
+    # t-201: byMonth, from the same (zone) day buckets as byDay: a month is its days' first 7 characters, newest first,
+    # every month with use (none folded); utc when a day of it was cut in UTC (before the zone table).
+    months, month_acc, month_n = {}, {}, {}
+    for d in day_list:
+        key = d[:7]
+        merge_bucket(group(months, key), days[d])
+        for k, ab in (day_acc.get(d) or {}).items():
+            merge_bucket(group(month_acc.setdefault(key, {}), k), ab)
+        month_n[key] = month_n.get(key, 0) + 1
+    by_month = [months[k].out(k, days=month_n[k], **({"utc": True} if any(d[:7] == k for d in cut_utc) else {}),
+                              **account_fields(month_acc.get(k)))
+                for k in sorted(months, reverse=True)]
     kept_days = set(sorted(utc_days, reverse=True)[:DAYS])
     by_day_model = [dict(day=k[0], model=k[1], tokens=b.kinds or zero(), money=round(b.money, 6) if b.priced else None,
                          **({"unpricedTokens": b.partial()} if b.partial() else {}),
@@ -2257,6 +2271,7 @@ def summarize(directory, rows, records, table, price_problem, profile_name, now,
         "byPhase": by_money(phases),
         "byKind": {d: by_money(v, **{k: account_fields(dim_acc[d].get(k)) for k in v}) for d, v in dims.items()},
         "byDay": by_day,
+        "byMonth": by_month,
         "days": dict({"zone": zone["zone"], "offsets": zone["offsets"]}, **({"from": zone["from"]} if zone.get("from") else {})),
         "byDayModel": by_day_model,
         "byProvider": by_money(fact_b["provider"]), "byEndpoint": by_money(fact_b["endpoint"]),
@@ -2521,7 +2536,7 @@ def fmt_tokens(n):
     return str(int(n))
 
 
-REPORT_BY = ("activity", "task", "phase", "kind", "role", "program", "model", "machine", "day", "pass", "session",
+REPORT_BY = ("activity", "task", "phase", "kind", "role", "program", "model", "machine", "day", "month", "pass", "session",
              "provider", "endpoint", "region", "account", "scope", "context")
 
 
@@ -2614,6 +2629,7 @@ def report_lines(s, by=None):
                 ("phase", "By phase", s["byPhase"], None)]
     sections += [(d, "By " + d, s["byKind"].get(d, []), None) for d in ("kind", "role", "program", "model", "machine")]
     sections += [("day", "By day ({})".format(zone["zone"]), s["byDay"], lambda e: str(e["key"]) + (" (UTC)" if e.get("utc") else "")),
+                 ("month", "By month ({})".format(zone["zone"]), s.get("byMonth") or [], lambda e: str(e["key"]) + (" (UTC)" if e.get("utc") else "")),
                  ("pass", "Costliest passes", [dict(p, key="pass {} ({})".format(p["pass"], p.get("trigger") or "?") + (" rebuild" if p.get("rebuild") else ""))
                                                for p in s["passes"]], None),
                  ("session", "Sessions", s["sessions"], lambda e: "{} {} {}".format(e["key"], e.get("role") or e.get("kind"), e.get("task") or ""))]
@@ -2622,7 +2638,7 @@ def report_lines(s, by=None):
     if by == "context":
         out.extend(context_lines(s, by))
     for key, title, entries, label in sections:
-        if by is None and key in ("phase", "session", "pass", "program", "machine") + SCOPE_FIELDS:
+        if by is None and key in ("phase", "session", "pass", "program", "machine", "month") + SCOPE_FIELDS:
             continue
         if by is None and key == "scope" and len(entries) < 2:
             continue
@@ -2722,15 +2738,30 @@ def space_estimate(space, account):
     return {"money": None if money is None else round(money, 6), "partial": unpriced}
 
 
+def month_days(month, since=None, until=None):
+    """--month YYYY-MM (t-201) as (since, until): its first and last day. pa.Problem for a malformed month or one given
+    with --since or --until."""
+    if since is not None or until is not None:
+        raise pa.Problem("--month is a whole month; give it without --since and --until")
+    if not isinstance(month, str) or not MONTH.fullmatch(month):
+        raise pa.Problem("--month is YYYY-MM (01 to 12; this terminal's days, --utc for UTC days)")
+    y, m = int(month[:4]), int(month[5:])
+    return "{}-01".format(month), "{}-{:02d}".format(month, calendar.monthrange(y, m)[1])
+
+
 def report(directory, by=None, since=None, until=None, as_json=False, account_wide=False, billed=False, now=None, utc=False,
-           account=None):
-    """The space's costs; days are the terminal's local days (t-036), or UTC days with utc."""
+           account=None, month=None):
+    """The space's costs; days are the terminal's local days (t-036), or UTC days with utc. month: YYYY-MM, its days."""
     now = time.time() if now is None else now
     if account_wide:
         if account is not None and fact_label("account", account) is None:
             raise pa.Problem("--account is a label (letters, digits, . _ -), never an account number")
+        if month is not None:
+            raise pa.Problem("--month does not go with --account-wide")
         print(json.dumps(account_wide_summary(account or costs_account(), now), indent=2))
         return 0
+    if month is not None:
+        since, until = month_days(month, since, until)
     for d in (since, until):
         if d is not None and not DATE.match(d):
             raise pa.Problem("dates are YYYY-MM-DD (this terminal's days; --utc for UTC days)")
@@ -5267,6 +5298,7 @@ def main(argv=None):
     r.add_argument("--by", choices=REPORT_BY)
     r.add_argument("--since")
     r.add_argument("--until")
+    r.add_argument("--month", help="YYYY-MM: that calendar month's days (not with --since or --until)")
     r.add_argument("--json", action="store_true")
     r.add_argument("--billed", action="store_true", help="add the comparison with billed amounts")
     r.add_argument("--account-wide", action="store_true", help="byDayModel of every space here with the same account")
@@ -5300,9 +5332,9 @@ def main(argv=None):
         return 0
     if args.cmd == "report":
         if args.account_wide:
-            return report(None, account_wide=True, account=args.account)
+            return report(None, account_wide=True, account=args.account, month=args.month)
         return report(space_directory(args.space), by=args.by, since=args.since, until=args.until, as_json=args.json, billed=args.billed,
-                      utc=args.utc)
+                      utc=args.utc, month=args.month)
     if args.cmd == "reconstruct":
         reconstruct(space_directory(args.space), dry_run=args.dry_run)
         return 0
