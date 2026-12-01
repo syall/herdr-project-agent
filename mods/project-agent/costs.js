@@ -39,7 +39,7 @@ import { setShared } from "herdr";
 import { loadCosts, localId, capped, gaveUp, TIMED_OUT, READ_LIMIT, missingTool } from "./store.js";
 import { run } from "./host.js";
 import { Copier, sel } from "./copy.js";
-import { zoneArgs, oldTool, localDate, daysBefore, summaryZone } from "./zone.js";
+import { zoneArgs, oldTool, localDate, daysBefore, summaryZone, offsetIn } from "./zone.js";
 
 export const COSTS_EVERY = 10000; // the summary of a shown space: at most one read this often
 export const BILLING_EVERY = 60000; // the billed comparison: at most one this often
@@ -60,6 +60,12 @@ const DIMS = ["kind", "role", "program", "model", "machine"];
 const ACTIVITY = { "cache-rebuild": "cache rebuild after idle", unattributed: "unattributed" };
 
 const str = (v) => (v === null || v === undefined ? "" : String(v));
+// t-201 RL1: today (YYYY-MM-DD) in a summary's zone: the offset its days.offsets give for now; UTC without valid ones.
+const summaryToday = (s, now) => {
+  const t = s?.days?.offsets;
+  const ok = Array.isArray(t) && t.length > 0 && t.every((x) => Array.isArray(x) && x.length === 2 && x.every((v) => typeof v === "number" && Number.isFinite(v)));
+  return new Date(now + (ok ? offsetIn(t, now / 1000) : 0) * 60000).toISOString().slice(0, 10);
+};
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 const firstLine = (s) => str(s).trim().split("\n").find((l) => l.trim()) ?? "";
 const NOT_FOUND = /not found|no such file|ENOENT|cannot (start|find)/i;
@@ -448,7 +454,7 @@ export class CostsPane {
 
   tiles(t, s, tot, cur, priced, lines = []) {
     const hours = Array.isArray(s.hours) ? s.hours.filter((h) => Array.isArray(h) && h[1] && typeof h[1] === "object") : [];
-    const now = Date.now(), today = new Date(now), localToday = localDate(now), z = summaryZone(s, now);
+    const now = Date.now(), localToday = localDate(now), z = summaryZone(s, now);
     const dayList = list(s.byDay).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(str(d.key)));
     // Today: the summary's local today when its days are this machine's (exact); else the local day of its UTC hours.
     const mine = z.local ? dayList.filter((d) => d.key === localToday)
@@ -458,11 +464,14 @@ export class CostsPane {
       const unpriced = entries.reduce((a, e) => a + (e.money === null || e.money === undefined ? num(e.tokens) : num(e.unpricedTokens)), 0);
       return { money: pr.length ? pr.reduce((a, e) => a + num(e.money), 0) : entries.length || !priced ? null : 0, unpricedTokens: pr.length ? unpriced : 0, tokens: entries.reduce((a, e) => a + num(e.tokens), 0) };
     };
-    const day0 = z.local ? daysBefore(localToday, 6) : new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 6)).toISOString().slice(0, 10);
+    // t-201 RL1: the summary's own today: the panel's local one, or the day in the summary's zone (its offsets; UTC
+    // for an older summary without them), for Last 7 days and This month alike.
+    const zoneToday = z.local ? localToday : summaryToday(s, now);
+    const day0 = daysBefore(zoneToday, 6);
     const week = sum(dayList.filter((d) => d.key >= day0));
-    // t-201: This month: the month of the same today (local, or the summary's UTC day), from byMonth; an older summary
-    // without it sums its byDay days of that month (byDay keeps 92 days, so the month is whole).
-    const month0 = z.local ? localToday.slice(0, 7) : today.toISOString().slice(0, 7);
+    // t-201: This month: the month of the same today, from byMonth; an older summary without it sums its byDay days
+    // of that month (byDay keeps 92 days, so the month is whole).
+    const month0 = zoneToday.slice(0, 7);
     const monthList = Array.isArray(s.byMonth) ? list(s.byMonth).filter((m) => str(m.key) === month0) : dayList.filter((d) => d.key.startsWith(`${month0}-`));
     const month = sum(monthList);
     // alt: the figure instead of est. (Claude Code's, where there is no est.); cc: Claude Code's line under it.

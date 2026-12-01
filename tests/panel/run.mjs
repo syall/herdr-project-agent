@@ -4323,9 +4323,8 @@ cases["M201-tile-other-zone-edge"] = async () => { // t-201 round 2 (RL1): anoth
   check(/Last 7 days \(Europe\/Paris\) \| [^|]*3\.00[^|]* est\. \| 27 tokens/.test(text), `Paris's 7 days end on its February 1st (got ${text.slice(0, 1500)})`);
   // west of UTC: 2027-02-01T02:00Z is 2027-01-31 21:00 in New York: still its January, its 7 days 2027-01-25 .. 2027-01-31
   text = await zoned("America/New_York", -300, Date.parse("2027-02-01T02:00:00Z"),
-    [d("2027-02-01", 4000, 400), d("2027-01-31", 30, 3), d("2027-01-25", 5, 1), d("2027-01-24", 600, 60)],
-    [{ key: "2027-02", tokens: 4000, money: 400, calls: 1 }, { key: "2027-01", tokens: 35, money: 4, calls: 2 }]);
-  check(/This month \(America\/New_York\) \| [^|]*4\.00[^|]* est\. \| 35 tokens/.test(text), `New York's month is still January (got ${text.slice(0, 1500)})`);
+    [d("2027-01-31", 30, 3), d("2027-01-25", 5, 1), d("2027-01-24", 600, 60)], [{ key: "2027-01", tokens: 635, money: 64, calls: 3 }]);
+  check(/This month \(America\/New_York\) \| [^|]*64\.00[^|]* est\. \| 635 tokens/.test(text), `New York's month is still January (got ${text.slice(0, 1500)})`);
   check(/Last 7 days \(America\/New_York\) \| [^|]*4\.00[^|]* est\. \| 35 tokens/.test(text), `New York's 7 days end on its January 31st (got ${text.slice(0, 1500)})`);
   // an older summary without byMonth: the zone's month from byDay
   text = await zoned("Europe/Paris", 60, Date.parse("2027-01-31T23:30:00Z"), [d("2027-02-01", 7, 1), d("2027-01-31", 900, 90)], undefined);

@@ -41,7 +41,7 @@ import pa  # noqa: E402
 CLAUDE_HOME = pa.CLAUDE_HOME
 CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(pa.HOME, ".codex")
 KINDS = ("in", "out", "cw5m", "cw1h", "cr")
-DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # fullmatch, ASCII digits only (t-201 RL2)
 MONTH = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")  # --month (t-201): fullmatch, ASCII digits only
 
 
@@ -56,7 +56,7 @@ def total_tokens(tokens):
 # ---- price table (profile data: profiles/<name>/prices.json) --------------------------------------
 
 def _price_entry(entry, where):
-    if not isinstance(entry, dict) or not isinstance(entry.get("validFrom"), str) or not DATE.match(entry["validFrom"]):
+    if not isinstance(entry, dict) or not isinstance(entry.get("validFrom"), str) or not DATE.fullmatch(entry["validFrom"]):
         raise ValueError("{}: validFrom must be a date YYYY-MM-DD".format(where))
     for k in KINDS:
         v = entry.get(k, 0)
@@ -2763,7 +2763,7 @@ def report(directory, by=None, since=None, until=None, as_json=False, account_wi
     if month is not None:
         since, until = month_days(month, since, until)
     for d in (since, until):
-        if d is not None and not DATE.match(d):
+        if d is not None and not DATE.fullmatch(d):
             raise pa.Problem("dates are YYYY-MM-DD (this terminal's days; --utc for UTC days)")
     if by is not None and by not in REPORT_BY:
         raise pa.Problem("--by is one of " + ", ".join(REPORT_BY))
@@ -3074,7 +3074,7 @@ def validate_row(row, source, account, now):
         raise ValueError("a row is not an object")
     out = {"v": 1}
     for k in ("from", "to"):
-        if not isinstance(row.get(k), str) or not DATE.match(row[k]):
+        if not isinstance(row.get(k), str) or not DATE.fullmatch(row[k]):
             raise ValueError("{} must be a date YYYY-MM-DD".format(k))
         out[k] = row[k]
     if out["from"] > out["to"]:
@@ -3627,7 +3627,7 @@ def cmd_billed(args):
         return 0
     if a == "fetch":
         for d in (args.frm, args.to):
-            if d is not None and not DATE.match(d):
+            if d is not None and not DATE.fullmatch(d):
                 raise pa.Problem("dates are YYYY-MM-DD")
         result = billed_fetch(mode="scheduled" if args.scheduled else "now", quiet=args.quiet, frm=args.frm, to=args.to)
         return 0 if result.get("result") in ("ok", "skipped") else 1
@@ -3923,7 +3923,7 @@ def parse_reader(text, source, key):
             bad(n, "price must be a finite number >= 0 or null")
         if "why" in obj and (not isinstance(obj["why"], str) or len(obj["why"]) > 300):
             bad(n, "why must be a short text")
-        if not isinstance(obj["effectiveDate"], str) or not DATE.match(obj["effectiveDate"]):
+        if not isinstance(obj["effectiveDate"], str) or not DATE.fullmatch(obj["effectiveDate"]):
             bad(n, "effectiveDate must be YYYY-MM-DD")
         try:
             datetime.datetime.strptime(obj["effectiveDate"], "%Y-%m-%d")
@@ -4221,7 +4221,7 @@ def plan_changes(raw, batches, source, name, today, at, legacy_default, old_tabl
     if default_changed:
         d = default_batch["done"]["source"]
         raw["source"] = "{}: {} (version {}, published {})".format(source["label"], default_batch["url"], d["version"], d["publicationDate"])
-        raw["asOf"] = d["publicationDate"][:10] if DATE.match(d["publicationDate"][:10]) else today
+        raw["asOf"] = d["publicationDate"][:10] if DATE.fullmatch(d["publicationDate"][:10]) else today
     return raw, diff, notes, changes
 
 
