@@ -165,7 +165,10 @@ signal.signal(signal.SIGTTOU, signal.SIG_IGN)
 out, cmd = sys.argv[1], sys.argv[2:]
 pid = os.fork()
 if pid == 0:
-    os.setpgid(0, 0)
+    try:
+        os.setpgid(0, 0)
+    except OSError:
+        pass  # the parent's call made the group (macOS: the pair's loser gets EPERM, t-203 R9)
     signal.signal(signal.SIGTTOU, signal.SIG_DFL)
     os.execv(cmd[0], cmd)
 try:
@@ -1015,7 +1018,10 @@ def fork_child(own_group=True, code=0, run=30.0):
     if pid == 0:
         try:
             if own_group:
-                os.setpgid(0, 0)
+                try:
+                    os.setpgid(0, 0)
+                except OSError:
+                    pass  # the parent's call made the group (macOS: the pair's loser gets EPERM, t-203 R9)
             time.sleep(run)
         finally:
             os._exit(code)
@@ -1347,7 +1353,10 @@ r, w = os.pipe()
 kid = os.fork()
 if kid == 0:
     os.close(w)
-    os.setpgid(0, 0)
+    try:
+        os.setpgid(0, 0)
+    except OSError:
+        pass  # the parent's call made the group (macOS: the pair's loser gets EPERM, t-203 R9)
     os.read(r, 1)
     open(os.path.join(d, "kid-held"), "w").write("1" if os.tcgetpgrp(0) == os.getpgrp() else "0")
     os.write(1, b"\x1b[?1000h")
@@ -1537,10 +1546,17 @@ spec.loader.exec_module(pa)
 signal.signal(signal.SIGTTOU, signal.SIG_IGN)
 kid = os.fork()
 if kid == 0:
-    os.setpgid(0, 0)
+    try:
+        os.setpgid(0, 0)
+    except OSError:
+        pass  # the parent's call made the group (macOS: the pair's loser gets EPERM, t-203 R9)
     time.sleep(0.5 if case == "dead" else 30)
     os._exit(0)
-os.setpgid(kid, kid)
+try:
+    os.setpgid(kid, kid)
+except OSError:
+    if os.getpgid(kid) != kid:  # only a real failure: the race leaves the kid in its own group
+        raise
 os.tcsetpgrp(0, kid)
 if case == "dead":
     os.waitpid(kid, 0)

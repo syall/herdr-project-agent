@@ -91,7 +91,10 @@ signal.signal(signal.SIGTTOU, signal.SIG_IGN)
 out, cmd = sys.argv[1], sys.argv[2:]
 pid = os.fork()
 if pid == 0:
-    os.setpgid(0, 0)
+    try:
+        os.setpgid(0, 0)
+    except OSError:
+        pass  # the parent's call made the group (macOS: the pair's loser gets EPERM, t-203 R9)
     signal.signal(signal.SIGTTOU, signal.SIG_DFL)
     os.execv(cmd[0], cmd)
 try:
