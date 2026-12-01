@@ -158,6 +158,43 @@ class Launch(unittest.TestCase):
                              os.path.realpath(os.path.join(tools, tool)), name)
         self.assertFalse(os.path.exists(os.path.join(tools, "__pycache__")))
 
+    def test_l1d_install_sh_copies_no_git_ignored_file(self):
+        """t-201 round 2: a checkout where Python ran holds runtime/tools/__pycache__; install.sh copies only what a
+        clean checkout holds, never what .gitignore names (__pycache__/, *.pyc, *.bak-*, .DS_Store, gpui-kit.d.ts,
+        jsconfig.json), and --check reports none of them, as pa-sync and the installed.json hash skip them."""
+        repo = os.path.join(self.root, "repo")
+        skip = shutil.ignore_patterns("__pycache__", "*.pyc", "*.bak-*", ".DS_Store", "gpui-kit.d.ts", "jsconfig.json")
+        for top in ("runtime", "mods"):
+            shutil.copytree(os.path.join(REPO, top), os.path.join(repo, top), ignore=skip)
+        shutil.copy2(os.path.join(REPO, "install.sh"), os.path.join(repo, "install.sh"))
+        planted = ["runtime/tools/__pycache__/pa.cpython-312.pyc", "runtime/tools/stray.pyc",
+                   "runtime/core/__pycache__/x.cpython-312.opt-1.pyc", "runtime/tools/pa.py.bak-pa-sync",
+                   "runtime/core/.DS_Store", "mods/project-agent/__pycache__/m.pyc", "mods/project-agent/gpui-kit.d.ts",
+                   "mods/project-agent/jsconfig.json", "mods/project-agent/costs.js.bak-1"]
+        for rel in planted:
+            path = os.path.join(repo, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write("ignored\n")
+        home = os.path.join(self.root, "home")
+        env = self.env()
+        env.update(HOME=home, HERDR_PA_HOME=os.path.join(home, ".config", "herdr-pa"),
+                   HERDR_APP_HOME=os.path.join(home, ".config", "herdr-app"))
+        os.makedirs(os.path.join(env["HERDR_APP_HOME"], "mods"))
+        r = subprocess.run(["sh", os.path.join(repo, "install.sh")], env=env, cwd=repo, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+        dests = {"runtime": env["HERDR_PA_HOME"], "mods": os.path.join(env["HERDR_APP_HOME"], "mods")}
+        for rel in planted:
+            top, rest = rel.split("/", 1)
+            self.assertFalse(os.path.lexists(os.path.join(dests[top], rest)), rel)
+            self.assertNotIn(rest, r.stdout)
+        self.assertTrue(os.path.isfile(os.path.join(env["HERDR_PA_HOME"], "tools", "pa.py")))
+        self.assertTrue(os.path.isfile(os.path.join(dests["mods"], "project-agent", "costs.js")))
+        c = subprocess.run(["sh", os.path.join(repo, "install.sh"), "--check"], env=env, cwd=repo, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True, timeout=300)
+        self.assertEqual((c.returncode, c.stdout), (0, ""))
+
     def test_l2_a_warm_run_compiles_no_tool_and_writes_nothing_in_tools(self):
         tools = tools_copy("warm")
         before = files_under(tools)
