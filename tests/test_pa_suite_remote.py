@@ -2394,6 +2394,29 @@ class X45LoginPath(Remote):
                 self.assertIn(why.format(real=real, shim=shim), found["reason"])
                 self.assertNotIn(tool, found["tools"], found)
 
+    def test_x45i_l1_a_stderr_line_is_not_the_answer(self):
+        """L1 (round 3): PROBE reads a tool's answer (the executable question, the version checks) from stdout only;
+        a python3, node or git that writes a stderr line on every run is recorded with its stdout's path and version.
+        A failing check's reason still carries its stderr (x45c, x45h)."""
+        warn = 'echo "warning: {t} says something" >&2\n'
+        py = self.tool("warn", "python3", warn.format(t="python3") + 'case "$2" in *executable*) echo "$0"; exit 0 ;; esac\n'
+                                          'exec "{}" "$@"\n'.format(sys.executable))
+        node = self.tool("warn", "node", warn.format(t="node") + 'if [ "$1" = -p ]; then echo "$0"; else echo v26.1.0; fi\n')
+        git = self.tool("warn", "git", warn.format(t="git") + 'echo "git version 9.9"\n')
+        self.login(os.path.join(self.tmp, "warn"))
+        found = pa_suite.probe("box-1")
+        self.assertTrue(found["ok"], found)
+        self.assertEqual(found["tools"]["python3"], {"path": py, "version": "%d.%d.%d" % sys.version_info[:3]}, found)
+        self.assertEqual(found["tools"]["node"], {"path": node, "version": "v26.1.0"}, found)
+        self.assertEqual(found["tools"]["git"], {"path": git, "version": "git version 9.9"}, found)
+        self.assertNotIn("warning", json.dumps(found))
+        with self.subTest("python3 3.7 that warns: the floor reason names its version, not the warning"):
+            self.tool("warn", "python3", warn.format(t="python3") + 'case "$2" in *version_info*) echo 3.7.16; exit 3 ;; '
+                                         '*executable*) echo "$0"; exit 0 ;; esac\nexit 1\n')
+            found = pa_suite.probe("box-1")
+            self.assertFalse(found["ok"], found)
+            self.assertIn("missing python3 (3.8 or later; {} is 3.7.16)".format(py), found["reason"])
+
     def test_x45d_v4_dotfile_noise_and_fake_markers_are_not_read(self):
         py, node = self.real_python(), self.real_node()
         self.login(os.path.dirname(py),
