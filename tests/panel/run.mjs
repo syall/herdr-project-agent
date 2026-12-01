@@ -4305,6 +4305,32 @@ cases["M201-tile-other-zone-and-old"] = async () => { // R3: another zone's summ
   text = costsView(n.v).text;
   check(/This month \(UTC\) \| 40 tokens \| 40 tokens/.test(text), `no price table: tokens (got ${text.slice(0, 1500)})`);
 };
+cases["M201-tile-other-zone-edge"] = async () => { // t-201 round 2 (RL1): another named zone's today, from its offsets, for Last 7 days and This month
+  const zoned = async (zone, off, now, byDay, byMonth) => {
+    const w = await costsWorld({ summary: costsSummary({ days: { zone, offsets: [[0, off]] }, byDay, byMonth }), open: false });
+    setZone(laOffset, "America/Los_Angeles"); // the panel is in Los Angeles: neither zone is its own
+    g.__now = now;
+    await click(w.v, "view-costs"); await settle();
+    g.__now = now;
+    return costsView(w.v).text;
+  };
+  const d = (key, tokens, money) => ({ key, tokens, money, calls: 1, byActivity: {} });
+  // east of UTC: 2027-01-31T23:30Z is 2027-02-01 00:30 in Paris: its February, and its 7 days 2027-01-26 .. 2027-02-01
+  let text = await zoned("Europe/Paris", 60, Date.parse("2027-01-31T23:30:00Z"),
+    [d("2027-02-01", 7, 1), d("2027-01-26", 20, 2), d("2027-01-25", 500, 50)],
+    [{ key: "2027-02", tokens: 7, money: 1, calls: 1 }, { key: "2027-01", tokens: 900, money: 90, calls: 9 }]);
+  check(/This month \(Europe\/Paris\) \| [^|]*1\.00[^|]* est\. \| 7 tokens/.test(text), `Paris's month is already February (got ${text.slice(0, 1500)})`);
+  check(/Last 7 days \(Europe\/Paris\) \| [^|]*3\.00[^|]* est\. \| 27 tokens/.test(text), `Paris's 7 days end on its February 1st (got ${text.slice(0, 1500)})`);
+  // west of UTC: 2027-02-01T02:00Z is 2027-01-31 21:00 in New York: still its January, its 7 days 2027-01-25 .. 2027-01-31
+  text = await zoned("America/New_York", -300, Date.parse("2027-02-01T02:00:00Z"),
+    [d("2027-02-01", 4000, 400), d("2027-01-31", 30, 3), d("2027-01-25", 5, 1), d("2027-01-24", 600, 60)],
+    [{ key: "2027-02", tokens: 4000, money: 400, calls: 1 }, { key: "2027-01", tokens: 35, money: 4, calls: 2 }]);
+  check(/This month \(America\/New_York\) \| [^|]*4\.00[^|]* est\. \| 35 tokens/.test(text), `New York's month is still January (got ${text.slice(0, 1500)})`);
+  check(/Last 7 days \(America\/New_York\) \| [^|]*4\.00[^|]* est\. \| 35 tokens/.test(text), `New York's 7 days end on its January 31st (got ${text.slice(0, 1500)})`);
+  // an older summary without byMonth: the zone's month from byDay
+  text = await zoned("Europe/Paris", 60, Date.parse("2027-01-31T23:30:00Z"), [d("2027-02-01", 7, 1), d("2027-01-31", 900, 90)], undefined);
+  check(/This month \(Europe\/Paris\) \| [^|]*1\.00[^|]* est\. \| 7 tokens/.test(text), `byDay's February in Paris (got ${text.slice(0, 1500)})`);
+};
 cases["M201-month-filter"] = async () => { // R3: By month under the account filter shows the account's part, a mixed month its chip
   const s = acctSummary({ byMonth: [{ key: "2027-01", tokens: 1000, money: 12.5, calls: 7, accounts: [{ key: "acct-a", tokens: 700, money: 8.5, calls: 4 }, { key: NRK, tokens: 300, money: 4, calls: 3 }] },
     { key: "2026-12", tokens: 50, money: 1, calls: 1, account: NRK }] });

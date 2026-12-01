@@ -4734,6 +4734,10 @@ class T36_LocalDays(Collecting):
 
 # ---- t-201: costs by calendar month ---------------------------------------------------------------------------------
 
+BAD_DATES = ("2026-11-01\n", "2026-11-01\r\n", "2026-11-01\n\n", "\uff12\uff10\uff12\uff16-11-01",
+             "\u0662\u0660\u0662\u0666-11-01", "2026-11-0\u0661", " 2026-11-01", "2026-11-01 ", "x2026-11-01", "2026-11-1")
+
+
 class T201_Months(Collecting):
     """R1 --by month and --month YYYY-MM (local or --utc months, refusals), R2 byMonth in --json and the summary."""
     row, summ = T36_LocalDays.row, T36_LocalDays.summ
@@ -4848,6 +4852,43 @@ class T201_Months(Collecting):
             pa_costs.main(["report", "--space", "sp1", "--month", "2026-13"])
         with self.assertRaises(pa.Problem):
             pa_costs.main(["report", "--account-wide", "--month", "2026-11"])
+
+
+class T201_Dates(Collecting):
+    """t-201 round 2 (REVIEW RL2, the class t-197 closed for ids): every DATE check fullmatches ASCII digits, so a
+    trailing line end or another script's digits is no date: report --since/--until, billed fetch --from/--to, a price
+    file's validFrom and a billed row's from/to; the reader's effectiveDate in T201_ReaderDates."""
+    month_world = T201_Months.month_world
+    ts = T201_Months.ts
+
+    def test_rl2_report_since_until(self):
+        self.month_world()
+        for d in BAD_DATES:
+            for kw in ({"since": d}, {"until": d}):
+                with self.subTest(**kw), self.assertRaises(pa.Problem) as cx:
+                    self.run_cmd(pa_costs.report, self.dir, **kw)
+                self.assertIn("dates are YYYY-MM-DD", str(cx.exception))
+        code, _out, _err = self.run_cmd(pa_costs.report, self.dir, since="2026-11-01", until="2026-12-31")
+        self.assertEqual(code, 0)
+
+    def test_rl2_billed_fetch_from_to(self):
+        for d in BAD_DATES:
+            for flag in ("--from", "--to"):
+                with self.subTest(flag=flag, d=d), self.assertRaises(pa.Problem) as cx:
+                    pa_costs.main(["billed", "fetch", "--now", flag, d])
+                self.assertIn("dates are YYYY-MM-DD", str(cx.exception))
+
+    def test_rl2_price_valid_from_and_billed_row(self):
+        good = {"validFrom": "2026-11-01"}
+        good.update({k: 1.0 for k in pa_costs.KINDS})
+        pa_costs._price_entry(dict(good), "model-a")
+        pa_costs.validate_row(brow(), "query:q1", "acct1", T0)
+        for d in BAD_DATES:
+            with self.subTest(validFrom=d), self.assertRaises(ValueError):
+                pa_costs._price_entry(dict(good, validFrom=d), "model-a")
+            for k in ("from", "to"):
+                with self.subTest(row=k, d=d), self.assertRaises(ValueError):
+                    pa_costs.validate_row(dict(brow(), **{k: d}), "query:q1", "acct1", T0)
 
 
 # ---- t-032 J1a: price scopes and the lookup (R-P1, R-P2, R-A4, A-P1, A-P2, A-P3) ---------------------------------
@@ -6800,6 +6841,20 @@ class J2R_Reader(J2Base):
         self.assertEqual(code, 0, err)
         rows = self.written()["models"]["model-b"]
         self.assertEqual(rows[-1]["fetched"]["version"], "20261101120000")
+
+
+class T201_ReaderDates(J2Base):
+    """t-201 round 2 (RL2): a reader line's effectiveDate with a line end or non-ASCII digits refuses the batch."""
+
+    def test_rl2_reader_effective_date(self):
+        for d in BAD_DATES:
+            with self.subTest(d=d):
+                self.served[URL_A] = {"raw": reader_lines(rline(effectiveDate=d)), "exit": 0}
+                before = self.snapshot()
+                code, _out, err = self.fetch(source="src-a", yes=True)
+                self.assertEqual(code, 4, err)
+                self.assertIn("effectiveDate", err)
+                self.assert_untouched(before)
 
 
 class J2C_Rules(J2Base):
