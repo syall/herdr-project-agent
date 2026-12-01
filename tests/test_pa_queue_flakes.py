@@ -60,16 +60,17 @@ class FBase(Standing):
     def tree(self, tid):
         return sh(self.trees[tid], "git", "rev-parse", "HEAD^{tree}")
 
-    def failing(self, tid, parts=None, code=1, end=None):
-        """A suites.jsonl line of a run that failed in PART only, naming L1 (R1's record); its end."""
+    def failing(self, tid, parts=None, code=1, end=None, extra=None, command="full"):
+        """A suites.jsonl line of a run that failed in PART only, naming L1 (R1's record); its end. extra: more keys
+        (round 2, R10: places, machine, module)."""
         found = pa_suite_module.pins(types.SimpleNamespace(**vars(pa_hooks)), self.trees[tid])
         end = end or pa.now()
         if parts is None:
             parts = [{"name": "python 3.7 parse", "ok": True, "seconds": 1},
                      {"name": "unit tests: test_a", "ok": True, "seconds": 3},
                      {"name": PART, "ok": False, "seconds": 122, "failed": [L1], "counts": {"failures": 0, "errors": 1}}]
-        pa_hooks.suite_record(self.dir, {"task": tid, "root": self.trees[tid]}, "full", code, 600.0, found,
-                              {"run": "95b59b4d825e", "start": at(end, -600), "end": end, "parts": parts})
+        pa_hooks.suite_record(self.dir, {"task": tid, "root": self.trees[tid]}, command, code, 600.0, found,
+                              dict({"run": "95b59b4d825e", "start": at(end, -600), "end": end, "parts": parts}, **(extra or {})))
         return end
 
     def rerun(self, tree, after, exit_code=0, words=None, seconds=1.0, run=None, **over):
@@ -421,6 +422,141 @@ class V5T202(FBase):
         f = self.fp("t-A")
         self.assertTrue(f["ok"], f)
         self.assertEqual(f["tests"], [{"id": L1, "line": LINE, "reruns": ["e605cd1595e1", "a682d0008132", "b14228f00cf7"]}])
+
+
+# ---- R10 (round 2, REVIEW M1, RL1): a run that did not run or finish the whole suite is never the tip's -----------
+
+CLOUD = "cloud-desk"
+
+
+def cloud_flake(place=CLOUD):
+    return {"name": PART, "ok": False, "seconds": 122, "failed": [L1], "counts": {"failures": 0, "errors": 1}, "place": place}
+
+
+def places(cloud, local):
+    out = [{"place": CLOUD, "os": "Linux", "exit": cloud, "seconds": 600}]
+    return out + ([{"place": "local", "os": "Darwin", "exit": local, "seconds": 30}] if local != "none" else [])
+
+
+class V6Places(FBase):
+    """M1: flake_pass reads run.places: every place exited 0 or 1, and each that exited 1 names a non-ok part of its own."""
+
+    def setUp(self):
+        super().setUp()
+        self.joined("t-A", "fa.txt")
+        self.t = self.tree("t-A")
+
+    def remote(self, cloud, local, parts=None, **more):
+        end = self.failing("t-A", parts=[cloud_flake()] if parts is None else parts,
+                           extra=dict({"machine": CLOUD, "os": "Linux", "places": places(cloud, local)}, **more))
+        self.three(self.t, end)
+        return self.fp("t-A")
+
+    def refused(self, f, words):
+        self.assertFalse(f["ok"] or f["wait"], f)
+        self.assertIn(words, f["why"])
+
+    def test_v6a_a_place_that_stopped_or_exited_2_without_parts_refuses(self):  # the reviewer's probe, both rows
+        for code in (143, 2, 130, 129, 124, 125):
+            with self.subTest(local=code):
+                self.refused(self.remote(1, code), "local exited {}".format(code))
+
+    def test_v6b_a_place_with_no_exit_refuses(self):
+        for code in (None, True, "1"):
+            with self.subTest(local=code):
+                self.refused(self.remote(1, code), "local exited {!r}".format(code))
+
+    def test_v6c_a_place_that_exited_1_naming_no_failed_part_of_its_own_refuses(self):
+        # the cloud copy came back partial (no cloud parts): its exit 1 is not explained by the local flake
+        local_flake = cloud_flake("local")
+        f = self.remote(1, 1, parts=[local_flake], partial=True)
+        self.refused(f, CLOUD + " exited 1 without naming a failed part")
+        # an ok part of that place does not explain it either
+        f = self.remote(1, 0, parts=[{"name": "unit tests: test_a", "ok": True, "seconds": 3, "place": CLOUD}])
+        self.refused(f, CLOUD + " exited 1 without naming a failed part")
+
+    def test_v6d_a_part_of_no_listed_place_refuses(self):
+        self.refused(self.remote(1, 0, parts=[cloud_flake("elsewhere")]), "elsewhere is not a place of the run")
+
+    def test_v6e_a_remote_run_with_no_places_refuses(self):
+        end = self.failing("t-A", parts=[cloud_flake()], extra={"machine": CLOUD, "os": "Linux"})
+        self.three(self.t, end)
+        self.refused(self.fp("t-A"), "names a machine but no places")
+        end = self.failing("t-A", parts=[cloud_flake()], extra={"machine": CLOUD, "places": ["x"]})
+        self.three(self.t, end)
+        self.refused(self.fp("t-A"), "its places cannot be read")
+
+    def test_v6f_the_flake_in_one_place_and_the_rest_ok_is_still_a_flake_pass(self):
+        self.assertTrue(self.remote(1, 0)["ok"])
+        self.assertTrue(self.remote(1, "none")["ok"])  # a step run: one place
+        both = [cloud_flake(), cloud_flake("local")]
+        self.assertTrue(self.remote(1, 1, parts=both)["ok"])
+
+    def test_v6g_through_the_queue_the_stopped_place_fails_and_stops(self):
+        self.remote(1, 143)
+        out = self.show()
+        self.assertIn("no flake pass: local exited 143", out)
+        code, out, err = self.smerge()
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(self.merged(), [])
+
+
+MODULE_CMD = "sh tests/run-all.sh --module " + MOD
+
+
+class V6Module(FBase):
+    """RL1: a pa-full-suite --module run is never the tip's full suite, pass or flake pass."""
+
+    def setUp(self):
+        super().setUp()
+        self.joined("t-A", "fa.txt")
+        self.t = self.tree("t-A")
+
+    def module_run(self, code=1, parts=None):
+        end = self.failing("t-A", code=code, parts=parts, extra={"module": MOD}, command=MODULE_CMD)
+        self.three(self.t, end)
+        return end
+
+    def test_v6h_suite_runs_carries_module(self):
+        self.module_run()
+        self.assertEqual(self.run_of("t-A")["module"], MOD)
+        self.failing("t-A")
+        self.assertIsNone(self.run_of("t-A")["module"])
+
+    def test_v6i_flake_pass_refuses_a_module_run(self):
+        self.module_run()
+        f = self.fp("t-A")
+        self.assertFalse(f["ok"] or f["wait"], f)
+        self.assertIn("a --module run is not the full suite", f["why"])
+
+    def test_v6j_a_module_flake_run_is_no_suite_for_the_queue(self):
+        self.module_run()
+        out = self.show()
+        self.assertIn("waiting for its suite", out)
+        self.assertNotIn("flaky", out)
+        code, out, err = self.smerge()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual((self.stops(), self.merged()), ([], []))
+
+    def test_v6k_a_passing_module_run_after_a_failed_full_run_does_not_pass_it(self):
+        self.failing("t-A", parts=[{"name": PART, "ok": False, "seconds": 9, "failed": [MOD + ".C.test_real"],
+                                    "counts": {"failures": 1, "errors": 0}}])
+        self.module_run(code=0, parts=[{"name": PART, "ok": True, "seconds": 9}])
+        self.assertIn("the full suite exited 1 on its tree", self.show())
+        code, out, err = self.smerge()
+        self.assertEqual(self.merged(), [])
+
+    def test_v6l_earlier_pass_skips_module_runs(self):
+        e = self.entry("t-A")
+        self.module_run(code=0, parts=[{"name": PART, "ok": True, "seconds": 9}])
+        new_tip = self.on_main("b.txt", "moved\n")
+        ctx = self.ctx()
+        try:
+            self.assertIsNone(pa_queue.earlier_pass(ctx, e, new_tip, pa_hooks.suite_runs(self.dir)))
+            self.module_run()
+            self.assertIsNone(pa_queue.earlier_pass(ctx, e, new_tip, pa_hooks.suite_runs(self.dir)))
+        finally:
+            ctx.close()
 
 
 if __name__ == "__main__":

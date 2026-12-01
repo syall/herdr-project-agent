@@ -792,7 +792,7 @@ def load_pa_suite():
 pa_suite = load_pa_suite()
 
 
-def t056_suite(test, tid, code, moved=False, untracked=None):
+def t056_suite(test, tid, code, moved=False, untracked=None, module=None):
     """One suites.jsonl line as t-056's pa-full-suite writes it (pa_suite.full_suite): pins taken by pa_suite.pins,
     the extra keys run/start/end/waited/load/parts, `moved: true` when the worktree changed during the run, written by
     pa_hooks.suite_record. untracked overrides the count pins found (the files themselves are not made)."""
@@ -804,7 +804,10 @@ def t056_suite(test, tid, code, moved=False, untracked=None):
              "load": None, "parts": pa_suite.parse_parts("  unit: ok (10s)\n")}
     if moved:
         extra["moved"] = True
-    pa_hooks.suite_record(test.dir, {"task": tid, "root": test.trees[tid]}, "full", code, 10.0, found, extra)
+    if module:  # t-203 R10: pa-full-suite --module's line (pa_suite.run_on_mac)
+        extra["module"] = module
+    pa_hooks.suite_record(test.dir, {"task": tid, "root": test.trees[tid]},
+                          "sh tests/run-all.sh --module " + module if module else "full", code, 10.0, found, extra)
 
 
 class V8SuiteRuns(QBase):
@@ -868,6 +871,19 @@ class Q24NonReusableSuite(QBase):
         t056_suite(self, "t-A", 3, moved=True)
         self.refresh()
         self.assertEqual(self.entry("t-A")["state"], "checking")
+
+    def test_q24e_module_run_is_not_the_trees_pass(self):
+        """t-203 R10 (REVIEW RL1): a pa-full-suite --module run ran one module, not the full suite."""
+        t056_suite(self, "t-A", 0, module="test_pa_queue")
+        out = self.refresh()
+        self.assertEqual(self.entry("t-A")["state"], "checking")
+        self.assertNotIn("mergeable: t-A\n", out)
+
+    def test_q24f_module_run_after_a_failed_full_run_does_not_pass_it(self):
+        t056_suite(self, "t-A", 1)
+        t056_suite(self, "t-A", 0, module="test_pa_queue")
+        self.refresh()
+        self.assertEqual(self.entry("t-A")["state"], "failed")
 
     def test_q24d_clean_t056_run_passes(self):
         t056_suite(self, "t-A", 0)
