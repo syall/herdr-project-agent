@@ -74,6 +74,10 @@ case "${1:-}" in
     printf '{"run": "rr", "parts": {"total": 3, "done": 2, "running": [], "failed": [], "hung": []}}' > "$HERDR_PA_HOME/suite-runs/rr.json"
     if [ -n "${FAKE_GO:-}" ]; then while [ ! -f "$FAKE_GO" ]; do sleep 0.1; done; fi
     i=0; while [ "$i" -lt "${FAKE_LINES:-0}" ]; do echo "line $i"; i=$((i + 1)); done
+    if [ -n "${FAKE_REMOTE_BODY:-}" ]; then  # t-203 R1: test_b's own body names its failing test
+      echo "=== unit tests: test_b"; echo "FAIL: test_x (test_b.C.test_x)"; echo "FAILED (failures=1)"
+      echo "--- unit tests: test_b: FAILED"
+    fi
     echo "=== summary (each part's whole output: /tmp/x)"
     echo "  unit tests: test_a: ok (3s)"
     if [ "${FAKE_REMOTE_EXIT:-0}" = 0 ]; then echo "  unit tests: test_b: ok (4s)"; else echo "  unit tests: test_b: FAILED (4s)"; fi
@@ -132,7 +136,7 @@ class Remote(tps.Base):
         self.setenv(PATH=BIN + os.pathsep + os.environ.get("PATH", ""), STUB_HC_ROOT=self.stub, STUB_HC_LOG=self.log,
                     STUB_HC_MACHINES="box-1 box-2", PA_SUITE_REMOTE_POLL="0.2", PA_SUITE_PREFER_WAIT="1",
                     PA_SUITE_LOST_GRACE="1.5", PA_SUITE_HEARTBEAT="60", FAKE_PY=sys.executable)
-        for k in ("STUB_HC_FAIL", "STUB_HC_SUB", "FAKE_GO", "FAKE_LINES", "FAKE_REMOTE_EXIT", "FAKE_LOCAL_EXIT",
+        for k in ("STUB_HC_FAIL", "STUB_HC_SUB", "FAKE_GO", "FAKE_LINES", "FAKE_REMOTE_EXIT", "FAKE_LOCAL_EXIT", "FAKE_REMOTE_BODY",
                   "FAKE_LOCAL_HOLD", "FAKE_LOCAL_STARTED", "FAKE_EXIT", "FAKE_SLOT_PROBE", "FAKE_MAC_SLOT", "PA_SUITE_SLOT", "PA_SUITE_CAP",
                   "STUB_HC_SHELL"):
             self.setenv(**{k: None})
@@ -541,6 +545,15 @@ class X11Combined(Remote):
         code, out, run = self.combined(1, 0)
         self.assertEqual(code, 1, out)
         self.assertIn("exit 1; local exit 0 -> exit 1", self.output(run))
+
+    def test_x11b2_a_remote_failed_part_names_its_tests_in_the_record(self):  # t-203 R1, V1
+        self.setenv(FAKE_REMOTE_BODY="1")
+        code, out, run = self.combined(1, 0)
+        self.assertEqual(code, 1, out)
+        parts = {p["name"]: p for p in self.lines()[-1]["parts"]}
+        self.assertEqual(parts["unit tests: test_b"], {"name": "unit tests: test_b", "ok": False, "seconds": 4, "place": "box-1",
+                                                       "failed": ["test_b.C.test_x"], "counts": {"failures": 1, "errors": 0}})
+        self.assertEqual(parts["unit tests: test_a"], {"name": "unit tests: test_a", "ok": True, "seconds": 3, "place": "box-1"})
 
     def test_x11c_both_pass_record_and_reuse(self):
         code, out, run = self.combined(0, 0)

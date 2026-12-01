@@ -725,3 +725,114 @@ class W8Module(Base):
         self.assertIn("already passed", out)
         with self.assertRaises(pa.Problem):
             self.main("--module", "../x")
+
+
+# ---- t-203 R1: a failed part's record names its failing tests (spec.md R1, V1, H10, H16) ----------------------------
+
+L1 = "test_pa_swap.L1_TakeBackNeverFromALiveGroup.test_ended_group_is_taken_back"
+L1_B = "test_pa_swap.L1_TakeBackNeverFromALiveGroup.test_dead_group_is_taken_back"
+
+
+def unit_body(headers, tail):
+    """A unittest -v part body: the headers (`FAIL: name (paren)` lines, each with its traceback) and its last line."""
+    out = ["{} ... FAIL".format(h.split(" ")[1]) for h in headers]
+    for h in headers:
+        out += ["=" * 70, h, "-" * 70, "Traceback (most recent call last):", "  AssertionError"]
+    return out + ["-" * 70, "Ran 9 tests in 1.0s", "", tail]
+
+
+def stream(parts, summary=True):
+    """A run-all.sh output for parts [(name, status, body lines)], as it prints a parallel run: each body between
+    `=== name` and `--- name: ok|FAILED`, then the summary (a failed part's FAIL/ERROR lines indented), `=== parts`."""
+    out = ["run-all.sh: some preamble"]
+    for name, status, body in parts:
+        out += ["=== " + name] + body + ["--- {}: {}".format(name, "ok" if status == "ok" else "FAILED")]
+    if summary:
+        out += ["=== summary (each part's whole output: /tmp/r)", "  suite slot: none"]
+        for name, status, body in parts:
+            if status != "ok":
+                hits = [l for l in body if l.startswith(("FAIL", "ERROR"))]
+                out += ["--- {}: FAILED".format(name)] + ["  " + h for h in hits]
+        out.append("=== parts")
+        out += ["  {}: {} (3s)".format(name, status) for name, status, _b in parts]
+        out.append("=== 1 part(s) failed (outputs: /tmp/r)")
+    return "\n".join(out) + "\n"
+
+
+class W9Failed(Base):
+    def failed(self, text):
+        return pa_suite.failed_tests(text, pa_suite.parse_parts(text))
+
+    def part(self, text, name="unit tests: test_pa_swap"):
+        return next(p for p in self.failed(text) if p["name"] == name)
+
+    def test_w9a_one_fail_and_one_error_are_named_with_their_counts(self):
+        text = stream([("unit tests: test_a", "ok", ["Ran 3 tests", "OK"]),
+                       ("unit tests: test_pa_swap", "FAILED", unit_body(
+                           ["ERROR: test_dead_group_is_taken_back ({})".format(L1_B),
+                            "FAIL: test_ended_group_is_taken_back ({})".format(L1)], "FAILED (failures=1, errors=1)"))])
+        p = self.part(text)
+        self.assertEqual(p["failed"], [L1_B, L1])
+        self.assertEqual(p["counts"], {"failures": 1, "errors": 1})
+        self.assertEqual(self.part(text, "unit tests: test_a"), {"name": "unit tests: test_a", "ok": True, "seconds": 3})
+
+    def test_w9b_the_python_3_10_header_and_subtests(self):
+        cls = L1.rsplit(".", 1)[0]
+        text = stream([("unit tests: test_pa_swap 2/3", "FAILED", unit_body(
+            ["FAIL: test_ended_group_is_taken_back ({}) (i=0)".format(cls),
+             "FAIL: test_ended_group_is_taken_back ({}) (i=1)".format(L1)], "FAILED (failures=2, skipped=1)"))])
+        p = self.part(text, "unit tests: test_pa_swap 2/3")
+        self.assertEqual(p["failed"], [L1, L1])
+        self.assertEqual(p["counts"], {"failures": 2, "errors": 0})
+
+    def test_w9c_setupclass_unexpected_success_truncated(self):
+        text = stream([("unit tests: test_pa_swap", "FAILED", unit_body(
+            ["ERROR: setUpClass (test_pa_swap.L1_TakeBackNeverFromALiveGroup)"], "FAILED (errors=1)"))])
+        self.assertEqual(self.part(text)["failed"], ["test_pa_swap.L1_TakeBackNeverFromALiveGroup.setUpClass"])
+        text = stream([("unit tests: test_pa_swap", "FAILED", ["Ran 2 tests", "", "FAILED (unexpected successes=1)"])])
+        self.assertEqual((self.part(text)["failed"], self.part(text)["counts"]),
+                         ([], {"failures": 0, "errors": 0, "unexpected": 1}))
+        text = stream([("unit tests: test_pa_swap", "FAILED", unit_body(["FAIL: test_x (test_pa_swap.C.test_x)"], "FAILED (failures=2)"))])
+        self.assertEqual((len(self.part(text)["failed"]), self.part(text)["counts"]), (1, {"failures": 2, "errors": 0}))
+        text = stream([("unit tests: test_pa_swap", "FAILED", ["Traceback: ImportError", "boom"])])
+        self.assertEqual((self.part(text)["failed"], self.part(text)["counts"]), ([], None))
+
+    def test_w9d_only_the_parts_own_body_is_read(self):
+        body = unit_body(["FAIL: test_ended_group_is_taken_back ({})".format(L1)], "FAILED (failures=1)")
+        # a part's name printed twice (a test printing it): unreadable
+        text = stream([("unit tests: test_a", "ok", ["=== unit tests: test_pa_swap", "FAIL: test_y (test_pa_swap.C.test_y)"]),
+                       ("unit tests: test_pa_swap", "FAILED", body)])
+        self.assertEqual(self.part(text)["failed"], None)
+        # no summary line: unreadable
+        text = stream([("unit tests: test_pa_swap", "FAILED", body)], summary=False) + "=== parts\n  unit tests: test_pa_swap: FAILED (3s)\n"
+        self.assertEqual(self.part(text)["failed"], None)
+        # the summary's own indented lines and another part's headers are not read
+        text = stream([("unit tests: test_pa_swap", "FAILED", body),
+                       ("unit tests: test_b", "FAILED", unit_body(["FAIL: test_z (test_b.C.test_z)"], "FAILED (failures=1)"))])
+        self.assertEqual((self.part(text)["failed"], self.part(text, "unit tests: test_b")["failed"]), ([L1], ["test_b.C.test_z"]))
+        # a part with no end line
+        text = stream([("unit tests: test_pa_swap", "FAILED", body)]).replace("--- unit tests: test_pa_swap: FAILED\n=== summary", "=== summary")
+        text = text.replace("  suite slot: none\n--- unit tests: test_pa_swap: FAILED\n", "  suite slot: none\n")
+        self.assertEqual(self.part(text)["failed"], None)
+
+    def test_w9e_hung_and_ok_parts_are_as_today(self):
+        text = stream([("unit tests: test_a", "ok", ["OK"]), ("unit tests: test_c", "HUNG", ["sleeping"])])
+        self.assertEqual(self.failed(text), pa_suite.parse_parts(text))
+
+    def test_w9f_a_failed_runs_record_names_the_tests_a_passing_one_is_as_today(self):
+        body = unit_body(["FAIL: test_ended_group_is_taken_back ({})".format(L1)], "FAILED (failures=1)")
+        write(os.path.join(self.tmp, "out.txt"), stream([("unit tests: test_a", "ok", ["OK"]),
+                                                         ("unit tests: test_pa_swap", "FAILED", body)]))
+        self.set_command("cat {}; exit 1".format(shlex.quote(os.path.join(self.tmp, "out.txt"))))
+        code, out = self.main()
+        self.assertEqual(code, 1, out)
+        parts = self.lines()[-1]["parts"]
+        self.assertEqual(parts, [{"name": "unit tests: test_a", "ok": True, "seconds": 3},
+                                 {"name": "unit tests: test_pa_swap", "ok": False, "seconds": 3, "failed": [L1],
+                                  "counts": {"failures": 1, "errors": 0}}])
+        self.set_command(self.counting())
+        code, out = self.main()
+        self.assertEqual(code, 0, out)
+        line = self.lines()[-1]
+        self.assertEqual(line["parts"], [{"name": "unit tests: test_a", "ok": True, "seconds": 3},
+                                         {"name": "keeper harness", "ok": True, "seconds": 7}])
