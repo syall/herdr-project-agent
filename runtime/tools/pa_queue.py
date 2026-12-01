@@ -681,6 +681,35 @@ def flake_reruns(run, test_id, rows):
     return good, bad
 
 
+def places_why(run, parts):
+    """R10 (REVIEW M1): why the run's places do not let its parts stand for the whole suite, or None. A run with no
+    machine ran here alone (its exit is run-all's). Else every place exited 0 or 1, each that exited 1 names a non-ok
+    part of its own (a place that stopped, timed out or came back partial recorded no part of it), and every part is
+    of a listed place."""
+    places = run.get("places")
+    if places is None:
+        return "the run names a machine but no places" if run.get("machine") else None
+    if not isinstance(places, list) or not places or not all(isinstance(p, dict) for p in places):
+        return "its places cannot be read"
+    names = [p.get("place") for p in places]
+    for p in parts:
+        if isinstance(p, dict) and p.get("place") not in names:
+            return "{} is not a place of the run".format(p.get("place"))
+    for p in places:
+        code = p.get("exit")
+        if isinstance(code, bool) or code not in (0, 1):
+            return "{} exited {!r}".format(p.get("place"), code)
+        if code == 1 and not any(isinstance(x, dict) and x.get("place") == p.get("place")
+                                 and (x.get("ok") is not True or x.get("hung")) for x in parts):
+            return "{} exited 1 without naming a failed part".format(p.get("place"))
+    return None
+
+
+def full_run(r):
+    """R10 (REVIEW RL1): a suite run of the full suite: not a pa-full-suite --module run."""
+    return not r.get("module")
+
+
 def flake_pass(ctx, run, diffs):
     """R2: whether a failed suite run counts as passed under r-flake-not-must-fix, from tool records read now:
     {ok, wait, why, tests: [{id, line, reruns}]}. diffs: the (a, b) commit pairs whose changed files must not
@@ -693,9 +722,14 @@ def flake_pass(ctx, run, diffs):
         return no("exit {} is not the run-all failure exit 1".format(run.get("exit")))
     if not TREE.match(str(run.get("tree") or "")):
         return no("the run names no tree")
+    if run.get("module"):  # R10: pa-full-suite --module ran one module, not the full suite
+        return no("a --module run is not the full suite")
     parts = run.get("parts")
     if not isinstance(parts, list) or not parts:
         return no("the run recorded no parts")
+    why = places_why(run, parts)
+    if why:
+        return no(why)
     ids, modules = [], set()
     for p in parts:
         if not isinstance(p, dict):
@@ -807,7 +841,8 @@ def derive(ctx, rec):
                 n.update(state="changed", why="content changed: {}".format(d["why"] or ", ".join(d["files"])))
             else:
                 tree = ctx.tree(n["tip"])
-                s = latest(suites, lambda r: r.get("tree") == tree and tree and r.get("uncommitted") == 0 and r.get("reusable"))
+                s = latest(suites, lambda r: r.get("tree") == tree and tree and r.get("uncommitted") == 0 and r.get("reusable")
+                           and full_run(r))
                 s = n["suite"] = with_flake(ctx, s, [((e.get("checked") or {}).get("base"), n["tip"])])  # t-203 R2, R6
                 r = None
                 if d["result"] in ("moved", "union"):
@@ -1487,7 +1522,8 @@ def earlier_pass(ctx, e, tip, suites):
         if not sha or sha == tip or not base:
             continue
         tree = ctx.tree(sha)
-        run = latest(suites, lambda r: tree and r.get("tree") == tree and r.get("reusable") and r.get("uncommitted") == 0)
+        run = latest(suites, lambda r: tree and r.get("tree") == tree and r.get("reusable") and r.get("uncommitted") == 0
+                     and full_run(r))
         run = with_flake(ctx, run, [(base, sha), (c.get("base"), tip)])  # t-203 R2, R6: the earlier diff and this one
         if suite_passed(run):
             return run, sha, base
@@ -2036,7 +2072,8 @@ def merge_check(ctx, rec, e, main_tip, suites, reviews, onto=None, expected=None
                                                                        if cfiles[2] != "GATE.json" else ""), False, None
     # (5) passed: its own suite on its tip tree, or the carried pass of r-disjoint-carry (d-202)
     tree = ctx.tree(tip)
-    s = latest(suites, lambda r: tree and r.get("tree") == tree and r.get("uncommitted") == 0 and r.get("reusable"))
+    s = latest(suites, lambda r: tree and r.get("tree") == tree and r.get("uncommitted") == 0 and r.get("reusable")
+               and full_run(r))
     s = with_flake(ctx, s, [(c.get("base"), tip)])  # t-203 R2, R6
     if flake_wait(s):  # R8: a wait (never "not passed: the full suite exited", so it neither voids nor stops)
         return "not passed yet: the full suite failed only in listed flakes; waiting for re-runs: " + s["flake"]["why"], False, None

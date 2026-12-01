@@ -2005,7 +2005,9 @@ def suite_runs(directory):
                      "machine": l.get("machine") if isinstance(l.get("machine"), str) else None,
                      "os": l.get("os") if isinstance(l.get("os"), str) else None,
                      "places": l.get("places") if isinstance(l.get("places"), list) else None,
-                     "note": l.get("note") if isinstance(l.get("note"), str) else None})
+                     "note": l.get("note") if isinstance(l.get("note"), str) else None,
+                     # t-203 R10: pa-full-suite --module's run (one module, never the full suite)
+                     "module": l.get("module") if l.get("module") else None})
     return runs
 
 
