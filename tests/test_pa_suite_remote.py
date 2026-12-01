@@ -2326,28 +2326,73 @@ class X45LoginPath(Remote):
         self.assertEqual(line.get("machine"), "box-1", out)
         self.assertEqual((line["tools"]["python3"]["path"], line["tools"]["node"]["path"]), (py, node), line)
 
-    def test_x45c_v3_a_shim_that_needs_the_users_home_is_missing(self):
-        py = self.real_python("real")
-        old = self.tool("old", "python3", 'case "$2" in *version_info*) echo 3.7.16; exit 3 ;; '
+    def mise_like(self, home):
+        """A mise-like shim folder (hermetic: its config is under `home`, never the developer's own): each shim reads
+        ${XDG_CONFIG_HOME:-$HOME/.config}/fakemise/<tool> for the install it runs; without it python3 falls through
+        to a system 3.7 and node fails, as mise's shims do (FINDINGS §2)."""
+        old = self.tool("sys", "python3", 'case "$2" in *version_info*) echo 3.7.16; exit 3 ;; '
                                           '*executable*) echo "$0"; exit 0 ;; esac\nexit 1\n')
-        needs = 'if [ "$HOME" = /nonexistent ]; then echo "mise ERROR config files are not trusted" >&2; exit 1; fi\n'
+        cfg = '${XDG_CONFIG_HOME:-$HOME/.config}/fakemise/'
+        self.tool("shims", "python3", 'c="{}python3"; if [ -r "$c" ]; then exec "$(cat "$c")" "$@"; fi\n'
+                                      'exec "{}" "$@"\n'.format(cfg, old))
+        self.tool("shims", "node", 'c="{}node"; if [ -r "$c" ]; then exec "$(cat "$c")" "$@"; fi\n'
+                                   'echo "mise ERROR node is not a valid shim" >&2; exit 1\n'.format(cfg))
+        py = self.real_python("installs/python/3.12/bin")
+        node = self.real_node("installs/node/26.1.0/bin")
+        for tool, path in (("python3", py), ("node", node)):
+            write(os.path.join(home, ".config", "fakemise", tool), path + "\n")
+        self.setenv(HOME=home, XDG_CONFIG_HOME=None, XDG_DATA_HOME=None, XDG_CACHE_HOME=None, XDG_STATE_HOME=None)
+        return os.path.join(self.tmp, "shims"), py, node, old
+
+    def test_x45c_v3_a_shim_that_needs_the_users_home_to_name_its_executable_resolves_to_the_install(self):
+        """M1 (round 2, F2): the executable question runs with the exec's own HOME, so a mise-like shim names its
+        install; only the version checks run under the moved home, on the install."""
+        shims, py, node, old = self.mise_like(os.path.join(self.tmp, "user-home"))
+        self.login(shims)
+        found = pa_suite.probe("box-1")
+        self.assertTrue(found["ok"], found)
+        self.assertEqual(found["tools"]["python3"], {"path": py, "version": "%d.%d.%d" % sys.version_info[:3]}, found)
+        self.assertEqual(found["tools"]["node"], {"path": node, "version": "v26.1.0"}, found)
+        self.assertNotIn(old, json.dumps(found))
+        self.assertNotIn(shims, json.dumps(found))
+        with self.subTest("the user's home holds no config: the fall-through is refused, never recorded"):
+            self.setenv(HOME=os.path.join(self.tmp, "empty-home"))
+            found = pa_suite.probe("box-1")
+            self.assertFalse(found["ok"], found)
+            self.assertIn("missing python3 (3.8 or later; {} is 3.7.16)".format(old), found["reason"])
+            self.assertIn("missing node ({}/node failed: mise ERROR node is not a valid shim)".format(shims),
+                          found["reason"])
+
+    def test_x45h_v3_a_real_executable_whose_version_check_needs_the_home_is_missing(self):
+        """F3: a real executable (named by the shim, or git's command -v) that itself needs the user's home on its
+        version check is missing (needs the user's home); one that fails both ways is missing (failed)."""
+        needs = 'if [ "$HOME" = /nonexistent ]; then echo "error: no home for {t}" >&2; exit 1; fi\n'
+        real_py = needs.format(t="python3") + 'exec "{}" "$@"\n'.format(sys.executable)
+        real_node = needs.format(t="node") + 'echo v26.1.0\n'
         cases = (
-            ("python3", needs + 'echo "{}"\n'.format(py),
-             "missing python3 ({shim} needs the user's home: mise ERROR config files are not trusted)"),
-            ("python3", 'if [ "$XDG_CONFIG_HOME" = /nonexistent ]; then exec "{}" "$@"; fi\necho "{}"\n'.format(old, py),
-             "missing python3 (3.8 or later; {} is 3.7.16)".format(old)),
-            ("python3", 'echo "python3 is broken" >&2; exit 1\n', "missing python3 ({shim} failed: python3 is broken)"),
-            ("node", 'if [ "$XDG_DATA_HOME" = /nonexistent ]; then echo "mise ERROR node is not a valid shim" >&2; exit 1; fi\n'
-                     'echo "$0"\n', "missing node ({shim} needs the user's home: mise ERROR node is not a valid shim)"),
+            ("python3", real_py, "missing python3 ({real} needs the user's home: error: no home for python3)"),
+            ("node", real_node, "missing node ({real} needs the user's home: error: no home for node)"),
+            ("python3", 'echo "python3 is broken" >&2; exit 1\n', "missing python3 ({real} failed: python3 is broken)"),
+            ("node", 'echo "node is broken" >&2; exit 1\n', "missing node ({real} failed: node is broken)"),
+            ("python3", 'case "$2" in *version_info*) echo 3.7.16; exit 3 ;; esac\nexit 1\n',
+             "missing python3 (3.8 or later; {real} is 3.7.16)"),
+            ("git", needs.format(t="git") + 'echo "git version 9.9"\n',
+             "missing git ({shim} needs the user's home: error: no home for git)"),
         )
         for n, (tool, body, why) in enumerate(cases):
             with self.subTest(tool=tool, n=n):
-                folder = "shim{}".format(n)
-                shim = self.tool(folder, tool, body)
-                self.login(os.path.join(self.tmp, folder))
+                folder = "case{}".format(n)
+                real = self.tool(folder + "/real", tool, body)
+                if tool == "git":
+                    shim = real
+                else:  # the shim names `real` (with the user's home) and runs nothing else
+                    ask = "-c" if tool == "python3" else "-p"
+                    shim = self.tool(folder, tool, 'if [ "$1" = {} ]; then echo "{}"; exit 0; fi\n'
+                                                   'echo shim-ran; exit 1\n'.format(ask, real))
+                self.login(os.path.dirname(shim))
                 found = pa_suite.probe("box-1")
                 self.assertFalse(found["ok"], found)
-                self.assertIn(why.format(shim=shim), found["reason"])
+                self.assertIn(why.format(real=real, shim=shim), found["reason"])
                 self.assertNotIn(tool, found["tools"], found)
 
     def test_x45d_v4_dotfile_noise_and_fake_markers_are_not_read(self):
