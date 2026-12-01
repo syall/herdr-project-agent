@@ -74,7 +74,7 @@ class FBase(Standing):
 
     def rerun(self, tree, after, exit_code=0, words=None, seconds=1.0, run=None, **over):
         """One test-runs.jsonl line as pa-run writes it: `at` is its finish, `seconds` its whole time."""
-        row = {"at": at(after, seconds + 1), "run": run or os.urandom(6).hex(), "task": "t-A", "worker": "w", "kind": "single",
+        row = {"at": at(after, (seconds or 0) + 1), "run": run or os.urandom(6).hex(), "task": "t-A", "worker": "w", "kind": "single",
                "argv": words if words is not None else argv(), "commit": "c" * 40, "tree": tree, "place": "local",
                "exit": exit_code, "seconds": seconds, "output": "x"}
         row.update(over)
@@ -275,7 +275,7 @@ class V2Queue(FBase):
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
         self.assertEqual(self.stops(), [])
         m = self.qrepo()["merged"][-1]
-        self.assertEqual(m["suite"]["flake"], {"run": "95b59b4d825e", "tests": [{"id": L1, "line": LINE, "reruns": runs}]})
+        self.assertEqual(m["suite"]["flake"], {"tests": [{"id": L1, "line": LINE, "reruns": runs}]})
         self.assertEqual(self.journal("merge")[-1]["flake"], m["suite"]["flake"])
 
     def test_v2h_the_queue_card_names_it(self):
