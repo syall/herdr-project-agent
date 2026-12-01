@@ -1348,6 +1348,8 @@ def first_line(text, default=""):
 # answer); python3's and node's recorded paths are their own executables, asked with the exec's own HOME (a mise
 # shim reads its config from there: F2, round 2), so a shim is never recorded; every version check runs on that
 # real path with HOME and XDG_* at /nonexistent, as the run moves them (a tool that needs the user's home is missing).
+# A tool's answer (its executable, its version) is its stdout only, so a stderr line is never read as one (ask;
+# round 3, L1); a failed check is run again with stderr folded in, for its reason.
 PROBE = r"""uname -s; uname -m
 m="pa-login-path-$$:"
 lp=$("${SHELL:-/bin/sh}" -lc "printf '\\n${m}%s\\n' \"\$PATH\"" </dev/null 2>/dev/null | sed -n "s/^${m}//p" | tail -n 1)
@@ -1356,21 +1358,22 @@ bare() { env HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent XDG_DATA_HOME=/nonex
 said() { printf '%s\n' "$1" | sed -n '/[^[:space:]]/{p;q;}' | cut -c 1-200; }
 broke() { bt=$1 bo=$2; shift 2; if "$@" >/dev/null 2>&1; then bw="needs the user's home"; else bw=failed; fi; echo "missing $bt ($1 $bw: $(said "$bo"))"; }
 named() { case $1 in /*) ;; *) return 1 ;; esac; case $1 in *[!A-Za-z0-9._/+-]*) return 1 ;; esac; }
+ask() { o=$("$@" 2>/dev/null) && return 0; s=$?; e=$("$@" 2>&1); return $s; }
 for t in git python3 node sh; do
   p=$(command -v "$t") || { echo "missing $t"; continue; }
   case $t in
-    git) v=$(bare "$p" --version 2>&1) || { broke git "$v" "$p" --version; continue; } ;;
+    git) ask bare "$p" --version || { broke git "$e" "$p" --version; continue; }; v=$o ;;
     python3)
-      x=$("$p" -c 'import sys; print(sys.executable)' 2>&1) || { echo "missing python3 ($p failed: $(said "$x"))"; continue; }
-      named "$x" || { echo "missing python3 ($p did not name its executable)"; continue; }
-      p=$x
+      ask "$p" -c 'import sys; print(sys.executable)' || { echo "missing python3 ($p failed: $(said "$e"))"; continue; }
+      named "$o" || { echo "missing python3 ($p did not name its executable)"; continue; }
+      p=$o
       f='import sys; print("%d.%d.%d" % sys.version_info[:3]); sys.exit(0 if sys.version_info >= (3, 8) else 3)'
-      v=$(bare "$p" -c "$f" 2>&1) || { if [ $? = 3 ]; then echo "missing python3 (3.8 or later; $p is $v)"; else broke python3 "$v" "$p" -c "$f"; fi; continue; } ;;
+      ask bare "$p" -c "$f" || { if [ $? = 3 ]; then echo "missing python3 (3.8 or later; $p is $o)"; else broke python3 "$e" "$p" -c "$f"; fi; continue; }; v=$o ;;
     node)
-      x=$("$p" -p process.execPath 2>&1) || { echo "missing node ($p failed: $(said "$x"))"; continue; }
-      named "$x" || { echo "missing node ($p did not name its executable)"; continue; }
-      p=$x
-      v=$(bare "$p" --version 2>&1) || { broke node "$v" "$p" --version; continue; } ;;
+      ask "$p" -p process.execPath || { echo "missing node ($p failed: $(said "$e"))"; continue; }
+      named "$o" || { echo "missing node ($p did not name its executable)"; continue; }
+      p=$o
+      ask bare "$p" --version || { broke node "$e" "$p" --version; continue; }; v=$o ;;
     sh) v=- ;;
   esac
   echo "tool $t $p $v"
