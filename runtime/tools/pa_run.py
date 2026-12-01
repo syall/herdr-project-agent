@@ -535,6 +535,7 @@ class Run(object):
         self.slot, self.worker, self.deadline, self.on_mac = False, os.environ.get("HC_TERMINAL_ID") or None, None, None
         self.temp_output = False  # the slot step's output outside a task's evidence folder: removed, not recorded
         self.slot_at, self.run_limit = None, None  # when it took a machine's slot; the slot step's run limit (R8c)
+        self.local_more = {}  # t-207 R3: a local run's python3 and path note, for its test-runs line
 
     def finish(self, code, place, machine=None, os_name=None, ran=None):
         seconds = round(time.time() - self.began, 1)
@@ -545,11 +546,12 @@ class Run(object):
                 f.write("=== {} pa-run {}: {} on {} -> exit {} after {:.0f}s (waited {:.0f}s){}\n".format(
                     at, self.kind, argv[:ARGV_KEEP], machine or "this Mac", code, seconds, self.waited,
                     "; " + "; ".join(self.notes) if self.notes else ""))
-        record({"at": at, "run": self.run, "task": self.task.get("task"), "worker": self.worker,
+        record(dict({"at": at, "run": self.run, "task": self.task.get("task"), "worker": self.worker,
                 "kind": self.kind, "argv": argv[:ARGV_KEEP], "commit": (getattr(self, "tree", None) or {}).get("commit"),
                 "tree": (getattr(self, "tree", None) or {}).get("tree"), "place": place, "machine": machine, "os": os_name,
                 "waited": round(self.waited, 1), "seconds": seconds, "ran": ran, "overhead": self.overhead,
-                "exit": code, "note": "; ".join(self.notes) or None, "output": None if self.temp_output else self.output})
+                "exit": code, "note": "; ".join(self.notes) or None, "output": None if self.temp_output else self.output},
+                    **(self.local_more if place == "local" else {})))
         S.update_progress(self.progress, state="done", exit=code, end=at, note="; ".join(self.notes) or None)
         return code
 
@@ -964,7 +966,8 @@ def run_local(r, why):
         first = r.argv[0] if r.argv[0] in PROGRAMS else "./" + os.path.normpath(r.argv[0])
         S.update_progress(r.progress, state="running", start=pa.now())
         # PA_SUITE_LOCAL_RUN: a run-all.sh under it neither goes to a machine nor records (this run does)
-        env = dict(os.environ, PA_SUITE_LOCAL_RUN=r.run)
+        env, used = S.login_path_env(dict(os.environ, PA_SUITE_LOCAL_RUN=r.run), PREFIX, say=say)  # t-207 R1-R4
+        r.local_more = {"python3": used["python3"], "path_note": used["note"]}
         started = time.time()
         with open(r.output, "w") as out:
             child = subprocess.Popen([first] + r.argv[1:], cwd=os.path.join(root, r.subdir or ""), stdin=subprocess.DEVNULL,

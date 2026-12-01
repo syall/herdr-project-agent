@@ -102,6 +102,7 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import stat
 import statistics
 import subprocess
@@ -1467,6 +1468,108 @@ def probe(machine, home=False):
     return found
 
 
+# t-207 (d-313 A): a local run (run_on_mac, pa-run's run_local, a remote run's integration half on this Mac) puts the
+# login shell's PATH ahead of the caller's, which a long-lived Herdr holder may have kept from before a dotfile change.
+# The shell is asked as PROBE asks it (t-202): "${SHELL:-/bin/sh}" -lc, stdin /dev/null, stderr dropped, the last line
+# that starts with this run's marker. Its own session, output to a file (not a pipe), killed at the timeout: a dotfile
+# that hangs or leaves a child behind never holds the run. No answer: the caller's PATH, unchanged, and one line why.
+LOGIN_PATH_TIMEOUT = 10  # PA_LOGIN_PATH_TIMEOUT
+PYTHON3_QUESTION = 'import sys; print(sys.executable); print("%d.%d.%d" % sys.version_info[:3])'
+
+
+def login_path(env):
+    """The login shell's PATH (asked with env), or None; (path, why it is None)."""
+    shell = env.get("SHELL") or "/bin/sh"
+    marker = "pa-login-path-{}-{}:".format(os.getpid(), uuid.uuid4().hex[:12])
+    timeout = env_seconds("PA_LOGIN_PATH_TIMEOUT", LOGIN_PATH_TIMEOUT)
+    with tempfile.TemporaryFile() as out:
+        try:
+            child = subprocess.Popen([shell, "-lc", "printf '\\n{}%s\\n' \"$PATH\"".format(marker)], env=env,
+                                     stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
+                                     start_new_session=True)
+        except OSError as e:
+            return None, "{}: {}".format(shell, e.strerror or e)
+        try:
+            code = child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            code = None
+        finally:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)  # the dotfile's leftovers too (its own session)
+            except OSError:
+                pass
+            if child.poll() is None:
+                child.wait()
+        if code is None:
+            return None, "{} -lc gave no answer in {:g} s".format(shell, timeout)
+        if code:
+            return None, "{} -lc exited {}".format(shell, code)
+        out.seek(0)
+        said = [l[len(marker):] for l in out.read().decode("utf-8", "replace").splitlines() if l.startswith(marker)]
+    if not said:
+        return None, "{} -lc printed no PATH line".format(shell)
+    if not said[-1]:
+        return None, "{} -lc printed an empty PATH".format(shell)
+    return said[-1], None
+
+
+def merge_path(login, caller):
+    """(login's entries first, then the caller's not among them; empty login entries dropped, the first of each kept),
+    the login entries the caller's PATH lacks)."""
+    have = (caller or "").split(os.pathsep) if caller else []
+    merged, seen = [], set()
+    for entry in [e for e in login.split(os.pathsep) if e] + have:
+        if entry not in seen:
+            seen.add(entry)
+            merged.append(entry)
+    missing, listed = [], set(have)
+    for entry in login.split(os.pathsep):
+        if entry and entry not in listed and entry not in missing:
+            missing.append(entry)
+    return os.pathsep.join(merged), missing
+
+
+def python3_used(env):
+    """R3: {path, executable, version} of the python3 on env's PATH (the last two None when it does not answer), or
+    None when there is none."""
+    path = shutil.which("python3", path=env.get("PATH", ""))
+    if not path:
+        return None
+    found = {"path": path, "executable": None, "version": None}
+    try:
+        p = subprocess.run([path, "-c", PYTHON3_QUESTION], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=10, start_new_session=True)
+    except (OSError, subprocess.SubprocessError):
+        return found
+    lines = p.stdout.decode("utf-8", "replace").splitlines()
+    if not p.returncode and len(lines) == 2 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", lines[1]):
+        found["executable"], found["version"] = lines[0][:500], lines[1]
+    return found
+
+
+def host_name():
+    return socket.gethostname().split(".")[0] or "this machine"
+
+
+def login_path_env(env, tool, say=None):
+    """t-207 R1-R4: (env with the login shell's PATH ahead of its own, or env unchanged; {python3, note}). Each line
+    (the fallback's why, R2; the stale-holder warning, R4) is said at once (say, else stdout) as `<tool>: ...`."""
+    lines = []
+    login, why = login_path(env)
+    if login is None:
+        lines.append("the login shell's PATH was not read ({}); the run keeps this process's PATH".format(why))
+        env = dict(env)
+    else:
+        merged, missing = merge_path(login, env.get("PATH", ""))
+        env = dict(env, PATH=merged)
+        if missing:
+            lines.append("restart Herdr on {} to refresh its PATH (its PATH lacks {} login-shell entr{}: {})".format(
+                host_name(), len(missing), "y" if len(missing) == 1 else "ies", ", ".join(missing)))
+    for line in lines:
+        (say or (lambda m: print("{}: {}".format(tool, m), flush=True)))(line)
+    return env, {"python3": python3_used(env), "note": "; ".join(lines) or None}
+
+
 def as_run_all(h, command, profile, root):
     """d-222 A (J2-D15): (the command R6 checks, why not run-all.sh or None). A profile may declare in its tests that
     its own full command runs tests/run-all.sh from the top level of a plain git repo:
@@ -2464,13 +2567,15 @@ def wait_for_machine(reachable, info, mac_too, pulse):
         time.sleep(POLL)
 
 
-def suite_timing(record, command, module, run, code, place, machine, os_name, waited, seconds, ran, overhead, output):
-    """t-107 T1: a pa-full-suite run's line in test-runs.jsonl (kind full, or module), beside its suite record."""
-    test_run_record({"at": stamp(), "run": run, "task": record.get("task"),
+def suite_timing(record, command, module, run, code, place, machine, os_name, waited, seconds, ran, overhead, output,
+                 more=None):
+    """t-107 T1: a pa-full-suite run's line in test-runs.jsonl (kind full, or module), beside its suite record.
+    more (t-207 R3): keys added to the line (python3 or local_python3, path_note)."""
+    test_run_record(dict({"at": stamp(), "run": run, "task": record.get("task"),
                      "worker": os.environ.get("HC_TERMINAL_ID") or None, "kind": "module" if module else "full",
                      "argv": command if not module else "{} --module {}".format(command, module), "place": place,
                      "machine": machine, "os": os_name, "waited": waited, "seconds": seconds, "ran": ran,
-                     "overhead": overhead, "exit": code, "note": None, "output": output})
+                     "overhead": overhead, "exit": code, "note": None, "output": output}, **(more or {})))
 
 
 def run_on_mac(h, record, directory, command, module, build_log, where, run, output, progress, slot, queued, pulse,
@@ -2487,7 +2592,8 @@ def run_on_mac(h, record, directory, command, module, build_log, where, run, out
         start, load, began = pa.now(), load_now(), time.time()
         update_progress(progress, state="running", start=start, commit=found[0].get("commit") if found else None,
                         tree=found[0].get("tree") if found else None)
-        env = dict(os.environ, PA_CHANGED_FILES="", PA_SUITE_PROGRESS=progress or "")
+        env, used = login_path_env(dict(os.environ, PA_CHANGED_FILES="", PA_SUITE_PROGRESS=progress or ""),
+                                   "pa-full-suite")  # t-207 R1-R4
         code, out = run_to_file(command, record["root"], output, 3600, env, pulse)
         seconds, end = round(time.time() - began, 1), pa.now()
         change = moved(found, pins(h, record["root"]))
@@ -2514,7 +2620,7 @@ def run_on_mac(h, record, directory, command, module, build_log, where, run, out
     except OSError as e:
         recorded = "could not record the run in {} ({})".format(where, e)
     suite_timing(record, command, module, run, code, "local", None, mac_os(), waited, seconds, seconds, {"setup": 0},
-                 output)
+                 output, {"python3": used["python3"], "path_note": used["note"]})
     print(h.tail(out, 40))
     if change:
         print("pa-full-suite: the worktree changed during the run ({}); the run is recorded under the tree it started "
@@ -2599,7 +2705,8 @@ def run_remote(h, args, record, directory, command, evidence, build_log, where, 
                 pulse()
                 time.sleep(0.2)
         else:
-            env = dict(os.environ, PA_CHANGED_FILES="", PA_SUITE_SLOT=slot.name, PA_SUITE_PROGRESS=side)
+            env, used = login_path_env(dict(os.environ, PA_CHANGED_FILES="", PA_SUITE_SLOT=slot.name,
+                                            PA_SUITE_PROGRESS=side), "pa-full-suite")  # t-207 R1-R4
             with open(local_out, "w") as f:
                 child = subprocess.Popen(["sh", "-c", REMOTE_COMMAND + " --only-integration"], cwd=root, env=env,
                                          stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
@@ -2714,7 +2821,7 @@ def run_remote(h, args, record, directory, command, evidence, build_log, where, 
             update_progress(progress, cleaned=True)
         terminal = None  # cleaned
         suite_timing(record, command, None, run, code, machine, machine, os_name, waited, seconds, ran_there,
-                     times, output)
+                     times, output, None if step else {"local_python3": used["python3"], "path_note": used["note"]})
         print(h.tail(out, 40))
         if change:
             print("pa-full-suite: the worktree changed during the run ({}); the run is recorded under the tree it started "
