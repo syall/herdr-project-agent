@@ -56,7 +56,7 @@ in order of preference (a bad entry is named and skipped; a cap over 32 is used 
 declares to be that in a plain git repo, see as_run_all) goes to the first reachable machine (one
 `hc exec` probe: uname and the paths and versions of git, python3 >= 3.8 (t-103 R13: the suite's tests parse with
 feature_version), node and sh, t-202: looked up on the login shell's PATH ahead of the exec's, python3 and node as
-their real executables, each checked with HOME and XDG_* at /nonexistent) with a free slot: a local flock
+their real executables (asked with the user's own HOME), each version checked with HOME and XDG_* at /nonexistent) with a free slot: a local flock
 under suite-slots/<machine>/ (its cap), held by this pa-full-suite for the whole run. All busy: it waits, and after
 PA_SUITE_PREFER_WAIT (300) s this Mac's slot counts too; none reachable: this Mac at once. There: mkdir -m 700
 /tmp/pa-suite-<run>, a `git bundle` of HEAD (exactly the pinned commit; at most 6 MB base64) by `hc file write`, one
@@ -1345,8 +1345,9 @@ def first_line(text, default=""):
 
 # t-202: the login shell's PATH ahead of the exec's (an hc exec gets the long-lived holder's environment, which a
 # dotfile change does not reach), after a marker holding this shell's pid (a dotfile's line cannot be read as the
-# answer); python3's and node's recorded paths are their own executables (a mise shim is not recorded); every check
-# runs with HOME and XDG_* at /nonexistent, as the run moves them (a tool that needs the user's home is missing).
+# answer); python3's and node's recorded paths are their own executables, asked with the exec's own HOME (a mise
+# shim reads its config from there: F2, round 2), so a shim is never recorded; every version check runs on that
+# real path with HOME and XDG_* at /nonexistent, as the run moves them (a tool that needs the user's home is missing).
 PROBE = r"""uname -s; uname -m
 m="pa-login-path-$$:"
 lp=$("${SHELL:-/bin/sh}" -lc "printf '\\n${m}%s\\n' \"\$PATH\"" </dev/null 2>/dev/null | sed -n "s/^${m}//p" | tail -n 1)
@@ -1360,12 +1361,13 @@ for t in git python3 node sh; do
   case $t in
     git) v=$(bare "$p" --version 2>&1) || { broke git "$v" "$p" --version; continue; } ;;
     python3)
-      x=$(bare "$p" -c 'import sys; print(sys.executable)' 2>&1) || { broke python3 "$x" "$p" -c 'import sys; print(sys.executable)'; continue; }
+      x=$("$p" -c 'import sys; print(sys.executable)' 2>&1) || { echo "missing python3 ($p failed: $(said "$x"))"; continue; }
       named "$x" || { echo "missing python3 ($p did not name its executable)"; continue; }
       p=$x
-      v=$(bare "$p" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3]); sys.exit(0 if sys.version_info >= (3, 8) else 3)' 2>&1) || { echo "missing python3 (3.8 or later; $p is $v)"; continue; } ;;
+      f='import sys; print("%d.%d.%d" % sys.version_info[:3]); sys.exit(0 if sys.version_info >= (3, 8) else 3)'
+      v=$(bare "$p" -c "$f" 2>&1) || { if [ $? = 3 ]; then echo "missing python3 (3.8 or later; $p is $v)"; else broke python3 "$v" "$p" -c "$f"; fi; continue; } ;;
     node)
-      x=$(bare "$p" -p process.execPath 2>&1) || { broke node "$x" "$p" -p process.execPath; continue; }
+      x=$("$p" -p process.execPath 2>&1) || { echo "missing node ($p failed: $(said "$x"))"; continue; }
       named "$x" || { echo "missing node ($p did not name its executable)"; continue; }
       p=$x
       v=$(bare "$p" --version 2>&1) || { broke node "$v" "$p" --version; continue; } ;;
@@ -1379,8 +1381,8 @@ done
 def probe(machine, home=False):
     """R2: is machine reachable, with the four tools? {ok, reason, os, arch, tools, seconds}. Writes nothing there.
     t-202: PROBE looks the tools up on the machine user's login shell's PATH ahead of the exec's own, records
-    python3's and node's real executables (sys.executable, process.execPath), not a shim, and checks each tool with
-    HOME and XDG_* moved to /nonexistent, as it will run; the run itself still gets only the exec's PATH (run_script).
+    python3's and node's real executables (sys.executable, process.execPath, asked with the exec's own HOME, as a
+    shim needs), not a shim, and checks each tool's version with HOME and XDG_* moved to /nonexistent, as it will run; the run itself still gets only the exec's PATH (run_script).
     home (t-106, a step run only): the probe prints the machine user's HOME too (the exec's, as found["home"],
     TOOL_PATH or None); without it the probe's argv is PROBE exactly."""
     began = time.time()
