@@ -26,6 +26,7 @@ TOOLS = os.path.join(HERE, "..", "runtime", "tools")
 sys.path.insert(0, HERE)
 from unit_shards import load_tests  # noqa: E402,F401 (tests/run-all.sh runs this module in shards, t-078)
 import repo_template  # noqa: E402 (fixture repos built once and copied, t-095)
+import agent_env  # noqa: E402
 TMP = tempfile.mkdtemp(prefix="t008-unit-")
 
 # Load pa.py and pa_hooks.py with the temp homes, then give the environment back, so the other test
@@ -67,6 +68,7 @@ def setUpModule():
         _module_env[k] = os.environ.get(k)
     for k in DROP_ENV:
         os.environ.pop(k, None)
+    agent_env.drop(_module_env)  # t-201 V-M1: every agent-shell variable (CLAUDE_CODE_*, CODEX_*), for the person's tests
     os.environ.update(TEST_ENV)
 
 

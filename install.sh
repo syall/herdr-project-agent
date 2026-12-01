@@ -12,8 +12,11 @@ check=0; [ "$1" = "--check" ] && check=1 && shift
 drift=0
 # copy <folder in this repo> <destination>: installs every file, deletes nothing.
 # With --check it only reports files that differ from what is installed.
+# t-201: never what .gitignore names (compiled code a test or a run left, backups, editor files), so a checkout
+# where Python ran installs what a clean one does, as pa-sync and the installed.json hash skip them too.
 copy() {
-  (cd "$here/$1" && find . -type f ! -name .DS_Store) | while read -r f; do
+  (cd "$here/$1" && find . -name __pycache__ -prune -o -type f ! -name .DS_Store ! -name '*.pyc' ! -name '*.bak-*' \
+    ! -name gpui-kit.d.ts ! -name jsconfig.json -print) | while read -r f; do
     src="$here/$1/$f"; dst="$2/${f#./}"
     if cmp -s "$src" "$dst"; then continue; fi
     if [ "$check" = 1 ]; then echo "differs: $dst"; else mkdir -p "$(dirname "$dst")"; cp -p "$src" "$dst"; echo "installed $dst"; fi
