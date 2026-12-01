@@ -279,6 +279,10 @@ class L7Merge(unittest.TestCase):
         # some missing and the rest reordered: only the missing ones go in front, in login order
         self.assertEqual(pa_suite.merge_path("/usr/bin:/new:/bin:/mise:/n2", "/mise:/bin:/usr/bin"),
                          ("/new:/n2:/mise:/bin:/usr/bin", ["/new", "/n2"]))
+        # the same folder spelled another way (trailing slash, a doubled or ./ part) is not missing
+        self.assertEqual(pa_suite.merge_path("/usr/bin/:/bin/./:/mise", "/mise:/usr/bin:/bin"),
+                         ("/mise:/usr/bin:/bin", []))
+        self.assertEqual(pa_suite.merge_path("/new/:/new", "/a"), ("/new/:/a", ["/new/"]))
         # an empty caller PATH gets no trailing empty entry (it would mean the current folder)
         self.assertEqual(pa_suite.merge_path("/a:/b", ""), ("/a:/b", ["/a", "/b"]))
 
