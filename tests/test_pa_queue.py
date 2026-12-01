@@ -882,8 +882,10 @@ class Q24NonReusableSuite(QBase):
     def test_q24f_module_run_after_a_failed_full_run_does_not_pass_it(self):
         t056_suite(self, "t-A", 1)
         t056_suite(self, "t-A", 0, module="test_pa_queue")
-        self.refresh()
-        self.assertEqual(self.entry("t-A")["state"], "failed")
+        code, out, err = self.queue("show", "--repo", self.proj)  # show, not refresh: a failed entry leaves the queue
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("the full suite exited 1 on its tree", out)
+        self.assertNotIn("mergeable: t-A\n", out)
 
     def test_q24d_clean_t056_run_passes(self):
         t056_suite(self, "t-A", 0)
