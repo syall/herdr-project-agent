@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import time
 import uuid
@@ -622,6 +623,168 @@ def span(run):
     return {k: run.get(k) for k in ("started", "ended", "seconds")} if run else None
 
 
+# ---- t-203: r-flake-not-must-fix from tool records (spec R2-R8) ---------------------------------------------------
+
+FLAKE_RULE = "r-flake-not-must-fix"
+FLAKES_FILE = "flakes.txt"
+TEST_RUNS = "test-runs.jsonl"  # pa_suite.test_runs_path: HERDR_PA_HOME's, written by pa-run
+FLAKE_RERUNS = 3
+UNIT_PART = re.compile(r"^unit tests: (test_[A-Za-z0-9_]+)(?: \d+/\d+)?$")
+DOTTED = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+TREE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def flake_lines(directory):
+    """flakes.txt read now: [(line, module, [names])]; blank and # lines skipped; names are the comma-separated
+    dotted names after the first word (any other word: no name)."""
+    try:
+        with open(os.path.join(directory, FLAKES_FILE), encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, ValueError):
+        return []
+    out = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        module, _sep, rest = line.partition(" ")
+        names = [n.strip() for n in rest.split(",")]
+        out.append((line, module, [n for n in names if n and DOTTED.match(n)]))
+    return out
+
+
+def test_runs():
+    """HERDR_PA_HOME's test-runs.jsonl read now (broken lines skipped)."""
+    return pa_hooks.read_lines(os.path.join(pa.ROOT, TEST_RUNS))
+
+
+def flake_reruns(run, test_id, rows):
+    """R5: ([passing run ids], [failing run ids]): rows at run's tree, begun (at - seconds) at or after run's end,
+    whose argv is exactly `python3 -m unittest tests.<test_id>`."""
+    end = pa.parse_time(run.get("ended")) if isinstance(run.get("ended"), str) else None
+    want = ["python3", "-m", "unittest", "tests." + test_id]
+    good, bad = [], []
+    for r in rows:
+        if not isinstance(r, dict) or r.get("tree") != run.get("tree") or not isinstance(r.get("argv"), str):
+            continue
+        finished, seconds = pa.parse_time(r["at"]) if isinstance(r.get("at"), str) else None, r.get("seconds")
+        if end is None or finished is None or not isinstance(seconds, (int, float)) or isinstance(seconds, bool) \
+                or finished - seconds < end:
+            continue
+        try:
+            words = shlex.split(r["argv"])
+        except ValueError:
+            continue
+        if words != want:
+            continue
+        (good if r.get("exit") == 0 and not isinstance(r.get("exit"), bool) else bad).append(r.get("run"))
+    return good, bad
+
+
+def flake_pass(ctx, run, diffs):
+    """R2: whether a failed suite run counts as passed under r-flake-not-must-fix, from tool records read now:
+    {ok, wait, why, tests: [{id, line, reruns}]}. diffs: the (a, b) commit pairs whose changed files must not
+    hold a failing test's file (R6). wait: only re-runs are missing (R8: never a stop)."""
+    def no(why, wait=False):
+        return {"ok": False, "wait": wait, "why": why, "tests": []}
+    if not pa_hooks.rule_active(ctx.directory, FLAKE_RULE):
+        return no(FLAKE_RULE + " is off")
+    if run.get("exit") != 1 or isinstance(run.get("exit"), bool):
+        return no("exit {} is not the run-all failure exit 1".format(run.get("exit")))
+    if not TREE.match(str(run.get("tree") or "")):
+        return no("the run names no tree")
+    parts = run.get("parts")
+    if not isinstance(parts, list) or not parts:
+        return no("the run recorded no parts")
+    ids, modules = [], set()
+    for p in parts:
+        if not isinstance(p, dict):
+            return no("the run's parts cannot be read")
+        if p.get("ok") is True and not p.get("hung"):
+            continue
+        name = str(p.get("name"))
+        if p.get("hung"):
+            return no("{} hung".format(name))
+        m = UNIT_PART.match(name)
+        if not m:
+            return no("{} is not a unit test part".format(name))
+        failed, counts = p.get("failed"), p.get("counts")
+        if not isinstance(failed, list) or not failed or not isinstance(counts, dict) or \
+                not all(isinstance(counts.get(k), int) for k in ("failures", "errors")):
+            return no("{} failed without naming a test".format(name))
+        if counts.get("unexpected"):
+            return no("{} had an unexpected success".format(name))
+        if len(failed) != counts["failures"] + counts["errors"]:
+            return no("{} names {} test{} but counts {}".format(name, len(failed), "" if len(failed) == 1 else "s",
+                                                               counts["failures"] + counts["errors"]))
+        for t in failed:
+            words = str(t).split(".")
+            if not isinstance(t, str) or not DOTTED.match(t) or len(words) < 3 or words[0] != m.group(1) or \
+                    not words[-1].startswith("test"):
+                return no("{} is not a test of {}".format(t, m.group(1)))
+            if t not in ids:
+                ids.append(t)
+        modules.add(m.group(1))
+    if not ids:
+        return no("no part failed")
+    lines, tests = flake_lines(ctx.directory), []
+    for t in ids:
+        line = next((l for l, module, names in lines if module == t.split(".")[0] and any(t.endswith("." + n) for n in names)), None)
+        if line is None:
+            return no("not in flakes.txt: " + t)
+        tests.append({"id": t, "line": line, "reruns": []})
+    for a, b in diffs:
+        files = changed_files(ctx, a, b) if a and b else None
+        if files is None:
+            return no("the diff cannot be read ({}..{})".format(short(a), short(b)))
+        inside = sorted(m for m in modules if "tests/{}.py".format(m) in files)
+        if inside:
+            return no("flaky only in {}, but it is in the diff".format(", ".join(inside)))
+    rows, waits = test_runs(), []
+    for t in tests:
+        good, bad = flake_reruns(run, t["id"], rows)
+        if bad:
+            return no("{} re-run failed at its tree ({})".format(t["id"], ", ".join(str(x) for x in bad)))
+        if len(good) < FLAKE_RERUNS:
+            waits.append("{} re-run {} of {} at its tree after the run".format(t["id"], len(good), FLAKE_RERUNS))
+        t["reruns"] = good
+    if waits:
+        return no("; ".join(waits), wait=True)
+    why = "passed (flaky: {})".format("; ".join("{} re-run {}/{}: {}; flakes.txt line '{}'".format(
+        t["id"], len(t["reruns"]), len(t["reruns"]), ", ".join(t["reruns"]), t["line"]) for t in tests))
+    return {"ok": True, "wait": False, "why": why, "tests": tests}
+
+
+def with_flake(ctx, run, diffs):
+    """run, or for a failed run a copy with its flake_pass under `flake`."""
+    if not run or run.get("exit") == 0:
+        return run
+    return dict(run, flake=flake_pass(ctx, run, diffs))
+
+
+def suite_passed(run):
+    """A suite run that passed: exit 0, or a flake pass (R2)."""
+    return bool(run) and (run.get("exit") == 0 or bool((run.get("flake") or {}).get("ok")))
+
+
+def flake_wait(run):
+    return bool(run) and run.get("exit") != 0 and bool((run.get("flake") or {}).get("wait"))
+
+
+def flake_record(run):
+    """R7: the merged record's and the journal's `flake` ({tests}), or None. The run itself is the record's suite
+    (tree, started, ended): pa_hooks.suite_runs carries no run id (D8)."""
+    f = (run or {}).get("flake") or {}
+    return {"tests": f.get("tests")} if f.get("ok") else None
+
+
+def failed_why(s):
+    """derive's why for a failed run (R8: today's words first)."""
+    f = s.get("flake") or {}
+    return "the full suite exited {} on its tree ({}, {}){}".format(s.get("exit"), s.get("worker"), s.get("ended"),
+                                                                   "; no flake pass: " + f["why"] if f.get("why") else "")
+
+
 def derive(ctx, rec):
     """[(entry, now)] with every state read from git and the files now (R1 AC1.2): nothing is written."""
     suites, reviews = pa_hooks.suite_runs(ctx.directory), pa_hooks.review_runs(ctx.directory)
@@ -645,7 +808,7 @@ def derive(ctx, rec):
             else:
                 tree = ctx.tree(n["tip"])
                 s = latest(suites, lambda r: r.get("tree") == tree and tree and r.get("uncommitted") == 0 and r.get("reusable"))
-                n["suite"] = s
+                s = n["suite"] = with_flake(ctx, s, [((e.get("checked") or {}).get("base"), n["tip"])])  # t-203 R2, R6
                 r = None
                 if d["result"] in ("moved", "union"):
                     # RL-J2-V1, Nit-J2-1 (t-052 J3a): the keys short_review_passed checks, so show matches the gate;
@@ -662,12 +825,14 @@ def derive(ctx, rec):
                         s = n["suite"] = carried_run(n["carry"])
                 if task is None:
                     n.update(state="failed", why="the task is not in the ledger")
-                elif not (s and s.get("exit") == 0):
+                elif not suite_passed(s):
                     # The gate is read once its suite passed on this tree (it then decides passed or failed); before,
                     # the entry waits for its suite either way, or failed on it.
                     n["gate"] = {"passed": None, "pending": None, "pin": gate_pin(ctx, rec, e["task"], n["tip"], job=e.get("job")), "why": ""}
-                    if s:
-                        n.update(state="failed", why="the full suite exited {} on its tree ({}, {})".format(s.get("exit"), s.get("worker"), s.get("ended")))
+                    if flake_wait(s):  # t-203 R8: only re-runs are missing: a wait, never a failure
+                        n["why"] = "waiting for its flake re-runs: " + s["flake"]["why"]
+                    elif s:
+                        n.update(state="failed", why=failed_why(s))
                     elif r and r.get("verdict") != "pass":
                         n.update(state="failed", why="short review: {}".format(r.get("verdict")))
                     elif (n["carry"] or {}).get("eligible") and ((e.get("needs") or {}).get("independence") or {}).get("tip") == n["tip"]:
@@ -677,14 +842,12 @@ def derive(ctx, rec):
                 else:
                     ok, pending, why = gate_now(ctx, task, job=e.get("job"))
                     n["gate"] = {"passed": ok, "pending": pending, "pin": gate_pin(ctx, rec, e["task"], n["tip"], job=e.get("job")), "why": why}
-                    if s and s.get("exit") != 0:
-                        n.update(state="failed", why="the full suite exited {} on its tree ({}, {})".format(s.get("exit"), s.get("worker"), s.get("ended")))
-                    elif r and r.get("verdict") != "pass":
+                    if r and r.get("verdict") != "pass":
                         n.update(state="failed", why="short review: {}".format(r.get("verdict")))
                     elif not ok and not pending:
                         n.update(state="failed", why="the gate fails at its tip: " + why)
                     elif s and ok and n["gate"]["pin"] and (d["result"] == "clean" or (r and r.get("verdict") == "pass")):
-                        n["state"] = "passed"
+                        n.update(state="passed", why=(s.get("flake") or {}).get("why") or "")  # t-203 R7: said
                     else:
                         waits = [w for w, c in (("its suite", not s), ("pa-gate at its tip", not n["gate"]["pin"]),
                                                 ("its short review", d["result"] in ("moved", "union") and not r)) if c]
@@ -1005,7 +1168,8 @@ def stale_joint(e, need, have, tip):
 def run_text(r):
     if not r:
         return "none"
-    word = "passed" if r.get("exit", 0) == 0 and r.get("verdict", "pass") == "pass" else "failed"
+    word = "passed" if r.get("exit", 0) == 0 and r.get("verdict", "pass") == "pass" else \
+        "passed (flaky)" if suite_passed(r) else "failed"
     return "{} ({} to {}, {} s)".format(word, r.get("started"), r.get("ended"), r.get("seconds"))
 
 
@@ -1029,7 +1193,7 @@ def carry_over(e, n):
     ind = ((e.get("needs") or {}).get("independence") or {}).get("tip") == n["tip"]
     if not n["suite"] and (n.get("carry") or {}).get("eligible") and ind:
         return "independence review"
-    suite = not (n["suite"] and n["suite"].get("exit") == 0)
+    suite = not suite_passed(n["suite"])
     review = n["content"] in ("moved", "union") and not (n["review"] and n["review"].get("verdict") == "pass")
     return "suite + short review" if suite and review else "suite" if suite else "short review" if review else "none"
 
@@ -1324,7 +1488,8 @@ def earlier_pass(ctx, e, tip, suites):
             continue
         tree = ctx.tree(sha)
         run = latest(suites, lambda r: tree and r.get("tree") == tree and r.get("reusable") and r.get("uncommitted") == 0)
-        if run and run.get("exit") == 0:
+        run = with_flake(ctx, run, [(base, sha), (c.get("base"), tip)])  # t-203 R2, R6: the earlier diff and this one
+        if suite_passed(run):
             return run, sha, base
     return None
 
@@ -1558,7 +1723,8 @@ def cmd_refresh(args):
             if first is None:
                 set_state(ctx, e, n["state"], n["why"])
                 e["suite"] = dict(span(n["suite"]), tree=n["suite"].get("tree"), exit=n["suite"].get("exit"), worker=n["suite"].get("worker"),
-                                  **({"carried": n["suite"]["carried"]} if n["suite"].get("carried") else {})) if n["suite"] else None
+                                  **({"carried": n["suite"]["carried"]} if n["suite"].get("carried") else {}),
+                                  **({"flake": flake_record(n["suite"])} if flake_record(n["suite"]) else {})) if n["suite"] else None
                 e["review"] = dict(span(n["review"]), tip=n["review"].get("tip"), verdict=n["review"].get("verdict"),
                                    worker=n["review"].get("worker"), file=n["review"].get("file")) if n["review"] else None
                 if n["timing"] and e.get("timed") != n["tip"]:
@@ -1871,8 +2037,12 @@ def merge_check(ctx, rec, e, main_tip, suites, reviews, onto=None, expected=None
     # (5) passed: its own suite on its tip tree, or the carried pass of r-disjoint-carry (d-202)
     tree = ctx.tree(tip)
     s = latest(suites, lambda r: tree and r.get("tree") == tree and r.get("uncommitted") == 0 and r.get("reusable"))
-    if s and s.get("exit") != 0:
-        return "not passed: the full suite exited {} on its tree".format(s.get("exit")), False, None
+    s = with_flake(ctx, s, [(c.get("base"), tip)])  # t-203 R2, R6
+    if flake_wait(s):  # R8: a wait (never "not passed: the full suite exited", so it neither voids nor stops)
+        return "not passed yet: the full suite failed only in listed flakes; waiting for re-runs: " + s["flake"]["why"], False, None
+    if s and not suite_passed(s):
+        return "not passed: the full suite exited {} on its tree{}".format(
+            s.get("exit"), "; no flake pass: " + s["flake"]["why"] if (s.get("flake") or {}).get("why") else ""), False, None
     if not s:
         k = carry(ctx, rec, e, tip, tree, task, d, suites, reviews) if d["result"] == "clean" else {"ok": False, "why": ""}
         if not k["ok"]:
@@ -1986,7 +2156,8 @@ def merged_record(ctx, data, rec, e, main_tip, suite, lines, **extra):
     record = {"task": e["task"], "job": e.get("job"), "tip": tip, "from": main_tip, "to": tip, "at": now(), "by": "queue",
               "card": e["approval"].get("card"), "commits": int(count) if count and count.isdigit() else None,
               "suite": dict({k: suite.get(k) for k in ("tree", "worker", "started", "ended")},
-                            **({"carried": suite["carried"]} if suite.get("carried") else {}))}
+                            **({"carried": suite["carried"]} if suite.get("carried") else {}),
+                            **({"flake": flake_record(suite)} if flake_record(suite) else {}))}  # t-203 R7
     if "stackedOn" in e:  # t-163 R7: the stack walk goes on below a merged entry that was stacked
         record["stackedOn"] = e["stackedOn"]
     record.update(extra)
@@ -1996,6 +2167,8 @@ def merged_record(ctx, data, rec, e, main_tip, suite, lines, **extra):
         if other.get("onto") == e["branch"]:
             other["onto"] = rec["main"]
     kw = {"from": main_tip, "card": record["card"], "commits": record["commits"]}
+    if record["suite"].get("flake"):
+        kw["flake"] = record["suite"]["flake"]
     if extra.get("standing"):
         kw.update(rule=extra["standing"], textSha=extra.get("textSha"))
     ctx.event("merge", e, tip=tip, **kw)
@@ -2443,11 +2616,13 @@ def cmd_brief(args):
             ind = dict(ind, file=apart_name(e), joint=None)  # as refresh will record it (t-170 R4)
         partner = []
         suite = n["suite"]
-        if suite and suite.get("exit") == 0 and suite.get("carried"):
+        if suite_passed(suite) and suite.get("carried"):
             lines.append("nothing to run: its earlier suite pass on tree {} is carried (r-disjoint-carry, independence "
                          "review {})".format(short(suite.get("tree")), suite["carried"].get("review")))
-        elif suite and suite.get("exit") == 0:
-            lines.append("nothing to run: its suite passed on this tree ({}, {}, {})".format(short(suite.get("tree")), suite.get("worker"), suite.get("ended")))
+        elif suite_passed(suite):
+            lines.append("nothing to run: its suite passed on this tree ({}, {}, {}){}".format(
+                short(suite.get("tree")), suite.get("worker"), suite.get("ended"),
+                " ({})".format(suite["flake"]["why"]) if (suite.get("flake") or {}).get("ok") else ""))
         elif what == "independence review":
             need = e["needs"]["independence"]
             lines.append("no suite to run: its earlier pass on tree {} carries (r-disjoint-carry) once the independence review "

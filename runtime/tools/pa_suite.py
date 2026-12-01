@@ -221,6 +221,58 @@ def parse_parts(text):
     return parts
 
 
+SUMMARY_MARK = "=== summary ("  # run-all.sh's first summary line: every part's body is above its last one
+TEST_HEAD = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([^()\s]+)\)(?: .*)?$")  # unittest's `FAIL: name (id)` [subtest]
+FAILED_LINE = re.compile(r"^FAILED \(([^()]*)\)\s*$")
+
+
+def failed_tests(text, parts):
+    """t-203 R1: parts (parse_parts of text) with, on each FAILED part, `failed` (the test ids of the
+    `FAIL:`/`ERROR:` headers in its own body, in order, duplicates kept) and `counts` ({failures, errors}, plus
+    unexpected when named) from the body's last `FAILED (...)` line. The body is the lines between the part's one
+    `=== <name>` line and the first `--- <name>: FAILED` after it, above the last summary line. A body not found
+    gives failed None; no FAILED line, counts None. ok and HUNG parts are returned as they are."""
+    lines = text.splitlines()
+    marks = [i for i, l in enumerate(lines) if l.startswith(SUMMARY_MARK)]
+    above = lines[:marks[-1]] if marks else None
+    out = []
+    for part in parts:
+        if part.get("ok") or part.get("hung"):
+            out.append(part)
+            continue
+        failed, counts = None, None
+        heads = [i for i, l in enumerate(above or []) if l == "=== " + part["name"]]
+        if len(heads) == 1:
+            end = next((j for j in range(heads[0] + 1, len(above)) if above[j] == "--- {}: FAILED".format(part["name"])), None)
+            if end is not None:
+                failed = []
+                for l in above[heads[0] + 1:end]:
+                    m = TEST_HEAD.match(l)
+                    if m:
+                        name, paren = m.group(1), m.group(2)
+                        failed.append(paren if paren.endswith("." + name) else paren + "." + name)
+                    m = FAILED_LINE.match(l)
+                    if m:
+                        counts = failed_counts(m.group(1))
+        out.append(dict(part, failed=failed, counts=counts))
+    return out
+
+
+def failed_counts(inner):
+    """`failures=1, errors=2, skipped=3, unexpected successes=1` -> {failures, errors[, unexpected]}; None if a
+    word is not of that form."""
+    found = {}
+    for item in inner.split(","):
+        key, sep, value = item.strip().partition("=")
+        if not sep or not value.isdigit():
+            return None
+        found[key] = int(value)
+    counts = {"failures": found.get("failures", 0), "errors": found.get("errors", 0)}
+    if found.get("unexpected successes"):
+        counts["unexpected"] = found["unexpected successes"]
+    return counts
+
+
 def holder_of(path):
     try:
         with open(path) as f:
@@ -2448,8 +2500,8 @@ def run_on_mac(h, record, directory, command, module, build_log, where, run, out
     update_progress(progress, state="done", exit=code, end=end)
     with open(build_log, "a") as f:
         f.write("=== {} full suite: `{}` in {} -> exit {} after {:.0f}s ===\n{}\n".format(end, command, record["root"], code, seconds, h.tail(out, 200)))
-    extra = {"run": run, "start": start, "end": end, "waited": waited, "load": load, "parts": parse_parts(out),
-             "output": output}
+    extra = {"run": run, "start": start, "end": end, "waited": waited, "load": load,
+             "parts": failed_tests(out, parse_parts(out)), "output": output}
     if module:
         extra["module"] = module
     if note:
@@ -2632,8 +2684,8 @@ def run_remote(h, args, record, directory, command, evidence, build_log, where, 
                 end, command, root, machine, os_name, code, seconds, h.tail(out, 200)))
         wrote["log"] = True
         partial = watcher.partial  # t-103 R6: no parts from an incomplete copy
-        parts = ([] if partial else [dict(p, place=machine) for p in parse_parts(remote_text)]) + \
-                [dict(p, place="local") for p in parse_parts(local_text)]
+        parts = ([] if partial else [dict(p, place=machine) for p in failed_tests(remote_text, parse_parts(remote_text))]) + \
+                [dict(p, place="local") for p in failed_tests(local_text, parse_parts(local_text))]
         extra = {"run": run, "start": start, "end": end, "waited": waited, "load": load, "parts": parts, "output": output,
                  "machine": machine, "os": os_name, "tools": dict(tools, **step_tools),
                  "places": [{"place": machine, "os": os_name, "exit": remote_code, "seconds": remote_seconds}] + (
