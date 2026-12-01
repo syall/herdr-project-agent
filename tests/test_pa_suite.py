@@ -58,7 +58,9 @@ for _k, _v in _saved_env.items():
     else:
         os.environ[_k] = _v
 
-TEST_ENV = dict(_HOMES, HOME=os.path.join(TMP, "home"), GIT_CONFIG_NOSYSTEM="1")
+# t-207: SHELL names no file, so a local run's login-shell question (pa_suite.login_path) falls back at once and
+# never runs the developer's own dotfiles; a test that wants a login shell sets its own stub
+TEST_ENV = dict(_HOMES, HOME=os.path.join(TMP, "home"), GIT_CONFIG_NOSYSTEM="1", SHELL=os.path.join(TMP, "no-login-shell"))
 DROP_ENV = ("HC_TERMINAL_ID", "GIT_DIR", "GIT_WORK_TREE")
 _module_env = {}
 
