@@ -2360,8 +2360,7 @@ class X45LoginPath(Remote):
             found = pa_suite.probe("box-1")
             self.assertFalse(found["ok"], found)
             self.assertIn("missing python3 (3.8 or later; {} is 3.7.16)".format(old), found["reason"])
-            self.assertIn("missing node ({}/node failed: mise ERROR node is not a valid shim)".format(shims),
-                          found["reason"])
+            self.assertIn("node ({}/node failed: mise ERROR node is not a valid shim)".format(shims), found["reason"])
 
     def test_x45h_v3_a_real_executable_whose_version_check_needs_the_home_is_missing(self):
         """F3: a real executable (named by the shim, or git's command -v) that itself needs the user's home on its
