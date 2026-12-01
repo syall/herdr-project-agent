@@ -1468,8 +1468,10 @@ def probe(machine, home=False):
     return found
 
 
-# t-207 (d-313 A): a local run (run_on_mac, pa-run's run_local, a remote run's integration half on this Mac) puts the
-# login shell's PATH ahead of the caller's, which a long-lived Herdr holder may have kept from before a dotfile change.
+# t-207 (d-313 A, d-314 A): a local run (run_on_mac, pa-run's run_local, a remote run's integration half on this Mac)
+# puts the login-shell PATH entries the caller's PATH lacks ahead of it (a long-lived Herdr holder may have kept its
+# PATH from before a dotfile change); the caller's own order stays, so a login shell that only reorders (path_helper)
+# changes nothing.
 # The shell is asked as PROBE asks it (t-202): "${SHELL:-/bin/sh}" -lc, stdin /dev/null, stderr dropped, the last line
 # that starts with this run's marker. Its own session, output to a file (not a pipe), killed at the timeout: a dotfile
 # that hangs or leaves a child behind never holds the run. No answer: the caller's PATH, unchanged, and one line why.
@@ -1514,19 +1516,17 @@ def login_path(env):
 
 
 def merge_path(login, caller):
-    """(login's entries first, then the caller's not among them; empty login entries dropped, the first of each kept),
-    the login entries the caller's PATH lacks)."""
-    have = (caller or "").split(os.pathsep) if caller else []
-    merged, seen = [], set()
-    for entry in [e for e in login.split(os.pathsep) if e] + have:
-        if entry not in seen:
-            seen.add(entry)
-            merged.append(entry)
-    missing, listed = [], set(have)
+    """d-314 A: (the login entries the caller's PATH lacks, in login order (empty entries dropped, the first of each
+    kept), then the caller's PATH as it is; those missing entries). A login shell that only reorders entries the caller
+    already has (macOS path_helper puts /usr/bin ahead of mise) leaves the caller's PATH unchanged. Entries are
+    compared as normpath spells them (`/usr/bin/` is `/usr/bin`), and kept as the login shell spelled them."""
+    listed = set(os.path.normpath(e) for e in caller.split(os.pathsep)) if caller else set()
+    missing = []
     for entry in login.split(os.pathsep):
-        if entry and entry not in listed and entry not in missing:
+        if entry and os.path.normpath(entry) not in listed:
+            listed.add(os.path.normpath(entry))
             missing.append(entry)
-    return os.pathsep.join(merged), missing
+    return os.pathsep.join(missing + ([caller] if caller else [])), missing
 
 
 def python3_used(env):
@@ -1552,8 +1552,9 @@ def host_name():
 
 
 def login_path_env(env, tool, say=None):
-    """t-207 R1-R4: (env with the login shell's PATH ahead of its own, or env unchanged; {python3, note}). Each line
-    (the fallback's why, R2; the stale-holder warning, R4) is said at once (say, else stdout) as `<tool>: ...`."""
+    """t-207 R1-R4: (env with the login-shell entries its PATH lacks put ahead of it (d-314 A), or env unchanged;
+    {python3, note}). Each line (the fallback's why, R2; the stale-holder warning, R4) is said at once (say, else
+    stdout) as `<tool>: ...`."""
     lines = []
     login, why = login_path(env)
     if login is None:
