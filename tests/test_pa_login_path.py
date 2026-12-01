@@ -14,6 +14,7 @@ developer's own dotfiles never run. hc is tests/stub-hc (test_pa_suite_remote's 
 """
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -127,7 +128,9 @@ class L3IntegrationHalf(Login):
     def test_l3_the_integration_half_on_this_mac_runs_the_login_python3(self):
         code, out = self.main()
         self.assertEqual(code, 0, out)
-        text = self.output(self.run_id(out))
+        run = re.search(r"pa-full-suite: run ([0-9a-f]{12})", out)
+        self.assertTrue(run, out)
+        text = self.output(run.group(1))
         self.assertIn("remote part", text)
         self.assertIn("local part: login-python", text)
         self.assertNotIn("old-python", text)
