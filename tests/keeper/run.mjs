@@ -60,8 +60,8 @@ function world({ machine = null, tabPresent = true, termLive = true, program = s
 
 // Drives the keeper the way main.js does: a heartbeat/config read when the lease is taken and
 // every 15 s, syncPA every 1.5 s, and every 250 ms while the keeper says it is busy.
-async function start() {
-  const k = new Keeper("me");
+async function start(host = null) {
+  const k = new Keeper("me", host);
   k.readBeats(cx); await flush();
   return k;
 }
@@ -1280,16 +1280,56 @@ cases["RC-12"] = async () => { // many machines: at most 4 dials start per tick,
   check(new Set(dials().map((d) => d.req.params.machine)).size === 40, `all 40 within 10 ticks (got ${new Set(dials().map((d) => d.req.params.machine)).size})`);
 };
 
+// t-208 round 2 (VERIFY L3): hc not found on the app's PATH. One notice per episode, naming the machine; not silent.
+const NO_HC = (name) => `Herdr cannot reconnect ${name}: hc not found on the app's PATH`;
+const noHcNotes = () => g.__notes.filter((n) => /hc not found on the app's PATH/.test(`${n.title} ${n.body}`));
+cases["RC-13"] = async () => { // the dial's sh cannot find hc (exit 127, or a not-found text): one notice per episode
+  for (const missing of [{ code: 127, stdout: "", stderr: "sh: hc: command not found\n" }, { code: 127, stdout: "", stderr: "" }, { code: 1, stdout: "", stderr: "sh: 1: hc: not found\n" }, new Error("spawn hc ENOENT")]) {
+    rcWorld([mach("m", "unreachable")]);
+    let gone = true;
+    const real = g.__execFn;
+    g.__execFn = (command, args, on, options) => { if (gone && command === "sh") { g.__dials.push({ at: g.__now, req: JSON.parse(args[3]), options, on, args }); return missing; } return real(command, args, on, options); };
+    const r = rcNew();
+    await rcTick(r); await rcTicks(r, 200000);
+    check(dials().length >= 3, `still dialed (got ${dials().length})`);
+    check(noHcNotes().length === 1 && noHcNotes()[0].body === NO_HC("m"), `one notice for ${JSON.stringify(missing.stderr ?? String(missing))} (got ${JSON.stringify(g.__notes)})`);
+    gone = false; await rcTicks(r, 130000); // hc found again: a dial answers
+    gone = true; await rcTicks(r, 130000);
+    check(noHcNotes().length === 2, `a new episode, a new notice (got ${noHcNotes().length})`);
+  }
+};
+
+cases["RC-14"] = async () => { // the list read itself cannot find hc: one notice naming the app's remote machines; again only after a read worked
+  rcWorld([mach("m", "unreachable")]);
+  g.__machines = [{ name: null, layout: "ready" }, { name: "m1", layout: "unavailable" }, { name: "m2", layout: "ready" }];
+  g.__lsFn = () => new Error("spawn hc ENOENT");
+  const r = rcNew();
+  await rcTick(r); await rcTicks(r, 60000);
+  check(noHcNotes().length === 1 && noHcNotes()[0].body === NO_HC("m1, m2"), `one notice naming m1, m2 (got ${JSON.stringify(g.__notes)})`);
+  g.__lsFn = () => ({ code: 127, stdout: "", stderr: "hc: command not found" }); await rcTicks(r, 60000);
+  check(noHcNotes().length === 1, `not repeated (got ${noHcNotes().length})`);
+  g.__lsFn = undefined; await rcTicks(r, 20000);
+  g.__lsFn = () => new Error("spawn hc ENOENT"); await rcTicks(r, 20000);
+  check(noHcNotes().length === 2, `again after a read worked (got ${noHcNotes().length})`);
+  // Not a missing hc: an unreachable core, a machine not found, a plain failure: no such notice.
+  for (const f of [() => ({ code: 1, stdout: "", stderr: "no core" }), () => new Error("machine m not found"), () => ({ code: 2, stdout: "", stderr: "hc: unreachable" })]) {
+    rcWorld([mach("m", "connected")]); g.__lsFn = f;
+    const r2 = rcNew(); await rcTick(r2); await rcTicks(r2, 30000);
+    check(noHcNotes().length === 0, `no hc notice for ${String(f().stderr ?? f())} (got ${JSON.stringify(g.__notes)})`);
+  }
+  g.__machines = [{ name: null, layout: "ready" }];
+};
+
 // ---- t-208 C (R4): the keeper restores a remote PA at once when its machine returns after its core restarted ------
 // The remote PA tab's terminal is an idle shell still labelled herdr.pa (the kept terminal), the heartbeat is older
 // than the return, and the restart tool's recover (stubbed: __execFn) answers.
 const TOOL = "pa-" + "restart";
 const recoverRuns = () => (g.__execs ?? []).filter(([c, a]) => c === TOOL && a.includes("--recover"));
 const RECOVER_OUT = (outcome, code = 0) => ({ code, stdout: `Recover ${outcome}: x\n${JSON.stringify({ outcome, ended: [], left: [], why: "x" })}\n`, stderr: "" });
-async function returnWorld({ program = shell, answer = RECOVER_OUT("nothing"), freshAtReturn = false, away = 600000 } = {}) {
+async function returnWorld({ program = shell, answer = RECOVER_OUT("nothing"), freshAtReturn = false, away = 600000, host = null } = {}) {
   const w = world({ machine: "m", program, status: program === claude ? "idle" : null, created: T0 - 600000 });
   g.__execFn = (command, args) => (command === TOOL ? (typeof answer === "function" ? answer(args) : answer) : undefined);
-  const k = await start();
+  const k = await start(host);
   await sim(k, 20000, () => { g.__files[w.f("heartbeat")] = `${Math.floor(g.__now / 1000) - 3} t1\n`; });
   check(!splits().length && !recoverRuns().length, `nothing before the outage (got ${JSON.stringify(g.__runs)})`);
   g.__machines[1].layout = "unavailable"; g.__offline = ["m"];
@@ -1356,6 +1396,65 @@ cases["KC-6"] = async () => { // once per return; a new return, a new one
   g.__machines[1].layout = "ready"; g.__offline = [];
   await sim(k, 6000);
   check(recoverRuns().length === 2, `a second return, a second recover (got ${recoverRuns().length})`);
+};
+
+// ---- t-208 round 2 (REVIEW N1-N3) --------------------------------------------------------------------------------
+cases["KC-7"] = async () => { // N1: the return's recover did not start (one of its key is pending: busy): keeper.lock is released
+  const host = new Host();
+  const { k, w } = await returnWorld({ host });
+  let held = false;
+  await until(k, 6000, () => held, () => { if (k.locks[w.sid]?.state === "held") held = true; });
+  check(held, `keeper.lock taken for the return (got ${JSON.stringify(k.locks)})`);
+  host.call(cx, `keeper:restart:m:${S}`, () => new Promise(() => {}), {}); // a recover of this space's key still pending
+  await sim(k, 3000);
+  check(recoverRuns().length === 0, `none started beside it (got ${JSON.stringify(recoverRuns())})`);
+  check(k.back[w.sid]?.state === "done", `the return's path ended (got ${JSON.stringify(k.back[w.sid])})`);
+  check(k.locks[w.sid] === undefined, `keeper.lock released (got ${JSON.stringify(k.locks[w.sid])})`);
+  check(/released/.test(g.__files[w.f("keeper.lock")] ?? ""), `the lock file says released (got ${g.__files[w.f("keeper.lock")]})`);
+};
+
+cases["KC-7b"] = async () => { // N1's class: a newer return whose recover finds the older one still running: one release, by the older, after it ends
+  let release;
+  const { k, w } = await returnWorld({ host: new Host(), answer: () => new Promise((res) => { release = () => res(RECOVER_OUT("refused", 2)); }) });
+  await until(k, 6000, () => recoverRuns().length === 1);
+  check(recoverRuns().length === 1, "the first return's recover runs");
+  g.__machines[1].layout = "unavailable"; g.__offline = ["m"];
+  await sim(k, 3000);
+  g.__machines[1].layout = "ready"; g.__offline = [];
+  await sim(k, 6000);
+  check(recoverRuns().length === 1, `no second recover beside the first (got ${recoverRuns().length})`);
+  check(k.locks[w.sid]?.state === "held", `the lock stays held while the first recover runs (got ${JSON.stringify(k.locks[w.sid])})`);
+  release(); await flush();
+  await sim(k, 3000);
+  check(k.locks[w.sid] === undefined && /released/.test(g.__files[w.f("keeper.lock")] ?? ""), `released once it ended (got ${JSON.stringify(k.locks[w.sid])} ${g.__files[w.f("keeper.lock")]})`);
+};
+
+cases["KC-8"] = async () => { // N2: a recover that answers 59 s after it started (near its RECOVER_TIMEOUT) still gets the at-once restore
+  let startAt = null;
+  const slow = () => { startAt = g.__now; return new Promise((res) => { const t = setInterval(() => { if (g.__now - startAt >= 59000) { clearInterval(t); res(RECOVER_OUT("nothing")); } }, 1); }); };
+  const { k } = await returnWorld({ answer: slow });
+  const forced = [];
+  const orig = k.restore.bind(k);
+  k.restore = (...a) => { forced.push({ at: g.__now, force: a[7] === true }); return orig(...a); };
+  let splitAt = null;
+  await until(k, 75000, () => splitAt !== null, () => { if (splitAt === null && splits().length) splitAt = g.__now; });
+  check(startAt !== null && recoverRuns().length === 1, `one recover (got ${recoverRuns().length})`);
+  check(splitAt !== null && splitAt - (startAt + 59000) <= 3000, `restored within 3 s of its answer (got ${splitAt === null ? "none" : splitAt - startAt - 59000} ms)`);
+  check(forced.length >= 1 && forced.find((f) => f.at === splitAt)?.force === true, `by the return's at-once restore, not today's path (got ${JSON.stringify(forced.map((f) => ({ at: f.at - startAt, force: f.force })))})`);
+};
+
+cases["KC-9"] = async () => { // N3: while the return's path waits on its recover, a launcher that beats in the record's terminal is marked alive
+  let release;
+  const { k, w } = await returnWorld({ answer: () => new Promise((res) => { release = () => res(RECOVER_OUT("refused", 2)); }) });
+  await until(k, 6000, () => recoverRuns().length === 1);
+  check(k.back[w.sid]?.state === "recover", `its recover runs (got ${JSON.stringify(k.back[w.sid])})`);
+  // The person started the launcher there meanwhile: it beats, labelled for the space, not an idle shell.
+  const t = g.__terminals.find((x) => x.address === "m/t1"); t.program = launcher;
+  g.__panes.find((p) => p.terminal === "m/t1").program = launcher;
+  await sim(k, 16000, () => { g.__files[w.f("heartbeat")] = `${Math.floor(g.__now / 1000) - 2} t1\n`; });
+  check(k.back[w.sid]?.state === "recover", "still waiting on the recover");
+  check(records()[w.tb]?.alive === true, `marked alive while the recover runs (got ${JSON.stringify(records()[w.tb])})`);
+  release(); await flush(); await sim(k, 3000);
 };
 
 const pick = process.argv.slice(2);

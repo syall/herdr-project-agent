@@ -8972,6 +8972,35 @@ cases["P116-turnoff-hung-compare"] = async () => { // RL-3: Turn off beside a co
   h.release(); await settle(); await settle();
 };
 
+// t-208 round 2 (VERIFY L1): main.js's wiring of reconnect.js. Its 10 s timer ticks the reconnect step only in the copy
+// that holds the timer lease, and calls idle() in every other copy (so taking the lease later is not a wake).
+cases["P-reconnect-lease"] = async () => {
+  world();
+  const v = await mount();
+  check(v.reconnect && typeof v.reconnect.tick === "function", "the view has its reconnect step");
+  const seen = [];
+  const realTick = v.reconnect.tick.bind(v.reconnect), realIdle = v.reconnect.idle.bind(v.reconnect);
+  v.reconnect.tick = (c) => { seen.push("tick"); return realTick(c); };
+  v.reconnect.idle = () => { seen.push("idle"); return realIdle(); };
+  const lsCalls = () => (g.__hcs ?? []).filter((a) => a.join(" ") === "machine ls --json").length;
+  check(g.__timers.some((t) => t.ms === 10000), `a 10 s timer (got ${JSON.stringify(g.__timers.map((t) => t.ms))})`);
+  // Another copy ("K") holds the lease: idle only, no machine list read.
+  for (let i = 0; i < 3; i++) { advance(10000); await fire(10000); }
+  check(seen.length === 3 && seen.every((x) => x === "idle"), `idle on each tick without the lease (got ${JSON.stringify(seen)})`);
+  check(lsCalls() === 0, `no machine list read without the lease (got ${lsCalls()})`);
+  // This copy takes the lease: it ticks, and the step reads the machine list.
+  seen.length = 0;
+  g.__shared["project-agent.timer"] = { id: v.me, at: g.__now };
+  await fire(10000);
+  check(JSON.stringify(seen) === JSON.stringify(["tick"]), `ticks once with the lease (got ${JSON.stringify(seen)})`);
+  check(lsCalls() === 1, `the machine list read once (got ${lsCalls()})`);
+  // The lease goes back to K: idle again, nothing more read.
+  seen.length = 0;
+  g.__shared["project-agent.timer"] = { id: "K", at: g.__now };
+  advance(10000); await fire(10000);
+  check(JSON.stringify(seen) === JSON.stringify(["idle"]) && lsCalls() === 1, `idle again once the lease is elsewhere (got ${JSON.stringify(seen)}, ${lsCalls()} reads)`);
+};
+
 // --list prints the names that would run and runs none. An unknown name or option exits 2.
 const refuse = (why) => { fs.rmSync(dst, { recursive: true, force: true }); console.error(`run.mjs: ${why}`); process.exit(2); };
 const pick = [];
