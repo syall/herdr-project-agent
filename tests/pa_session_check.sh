@@ -599,7 +599,8 @@ ps -o command= -p "$dlead" 2>/dev/null | grep -qF "$S/decoy.log" && kill -TERM "
 # t-209 (d-316 A): started explicitly, so its terminals take scratch()'s exports. Core 0.1.23 gives a core that an
 # ordinary hc call starts the login session's env instead (no HERDR_PA_HOME, login PATH first: the real herdr-app).
 # A core without `server start`, or one already running, falls through to the status call below (implicit start).
-scratch hc server start >/dev/null 2>&1 || true
+# Its stderr is kept for the probe's FAIL line (t-209 N1).
+scratch hc server start >/dev/null 2>"$S/server-start.err" || true
 status=$(scratch hc server status --json) || { echo "SKIP: scratch core did not start"; scratch hc server stop >/dev/null 2>&1; exit 2; }
 live=$(echo "$status" | json "d.get('live')")
 pid=$(echo "$status" | json "d.get('pid')")
@@ -650,24 +651,38 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The env probe (t-209 R2): before any launcher, one terminal in the private core says what its programs get. Unless
-# HERDR_PA_HOME is the scratch's and herdr-app is the scratch's fake, stop here (the EXIT trap stops the core), before
-# pa-session or pa-restart can read the real ~/.config/herdr-pa or open tabs through the real herdr-app.
+# The env probe (t-209 R2, round 2 L2): before any launcher, one terminal in the private core says what its programs
+# get. Every scratch() export whose loss lets a launcher reach a real home or a real core must arrive as scratch() set
+# it: HERDR_PA_HOME, HERDR_APP_HOME, CLAUDE_CONFIG_DIR (pa.py falls back to ~/.config/herdr-pa, ~/.config/herdr-app,
+# ~/.claude), XDG_STATE_HOME, XDG_CONFIG_HOME, XDG_RUNTIME_DIR, HC_SESSION (hc's homes and the core it talks to), and
+# PATH through herdr-app (login PATH first finds the real one). Not STUB_LOG (unset: /dev/null). Else stop here (the
+# EXIT trap stops the core), before pa-session or pa-restart can read a real home or open tabs through the real
+# herdr-app. The wait allows START_WAIT like every start in this script (round 2 L1).
 rm -f "$S/envprobe.out" "$S/envprobe.out.tmp"
 scratch hc run --bg --no-parent --no-notify --name envprobe --cwd "$S" -- \
-  sh -c 'printf "%s\n%s\n" "${HERDR_PA_HOME-}" "$(command -v herdr-app)" > "$0.tmp" && mv "$0.tmp" "$0"' "$S/envprobe.out" >/dev/null 2>&1
+  sh -c 'printf "HERDR_PA_HOME=%s\nHERDR_APP_HOME=%s\nCLAUDE_CONFIG_DIR=%s\nXDG_STATE_HOME=%s\nXDG_CONFIG_HOME=%s\nXDG_RUNTIME_DIR=%s\nHC_SESSION=%s\nherdr-app=%s\n" \
+    "${HERDR_PA_HOME-}" "${HERDR_APP_HOME-}" "${CLAUDE_CONFIG_DIR-}" "${XDG_STATE_HOME-}" "${XDG_CONFIG_HOME-}" "${XDG_RUNTIME_DIR-}" \
+    "${HC_SESSION-}" "$(command -v herdr-app)" > "$0.tmp" && mv "$0.tmp" "$0"' "$S/envprobe.out" >/dev/null 2>&1
 probe_written() { [ -f "$S/envprobe.out" ]; }
-wait_for 30 probe_written
-probe_home=$(sed -n 1p "$S/envprobe.out" 2>/dev/null)
-probe_app=$(sed -n 2p "$S/envprobe.out" 2>/dev/null)
-if ! probe_written || [ "$probe_home" != "$S/pa" ] || [ "$probe_app" != "$S/bin/herdr-app" ]; then
+wait_for $START_WAIT probe_written
+seen=
+if probe_written; then
+  for want in "HERDR_PA_HOME=$S/pa" "HERDR_APP_HOME=$S/app" "CLAUDE_CONFIG_DIR=$S/claude" "XDG_STATE_HOME=$S/state" \
+      "XDG_CONFIG_HOME=$S/config" "XDG_RUNTIME_DIR=$S/run" "HC_SESSION=$SESSION" "herdr-app=$S/bin/herdr-app"; do
+    grep -qxF "$want" "$S/envprobe.out" && continue
+    got=$(sed -n "s/^${want%%=*}=//p" "$S/envprobe.out")
+    seen="$seen${seen:+, }${want%%=*}=${got:-unset} (want ${want#*=})"
+  done
+else
+  seen="nothing written to $S/envprobe.out in $START_WAIT s"
+fi
+if [ -n "$seen" ]; then
   core_version=$(echo "$status" | json "d.get('version') or 'unknown'")
-  probe_written && seen="HERDR_PA_HOME=${probe_home:-unset} (want $S/pa), herdr-app=${probe_app:-none} (want $S/bin/herdr-app)" \
-    || seen="nothing written to $S/envprobe.out in 30 s"
-  echo "FAIL envprobe: private core terminals do not get the scratch env (core $core_version): $seen; stopping before any launcher"
+  start_err=$(head -c 400 "$S/server-start.err" 2>/dev/null | tr '\n' ' ')
+  echo "FAIL envprobe: private core terminals do not get the scratch env (core $core_version): $seen; hc server start said: ${start_err:-nothing} ($S/server-start.err); stopping before any launcher"
   exit 1
 fi
-echo "scratch core env: HERDR_PA_HOME=$probe_home, herdr-app=$probe_app (envprobe)"
+echo "scratch core env: every scratch export arrived (HERDR_PA_HOME HERDR_APP_HOME CLAUDE_CONFIG_DIR XDG_STATE_HOME XDG_CONFIG_HOME XDG_RUNTIME_DIR HC_SESSION), herdr-app=$S/bin/herdr-app (envprobe)"
 scratch hc kill envprobe >/dev/null 2>&1
 scratch hc rm envprobe >/dev/null 2>&1
 

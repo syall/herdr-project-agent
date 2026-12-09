@@ -1772,14 +1772,17 @@ class GateCoreEnv(unittest.TestCase):
         trap = self.first(r"^trap cleanup EXIT$")
         probe = self.first(r"scratch hc run .*--name envprobe\b")
         loop = self.first(r"^for step in \$steps; do$")
-        self.assertIsNotNone(probe, "no envprobe terminal")
-        self.assertTrue(isolated < trap < probe < loop, (isolated, trap, probe, loop))
+        markers = (("scratch core not isolated", isolated), ("trap cleanup EXIT", trap), ("envprobe terminal", probe),
+                   ("step loop", loop))
+        for name, at in markers:
+            self.assertIsNotNone(at, "no " + name + " in pa_session_check.sh")  # t-209 N2: named, not a TypeError
+        self.assertTrue(isolated < trap < probe < loop, markers)
         block = "\n".join(self.lines[probe:loop])
-        self.assertIn('"$S/pa"', block)
-        self.assertIn('"$S/bin/herdr-app"', block)
+        self.assertIn("HERDR_PA_HOME=$S/pa", block)
+        self.assertIn("herdr-app=$S/bin/herdr-app", block)
         self.assertIn("command -v herdr-app", block)
         self.assertIn("HERDR_PA_HOME", block)
-        self.assertRegex(block, r"wait_for [0-9]+ ")  # a probe that never writes is a bounded wait
+        self.assertRegex(block, r"wait_for \$START_WAIT ")  # a probe that never writes is a bounded wait (L1)
         self.assertIn("FAIL envprobe:", block)
         self.assertRegex(block, r"\bexit [1-9]")
 
