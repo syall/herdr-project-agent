@@ -9,12 +9,14 @@ const here = path.dirname(new URL(import.meta.url).pathname);
 const src = path.join(here, "..", "..", "mods", "project-agent");
 const dst = fs.mkdtempSync(path.join(os.tmpdir(), "t001-keeper-"));
 fs.copyFileSync(path.join(here, "stubs.mjs"), path.join(dst, "stubs.mjs"));
-for (const f of ["keeper.js", "store.js", "timer.js", "zone.js", "host.js"].filter((n) => fs.existsSync(path.join(src, n)))) fs.writeFileSync(path.join(dst, f), fs.readFileSync(path.join(src, f), "utf8").replace(/from "herdr"/g, 'from "./stubs.mjs"'));
+for (const f of ["keeper.js", "store.js", "timer.js", "zone.js", "host.js", "reconnect.js"].filter((n) => fs.existsSync(path.join(src, n)))) fs.writeFileSync(path.join(dst, f), fs.readFileSync(path.join(src, f), "utf8").replace(/from "herdr"/g, 'from "./stubs.mjs"'));
 const stubs = await import(path.join(dst, "stubs.mjs"));
 const { Keeper } = await import(path.join(dst, "keeper.js"));
 const { Host } = await import(path.join(dst, "host.js"));
 const timer = await import(path.join(dst, "timer.js"));
 const { cx, flush } = stubs;
+// t-208: reconnect.js (R1-R3); when it is missing or does not load, every RC case fails by name.
+const RCM = await import(path.join(dst, "reconnect.js")).catch((e) => ({ loadError: String(e?.message ?? e).split("\n")[0] }));
 const g = globalThis;
 
 const T0 = 1_800_000_000_000; // ms
@@ -48,6 +50,7 @@ function world({ machine = null, tabPresent = true, termLive = true, program = s
     ...extraTerms, { address: q("t9"), state: "live", argv: ["zsh"], labels: {}, status: null, program: shell }];
   g.__shared = { "project-agent.tabs": record ? { [tb]: { space: sid, project: "/proj", profile: "test", name: "proj", terminal: q("t1") } } : {} };
   g.__files = {}; g.__fail = []; g.__hang = []; g.__hangWrite = []; g.__writeCalls = [];
+  g.__execs = []; g.__hcs = []; g.__execFn = undefined; g.__hcFn = undefined; // t-208
   const f = (name) => `${machine ?? ""}:${dir}/${name}`;
   if (config === "open") g.__files[f("agent.json")] = JSON.stringify({ space: S, project: "/proj", profile: "test", name: "proj", terminal: "t1" });
   if (config === "closed") g.__files[f("agent.json")] = JSON.stringify({ space: S, project: "/proj", profile: "test", name: "proj", closed: { at: "x", by: "person" } });
@@ -1073,6 +1076,286 @@ cases["K37-ended-not-held"] = async () => { // an ended terminal (the exec faile
   await sim(k, 3000);
   g.__terminals.find((t) => t.address === "t1").state = "finished";
   check(await waitSplit(k, 1, 30000), `restored (runs ${JSON.stringify(g.__runs)})`);
+};
+
+// ---- t-208 A (R1-R3): reconnect.js, with a stubbed hc runner and clock ---------------------------------------------
+// The machine list is `hc machine ls --json` (__hcFn); machine.connect is one JSON-RPC line to `hc connect` through
+// `sh -c <script> sh <json>` (__execFn). g.__dialFn(name) answers a dial: { state } | { error } | a Promise.
+const mach = (name, state, extra = {}) => ({ name, state, temporary: false, host: "h", id: `id-${name}`, target: "t", version: "0.1.22", via: false, ...extra });
+function rcWorld(list, dial = () => ({ state: "connected" })) {
+  g.__now = T0; g.__notes = []; g.__hcs = []; g.__execs = []; g.__runs = []; g.__dials = []; g.__rcList = list; g.__dialFn = dial; g.__lsFn = undefined; g.__files = {}; g.__offline = []; g.__fail = []; g.__hang = []; g.__delay = {};
+  g.__hcFn = (args) => {
+    if (args[0] !== "machine" || args[1] !== "ls") return undefined;
+    if (g.__lsFn) return g.__lsFn();
+    return { code: 0, stdout: JSON.stringify({ machines: g.__rcList }) + "\n", stderr: "" };
+  };
+  g.__execFn = (command, args, on, options) => {
+    if (command !== "sh" || args[0] !== "-c") return undefined;
+    const req = JSON.parse(args[args.length - 1]);
+    g.__dials.push({ at: g.__now, req, options, on, args });
+    const a = g.__dialFn(req.params?.machine);
+    const reply = (v) => ({ code: 0, stdout: JSON.stringify(v.error ? { id: req.id, jsonrpc: "2.0", error: v.error } : { id: req.id, jsonrpc: "2.0", result: mach(req.params.machine, v.state) }) + "\n", stderr: "" });
+    return a instanceof Promise ? a.then(reply) : reply(a);
+  };
+}
+function rcNew() {
+  if (!RCM.Reconnect) throw new Failed(`mods/project-agent/reconnect.js did not load: ${RCM.loadError ?? "no Reconnect export"}`);
+  return new RCM.Reconnect(new Host());
+}
+const rcTick = async (r, adv = 0) => { g.__now += adv; r.tick(cx); await flush(); await flush(); };
+const rcTicks = async (r, ms, every = 10000) => { for (let t = 0; t < ms; t += every) await rcTick(r, every); };
+const dials = (name) => (g.__dials ?? []).filter((d) => name === undefined || d.req.params?.machine === name);
+const WORDS = /(^|[^A-Za-z])(login|ssh|wssh|mwinit)([^A-Za-z]|$)/i;
+
+cases["RC-1"] = async () => { // needs_login since 40 s: exactly one machine.connect for it on the tick
+  rcWorld([mach("m", "needs_login", { since_ms: T0 - 40000 })], () => ({ state: "needs_login" }));
+  const r = rcNew();
+  await rcTick(r);
+  check(dials().length === 1, `one call (got ${JSON.stringify(dials().map((d) => d.req))})`);
+  const req = dials()[0].req;
+  check(req.method === "machine.connect" && req.params.machine === "m" && req.jsonrpc === "2.0", `machine.connect {machine: m} (got ${JSON.stringify(req)})`);
+  check(dials()[0].on === null || dials()[0].on === undefined, "run on this Mac (the core here dials)");
+};
+
+cases["RC-2"] = async () => { // connected: no call
+  rcWorld([mach("m", "connected")]);
+  const r = rcNew();
+  await rcTick(r); await rcTicks(r, 60000);
+  check(dials().length === 0, `no call (got ${dials().length})`);
+  check(g.__hcs.some((a) => a.join(" ") === "machine ls --json"), `the list is read (got ${JSON.stringify(g.__hcs)})`);
+};
+
+cases["RC-3"] = async () => { // unreachable, two ticks 10 s apart: one call; again after 30 s
+  rcWorld([mach("m", "unreachable")], () => ({ state: "unreachable" }));
+  const r = rcNew();
+  await rcTick(r); await rcTick(r, 10000);
+  check(dials().length === 1, `one call in 10 s (got ${dials().length})`);
+  await rcTick(r, 10000);
+  check(dials().length === 1, `still one at 20 s (got ${dials().length})`);
+  await rcTick(r, 10000);
+  check(dials().length === 2, `a second at 30 s (got ${dials().length})`);
+};
+
+cases["RC-4"] = async () => { // a 5 min tick gap (wake) while the core still says connected: a call at once
+  rcWorld([mach("m", "connected")]);
+  const r = rcNew();
+  await rcTick(r); await rcTick(r, 10000);
+  check(dials().length === 0, "no call before the wake");
+  await rcTick(r, 300000);
+  check(dials().length === 1, `one call on the wake tick (got ${dials().length})`);
+  await rcTick(r, 10000); await rcTick(r, 10000);
+  check(dials().length === 1, `no more after it while connected (got ${dials().length})`);
+};
+
+cases["RC-5"] = async () => { // 5 failed calls: the next waits >= 2 min; a success resets
+  rcWorld([mach("m", "unreachable")], () => ({ state: "unreachable" }));
+  const r = rcNew();
+  await rcTick(r); await rcTicks(r, 400000);
+  const at = dials().map((d) => d.at);
+  check(at.length >= 6, `at least 6 calls in 400 s (got ${at.length})`);
+  for (let i = 1; i < 5; i++) check(at[i] - at[i - 1] >= 30000 && at[i] - at[i - 1] < 45000, `calls 1-5 about 30 s apart (got ${JSON.stringify(at.map((t) => t - T0))})`);
+  check(at[5] - at[4] >= 120000 && at[5] - at[4] < 135000, `the 6th waits 2 min (got ${at[5] - at[4]} ms)`);
+  g.__dialFn = () => ({ state: "connected" }); // the next call succeeds; the list still says unreachable
+  const n = dials().length;
+  await rcTicks(r, 130000);
+  check(dials().length === n + 1, `one call that succeeds (got ${dials().length - n})`);
+  g.__dialFn = () => ({ state: "unreachable" });
+  const t = dials().at(-1).at;
+  await rcTicks(r, 40000);
+  check(dials().length === n + 2 && dials().at(-1).at - t < 45000, `after the success, back to 30 s (got ${JSON.stringify(dials().map((d) => d.at - T0))})`);
+};
+
+// The notice's text is the default profile's `machineLoginNotice` ({0}: the machine), else a plain default.
+const PA = "/home/u/.config/herdr-pa";
+const rcProfile = (notice) => {
+  g.__files = { [`:${PA}/config.json`]: JSON.stringify({ version: 1, defaultProfile: "p" }), [`:${PA}/profiles/p/profile.json`]: JSON.stringify({ name: "p", ...(notice === undefined ? {} : { machineLoginNotice: notice }) }) };
+};
+
+cases["RC-6"] = async () => { // needs_login > 2 min: one notice naming it and the profile's login step; again only after connected
+  rcWorld([mach("cd", "needs_login", { since_ms: T0 - 1000 })], () => ({ state: "needs_login" }));
+  rcProfile("{0} needs its sign-in: run kinit; Herdr reconnects by itself after");
+  const r = rcNew();
+  await rcTick(r); await rcTicks(r, 110000);
+  check(g.__notes.length === 0, `no notice before 2 min (got ${JSON.stringify(g.__notes)})`);
+  await rcTicks(r, 20000);
+  const told = () => g.__notes.filter((n) => /kinit/.test(`${n.title} ${n.body}`) && /\bcd\b/.test(`${n.title} ${n.body}`));
+  check(told().length === 1, `one notice naming cd and kinit (got ${JSON.stringify(g.__notes)})`);
+  check(told()[0].body === "cd needs its sign-in: run kinit; Herdr reconnects by itself after", `the profile's text (got ${told()[0].body})`);
+  g.__rcList = [mach("cd", "unreachable")]; await rcTicks(r, 30000);
+  g.__rcList = [mach("cd", "needs_login")]; await rcTicks(r, 300000);
+  check(told().length === 1, `not repeated while it is not connected (got ${told().length})`);
+  g.__rcList = [mach("cd", "connected")]; await rcTicks(r, 20000);
+  g.__rcList = [mach("cd", "needs_login")]; await rcTicks(r, 100000);
+  check(told().length === 1, `the new episode waits its 2 min (got ${told().length})`);
+  await rcTicks(r, 40000);
+  check(told().length === 2, `a new notice after it was connected again (got ${told().length})`);
+};
+
+cases["RC-6b"] = async () => { // no profile text (none, unreadable, not a string, no {0}): the plain default, naming the machine
+  for (const notice of [undefined, 5, "", "no placeholder here", null]) {
+    rcWorld([mach("box", "needs_login")], () => ({ state: "needs_login" }));
+    if (notice !== null) rcProfile(notice); else g.__files = {};
+    const r = rcNew();
+    await rcTick(r); await rcTicks(r, 130000);
+    check(g.__notes.length === 1, `one notice for ${JSON.stringify(notice)} (got ${JSON.stringify(g.__notes)})`);
+    check(g.__notes[0].body === "box needs a login: log in to it again; Herdr reconnects by itself after", `the default (got ${g.__notes[0].body})`);
+  }
+};
+
+cases["RC-7"] = async () => { // a temporary machine is never dialed or noticed
+  rcWorld([mach("sandbox", "needs_login", { temporary: true }), mach("tmp2", "unreachable", { temporary: true })], () => ({ state: "unreachable" }));
+  const r = rcNew();
+  await rcTick(r); await rcTick(r, 300000); await rcTicks(r, 200000);
+  check(dials().length === 0 && g.__notes.length === 0, `nothing (got ${dials().length} calls, ${JSON.stringify(g.__notes)})`);
+};
+
+cases["RC-8"] = async () => { // the argv never has login, ssh, wssh or mwinit; the name only inside the JSON argument
+  const odd = "a'b; rm -rf ~ $(x) `y`\n login ssh mwinit", dash = "-x";
+  rcWorld([mach("m", "needs_login"), mach(odd, "unreachable"), mach(dash, "unreachable")], () => ({ state: "needs_login" }));
+  const r = rcNew();
+  await rcTick(r); await rcTick(r, 300000); await rcTicks(r, 200000);
+  check(dials(odd).length >= 1 && dials(dash).length >= 1 && dials("m").length >= 1, `each dialed (got ${JSON.stringify(dials().map((d) => d.req.params))})`);
+  const scripts = new Set(dials().map((d) => d.args[1]));
+  check(scripts.size === 1, "one fixed script text for every machine");
+  for (const d of dials()) {
+    check(d.args.length === 4 && d.args[0] === "-c" && d.args[2] === "sh", `sh -c <script> sh <json> (got ${JSON.stringify(d.args)})`);
+    check(!d.args.slice(0, 3).some((a) => WORDS.test(a) || a.includes(d.req.params.machine)), `no login/ssh/mwinit word, no name outside the JSON (got ${JSON.stringify(d.args.slice(0, 3))})`);
+    check(JSON.parse(d.args[3]).method === "machine.connect", "only machine.connect");
+  }
+  for (const [command] of g.__execs) check(!WORDS.test(command) && !["ssh", "wssh", "mwinit"].includes(String(command).split("/").pop()), `exec command ${command}`);
+  for (const a of g.__hcs) check(!a.includes("login") && !a.some((x) => WORDS.test(x)), `hc argv ${JSON.stringify(a)}`);
+};
+
+cases["RC-9"] = async () => { // the list unreadable or garbled: nothing thrown, no call; a wake is kept until a read
+  rcWorld([mach("m", "connected")]);
+  const r = rcNew();
+  await rcTick(r);
+  const bad = [() => ({ code: 1, stdout: "", stderr: "no core" }), () => new Error("hc missing"), () => ({ code: 0, stdout: "not json", stderr: "" }),
+    () => ({ code: 0, stdout: JSON.stringify({ machines: "x" }), stderr: "" }), () => ({ code: 0, stdout: "[]", stderr: "" }),
+    () => ({ code: 0, stdout: JSON.stringify({ machines: [null, 5, "m", { name: "" }, { name: 7, state: "unreachable" }, { state: "unreachable" }] }), stderr: "" })];
+  for (const f of bad) { g.__lsFn = f; await rcTick(r, 10000); }
+  check(dials().length === 0, `no call from a bad list (got ${JSON.stringify(dials().map((d) => d.req.params))})`);
+  g.__lsFn = bad[0];
+  await rcTick(r, 300000); // the wake, with an unreadable list
+  check(dials().length === 0, "no call while the list cannot be read");
+  g.__lsFn = undefined;
+  await rcTick(r, 10000);
+  check(dials().length === 1, `the wake's call once the list is read (got ${dials().length})`);
+};
+
+cases["RC-10"] = async () => { // a connect call that hangs: bounded, no second call while it hangs, counted as failed
+  let release;
+  rcWorld([mach("m", "unreachable")], () => new Promise((res) => { release = () => res({ state: "unreachable" }); }));
+  const r = rcNew();
+  await rcTick(r);
+  check(dials().length === 1, "the first call");
+  const t = dials()[0].options?.timeout;
+  check(typeof t === "number" && t > 0 && t <= 20000, `the exec has its own timeout <= 20 s (got ${t})`);
+  await rcTicks(r, 90000);
+  check(dials().length === 1, `no second call while the first hangs (got ${dials().length})`);
+  check((r.state?.m?.fails ?? 0) >= 1, `the hung call counts as a failure (got ${JSON.stringify(r.state?.m)})`);
+  release(); await flush();
+  await rcTicks(r, 40000);
+  check(dials().length === 2, `a new call once the hung one ended (got ${dials().length})`);
+};
+
+cases["RC-11"] = async () => { // the clock jumps back an hour: not a wake, no burst, not stuck
+  rcWorld([mach("m", "unreachable"), mach("c", "connected")], () => ({ state: "unreachable" }));
+  const r = rcNew();
+  await rcTick(r);
+  check(dials("m").length === 1 && dials("c").length === 0, "the first call");
+  await rcTick(r, -3600000);
+  check(dials("c").length === 0 && dials("m").length === 1, `no wake call, no burst (got ${JSON.stringify(dials().map((d) => d.req.params.machine))})`);
+  await rcTicks(r, 40000);
+  check(dials("m").length === 2, `not stuck: a call within 40 s of the jump (got ${dials("m").length})`);
+};
+
+cases["RC-12"] = async () => { // many machines: at most 4 dials start per tick, every one dialed within 10 ticks
+  const names = Array.from({ length: 40 }, (_, i) => `m${i}`);
+  rcWorld(names.map((n) => mach(n, "unreachable")), () => ({ state: "unreachable" }));
+  const r = rcNew();
+  await rcTick(r);
+  check(dials().length === 4, `4 on the first tick (got ${dials().length})`);
+  await rcTicks(r, 90000);
+  check(new Set(dials().map((d) => d.req.params.machine)).size === 40, `all 40 within 10 ticks (got ${new Set(dials().map((d) => d.req.params.machine)).size})`);
+};
+
+// ---- t-208 C (R4): the keeper restores a remote PA at once when its machine returns after its core restarted ------
+// The remote PA tab's terminal is an idle shell still labelled herdr.pa (the kept terminal), the heartbeat is older
+// than the return, and the restart tool's recover (stubbed: __execFn) answers.
+const TOOL = "pa-" + "restart";
+const recoverRuns = () => (g.__execs ?? []).filter(([c, a]) => c === TOOL && a.includes("--recover"));
+const RECOVER_OUT = (outcome, code = 0) => ({ code, stdout: `Recover ${outcome}: x\n${JSON.stringify({ outcome, ended: [], left: [], why: "x" })}\n`, stderr: "" });
+async function returnWorld({ program = shell, answer = RECOVER_OUT("nothing"), freshAtReturn = false, away = 600000 } = {}) {
+  const w = world({ machine: "m", program, status: program === claude ? "idle" : null, created: T0 - 600000 });
+  g.__execFn = (command, args) => (command === TOOL ? (typeof answer === "function" ? answer(args) : answer) : undefined);
+  const k = await start();
+  await sim(k, 20000, () => { g.__files[w.f("heartbeat")] = `${Math.floor(g.__now / 1000) - 3} t1\n`; });
+  check(!splits().length && !recoverRuns().length, `nothing before the outage (got ${JSON.stringify(g.__runs)})`);
+  g.__machines[1].layout = "unavailable"; g.__offline = ["m"];
+  await sim(k, 3000);
+  g.__now += away; // the machine reboots; its core and the launcher end
+  await sim(k, 3000);
+  // It returns: the remote core restarted, the kept terminal is a new idle shell (young), the heartbeat stale.
+  g.__terminals.find((t) => t.address === "m/t1").created_ms = g.__now;
+  if (freshAtReturn) g.__files[w.f("heartbeat")] = `${Math.floor(g.__now / 1000) - 2} t1\n`;
+  g.__machines[1].layout = "ready"; g.__offline = [];
+  const back = g.__now;
+  return { w, k, back };
+}
+
+cases["KC-1"] = async () => { // the return after a core restart: recover by=keeper at once, then an in-place restore
+  const { w, k, back } = await returnWorld();
+  let recAt = null, splitAt = null;
+  await until(k, 6000, () => splitAt !== null, () => { if (recAt === null && recoverRuns().length) recAt = g.__now; if (splitAt === null && splits().length) splitAt = g.__now; });
+  check(recAt !== null && recAt - back <= 2000, `the recover within 2 s of the return (got ${recAt === null ? "none" : recAt - back} ms; execs ${JSON.stringify(g.__execs)})`);
+  const [, args, on] = recoverRuns()[0];
+  check(on === "m", `run on the machine (got ${on})`);
+  const by = args.indexOf("--by");
+  check(by >= 0 && args[by + 1] === "keeper" && args.includes("--json") && args[args.indexOf("--space") + 1] === S, `--space sp1 --recover --json --by keeper (got ${JSON.stringify(args)})`);
+  check(splitAt !== null && splitAt - back <= 4000, `restored in its tab at once, not after RETRY or 2 stale reads (got ${splitAt === null ? "none" : splitAt - back} ms; runs ${JSON.stringify(g.__runs)})`);
+  const sp = splits()[0][1];
+  check(sp.pane === "m/p1" && JSON.stringify(sp.argv) === JSON.stringify(ARGV()), `split beside the old pane with pa-session (got ${JSON.stringify(sp)})`);
+  check(Boolean(records()[w.tb]?.recovering), "the record is restoring");
+};
+
+cases["KC-2"] = async () => { // a fresh heartbeat after the return (its launcher runs): no recover, no restore
+  const { k, w } = await returnWorld({ freshAtReturn: true });
+  await sim(k, 8000, () => { g.__files[w.f("heartbeat")] = `${Math.floor(g.__now / 1000) - 2} t1\n`; });
+  check(recoverRuns().length === 0 && splits().length === 0, `nothing (got ${JSON.stringify(g.__execs)} ${JSON.stringify(g.__runs)})`);
+};
+
+cases["KC-3"] = async () => { // a foreign program in the PA tab: untouched
+  const { k } = await returnWorld({ program: claude });
+  await sim(k, 8000);
+  check(recoverRuns().length === 0 && splits().length === 0, `nothing (got ${JSON.stringify(g.__execs)} ${JSON.stringify(g.__runs)})`);
+};
+
+cases["KC-4"] = async () => { // recover refused: no restore by the return path, no failure
+  const { k } = await returnWorld({ answer: RECOVER_OUT("refused", 2) });
+  await sim(k, 8000);
+  check(recoverRuns().length === 1, `one recover (got ${recoverRuns().length})`);
+  check(splits().length === 0, `no restore (got ${JSON.stringify(g.__runs)})`);
+  check(!g.__notes.some((n) => /not restored|needs you/i.test(`${n.title} ${n.body}`)), `no failure notice (got ${JSON.stringify(noteText())})`);
+};
+
+cases["KC-5"] = async () => { // the recover fails: one failed restore, counted toward MAX_FAILS
+  const { k, w } = await returnWorld({ answer: { code: 1, stdout: "", stderr: "boom" } });
+  await sim(k, 8000);
+  check(recoverRuns().length === 1, `one recover (got ${recoverRuns().length})`);
+  check((k.fails[w.sid] ?? []).length === 1, `one failure counted (got ${JSON.stringify(k.fails)})`);
+  check(g.__notes.some((n) => /not restored/i.test(`${n.title} ${n.body}`)), `a failure notice (got ${JSON.stringify(noteText())})`);
+};
+
+cases["KC-6"] = async () => { // once per return; a new return, a new one
+  const { k } = await returnWorld({ answer: RECOVER_OUT("refused", 2) });
+  await sim(k, 20000);
+  check(recoverRuns().length === 1, `one recover in this return (got ${recoverRuns().length})`);
+  g.__machines[1].layout = "unavailable"; g.__offline = ["m"];
+  await sim(k, 3000);
+  g.__machines[1].layout = "ready"; g.__offline = [];
+  await sim(k, 6000);
+  check(recoverRuns().length === 2, `a second return, a second recover (got ${recoverRuns().length})`);
 };
 
 const pick = process.argv.slice(2);

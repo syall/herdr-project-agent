@@ -416,6 +416,44 @@ class Recover(unittest.TestCase):
         self.run_tool()
         self.assertEqual(waits, [1])
 
+    def test_t208_by_keeper(self):
+        """t-208 R4: the keeper's recover after a machine returns: by=keeper in session.log and the journal."""
+        self.beat(600)
+        code, answer, text = self.run_tool("--by", "keeper", "--why", "the keeper: m came back")
+        self.assertEqual((code, answer["outcome"]), (0, "nothing"), text)
+        self.assertIn("recover by=keeper ", self.log())
+        self.assertTrue(any(j.get("by") == "keeper" and j.get("trigger") == "recover" for j in self.journal()), self.journal())
+
+    def test_t208_by_keeper_needs_recover(self):
+        """t-208 R4: --by keeper is the keeper's recover flag only: a plain restart with it is refused (exit 2)."""
+        saved = sys.argv
+        sys.argv = ["pa-restart", "--space", SP, "--json", "--by", "keeper"]
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                with self.assertRaises((pa.Problem, SystemExit)) as raised:
+                    pa.main()
+        finally:
+            sys.argv = saved
+        e = raised.exception
+        self.assertTrue(isinstance(e, pa.Problem) or e.code == 2, e)
+        self.assertIn("--recover", str(e) + err.getvalue())
+
+    def test_t208_by_keeper_refused_in_claude(self):
+        """t-208 R4: as --by panel, --by keeper is refused inside Claude."""
+        self.beat(600)
+        saved = os.environ.get("CLAUDECODE")
+        os.environ["CLAUDECODE"] = "1"
+        try:
+            code, answer, text = self.run_tool("--by", "keeper", "--why", "the person said so")
+        finally:
+            if saved is None:
+                os.environ.pop("CLAUDECODE", None)
+            else:
+                os.environ["CLAUDECODE"] = saved
+        self.assertEqual(code, 2, text)
+        self.assertNotIn("recover by=keeper", self.log())
+
     def test_missing_heartbeat_acts(self):
         launcher = self.launcher()
         code, answer, text = self.run_tool()

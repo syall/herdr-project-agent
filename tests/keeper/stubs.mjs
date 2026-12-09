@@ -20,6 +20,8 @@
 //   __onHc    fn(args)                                      called inside each hc() call, before it settles
 //   __ls      { "<machine or ''>:<dir>": ["name", ...] }    what `ls -1 <dir>` lists
 //   __now                                                   Date.now()
+//   __hcFn    fn(args) -> reply | undefined                 t-208: a case's own answer for an hc() call (undefined: as below)
+//   __execFn  fn(command, args, on, options) -> reply | undefined   t-208: a case's own answer for an exec (after __execs)
 const g = globalThis;
 const realNow = Date.now.bind(Date);
 Date.now = () => (typeof g.__now === "number" ? g.__now : realNow());
@@ -83,6 +85,8 @@ export const exec = async (command, args = [], options = {}) => {
     return { code: 0, stdout: "", stderr: "" };
   }
   (g.__execs ??= []).push([command, args, on]);
+  const own = g.__execFn ? await g.__execFn(command, args, on, options) : undefined;
+  if (own !== undefined) { if (own instanceof Error) throw own; return own; }
   if (command === "ls" && args[0] === "-1") { const names = (g.__ls ?? {})[key(args[1], on)]; return names ? { code: 0, stdout: names.join("\n") + "\n", stderr: "" } : { code: 1, stdout: "", stderr: "no such folder" }; }
   return { code: 0, stdout: "", stderr: "" };
 };
@@ -92,6 +96,8 @@ export const hc = async (args = []) => {
   (g.__hcs ??= []).push(args);
   await Promise.resolve();
   g.__onHc?.(args);
+  const own = g.__hcFn ? await g.__hcFn(args) : undefined;
+  if (own !== undefined) { if (own instanceof Error) throw own; return own; }
   if (args[0] === "send" && (g.__hcFail ?? []).includes(args[1])) return { code: 1, stdout: "", stderr: "refused" };
   return { code: 0, stdout: "", stderr: "" };
 };
