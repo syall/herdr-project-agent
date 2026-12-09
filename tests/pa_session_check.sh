@@ -596,6 +596,10 @@ ps -o command= -p "$dlead" 2>/dev/null | grep -qF "$S/decoy.log" && kill -TERM "
 }
 
 # The gate (plan C5): a private core, not the person's.
+# t-209 (d-316 A): started explicitly, so its terminals take scratch()'s exports. Core 0.1.23 gives a core that an
+# ordinary hc call starts the login session's env instead (no HERDR_PA_HOME, login PATH first: the real herdr-app).
+# A core without `server start`, or one already running, falls through to the status call below (implicit start).
+scratch hc server start >/dev/null 2>&1 || true
 status=$(scratch hc server status --json) || { echo "SKIP: scratch core did not start"; scratch hc server stop >/dev/null 2>&1; exit 2; }
 live=$(echo "$status" | json "d.get('live')")
 pid=$(echo "$status" | json "d.get('pid')")
@@ -634,9 +638,9 @@ os.execvp(sys.argv[2], sys.argv[2:])
 PY
 cleanup() {
   [ -n "${sampler:-}" ] && kill "$sampler" 2>/dev/null
-  for t in n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11 n12 w8 w9 w11 n13 w13 k13 r13 n13b w13b k13b r13b tab13; do scratch hc kill "$t" >/dev/null 2>&1; done
+  for t in n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11 n12 w8 w9 w11 n13 w13 k13 r13 n13b w13b k13b r13b tab13 envprobe; do scratch hc kill "$t" >/dev/null 2>&1; done
   sleep 1
-  for t in n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11 n12 w8 w9 w11 n13 w13 k13 r13 n13b w13b k13b r13b tab13; do scratch hc rm "$t" >/dev/null 2>&1; done
+  for t in n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11 n12 w8 w9 w11 n13 w13 k13 r13 n13b w13b k13b r13b tab13 envprobe; do scratch hc rm "$t" >/dev/null 2>&1; done
   scratch hc server stop >/dev/null 2>&1
   # Whatever the hc calls did not end (an hc call that failed under load), and then the watcher, not needed now.
   sh "$here/pa_session_reap.sh" reap "$S" "$SESSION" "$pid" "$core_began"
@@ -645,6 +649,27 @@ cleanup() {
   return 0
 }
 trap cleanup EXIT
+
+# The env probe (t-209 R2): before any launcher, one terminal in the private core says what its programs get. Unless
+# HERDR_PA_HOME is the scratch's and herdr-app is the scratch's fake, stop here (the EXIT trap stops the core), before
+# pa-session or pa-restart can read the real ~/.config/herdr-pa or open tabs through the real herdr-app.
+rm -f "$S/envprobe.out" "$S/envprobe.out.tmp"
+scratch hc run --bg --no-parent --no-notify --name envprobe --cwd "$S" -- \
+  sh -c 'printf "%s\n%s\n" "${HERDR_PA_HOME-}" "$(command -v herdr-app)" > "$0.tmp" && mv "$0.tmp" "$0"' "$S/envprobe.out" >/dev/null 2>&1
+probe_written() { [ -f "$S/envprobe.out" ]; }
+wait_for 30 probe_written
+probe_home=$(sed -n 1p "$S/envprobe.out" 2>/dev/null)
+probe_app=$(sed -n 2p "$S/envprobe.out" 2>/dev/null)
+if ! probe_written || [ "$probe_home" != "$S/pa" ] || [ "$probe_app" != "$S/bin/herdr-app" ]; then
+  core_version=$(echo "$status" | json "d.get('version') or 'unknown'")
+  probe_written && seen="HERDR_PA_HOME=${probe_home:-unset} (want $S/pa), herdr-app=${probe_app:-none} (want $S/bin/herdr-app)" \
+    || seen="nothing written to $S/envprobe.out in 30 s"
+  echo "FAIL envprobe: private core terminals do not get the scratch env (core $core_version): $seen; stopping before any launcher"
+  exit 1
+fi
+echo "scratch core env: HERDR_PA_HOME=$probe_home, herdr-app=$probe_app (envprobe)"
+scratch hc kill envprobe >/dev/null 2>&1
+scratch hc rm envprobe >/dev/null 2>&1
 
 # The steps of this run, in order (t-112).
 ran=" "
