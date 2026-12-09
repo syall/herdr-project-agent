@@ -1738,7 +1738,59 @@ class CheckArgs(unittest.TestCase):
                 self.assertIn("SKIP: scratch core did not start", out)
                 with open(self.calls) as f:
                     calls = f.read().splitlines()
-                self.assertTrue(calls and all(re.fullmatch(session + r" server (status --json|stop)", c) for c in calls), calls)
+                self.assertTrue(calls and all(re.fullmatch(session + r" server (start|status --json|stop)", c) for c in calls), calls)
+
+
+class GateCoreEnv(unittest.TestCase):
+    """t-209 (d-316 A), read from pa_session_check.sh's text: the gate starts its private core explicitly (core
+    0.1.23 gives an implicitly started core's terminals the login env, not scratch()'s), and an env probe terminal
+    stops the run before any launcher unless HERDR_PA_HOME and herdr-app are the scratch's."""
+
+    def setUp(self):
+        with open(CHECK_SCRIPT) as f:
+            self.text = f.read()
+        self.lines = self.text.splitlines()
+
+    def first(self, pattern):
+        for i, line in enumerate(self.lines):
+            if not line.lstrip().startswith("#") and re.search(pattern, line):
+                return i
+        return None
+
+    def test_g1_server_start_comes_before_the_first_status_and_cannot_end_the_gate(self):
+        start = self.first(r"\bscratch hc server start\b")
+        status = self.first(r"\bscratch hc server status\b")
+        self.assertIsNotNone(start, "no `scratch hc server start` in the gate")
+        self.assertIsNotNone(status)
+        self.assertLess(start, status, "server start must come before the first server status")
+        line = self.lines[start]
+        self.assertIn("|| true", line, line)  # a core without `server start` falls through to the implicit start
+        self.assertNotIn("exit", line, line)
+
+    def test_g2_the_env_probe_runs_after_the_isolation_check_and_before_any_step(self):
+        isolated = self.first(r"scratch core not isolated")
+        trap = self.first(r"^trap cleanup EXIT$")
+        probe = self.first(r"scratch hc run .*--name envprobe\b")
+        loop = self.first(r"^for step in \$steps; do$")
+        self.assertIsNotNone(probe, "no envprobe terminal")
+        self.assertTrue(isolated < trap < probe < loop, (isolated, trap, probe, loop))
+        block = "\n".join(self.lines[probe:loop])
+        self.assertIn('"$S/pa"', block)
+        self.assertIn('"$S/bin/herdr-app"', block)
+        self.assertIn("command -v herdr-app", block)
+        self.assertIn("HERDR_PA_HOME", block)
+        self.assertRegex(block, r"wait_for [0-9]+ ")  # a probe that never writes is a bounded wait
+        self.assertIn("FAIL envprobe:", block)
+        self.assertRegex(block, r"\bexit [1-9]")
+
+    def test_g3_cleanup_ends_the_probe_terminal(self):
+        m = re.search(r"^cleanup\(\) \{\n(.*?)^\}$", self.text, re.M | re.S)
+        self.assertIsNotNone(m)
+        body = m.group(1)
+        for verb in ("kill", "rm"):
+            loop = re.search(r"for t in ([^;]*); do scratch hc {} ".format(verb), body)
+            self.assertIsNotNone(loop, verb)
+            self.assertIn("envprobe", loop.group(1).split(), verb)
 
 
 def pa_text(path):
