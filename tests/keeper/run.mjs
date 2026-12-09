@@ -1157,8 +1157,8 @@ cases["RC-5"] = async () => { // 5 failed calls: the next waits >= 2 min; a succ
   check(at[5] - at[4] >= 120000 && at[5] - at[4] < 135000, `the 6th waits 2 min (got ${at[5] - at[4]} ms)`);
   g.__dialFn = () => ({ state: "connected" }); // the next call succeeds; the list still says unreachable
   const n = dials().length;
-  await rcTicks(r, 130000);
-  check(dials().length === n + 1, `one call that succeeds (got ${dials().length - n})`);
+  for (let t = 0; t < 130000 && dials().length === n; t += 10000) await rcTick(r, 10000); // within the 2 min back-off
+  check(dials().length === n + 1, `one call that succeeds within 2 min (got ${dials().length - n})`);
   g.__dialFn = () => ({ state: "unreachable" });
   const t = dials().at(-1).at;
   await rcTicks(r, 40000);

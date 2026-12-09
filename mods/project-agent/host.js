@@ -40,6 +40,8 @@ export const read = (path, options, host = null) => counted(`the ${base(path)} r
 export const write = (path, text, expected, host = null) => counted(`the ${base(path)} write`, () => writeTextFile(path, text, expected), host);
 export const run = (command, args, options, host = null) => counted(`the ${command} call`, () => exec(command, args, options), host);
 export const send = (args, host = null) => counted("the hc send", () => hc(args), host);
+// t-208: any other hc call (the machine list): `the hc <verb> call`.
+export const hcRun = (args, host = null) => counted(`the hc ${String(args?.[0] ?? "")} call`, () => hc(args), host);
 // A folder watch: the FolderWatch itself (its cancel() kept), counted until it settles.
 export function watch(path, host = null) {
   let w;

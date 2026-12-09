@@ -30,6 +30,7 @@ import { CostsPane } from "./costs.js";
 import { Copier, sel } from "./copy.js";
 import { tick, cadence, holdReason, setSchedule, requestPass, PRESETS, MIN_MINUTES } from "./timer.js";
 import { Awake } from "./awake.js";
+import { Reconnect, EVERY as RECONNECT_EVERY } from "./reconnect.js";
 
 // t-145: the active states, in the order the profile line counts them (never parked or done).
 const ACTIVE = ["needs-decision", "in-progress", "investigating", "review", "queued"];
@@ -269,6 +270,9 @@ export default class ProjectAgent extends View {
     cx.timer.every(15000, (cx) => { if (mine()) this.keeper.readBeats(cx); });
     this.awake = new Awake(mine, this.host); // t-060: keep the Mac awake while Herdr runs (the lease holder only)
     cx.timer.every(1000, (cx) => this.awake.tick(cx));
+    // t-208 A: ask the core to dial a machine that is not connected (or after a wake) again now (the lease holder only)
+    this.reconnect = new Reconnect(this.host);
+    cx.timer.every(RECONNECT_EVERY, (cx) => { if (mine()) this.reconnect.tick(cx); else this.reconnect.idle(); });
     if (props()?.timer) return; // the always-on copy only keeps time; it shows nothing
     this.reload(cx);
     cx.timer.every(10000, (cx) => { this.reload(cx, BG); this.resend(cx); });

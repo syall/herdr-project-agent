@@ -13,7 +13,7 @@
 // space's state folder keeps two Herdr clients from restoring the same Project Agent at once.
 
 import { spaces, panes, terminals, machines, focused, run, openOverlay, notify, home, shared, setShared } from "herdr";
-import { replaceFile, OPEN_REQUESTS as REQUESTS, KEEPER_MARK, capped, gaveUp, restartingLabel, RESTART_HOLD } from "./store.js";
+import { replaceFile, OPEN_REQUESTS as REQUESTS, KEEPER_MARK, capped, gaveUp, restartingLabel, RESTART_HOLD, runRestart } from "./store.js";
 import { read as hostRead } from "./host.js";
 
 const localId = (id) => String(id ?? "").split("/").pop();
@@ -60,6 +60,20 @@ const RETRY = 60000; // at most one restore a minute per space
 const FAIL_WINDOW = 600000, MAX_FAILS = 3; // then stop until the person acts
 const LOCK_TTL = 60000; // another client's lock older than this may be taken over
 const PEEK = 2000; // heartbeat reads while a restore waits for the new launcher
+// t-208 C (R4): a machine that returns (its layout not ready, then ready). For a recorded PA there whose heartbeat, read
+// after the return, is stale and whose terminal is an idle shell (or ended): once per return, keeper.lock, then the
+// restart tool's recover (by=keeper; it refuses next to a fresh heartbeat or a launcher that runs), then the in-place
+// restore at once (not after STALE_READS, YOUNG or RETRY). Not acted on within BACK_WAIT: as before.
+const BACK_WAIT = 60000;
+const RECOVER_TIMEOUT = 60000; // ms: the tool's two heartbeat reads 10 s apart, then up to 25 s of ending (main.js's)
+const recoverArgs = (space) => ["--space", localId(space.id), "--recover", "--json", "--by", "keeper", "--why", `the keeper: ${space.machine} came back`];
+const lastJson = (stdout) => {
+  for (const line of String(stdout ?? "").split("\n").reverse()) {
+    if (!line.trim().startsWith("{")) continue;
+    try { const v = JSON.parse(line); if (v && typeof v === "object") return v; } catch { /* not this line */ }
+  }
+  return null;
+};
 
 // A terminal the keeper started for this space's restore: argv runs pa-session for the space
 // (or the launcher already labelled it). Without argv any new terminal in the tab counts: a
@@ -95,6 +109,9 @@ export class Keeper {
     this.ready = {}; // machine name -> its layout state last tick
     this.peeked = {}; // space id -> last fast heartbeat read
     this.restartSeen = {}; // t-037 J4: terminal address -> when its herdr.pa.restarting label was first seen
+    this.returned = {}; // t-208: machine name -> when it last came back (layout not ready -> ready)
+    this.back = {}; // t-208: space id -> { at: that return, state: wait | recover | go | failed | done, why? }
+    this.hbAt = {}; // t-208: space id -> when this.hb was last read
     this.reading = false;
     this.asked = new Set(); // terminals whose new-space setup dialog was already opened
     // One time: carry over the records an older tab bar kept under its own key.
@@ -126,7 +143,8 @@ export class Keeper {
     const ready = (sid) => { const s = sp.find((x) => x.id === sid); return Boolean(s && this.machineReady(s)); };
     return Object.values(tabs()).some((r) => r.recovering && !r.recovering.waiting && ready(r.space) && now - r.recovering.since < GIVE_UP + 5000)
       || Object.entries(this.pending).some(([sid, p]) => ready(sid) && now - p.since < TIMEOUT + 5000)
-      || Object.entries(this.locks).some(([sid, l]) => l.state === "taking" && ready(sid) && now - l.at < 10000);
+      || Object.entries(this.locks).some(([sid, l]) => l.state === "taking" && ready(sid) && now - l.at < 10000)
+      || Object.entries(this.back).some(([sid, b]) => (b.state === "wait" || b.state === "go" || b.state === "failed") && ready(sid) && now - b.at < BACK_WAIT); // t-208
   }
 
   machineReady(space) {
@@ -184,6 +202,7 @@ export class Keeper {
           try { value = await this.readFile(cx, `${dir}/heartbeat`, on); } catch { continue; }
           this.hb[space.id] = value;
           const now = Date.now();
+          this.hbAt[space.id] = now;
           for (const [tab, r] of Object.entries(tabs())) {
             if (r.space !== space.id) continue;
             const last = this.beat[tab];
@@ -201,7 +220,7 @@ export class Keeper {
   peek(cx, space, now) {
     if (!cx || now - (this.peeked[space.id] ?? 0) < PEEK) return;
     this.peeked[space.id] = now;
-    this.task(cx, async () => { try { this.hb[space.id] = await this.readFile(cx, `${dirOf(space)}/heartbeat`, space.machine ?? null); } catch { /* next time */ } }, "the heartbeat peek");
+    this.task(cx, async () => { try { this.hb[space.id] = await this.readFile(cx, `${dirOf(space)}/heartbeat`, space.machine ?? null); this.hbAt[space.id] = Date.now(); } catch { /* next time */ } }, "the heartbeat peek");
   }
 
   // keeper.lock in the space's state folder: true once this keeper holds it (taking it is async).
@@ -302,7 +321,7 @@ export class Keeper {
     const cfg = (space) => this.config[space.id]?.state ?? "unknown";
     let wantRead = false, readAll = false;
     for (const m of ms) { // a machine that comes back: read its files now, count its heartbeats afresh
-      if (m.layout === "ready" && this.ready[m.name ?? ""] !== undefined && this.ready[m.name ?? ""] !== "ready") readAll = true;
+      if (m.layout === "ready" && this.ready[m.name ?? ""] !== undefined && this.ready[m.name ?? ""] !== "ready") { readAll = true; if (m.name) this.returned[m.name] = now; }
       this.ready[m.name ?? ""] = m.layout;
     }
     const live = new Set(ts.map((t) => t.address));
@@ -381,6 +400,7 @@ export class Keeper {
       if (r.recovering) { this.advance(cx, tab, r, space, here, now, ts, ps); continue; }
       if (!here) { this.reopen(cx, tab, r, space, now); continue; }
       if (here.index !== 1) run("tab.move", { id: tab, index: 1 });
+      if (this.returnRestore(cx, tab, r, space, now, ts, ps)) continue; // t-208 C: its machine came back
       const state = this.classify(tab, r, ts, ps, now);
       // alive: labelled for the space, a fresh heartbeat naming it, and not positively an idle shell
       // (a launcher that died leaves one: from that tick on nothing is sent there).
@@ -483,9 +503,9 @@ export class Keeper {
   }
 
   // May a restore or reopen start now? (Not stopped, at most one a minute, and the lock held.)
-  mayStart(cx, tab, r, space, now) {
+  mayStart(cx, tab, r, space, now, force = false) {
     if (this.stopped[space.id]) return false;
-    if (now - (this.reopened[space.id] ?? 0) < RETRY) {
+    if (!force && now - (this.reopened[space.id] ?? 0) < RETRY) { // force (t-208 C): the return's restore, after its recover
       if (!this.warned[space.id]) notify({ title: "Project Agent stopped again", body: `${r.name}: it is restored in a minute.`, level: "warning" });
       this.warned[space.id] = true;
       return false;
@@ -495,15 +515,53 @@ export class Keeper {
 
   // In-place restore: a new launcher in a pane beside the old one, in the same tab, so the
   // record (keyed by the tab) protects the tab throughout. See advance() for the rest.
-  restore(cx, tab, r, space, now, ts, ps) {
+  restore(cx, tab, r, space, now, ts, ps, force = false) {
     const inTab = ps.filter((p) => p.tab === tab);
     const old = inTab.find((p) => p.terminal === r.terminal);
     const target = old ?? inTab.find((p) => p.terminal && !ts.find((t) => t.address === p.terminal)?.parent) ?? inTab[0];
-    if (!target || !this.mayStart(cx, tab, r, space, now)) return;
+    if (!target || !this.mayStart(cx, tab, r, space, now, force)) return false;
     this.reopened[space.id] = now;
     delete this.warned[space.id]; delete this.missing[tab];
     r.recovering = { since: now, from: r.terminal, pane: old?.pane ?? null, attempt: (this.fails[space.id]?.length ?? 0) + 1, panes: inTab.map((p) => p.pane) };
     run("pane.split", { pane: target.pane, direction: "right", argv: argvOf(r) });
+    return true;
+  }
+
+  // t-208 C (R4). True: this record is the return's this tick (nothing else is done for it). Once per return; never
+  // for a fresh heartbeat, a terminal that is not an idle shell (foreign, a launcher, restarting in place), a stopped
+  // space or a restore under way; a failed recover counts as a failed restore (MAX_FAILS).
+  returnRestore(cx, tab, r, space, now, ts, ps) {
+    const at = space.machine ? this.returned[space.machine] : undefined;
+    if (at === undefined) return false;
+    let b = this.back[space.id];
+    if (!b || b.at !== at) b = this.back[space.id] = { at, state: "wait" };
+    if (b.state === "done") return false;
+    if (b.state === "recover") return true; // the recover runs: no other restore beside it
+    if (b.state === "failed") { b.state = "done"; this.release(cx, space); this.fail(space, r, b.why, now); return true; }
+    const end = () => { b.state = "done"; if (this.locks[space.id]?.state === "held") this.release(cx, space); return false; };
+    if (now - at > BACK_WAIT || now < at || this.stopped[space.id] || this.pending[space.id]) return end();
+    const term = ts.find((t) => t.address === r.terminal), pane = ps.find((p) => p.terminal === r.terminal);
+    if (term && term.state === "live" && (term.parent || this.holding(term, pane, now) || !idleShell(term, pane))) return end(); // as today
+    if (!((this.hbAt[space.id] ?? -Infinity) >= at)) return true; // its first heartbeat read after the return is on its way
+    if (beatFresh(this.hb[space.id], now) !== null) return end(); // a launcher beats: nothing to restore
+    if (!this.lock(cx, space, tab, now)) return true; // taking it (or another client holds it: wait, up to BACK_WAIT)
+    if (b.state === "go") { b.state = "done"; if (!this.restore(cx, tab, r, space, now, ts, ps, true)) this.release(cx, space); return true; }
+    b.state = "recover";
+    const started = this.task(cx, async () => {
+      const res = await runRestart(this.host ? this.host.ctx(cx, { origin: "keeper" }) : null, space, recoverArgs(space), RECOVER_TIMEOUT);
+      const out = res?.r ? lastJson(res.r.stdout) : null;
+      if (this.back[space.id] !== b) { if (!res?.busy) this.release(cx, space); return; } // a newer return took over
+      if (res?.busy) { b.state = "done"; return; } // one already runs for this space (an earlier return's)
+      if (out && (out.outcome === "recovered" || out.outcome === "nothing")) b.state = "go";
+      else if (out && out.outcome === "refused") { b.state = "done"; this.release(cx, space); }
+      else {
+        const said = String(res?.r?.stderr || res?.r?.stdout || res?.error || "").trim().split("\n").filter(Boolean).slice(-1)[0] ?? "";
+        b.why = res?.timedOut ? "its recover gave no answer in time" : `its recover did not run (${said.slice(0, 200) || `exit ${res?.r?.code ?? "?"}`}; on a remote machine, run pa-sync --on ${space.machine} once)`;
+        b.state = "failed";
+      }
+    }, "the return's recover");
+    if (!started) b.state = "wait";
+    return true;
   }
 
   advance(cx, tab, r, space, here, now, ts, ps) {

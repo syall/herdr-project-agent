@@ -146,7 +146,7 @@ push card can be made and nothing about pushing changes. Agents never push a mai
   with `keeper.lock` between Herdr clients, the new-space dialog), `setup.js` (the new-space dialog), `worker.js` (the delete-worker dialog),
   `tasks.js` (the task order), `places.js` (worker places and the start order), `queue.js` (the Queue
   view), `costs.js` (the Costs view), `push.js` (push cards), `copy.js` (Copy controls), `awake.js`
-  (keep awake), `zone.js` (the timezone for Costs), `host.js` (the one place host calls start),
+  (keep awake), `reconnect.js` (asks the core to dial a machine that is not connected, t-208), `zone.js` (the timezone for Costs), `host.js` (the one place host calls start),
   `pathfield.js`, `project.svg`,
   `mod.json` (`{ "place": "none" }`).
 - Layout: a block `{ "mod": "project-agent" }` in the right panel's stack, optionally with

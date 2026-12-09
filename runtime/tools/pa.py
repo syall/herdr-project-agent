@@ -4873,8 +4873,11 @@ def cmd_restart(args):
     if in_claude and not (args.why or "").strip():  # also for --on (round 2, REVIEW A M4)
         raise Problem("inside Claude, pa-restart needs --why quoting the person's own words")
     by_panel = getattr(args, "by", None) == "panel"
+    by_keeper = getattr(args, "by", None) == "keeper"  # t-208 R4: the keeper's recover after a machine came back
     if by_panel and in_claude:  # t-037 J4: the orchestrator's requests keep their own `by`
         raise Problem("--by panel is the panel's own flag; it is refused inside Claude")
+    if by_keeper and (in_claude or not getattr(args, "recover", False)):
+        raise Problem("--by keeper is the keeper's own flag, for --recover only; it is refused inside Claude")
     if args.on:
         if not args.space:
             raise Problem("--on needs --space <id> (the space's id on that machine)")
@@ -4899,7 +4902,7 @@ def cmd_restart(args):
             sys.exit(code)
         return
     if getattr(args, "recover", False):  # t-193 R5: on the space's machine (--on relayed above)
-        return cmd_recover(args, "panel" if by_panel else "orchestrator" if in_claude else "pa-restart")
+        return cmd_recover(args, "panel" if by_panel else "keeper" if by_keeper else "orchestrator" if in_claude else "pa-restart")
     directory, agent = space_for_command(args.space)
     record, term = identify_launcher(directory, agent)
     space, terminal = agent.get("space"), agent.get("terminal")
@@ -6614,7 +6617,7 @@ def main():
         parser.add_argument("--relay-issue", action="store_true", help=argparse.SUPPRESS)  # the relay's dry run (round 2)
         parser.add_argument("--relay-token", help=argparse.SUPPRESS)  # its one-time token, for the bound run
         parser.add_argument("--expect-instance", help=argparse.SUPPRESS)  # t-037 J4: the panel's click, bound
-        parser.add_argument("--by", choices=("panel",), help=argparse.SUPPRESS)  # t-037 J4: the request's `by`
+        parser.add_argument("--by", choices=("panel", "keeper"), help=argparse.SUPPRESS)  # t-037 J4: the request's `by`; t-208: keeper (--recover only)
         parser.add_argument("--recover", action="store_true",
                             help="its launcher is not running (a stale heartbeat): end what is left of it (a stopped "
                                  "launcher, orphaned Claudes of its sessions), then open it again (t-193)")
