@@ -64,7 +64,10 @@ const PEEK = 2000; // heartbeat reads while a restore waits for the new launcher
 // after the return, is stale and whose terminal is an idle shell (or ended): once per return, keeper.lock, then the
 // restart tool's recover (by=keeper; it refuses next to a fresh heartbeat or a launcher that runs), then the in-place
 // restore at once (not after STALE_READS, YOUNG or RETRY). Not acted on within BACK_WAIT: as before.
+// BACK_WAIT counts from the return until the recover starts; once the recover answers, GO_WAIT counts from that answer
+// (round 2, REVIEW N2): a recover that takes up to RECOVER_TIMEOUT keeps the at-once restore.
 const BACK_WAIT = 60000;
+const GO_WAIT = 15000;
 const RECOVER_TIMEOUT = 60000; // ms: the tool's two heartbeat reads 10 s apart, then up to 25 s of ending (main.js's)
 const recoverArgs = (space) => ["--space", localId(space.id), "--recover", "--json", "--by", "keeper", "--why", `the keeper: ${space.machine} came back`];
 const lastJson = (stdout) => {
@@ -112,6 +115,7 @@ export class Keeper {
     this.returned = {}; // t-208: machine name -> when it last came back (layout not ready -> ready)
     this.back = {}; // t-208: space id -> { at: that return, state: wait | recover | go | failed | done, why? }
     this.hbAt = {}; // t-208: space id -> when this.hb was last read
+    this.backRuns = {}; // t-208 round 2: space id -> this keeper's return recovers still running
     this.reading = false;
     this.asked = new Set(); // terminals whose new-space setup dialog was already opened
     // One time: carry over the records an older tab bar kept under its own key.
@@ -144,7 +148,7 @@ export class Keeper {
     return Object.values(tabs()).some((r) => r.recovering && !r.recovering.waiting && ready(r.space) && now - r.recovering.since < GIVE_UP + 5000)
       || Object.entries(this.pending).some(([sid, p]) => ready(sid) && now - p.since < TIMEOUT + 5000)
       || Object.entries(this.locks).some(([sid, l]) => l.state === "taking" && ready(sid) && now - l.at < 10000)
-      || Object.entries(this.back).some(([sid, b]) => (b.state === "wait" || b.state === "go" || b.state === "failed") && ready(sid) && now - b.at < BACK_WAIT); // t-208
+      || Object.entries(this.back).some(([sid, b]) => (b.state === "wait" || b.state === "go" || b.state === "failed") && ready(sid) && now <= b.until); // t-208
   }
 
   machineReady(space) {
@@ -400,15 +404,9 @@ export class Keeper {
       if (r.recovering) { this.advance(cx, tab, r, space, here, now, ts, ps); continue; }
       if (!here) { this.reopen(cx, tab, r, space, now); continue; }
       if (here.index !== 1) run("tab.move", { id: tab, index: 1 });
-      if (this.returnRestore(cx, tab, r, space, now, ts, ps)) continue; // t-208 C: its machine came back
-      const state = this.classify(tab, r, ts, ps, now);
-      // alive: labelled for the space, a fresh heartbeat naming it, and not positively an idle shell
-      // (a launcher that died leaves one: from that tick on nothing is sent there).
-      const term = ts.find((x) => x.address === r.terminal);
-      const held = state === "alive" && this.holding(term, ps.find((p) => p.terminal === r.terminal), now);
-      if (held) r.restarting = true; // the panel says Restarting…; not alive, so no notice is typed into the gap
-      else if (state === "alive" && term?.labels?.["herdr.pa"] === localId(space.id) && beatFresh(this.hb[space.id], now, ALIVE_BEAT) === localId(r.terminal)
-        && !idleShell(term, ps.find((p) => p.terminal === r.terminal))) r.alive = true;
+      // t-208 C: its machine came back. The marks below are still set on those ticks (round 2, REVIEW N3).
+      if (this.returnRestore(cx, tab, r, space, now, ts, ps)) { this.mark(tab, r, space, ts, ps, now); continue; }
+      const state = this.mark(tab, r, space, ts, ps, now);
       if (state !== "foreign") delete this.noticed[space.id]; // the next "something else" is a new episode
       if (state === "alive" || state === "elsewhere") { delete this.missing[tab]; if (state === "alive") delete this.stopped[space.id]; continue; }
       if (state === "foreign") {
@@ -502,6 +500,19 @@ export class Keeper {
     setShared(REQUESTS, { ...cur, [sid]: { ...cur[sid], why } });
   }
 
+  // A record's marks for this tick; answers classify()'s state. alive: labelled for the space, a fresh heartbeat
+  // naming it, and not positively an idle shell (a launcher that died leaves one: from that tick on nothing is sent
+  // there). restarting: its launcher restarts in place (the panel says Restarting…; not alive, so no notice is typed
+  // into the gap).
+  mark(tab, r, space, ts, ps, now) {
+    const state = this.classify(tab, r, ts, ps, now);
+    const term = ts.find((x) => x.address === r.terminal), pane = ps.find((p) => p.terminal === r.terminal);
+    if (state === "alive" && this.holding(term, pane, now)) r.restarting = true;
+    else if (state === "alive" && term?.labels?.["herdr.pa"] === localId(space.id) && beatFresh(this.hb[space.id], now, ALIVE_BEAT) === localId(r.terminal)
+      && !idleShell(term, pane)) r.alive = true;
+    return state;
+  }
+
   // May a restore or reopen start now? (Not stopped, at most one a minute, and the lock held.)
   mayStart(cx, tab, r, space, now, force = false) {
     if (this.stopped[space.id]) return false;
@@ -534,12 +545,15 @@ export class Keeper {
     const at = space.machine ? this.returned[space.machine] : undefined;
     if (at === undefined) return false;
     let b = this.back[space.id];
-    if (!b || b.at !== at) b = this.back[space.id] = { at, state: "wait" };
+    if (!b || b.at !== at) b = this.back[space.id] = { at, state: "wait", until: at + BACK_WAIT };
     if (b.state === "done") return false;
-    if (b.state === "recover") return true; // the recover runs: no other restore beside it
+    if (b.state === "recover") { // the recover runs: no other restore beside it; keep keeper.lock from looking abandoned
+      if (this.locks[space.id]?.state === "held") this.lock(cx, space, tab, now);
+      return true;
+    }
     if (b.state === "failed") { b.state = "done"; this.release(cx, space); this.fail(space, r, b.why, now); return true; }
     const end = () => { b.state = "done"; if (this.locks[space.id]?.state === "held") this.release(cx, space); return false; };
-    if (now - at > BACK_WAIT || now < at || this.stopped[space.id] || this.pending[space.id]) return end();
+    if (now > b.until || now < at || this.stopped[space.id] || this.pending[space.id]) return end();
     const term = ts.find((t) => t.address === r.terminal), pane = ps.find((p) => p.terminal === r.terminal);
     if (term && term.state === "live" && (term.parent || this.holding(term, pane, now) || !idleShell(term, pane))) return end(); // as today
     if (!((this.hbAt[space.id] ?? -Infinity) >= at)) return true; // its first heartbeat read after the return is on its way
@@ -547,11 +561,17 @@ export class Keeper {
     if (!this.lock(cx, space, tab, now)) return true; // taking it (or another client holds it: wait, up to BACK_WAIT)
     if (b.state === "go") { b.state = "done"; if (!this.restore(cx, tab, r, space, now, ts, ps, true)) this.release(cx, space); return true; }
     b.state = "recover";
-    const started = this.task(cx, async () => {
-      const res = await runRestart(this.host ? this.host.ctx(cx, { origin: "keeper" }) : null, space, recoverArgs(space), RECOVER_TIMEOUT);
+    this.backRuns[space.id] = (this.backRuns[space.id] ?? 0) + 1;
+    const started = this.task(cx, async (c) => {
+      let res;
+      try { res = await runRestart(this.host ? this.host.ctx(cx, { origin: "keeper" }) : null, space, recoverArgs(space), RECOVER_TIMEOUT); }
+      finally { this.backRuns[space.id] -= 1; }
       const out = res?.r ? lastJson(res.r.stdout) : null;
-      if (this.back[space.id] !== b) { if (!res?.busy) this.release(cx, space); return; } // a newer return took over
-      if (res?.busy) { b.state = "done"; return; } // one already runs for this space (an earlier return's)
+      // keeper.lock, unless an older recover of this keeper still runs for the space (it releases it when it ends).
+      const free = () => { if (!(this.backRuns[space.id] > 0) && this.locks[space.id]?.state === "held") this.release(c ?? cx, space); };
+      if (this.back[space.id] !== b) { free(); return; } // a newer return took over
+      if (res?.busy) { b.state = "done"; free(); return; } // nothing started (one of its key still runs, or the Host skipped it)
+      b.until = Date.now() + GO_WAIT; // round 2 (N2): the at-once restore is counted from the answer
       if (out && (out.outcome === "recovered" || out.outcome === "nothing")) b.state = "go";
       else if (out && out.outcome === "refused") { b.state = "done"; this.release(cx, space); }
       else {
@@ -560,7 +580,7 @@ export class Keeper {
         b.state = "failed";
       }
     }, "the return's recover");
-    if (!started) b.state = "wait";
+    if (!started) { this.backRuns[space.id] -= 1; b.state = "wait"; }
     return true;
   }
 

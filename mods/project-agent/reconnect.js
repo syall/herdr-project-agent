@@ -9,9 +9,11 @@
 // Each call is bounded (its exec timeout, the Host's limit, and this step's own clock) and keyed per machine.
 // A machine seen `needs_login` for over LOGIN_NOTICE gets one notice (the default profile's `machineLoginNotice`, {0}
 // the machine's name, else a plain default), not again until it was seen connected.
+// `hc` not found on the app's PATH (the dial's sh exits 127 or says so; the list read cannot start it): one notice per
+// episode (NO_HC), not again until a call found hc.
 // Every call goes through host.js (counted, keyed, capped, the budget).
 
-import { notify, home } from "herdr";
+import { notify, home, machines } from "herdr";
 import { run as hostRun, hcRun, read as hostRead, gaveUp } from "./host.js";
 
 export const EVERY = 10000; // main.js ticks it this often
@@ -29,6 +31,14 @@ export const DEFAULT_NOTICE = "{0} needs a login: log in to it again; Herdr reco
 // `hc` from the user's PATH, as the mod's other tools (pa-task, pa-costs) are found.
 export const SCRIPT = 'printf \'%s\\n\' "$1" | hc connect';
 const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+export const NO_HC = "Herdr cannot reconnect {0}: hc not found on the app's PATH";
+// A call that could not find hc: sh's 127, or a not-found text naming hc (not about a machine, not an unreachable core).
+const HC_WORD = /(?:^|[^\w.-])hc\b(?![.-])/, NOT_FOUND = /not found|no such file|ENOENT|cannot (start|find)/i;
+export const hcMissing = (r) => {
+  if (r instanceof Error || typeof r === "string") { const t = String(r?.message ?? r); return HC_WORD.test(t) && NOT_FOUND.test(t) && !/\bmachine\b|unreachable/i.test(t); }
+  if (!r || typeof r !== "object" || gaveUp(r)) return false;
+  return r.code === 127 || (r.code !== 0 && hcMissing(String(r.stderr || r.stdout || "")));
+};
 
 // The request line for one machine (its name only as a JSON string).
 export const request = (name) => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "machine.connect", params: { machine: name } });
@@ -56,7 +66,8 @@ export class Reconnect {
     this.last = null; // when the previous tick ran (null: none yet, or the lease was elsewhere)
     this.woke = false; // a wake not yet acted on (kept until a list was read)
     this.reading = false; // one list read at a time
-    this.state = {}; // machine name -> { last, fails, inflight, since, loginAt, told }
+    this.state = {}; // machine name -> { last, fails, inflight, since, loginAt, told, noHc }
+    this.noHcList = false; // the list read could not find hc, and that was told (until a read works)
   }
 
   // This copy does not hold the lease: its next tick as the holder is not a wake.
@@ -73,8 +84,9 @@ export class Reconnect {
         let list = null;
         try {
           const r = await this.host.call(c, "reconnect:list", () => hcRun(["machine", "ls", "--json"], null), { limit: LIST_TIMEOUT + GRACE, what: "the machine list" });
-          if (!gaveUp(r) && r && r.code === 0) list = parseList(r.stdout);
-        } catch { /* unreadable: nothing this tick */ }
+          if (hcMissing(r)) this.listMissing();
+          else if (!gaveUp(r) && r && r.code === 0) { list = parseList(r.stdout); this.noHcList = false; }
+        } catch (e) { if (hcMissing(e)) this.listMissing(); /* else unreadable: nothing this tick */ }
         if (list) this.act(c, list, Date.now());
       } finally { this.reading = false; }
     }, { what: "the reconnect step" });
@@ -119,7 +131,8 @@ export class Reconnect {
         const r = await this.host.call(c, `reconnect:${name}`, () => hostRun("sh", ["-c", SCRIPT, "sh", request(name)], { timeout: DIAL_TIMEOUT }, null), { limit: DIAL_TIMEOUT + GRACE, what: "the reconnect call" });
         if (gaveUp(r)) { answered = !r.busy && !r.skipped && !r.refused; } // a timeout counts; nothing started does not
         else { answered = true; state = r && r.code === 0 ? dialState(r.stdout) : null; }
-      } catch { answered = true; }
+        if (hcMissing(r)) this.dialMissing(s, name); else if (!gaveUp(r)) s.noHc = false; // hc found: a later miss is a new episode
+      } catch (e) { answered = true; if (hcMissing(e)) this.dialMissing(s, name); }
       if (this.state[name] !== s || !s.inflight) return; // forgotten, or already counted as given up
       s.inflight = false;
       if (!answered) { s.last = null; return; } // nothing was started: try on a later tick
@@ -127,6 +140,18 @@ export class Reconnect {
     }, { what: "the reconnect call" });
     if (!ok) { s.inflight = false; s.last = null; }
   }
+
+  // hc not found: one notice per episode. The list read names the app's remote machines (it has no list to name).
+  dialMissing(s, name) { if (!s.noHc) { s.noHc = true; this.say(name, NO_HC.split("{0}").join(name)); } }
+  listMissing() {
+    if (this.noHcList) return;
+    this.noHcList = true;
+    let names = [];
+    try { names = (machines() ?? []).map((m) => m?.name).filter((n) => typeof n === "string" && n !== ""); } catch { /* none known */ }
+    const who = names.length ? names.join(", ") : "its machines";
+    this.say(who, NO_HC.split("{0}").join(who));
+  }
+  say(name, body) { notify({ title: `${name} is not connected`, body, level: "warning" }); }
 
   // One notice: the default profile's text, else the plain one.
   tell(cx, name) {
