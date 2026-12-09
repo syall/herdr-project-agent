@@ -1792,6 +1792,64 @@ class GateCoreEnv(unittest.TestCase):
             self.assertIsNotNone(loop, verb)
             self.assertIn("envprobe", loop.group(1).split(), verb)
 
+    def gate(self):
+        """The gate's lines: from the explicit start to the step loop."""
+        start = self.first(r"\bscratch hc server start\b")
+        loop = self.first(r"^for step in \$steps; do$")
+        self.assertIsNotNone(start, "no `scratch hc server start` in the gate")
+        self.assertIsNotNone(loop, "no step loop")
+        return [l for l in self.lines[start:loop] if not l.lstrip().startswith("#")]
+
+    def probe_block(self):
+        probe = self.first(r"scratch hc run .*--name envprobe\b")
+        loop = self.first(r"^for step in \$steps; do$")
+        self.assertIsNotNone(probe, "no envprobe terminal")
+        self.assertIsNotNone(loop, "no step loop")
+        return "\n".join(self.lines[probe:loop])
+
+    def test_g4_every_wait_in_the_gate_follows_start_wait(self):
+        # t-209 REVIEW L1: a wait for a terminal start allows START_WAIT (load, t-044), so does the probe's wait and
+        # the message that names it; no fixed number of seconds anywhere in the gate.
+        gate = "\n".join(self.gate())
+        self.assertNotRegex(gate, r"\bwait_for [0-9]", "a fixed wait in the gate")
+        self.assertRegex(gate, r"\bwait_for \$START_WAIT probe_written\b")
+        self.assertNotRegex(gate, r"\bin [0-9]+ s\b", "the probe's message names a fixed wait")
+
+    def test_g5_the_probe_checks_every_scratch_export_that_names_a_home_or_a_core(self):
+        # t-209 REVIEW L2: each scratch() export whose loss lets a launcher reach a real home or a real core (pa.py
+        # falls back to ~/.config/herdr-pa, ~/.config/herdr-app, ~/.claude; hc to the default session and XDG homes)
+        # is compared with its scratch value. Not probed: STUB_LOG (falls back to /dev/null), PATH (probed through
+        # `command -v herdr-app`).
+        m = re.search(r"^scratch\(\) \{\n(.*?)^\}$", self.text, re.M | re.S)
+        self.assertIsNotNone(m)
+        exports = dict(re.findall(r'\b([A-Z_]+)="([^"]*)"', m.group(1)))
+        self.assertIn("HERDR_APP_HOME", exports)
+        block = self.probe_block()
+        for name, value in sorted(exports.items()):
+            if name in ("STUB_LOG", "PATH"):
+                continue
+            self.assertIn("${%s-}" % name, block, name + " is not read in the probe terminal")
+            self.assertIn("%s=%s" % (name, value), block, name + " is not compared with " + value)
+
+    def test_g6_server_start_keeps_its_stderr_for_the_probe_failure(self):
+        # t-209 REVIEW N1: the start's stderr goes to a file in $S, and the probe's FAIL line prints it.
+        line = self.lines[self.first(r"\bscratch hc server start\b")]
+        self.assertRegex(line, r'2> *"\$S/server-start\.err"', line)
+        self.assertIn("|| true", line, line)
+        fail = [l for l in self.probe_block().splitlines() if "server-start.err" in l]
+        self.assertTrue(fail, "the probe's failure does not print server-start.err")
+
+    def test_g7_g2_names_a_missing_marker(self):
+        # t-209 REVIEW N2: g2 on a text without one of its markers fails with an assertion naming it, not a TypeError.
+        for marker in ("scratch core not isolated", "trap cleanup EXIT"):
+            t = GateCoreEnv("test_g2_the_env_probe_runs_after_the_isolation_check_and_before_any_step")
+            t.setUp()
+            t.lines = [l for l in t.lines if marker not in l]
+            t.text = "\n".join(t.lines)
+            with self.assertRaises(AssertionError, msg=marker) as caught:
+                t.test_g2_the_env_probe_runs_after_the_isolation_check_and_before_any_step()
+            self.assertIn(marker.split()[-1], str(caught.exception))
+
 
 def pa_text(path):
     with open(path) as f:
