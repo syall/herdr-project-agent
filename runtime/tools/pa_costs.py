@@ -708,10 +708,32 @@ def agent_owner(path):
     return ""
 
 
+WF_RUN = re.compile(r"wf_[\w-]{1,80}", re.ASCII)  # a Workflow-tool run folder (t-210)
+WF_AGENT = re.compile(r"agent-[\w.-]{1,108}\.jsonl", re.ASCII)  # its agent files: today's name rule, ASCII, fullmatched
+SUB_LAYOUT = 2  # files[sid]["layout"]: the unknown list was made by the rule that reads Workflow agent files (t-210 R3)
+
+
+def nested_sub(rel):
+    """The sub key a path relative to <folder>/<sid>/ is read under: "<name>" for subagents/<name>.jsonl, "<run>.<name>"
+    for subagents/workflows/<run>/<name>.jsonl (t-210 R1, no slash, so sid + "/" + sub stays unambiguous); "" for a
+    run's journal.jsonl (known, no usage, not read); None for any other path (unknown layout)."""
+    parts = rel.split("/")
+    if len(parts) == 2 and parts[0] == "subagents" and parts[1].endswith(".jsonl") and re.match(r"^[\w.-]{1,120}$", parts[1]):
+        return parts[1][:-6]
+    if len(parts) == 4 and parts[:2] == ["subagents", "workflows"] and WF_RUN.fullmatch(parts[2]):
+        if parts[3] == "journal.jsonl":
+            return ""
+        if WF_AGENT.fullmatch(parts[3]):
+            return parts[2] + "." + parts[3][:-6]
+    return None
+
+
 def subagent_files(parent_path, sid, owners, listing):
-    """(name, path) of the subagent transcripts of Claude session sid, in two layouts (P-c; DECISIONS, unverified):
-    <folder>/<sid>/subagents/*.jsonl, and agent-*.jsonl in the session's own folder whose lines name sid. owners
-    (kept in state.json) remembers which session each agent-*.jsonl belongs to, so its head is read once."""
+    """(name, path) of the subagent transcripts of Claude session sid, in three layouts (P-c; DECISIONS, unverified):
+    <folder>/<sid>/subagents/*.jsonl; the Workflow tool's <folder>/<sid>/subagents/workflows/wf_<run>/agent-*.jsonl
+    (t-210; a symlinked workflows or run folder is not followed, as os.walk in unknown_subagent_files does not; a name
+    a direct file already has stays with the direct file); and agent-*.jsonl in the session's own folder whose lines
+    name sid. owners (kept in state.json) remembers which session each agent-*.jsonl belongs to, so its head is read once."""
     base = os.path.dirname(parent_path)
     nested = os.path.join(base, sid, "subagents")
     try:
@@ -719,12 +741,30 @@ def subagent_files(parent_path, sid, owners, listing):
     except OSError:
         names = []
     out = [(n[:-6], os.path.join(nested, n)) for n in names if n.endswith(".jsonl") and re.match(r"^[\w.-]{1,120}$", n)]
+    taken = {name for name, _p in out}
+    flows = os.path.join(nested, "workflows")
+    try:
+        runs = [] if os.path.islink(flows) else sorted(os.listdir(flows))
+    except OSError:
+        runs = []
+    for run in runs:
+        folder = os.path.join(flows, run)
+        if not WF_RUN.fullmatch(run) or os.path.islink(folder):
+            continue
+        try:
+            agents = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for n in agents:
+            sub = nested_sub("subagents/workflows/{}/{}".format(run, n))
+            if sub and sub not in taken and os.path.isfile(os.path.join(folder, n)):
+                taken.add(sub)
+                out.append((sub, os.path.join(folder, n)))
     if base not in listing:
         try:
             listing[base] = sorted(n for n in os.listdir(base) if n.startswith("agent-") and n.endswith(".jsonl"))
         except OSError:
             listing[base] = []
-    taken = {name for name, _p in out}
     for n in listing[base]:
         key = os.path.basename(base) + "/" + n
         owner = owners.get(key)
@@ -738,16 +778,20 @@ def subagent_files(parent_path, sid, owners, listing):
     return out
 
 
-def unknown_subagent_files(parent_path, sid):
+def unknown_subagent_files(parent_path, sid, read=None):
     """Relative paths of the .jsonl files under <folder>/<sid>/ that no P-c layout rule reads (VERIFY-2 M-1): they
-    count nothing and are named in problems. Names only; no file is opened."""
+    count nothing and are named in problems. read: the paths subagent_files listed; a file the name rule matches but
+    that is not among them (a sub key a direct file already has, t-210) is unknown too. A Workflow run's journal.jsonl
+    is known and not read. Names only; no file is opened."""
     top = os.path.join(os.path.dirname(parent_path), sid)
     found = []
     for folder, dirs, names in os.walk(top):
         dirs.sort()
         for n in sorted(names):
-            rel = os.path.relpath(os.path.join(folder, n), top)
-            if n.endswith(".jsonl") and not (os.path.dirname(rel) == "subagents" and re.match(r"^[\w.-]{1,120}$", n)):
+            path = os.path.join(folder, n)
+            rel = os.path.relpath(path, top)
+            sub = nested_sub(rel)
+            if n.endswith(".jsonl") and (sub is None or (sub and read is not None and path not in read)):
                 found.append(rel)
     return found
 
@@ -1141,10 +1185,17 @@ def _collect(directory, folder, now, quiet, resummarize):
         latest = max((r.get("at") or "") for r in sess.get("starts") or [sess])
         if f.get("done"):
             f.setdefault("doneAt", iso(now))
-            if not latest or latest <= f["doneAt"]:
+            if (f.get("layout") or 1) < SUB_LAYOUT and any(isinstance(u, str) and nested_sub(u) for u in f.get("unknown") or []):
+                # t-210 R3: done before the Workflow agent files were read, and it listed some: read it once more. Only
+                # the done mark goes; offsets stay, so the parent is not read again and no row is voided.
+                for k in ("done", "doneAt"):
+                    f.pop(k, None)
+                f["layout"] = SUB_LAYOUT
+            elif not latest or latest <= f["doneAt"]:
                 continue
-            for k in ("done", "doneAt", "neverRead"):  # started again after it was done (a resume): read it again
-                f.pop(k, None)
+            else:
+                for k in ("done", "doneAt", "neverRead"):  # started again after it was done (a resume): read it again
+                    f.pop(k, None)
         settled = []
         path = find_file(sess, f.get("path"))
         rebuilt = f.pop("rebuilt", False)
@@ -1165,7 +1216,8 @@ def _collect(directory, folder, now, quiet, resummarize):
             continue
         read_one(sess, sid, None, f, path, rebuilt, [sf.setdefault("tail", []) for sf in subs.values()])
         if sess.get("program") != "codex":  # subagent transcripts in their own files count for this session (P-c)
-            for sub, sub_path in subagent_files(path, sid, state.setdefault("owners", {}), ctx.setdefault("listing", {})):
+            listed = subagent_files(path, sid, state.setdefault("owners", {}), ctx.setdefault("listing", {}))
+            for sub, sub_path in listed:
                 key = sid + "/" + sub
                 sf = subs.get(key) or files.setdefault(key, {"offset": 0})
                 subs[key] = sf
@@ -1173,11 +1225,12 @@ def _collect(directory, folder, now, quiet, resummarize):
                     continue
                 others = [f.setdefault("tail", [])] + [o.setdefault("tail", []) for k, o in subs.items() if k != key]
                 read_one(dict(sess, sub=sub), sid, sub, sf, sub_path, sf.pop("rebuilt", False), others)
-            unknown = unknown_subagent_files(path, sid)
+            unknown = unknown_subagent_files(path, sid, {p for _s, p in listed})
             if unknown:
-                f["unknown"] = unknown
+                f["unknown"], f["layout"] = unknown, SUB_LAYOUT
             else:
                 f.pop("unknown", None)
+                f.pop("layout", None)
         seen = parse_ts(f.get("seen") or "") or 0
         if ((sess.get("closed") or sess.get("gone")) and not f.get("open") and not any(sf.get("open") for sf in subs.values())
                 and now - seen >= DONE_AFTER):
