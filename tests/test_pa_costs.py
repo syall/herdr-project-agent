@@ -2423,6 +2423,193 @@ class F3_SubagentTurn(Collecting):
         self.assertEqual([(r["activity"], r["task"], r["pass"]) for r in self.sub_rows()], [("pass:decision", "t-002", 4)])
 
 
+class T210_Workflows(Collecting):
+    """t-210 (d-317 A): Claude Workflow-tool agent files <sid>/subagents/workflows/wf_<run>/agent-<id>.jsonl are read;
+    journal.jsonl there is known and ignored; other depths and names stay unknown; done sessions reopen once. Synthetic."""
+    sub_lines, nested, worker = PC_Subagents.sub_lines, PC_Subagents.nested, PC_Subagents.worker
+
+    def wf(self, run, agent, sid=SID):
+        return fx.claude_workflow_agent_path(pa.CLAUDE_HOME, self.project, sid, run, agent)
+
+    def wfdir(self, sid=SID):
+        return os.path.join(os.path.dirname(self.transcript(sid)), sid, "subagents", "workflows")
+
+    def sub_call(self, t, mid, out, sid=SID):
+        return fx.claude_assistant(isoms(t), sid, self.project, mid, out=out, sidechain=True)
+
+    def state_file(self, sid=SID):
+        return load(self.costs("state.json"))["files"][sid]
+
+    def unknown_said(self, sid=SID):
+        return [p for p in load(self.costs("summary.json"))["problems"] if "unknown layout" in p and sid[:8] in p]
+
+    def closed_worker(self):
+        self.worker()
+        self.add(self.prompt(T0 + 1), self.call(T0 + 2, "p1", lines=1, out=10))
+        self.record(ev="closed", at=iso(T0 + 5), session=SID, terminal="t5", by="test")
+        self.collect(T0 + 2000)
+        self.collect(T0 + 2000 + 86400 + 1)
+        self.assertTrue(self.state_file()["done"])
+
+    def as_3610be0_left_it(self, unknown):
+        """The state the code before t-210 leaves: the session done, its workflow files listed as unknown layout."""
+        path = self.costs("state.json")
+        state = load(path)
+        state["files"][SID]["unknown"] = unknown
+        with open(path, "w") as f:
+            json.dump(state, f, separators=(",", ":"))
+
+    def test_t210_t1_workflow_agent_files_are_read(self):
+        self.worker()
+        self.add(self.prompt(T0 + 1), self.call(T0 + 2, "p1", lines=1, out=10))
+        agent = self.wf("wf_abc-123", "agent-a1")
+        fx.append(agent, self.sub_lines(T0 + 10, "w1", 100) + self.sub_lines(T0 + 20, "w2", 200))
+        fx.append(os.path.join(os.path.dirname(agent), "journal.jsonl"), [json.dumps({"type": "launched", "agentId": "a1"}) + "\n"])
+        dump({"agentType": "x", "inWorkflowRun": True}, os.path.join(os.path.dirname(agent), "agent-a1.meta.json"))
+        self.collect(T0 + 2000)
+        self.assertEqual(self.totals()["out"], 310)
+        rows = self.rows()
+        self.assertEqual({(r["session"], r["task"], r["role"], r["activity"]) for r in rows}, {(SID, "t-001", "build", "build")})
+        self.assertEqual({r.get("sub") or "" for r in rows}, {"", "wf_abc-123.agent-a1"})
+        self.assertEqual(self.unknown_said(), [])
+        self.assertNotIn("unknown", self.state_file())
+        before = self.costs_bytes()
+        self.collect(T0 + 2100)
+        self.assertEqual(self.costs_bytes(), before)  # re-collect is byte-stable
+        fx.append(agent, self.sub_lines(T0 + 2200, "w3", 7))  # appended between collects
+        half = self.sub_call(T0 + 2300, "w4", 1000)
+        fx.append(agent, half[:-1])  # a truncated last line: not read until it is whole
+        self.collect(T0 + 5000)
+        self.assertEqual(self.totals()["out"], 317)
+        fx.append(agent, "\n")
+        self.collect(T0 + 8000)
+        self.assertEqual(self.totals()["out"], 1317)
+
+    def test_t210_t2_done_session_reads_new_layout_once(self):
+        self.closed_worker()
+        agent = self.wf("wf_abc-123", "agent-a1")
+        fx.append(agent, self.sub_lines(T0 + 10, "w1", 100) + self.sub_lines(T0 + 20, "w2", 200))
+        fx.append(os.path.join(os.path.dirname(agent), "journal.jsonl"), [json.dumps({"type": "result"}) + "\n"])
+        self.as_3610be0_left_it(["subagents/workflows/wf_abc-123/agent-a1.jsonl", "subagents/workflows/wf_abc-123/journal.jsonl"])
+        parent = self.state_file()
+        now = T0 + 3 * 86400
+        self.collect(now)
+        self.assertEqual(self.totals()["out"], 310)
+        self.assertFalse([r for r in lines(self.costs("turns.jsonl")) if r.get("ev") == "void"])
+        f = self.state_file()
+        self.assertEqual((f["offset"], f["ino"], f.get("voided")), (parent["offset"], parent["ino"], parent.get("voided")))
+        self.assertNotIn("unknown", f)
+        self.assertEqual((f["done"], f["doneAt"]), (True, iso(now)))  # done again at this collect (UTC)
+        before = self.costs_bytes()
+        self.collect(now + 100)
+        self.collect(now + 86400 * 2)
+        self.assertEqual(self.costs_bytes(), before)
+        self.assertEqual(self.totals()["out"], 310)
+
+    def test_t210_t2b_done_session_not_reopened_without_a_readable_unknown(self):
+        self.closed_worker()  # guard: a done session with no unknown, then one listing only unknown shapes
+        before = self.costs_bytes()
+        self.collect(T0 + 3 * 86400)
+        self.assertEqual(self.costs_bytes(), before)
+        fx.append(os.path.join(self.wfdir(), "notwf", "agent-x.jsonl"), [self.sub_call(T0 + 10, "u1", 600)])
+        self.as_3610be0_left_it(["subagents/workflows/notwf/agent-x.jsonl"])
+        f, rows = self.state_file(), raw(self.costs("turns.jsonl"))
+        self.collect(T0 + 4 * 86400)  # not reopened: same rows, same done mark (the summary is rewritten as always)
+        self.assertEqual(raw(self.costs("turns.jsonl")), rows)
+        self.assertEqual(self.state_file(), f)
+
+    def test_t210_t2c_reopen_once_even_when_the_file_is_gone(self):
+        self.closed_worker()
+        self.as_3610be0_left_it(["subagents/workflows/wf_abc-123/agent-a1.jsonl"])  # removed since
+        rows = raw(self.costs("turns.jsonl"))
+        now = T0 + 3 * 86400
+        self.collect(now)
+        self.assertEqual(raw(self.costs("turns.jsonl")), rows)
+        f = self.state_file()
+        self.assertEqual((f["done"], f["doneAt"]), (True, iso(now)))
+        self.assertNotIn("unknown", f)
+        before = self.costs_bytes()
+        self.collect(now + 100)
+        self.assertEqual(self.costs_bytes(), before)
+
+    def test_t210_t3_other_layouts_stay_unknown(self):
+        self.worker()
+        self.add(self.prompt(T0 + 1), self.call(T0 + 2, "p1", lines=1, out=10))
+        bad = ["notwf/agent-x.jsonl", "wf_/agent-x.jsonl", "wf_a b/agent-x.jsonl", "wf_é/agent-x.jsonl",
+               "wf_" + "a" * 81 + "/agent-x.jsonl", "wf_a\n/agent-x.jsonl", "wf_a/deeper/agent-y.jsonl",
+               "agent-z.jsonl", "wf_a/notes.jsonl", "notwf/journal.jsonl", "wf_a/agent-.xé.jsonl"]
+        for n, rel in enumerate(bad):
+            fx.append(os.path.join(self.wfdir(), rel), [self.sub_call(T0 + 10 + n, "u{}".format(n), 600)])
+        fx.append(self.wf("wf_a", "agent-ok"), self.sub_lines(T0 + 40, "k1", 100))
+        fx.append(self.wf("wf_" + "b" * 80, "agent-80"), self.sub_lines(T0 + 50, "k2", 5))
+        fx.append(os.path.join(self.wfdir(), "wf_a", "journal.jsonl"), [self.sub_call(T0 + 60, "j1", 9000)])  # ignored
+        dump({"agentType": "x"}, os.path.join(self.wfdir(), "wf_a", "agent-ok.meta.json"))
+        self.collect(T0 + 2000)
+        self.assertEqual(self.totals()["out"], 115)
+        self.assertEqual(sorted(self.state_file()["unknown"]), sorted("subagents/workflows/" + b for b in bad))
+        self.assertEqual(len(self.unknown_said()), 1)
+        before = self.costs_bytes()
+        self.collect(T0 + 2100)
+        self.assertEqual(self.costs_bytes(), before)
+
+    def test_t210_t3b_key_collision_direct_wins(self):
+        self.closed_worker()
+        fx.append(self.nested("wf_a.agent-x"), self.sub_lines(T0 + 10, "d1", 100))
+        fx.append(self.wf("wf_a", "agent-x"), self.sub_lines(T0 + 20, "c1", 200))
+        self.as_3610be0_left_it(["subagents/workflows/wf_a/agent-x.jsonl", "subagents/wf_a.agent-x.jsonl"])
+        self.collect(T0 + 3 * 86400)
+        self.assertEqual(self.totals()["out"], 110)
+        self.assertEqual({r.get("sub") or "" for r in self.rows()}, {"", "wf_a.agent-x"})
+        self.assertEqual(self.state_file()["unknown"], ["subagents/workflows/wf_a/agent-x.jsonl"])
+        before = self.costs_bytes()
+        self.collect(T0 + 4 * 86400)  # reopened once only, though the name rule still matches it
+        self.collect(T0 + 6 * 86400)
+        self.assertEqual(self.costs_bytes(), before)
+
+    def test_t210_t4_a_call_in_parent_and_workflow_counts_once(self):
+        self.worker()
+        self.add(self.prompt(T0 + 1), self.call(T0 + 2, "p1", lines=1, out=10), self.sub_call(T0 + 11, "w1", 100))
+        fx.append(self.wf("wf_r1", "agent-a1"), self.sub_lines(T0 + 10, "w1", 100) + self.sub_lines(T0 + 20, "w2", 200))
+        fx.append(self.wf("wf_r1", "agent-a2"), self.sub_lines(T0 + 20, "w2", 200) + self.sub_lines(T0 + 30, "w3", 5))
+        self.collect(T0 + 2000)
+        self.assertEqual(self.totals()["out"], 315)
+        self.collect(T0 + 2100)
+        self.assertEqual(self.totals()["out"], 315)
+
+    def test_t210_t5_pa_workflow_run_spanning_turns_takes_its_first_calls_turn(self):
+        self.record(session=SID, kind="pa", terminal="t0", parent=None)
+        self.add(self.prompt(T0 + 1), self.call(T0 + 2, "p1", lines=1, out=10))
+        self.journal({"at": iso(T0 + 5), "by": "agent", "trigger": "report", "task": "t-001", "pass": 3})
+        self.add(self.prompt(T0 + 100), self.call(T0 + 102, "p2", lines=1, out=10))
+        self.journal({"at": iso(T0 + 150), "by": "agent", "trigger": "decision", "task": "t-002", "pass": 4})
+        fx.append(self.wf("wf_r1", "agent-a1"), self.sub_lines(T0 + 10, "w1", 100) + [self.sub_call(T0 + 120, "w2", 200)])
+        self.collect(T0 + 5000)
+        self.collect(T0 + 5200)
+        subs = [r for r in self.rows() if r.get("sub")]
+        self.assertEqual({(r["sub"], r["activity"], r["task"], r["pass"], r["turn"]) for r in subs},
+                         {("wf_r1.agent-a1", "pass:report", "t-001", 3, isoms(T0 + 1))})
+        self.assertEqual(sum(r["tokens"]["out"] for r in subs), 300)
+
+    def test_t210_t6_two_sessions_same_run_id_and_many_agents(self):
+        self.worker()
+        self.record(session=SID2, kind="worker", terminal="t6", name="t-001-check", task="t-001")
+        self.add(self.prompt(T0 + 1), self.call(T0 + 2, "p1", lines=1, out=10))
+        self.add(self.prompt(T0 + 1, sid=SID2), self.call(T0 + 2, "q1", lines=1, out=20, sid=SID2), sid=SID2)
+        fx.append(self.wf("wf_same", "agent-a1"), self.sub_lines(T0 + 10, "w1", 100))
+        fx.append(self.wf("wf_same", "agent-a1", sid=SID2), self.sub_lines(T0 + 10, "v1", 1000, sid=SID2))
+        for n in range(20):
+            fx.append(self.wf("wf_many", "agent-m{}".format(n)), self.sub_lines(T0 + 20 + n, "m{}".format(n), 1))
+        self.collect(T0 + 2000)
+        by = {}
+        for r in self.rows():
+            by[r["session"]] = by.get(r["session"], 0) + r["tokens"]["out"]
+        self.assertEqual(by, {SID: 130, SID2: 1020})
+        self.assertEqual(len({r["sub"] for r in self.rows() if r["session"] == SID and r.get("sub", "").startswith("wf_many.")}), 20)
+        before = self.costs_bytes()
+        self.collect(T0 + 2100)
+        self.assertEqual(self.costs_bytes(), before)
+
+
 class F4_Partial(Collecting):
     """Item 4 (REVIEW-3 RL3-1, VERIFY-5 RL5-2): an entry that mixes priced and unpriced use is marked partial."""
 

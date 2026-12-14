@@ -96,6 +96,12 @@ def claude_subagent_path(claude_home, cwd, sid, agent):
     return os.path.join(os.path.dirname(claude_path(claude_home, cwd, sid)), sid, "subagents", agent + ".jsonl")
 
 
+def claude_workflow_agent_path(claude_home, cwd, sid, run, agent):
+    """A Workflow-tool agent transcript (t-210): projects/<slug>/<parent sid>/subagents/workflows/<run>/<agent>.jsonl.
+    The layout is taken from the investigation's key-only probe (t-210 FINDINGS K1), not from a real file's content."""
+    return os.path.join(os.path.dirname(claude_path(claude_home, cwd, sid)), sid, "subagents", "workflows", run, agent + ".jsonl")
+
+
 def claude_agent_path(claude_home, cwd, agent):
     """A subagent transcript beside the sessions: projects/<slug>/<agent>.jsonl (agent = "agent-..."); its lines name
     the parent in sessionId (assumed, unverified)."""
