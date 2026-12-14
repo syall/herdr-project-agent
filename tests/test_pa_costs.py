@@ -2532,6 +2532,71 @@ class T210_Workflows(Collecting):
         self.collect(now + 100)
         self.assertEqual(self.costs_bytes(), before)
 
+    def costs_snapshot(self):
+        """What a reopen whose parent is gone must leave alone: sessions.jsonl, turns.jsonl, every files[] entry,
+        the summary's problems and session states."""
+        s = load(self.costs("summary.json"))
+        return (raw(self.costs("sessions.jsonl")), raw(self.costs("turns.jsonl")), load(self.costs("state.json"))["files"],
+                s["problems"], sorted((x["key"], x["state"]) for x in s["sessions"]))
+
+    def assert_reopen_left_alone(self, before, now):
+        after = self.costs_snapshot()
+        self.assertEqual(after[:2], before[:2])  # no gone event, no row
+        want = json.loads(json.dumps(before[2]))
+        want[SID]["layout"] = 2  # the only change: this unknown list was seen by the new rule
+        self.assertEqual(after[2], want)  # done/doneAt kept, no neverRead, sub states untouched
+        self.assertEqual(after[3:], before[3:])  # no new problem line, still closed (not gone)
+        settled = self.costs_bytes()
+        self.collect(now + 86400)
+        self.assertEqual(self.costs_bytes(), settled)
+
+    def test_t210_t2d_reopen_with_the_parent_gone_writes_nothing(self):
+        # REVIEW 1 / VERIFY L1: the parent transcript removed (Claude Code's cleanup) before the reopen
+        self.worker()
+        self.add(self.prompt(T0 + 1), self.call(T0 + 2, "p1", lines=1, out=10))
+        fx.append(self.nested("agent-a1"), self.sub_lines(T0 + 10, "s1", 100))  # a direct subagent, read and kept
+        self.record(ev="closed", at=iso(T0 + 5), session=SID, terminal="t5", by="test")
+        self.collect(T0 + 2000)
+        self.collect(T0 + 2000 + 86400 + 1)
+        self.assertTrue(self.state_file()["done"])
+        fx.append(self.wf("wf_abc-123", "agent-a1"), self.sub_lines(T0 + 20, "w1", 200))  # beside it, never read
+        self.as_3610be0_left_it(["subagents/workflows/wf_abc-123/agent-a1.jsonl"])
+        os.unlink(self.transcript())
+        before = self.costs_snapshot()
+        self.assertIn((SID[:8], "closed"), [(s[:8], st) for s, st in before[4]])
+        now = T0 + 3 * 86400
+        self.collect(now)
+        self.assert_reopen_left_alone(before, now)
+        self.assertEqual(self.totals()["out"], 110)
+
+    def test_t210_t2e_reopen_of_an_empty_parent_now_gone_is_not_never_read(self):
+        # same class: the parent was read (0 bytes) and done; the gone branch would add neverRead and its problem line
+        self.worker()
+        fx.append(self.transcript(), [])
+        self.record(ev="closed", at=iso(T0 + 5), session=SID, terminal="t5", by="test")
+        self.collect(T0 + 2000)
+        self.collect(T0 + 2000 + 86400 + 1)
+        self.assertTrue(self.state_file()["done"])
+        self.assertNotIn("neverRead", self.state_file())
+        self.as_3610be0_left_it(["subagents/workflows/wf_abc-123/agent-a1.jsonl"])
+        os.unlink(self.transcript())
+        before = self.costs_snapshot()
+        now = T0 + 3 * 86400
+        self.collect(now)
+        self.assert_reopen_left_alone(before, now)
+
+    def test_t210_t2f_resumed_and_parent_gone_is_still_gone(self):
+        # guard: a reopen that is also a resume (a start after doneAt) keeps the old resume path: its file is gone
+        self.closed_worker()
+        self.as_3610be0_left_it(["subagents/workflows/wf_abc-123/agent-a1.jsonl"])
+        os.unlink(self.transcript())
+        self.record(at=iso(T0 + 2 * 86400), session=SID, kind="worker", terminal="t5", name="t-001-build", task="t-001",
+                    resumed=True)
+        self.collect(T0 + 3 * 86400)
+        gone = [r for r in lines(self.costs("sessions.jsonl")) if r.get("ev") == "gone"]
+        self.assertEqual(len(gone), 1)
+        self.assertTrue(self.state_file()["done"])
+
     def test_t210_t3_other_layouts_stay_unknown(self):
         self.worker()
         self.add(self.prompt(T0 + 1), self.call(T0 + 2, "p1", lines=1, out=10))
