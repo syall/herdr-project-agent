@@ -2534,10 +2534,11 @@ class T210_Workflows(Collecting):
 
     def costs_snapshot(self):
         """What a reopen whose parent is gone must leave alone: sessions.jsonl, turns.jsonl, every files[] entry,
-        the summary's problems and session states."""
-        s = load(self.costs("summary.json"))
-        return (raw(self.costs("sessions.jsonl")), raw(self.costs("turns.jsonl")), load(self.costs("state.json"))["files"],
-                s["problems"], sorted((x["key"], x["state"]) for x in s["sessions"]))
+        the problems the state gives (worked out now, so the injected unknown list is in both) and the summary's session
+        states."""
+        s, state = load(self.costs("summary.json")), load(self.costs("state.json"))
+        return (raw(self.costs("sessions.jsonl")), raw(self.costs("turns.jsonl")), state["files"],
+                pa_costs.state_problems(state), sorted((x["key"], x["state"]) for x in s["sessions"]))
 
     def assert_reopen_left_alone(self, before, now):
         after = self.costs_snapshot()
