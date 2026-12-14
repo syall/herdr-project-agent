@@ -1188,9 +1188,14 @@ def _collect(directory, folder, now, quiet, resummarize):
             if (f.get("layout") or 1) < SUB_LAYOUT and any(isinstance(u, str) and nested_sub(u) for u in f.get("unknown") or []):
                 # t-210 R3: done before the Workflow agent files were read, and it listed some: read it once more. Only
                 # the done mark goes; offsets stay, so the parent is not read again and no row is voided.
+                f["layout"] = SUB_LAYOUT
+                if (not latest or latest <= f["doneAt"]) and not find_file(sess, f.get("path")):
+                    # t-210 round 2 (REVIEW 1): its parent is gone since, so nothing can be read: it stays done as it
+                    # was. The gone branch below is for a session still being read (no gone event, doneAt, neverRead
+                    # or sub done marks from a reopen).
+                    continue
                 for k in ("done", "doneAt"):
                     f.pop(k, None)
-                f["layout"] = SUB_LAYOUT
             elif not latest or latest <= f["doneAt"]:
                 continue
             else:
