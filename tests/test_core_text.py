@@ -284,18 +284,23 @@ class Orchestrator(unittest.TestCase):
         self.assertIn("resume from the task's `next`. The first check of a task is full: the whole change. A recheck after a "
                       "fix gets the commit the previous check saw as its base: a fresh verifier (for low tier a `check` worker) on the diff from it "
                       "to HEAD with one full suite run, and, for normal and high tier, a fresh reviewer on that diff "
-                      "when the fix changed anything but tests or docs. Normal and high tier: the review stays full "
-                      "until one full review finds no Must fix. High tier: the check right before the first card "
-                      "that asks to publish or merge is full. So when a high tier diff recheck finds no Must fix, start a full "
-                      "check at the same HEAD before that card, in the same round. Any tier: a recheck is full when the fix touches files "
-                      "outside the previous fix's diff and outside the task's plan, rewrites more than half of a "
-                      "file the task changed, or follows a rebase with conflicts. The handoff names the base and "
-                      "says full or diff.", self.rounds())
+                      "when the fix changed anything but tests or docs. Any tier: a recheck is full when the fix "
+                      "touched a file that none of its findings names (the file of the fix's own test for a named "
+                      "finding counts as named), when it followed a rebase with conflicts (even one resolved with no "
+                      "change to the task's files), or when the fix worker's report does not say whether it touched "
+                      "other files. A clean rebase onto a moved main keeps the diff. High tier: the check right before "
+                      "the first card that asks to publish or merge is full.", self.rounds())
+
+    def test_recheck_full_cases_dropped(self):
+        for name in ("orchestrator.md", "sdlc.md", "worker.md"):
+            text = flat(read("runtime", "core", name))
+            for gone in ("full until one full review", "reviews full until one is clean", "more than half",
+                         "outside the previous fix's diff"):
+                self.assertNotIn(gone, text, name)
 
     def test_t017_j2fix_m1_decide_from_report(self):  # REVIEW J2 M1, G4 d, e
-        self.assertIn("The handoff names the base and says full or diff. Decide the full cases from the build or "
-                      "fix worker's report (`worker.md`, build role); in round 2 the previous fix's diff is the diff "
-                      "of round 1's build.", self.rounds())
+        self.assertIn("The handoff names the base and says full or diff. Decide the full cases from the fix worker's "
+                      "report (`worker.md`, build role).", self.rounds())
 
     def test_t017_j2fix_m2_handoff_tier(self):  # REVIEW J2 M2, AC6.2
         self.assertIn("- The handoff states the task id, goal and tier, the scope (what it may and may not touch),",
@@ -361,7 +366,7 @@ class Orchestrator(unittest.TestCase):
 
     def test_t017_j8_high_full_before_card(self):  # RL-A
         self.assertIn("High tier: the check right before the first card that asks to publish or merge is full. So "
-                      "when a high tier diff recheck finds no Must fix, start a full check at the same HEAD before "
+                      "when a high tier diff recheck is clean, start a full check at the same HEAD before "
                       "that card, in the same round.", self.rounds())
 
     def test_t017_j8_stop_card_no_clean_review(self):  # RL-D
@@ -438,8 +443,8 @@ class Worker(unittest.TestCase):
     def test_t017_j2fix_m1_build_report(self):  # REVIEW J2 M1, G4 d, e
         roles = flat(self.raw[self.raw.index("## Roles"):self.raw.index("## Verification")])
         self.assertIn("result, under 'Self-check' in `FINDINGS.md`. A build or fix worker's report, and its `FINDINGS.md`, name the "
-                      "files it touched, any file of which it rewrote more than half, any file outside the plan or "
-                      "the previous round's diff, and whether a rebase conflicted. - **verifier:**", roles)
+                      "files it touched, any file outside the files its findings name (a fix) or outside the plan (a "
+                      "build), and whether a rebase conflicted. - **verifier:**", roles)
 
     def test_build_simplest_self_check_comments(self):
         roles = flat(self.raw[self.raw.index("## Roles"):self.raw.index("## Verification")])
@@ -611,7 +616,8 @@ class Sdlc(unittest.TestCase):  # t-017 J1 (R1)
         self.assertIn("| Tier | Example | Plan approval | Human reviewers before publishing | Agent checks |", text)
         self.assertIn("still a publish decision card | One `check` worker; rechecks on the diff unless Rounds asks "
                       "for a full check |", text)  # J2 RL1
-        self.assertIn("| One | A verifier and a reviewer; reviews full until one is clean |", text)
+        self.assertIn("| One | A verifier and a reviewer; rechecks on the diff unless Rounds asks for a full check |",
+                      text)
         self.assertIn("| Two | A verifier and two reviewers (one on a diff review); the check before the first card that asks to publish "
                       "or merge is full |", text)
         self.assertIn("`REVIEW.md` by a worker other than the author (for low tier, a `check` worker counts)", text)

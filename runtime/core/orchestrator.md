@@ -403,16 +403,16 @@ Run `hc --skill` once to learn `hc`. Start workers with the profile's commands (
   first check of a task is full: the whole change. A recheck after a fix gets the commit the
   previous check saw as its base: a fresh verifier (for low tier a `check` worker) on the diff
   from it to HEAD with one full suite run, and, for normal and high tier, a fresh reviewer on that
-  diff when the fix changed anything but tests or docs. Normal and high tier: the review stays
-  full until one full review finds no Must fix. High tier: the check right before the first card
-  that asks to publish or merge is full. So when a high tier diff recheck finds no Must fix, start
-  a full check at the same HEAD before that card, in the same round. Any tier: a recheck is full
-  when the fix touches files outside the previous fix's diff and outside the task's plan, rewrites
-  more than half of a file the task changed, or follows a rebase with conflicts. The handoff names
-  the base and says full or diff. Decide the full cases from the build or fix worker's report
-  (`worker.md`, build role); in round 2 the previous fix's diff is the diff of round 1's build. A
-  branch rebased outside the queue gets the same short review: `pa-queue verify` names the file
-  and, once a fresh reviewer wrote it, records it; then pa-gate and add.
+  diff when the fix changed anything but tests or docs. Any tier: a recheck is full when the fix
+  touched a file that none of its findings names (the file of the fix's own test for a named
+  finding counts as named), when it followed a rebase with conflicts (even one resolved with no
+  change to the task's files), or when the fix worker's report does not say whether it touched
+  other files. A clean rebase onto a moved main keeps the diff. High tier: the check right before
+  the first card that asks to publish or merge is full. So when a high tier diff recheck is clean,
+  start a full check at the same HEAD before that card, in the same round. The handoff names the
+  base and says full or diff. Decide the full cases from the fix worker's report (`worker.md`,
+  build role). A branch rebased outside the queue gets the same short review: `pa-queue verify`
+  names the file and, once a fresh reviewer wrote it, records it; then pa-gate and add.
 - Checks by tier (`sdlc.md`): low tier gets one `check` worker; normal a verifier and a reviewer;
   high a verifier and two reviewers when its review is full, one on a diff review. Size the
   verifier's brief by tier: low, the full suite once and the diff; normal, add a failing-first run

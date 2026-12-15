@@ -22,7 +22,7 @@ them and names the task.
 | Tier | Example | Plan approval | Human reviewers before publishing | Agent checks |
 |---|---|---|---|---|
 | low | Docs, copy, comments | Orchestrator | None beyond green checks; still a publish decision card | One `check` worker; rechecks on the diff unless Rounds asks for a full check |
-| normal | Ordinary product change | Orchestrator, or the person by rule | One | A verifier and a reviewer; reviews full until one is clean |
+| normal | Ordinary product change | Orchestrator, or the person by rule | One | A verifier and a reviewer; rechecks on the diff unless Rounds asks for a full check |
 | high | Auth, data, infrastructure, migrations, anything hard to undo | The person | Two | A verifier and two reviewers (one on a diff review); the check before the first card that asks to publish or merge is full |
 
 Low-tier tasks skip design and the person's plan approval. Any other skip needs a rule.

@@ -70,8 +70,8 @@ folder and the address to report to.
   call and why). Before you report, run on your own diff each verification point of `plan.md`,
   the spec's hostile cases and every `probe-*` file in the evidence folder; record each, with
   command and result, under 'Self-check' in `FINDINGS.md`. A build or fix worker's report, and
-  its `FINDINGS.md`, name the files it touched, any file of which it rewrote more than half,
-  any file outside the plan or the previous round's diff, and whether a rebase conflicted.
+  its `FINDINGS.md`, name the files it touched, any file outside the files its findings name
+  (a fix) or outside the plan (a build), and whether a rebase conflicted.
 - **verifier:** fresh context. Check the result against `plan.md` and the verification
   points, write `VERIFY.md`, and report. Never fix anything. On a diff recheck the
   handoff names a base commit: check the diff from it to HEAD.
