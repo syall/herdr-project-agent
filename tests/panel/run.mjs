@@ -7411,7 +7411,7 @@ const sample = (name) => JSON.parse(fs.readFileSync(path.join(here, "..", "sampl
 const tq = (id, state, n, extra = {}) => ({ id, title: `Task ${id}`, state, created: `2026-11-${String(n).padStart(2, "0")}T00:00:00Z`, ...extra });
 const tOrder = (order, last = [], updated = "U1") => JSON.stringify({ version: 1, updated, by: "person", order, last, moves: [] });
 // A world with the ledger's tasks (and its taskOrder), task-order.json's text (undefined: no file), open cards and the Tasks view open.
-async function orderWorld({ tasks, taskOrder, order, machine = null, cards = [], waiting, startOrder, queue, terms = [], unfold = [], hang = [], execHang = [] } = {}) {
+async function orderWorld({ tasks, taskOrder, order, machine = null, cards = [], waiting, startOrder, queue, terms = [], unfold = [], hang = [], execHang = [], archive } = {}) {
   world({ machine, extraTerms: terms.map((a) => plTerm(machine ? `${machine}/${a}` : a)) });
   const dir = machine ? `${machine}:${RDIR}` : `:${DIR}`;
   g.__files[`${dir}/ledger.json`] = JSON.stringify({ tasks, ...(taskOrder !== undefined ? { taskOrder } : {}) });
@@ -7419,6 +7419,7 @@ async function orderWorld({ tasks, taskOrder, order, machine = null, cards = [],
   if (waiting !== undefined) g.__files[`${dir}/waiting.json`] = JSON.stringify(waiting);
   if (startOrder !== undefined) g.__files[`${dir}/start-order.json`] = startOrder;
   if (queue !== undefined) g.__files[`${dir}/queue.json`] = JSON.stringify(queue);
+  if (archive !== undefined) g.__files[`${dir}/ledger-archive.json`] = typeof archive === "string" ? archive : JSON.stringify({ version: 1, tasks: archive });
   if (cards.length) { g.__ls[`${dir}/decisions`] = cards.map((c) => `${c.id}.json`); for (const c of cards) g.__files[`${dir}/decisions/${c.id}.json`] = JSON.stringify({ question: "Q?", options: [{ label: "A" }], created: "2026-11-16T10:00:00Z", status: "open", ...c }); }
   g.__hang = hang.map((f) => `${dir}/${f}`); g.__execHang = execHang; // t-120: reads that do not answer on the first load
   const v = await mount(); await settle();
@@ -7520,6 +7521,22 @@ cases["P97-7-start-next"] = async () => { // R18: the rank first (to the very to
   g.__files[path] = tOrder(["t-2"], [], "U9");
   await click(v, "next-t-3"); await settle();
   check(paTask().length === 0 && /changed on disk/.test(look(v).text), `refused: nothing runs (got ${JSON.stringify(g.__execs)})`);
+};
+
+cases["P211-archived-in-done"] = async () => { // archived tasks show in Done and count as done for after; the live copy wins on id
+  const tasks = [tq("t-2", "queued", 2, { after: ["t-9", "t-3"] }), tq("t-3", "in-progress", 3)];
+  const archive = [tq("t-9", "done", 1, { title: "Archived nine", archived: "2026-11-20T00:00:00Z" }), tq("t-3", "done", 3, { title: "Old copy of three" })];
+  let { v } = await orderWorld({ tasks, archive, unfold: ["done"] }); await settle();
+  let text = look(v).text;
+  check(text.includes("Archived nine"), `the archived task is drawn (got ${text})`);
+  check(text.includes("waits for t-3 (after)") && !text.includes("waits for t-9"), `after an archived task: done; the live t-3 is not (got ${text})`);
+  check(!text.includes("Old copy of three"), `the live copy wins (got ${text})`);
+  const done = text.slice(text.indexOf("done"));
+  check(done.includes("Archived nine"), `in Done (got ${text})`);
+  check(g.__issued.some((x) => x.kind === "read" && String(x.path).endsWith("/ledger-archive.json")), "the archive is read");
+  ({ v } = await orderWorld({ tasks, archive: "{nope", unfold: ["done"] })); await settle();
+  text = look(v).text;
+  check(text.includes("waits for t-9, t-3 (after)") && !text.includes("Archived nine"), `a broken archive is no archive (got ${text})`);
 };
 
 cases["P97-8-pause"] = async () => { // R19: Pause runs pa-task pause, the rank unchanged; a paused row: the chip, Start next and Unpause

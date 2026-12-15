@@ -1558,5 +1558,29 @@ class T190RulesFollowed(unittest.TestCase):  # t-190 R1-R5, R8, R9: the space's 
         self.assertLessEqual(sum(grown.values()), CORE_GROWTH_MAX, grown)
 
 
+class T211LedgerArchive(unittest.TestCase):  # done tasks move to ledger-archive.json; only tools write it
+    def setUp(self):
+        self.raw = read("runtime", "core", "orchestrator.md")
+        self.passes = part(self.raw, "## The pass", "## After a restart or a compaction")
+        self.restart = part(self.raw, "## After a restart or a compaction", "## What must be on disk")
+        self.files = part(self.raw, "## Files", "## Decision cards")
+
+    def test_files_paragraph(self):
+        self.assertIn("`ledger-archive.json` (`{\"version\": 1, \"tasks\": [...]}`) holds done tasks whose work is over, "
+                      "each with `archived` (UTC time): `pa-ledger archive` moves them there from `ledger.json`, and "
+                      "`pa-task` moves one back before it changes it. Only those two tools write it, never you or a "
+                      "worker. Read it only when you need a done task's detail; the tools that need done tasks read it "
+                      "themselves.", self.files)
+
+    def test_pass_step_runs_it(self):
+        self.assertIn("4. Write the ledger again, with its `context` checkpoint, before you end your turn, and "
+                      "before any long wait. After the last ledger write of a pass that wrote the ledger, run "
+                      "`pa-ledger archive`.", self.passes)
+
+    def test_restart_reads_the_live_ledger_only(self):
+        self.assertNotIn("ledger-archive.json", self.restart)
+        self.assertNotIn("pa-ledger", self.restart)
+
+
 if __name__ == "__main__":
     unittest.main()

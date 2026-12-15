@@ -727,6 +727,11 @@ class AC6EditorRule(GuardTest):
         path = os.path.join(self.state, "task-order.json")
         self.assertEqual(self.edit(path), EDIT.format(path))
 
+    def test_ledger_archive_is_state(self):  # written only by pa-ledger archive and pa-task
+        self.assertIn("ledger-archive.json", guard.STATE_FILES)
+        path = os.path.join(self.state, "ledger-archive.json")
+        self.assertEqual(self.edit(path), EDIT.format(path))
+
     def test_links_are_resolved(self):
         link = os.path.join(self.repo, "src", "innocent.txt")
         if not os.path.lexists(link):

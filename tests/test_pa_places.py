@@ -363,6 +363,16 @@ class Tasks(Base):  # R24: pa-places tasks
         self.assertIn("no ranked tasks", self.ok("tasks"))
         self.assertEqual(json.loads(self.ok("tasks", "--json"))["tasks"], [])
 
+    def test_after_an_archived_task_is_done(self):  # an archived id counts as done; archived tasks are not ranked
+        self.ledger([{"id": "t-1", "state": "queued", "created": "2026-11-01T00:00:00Z"},
+                     {"id": "t-2", "state": "queued", "created": "2026-11-02T00:00:00Z", "after": ["t-9", "t-1", "t-8"]}])
+        dump({"version": 1, "tasks": [{"id": "t-9", "state": "done", "archived": "2026-11-20T00:00:00Z"},
+                                      {"id": "t-1", "state": "done", "archived": "2026-11-20T00:00:00Z"}]},
+             self.path("ledger-archive.json"))
+        data = json.loads(self.ok("tasks", "--json"))
+        self.assertEqual([r["id"] for r in data["tasks"]], ["t-1", "t-2"])
+        self.assertEqual({r["id"]: r["after"] for r in data["tasks"]}["t-2"], ["t-1", "t-8"])  # the live t-1 wins
+
     def test_read_only_and_allowed_in_a_worker(self):  # R1: no tool writes task-order.json
         self.ledger([{"id": "t-1", "state": "queued", "workers": [{"address": "t77", "role": "build"}]}])
         os.environ["HC_TERMINAL_ID"] = "t77"
