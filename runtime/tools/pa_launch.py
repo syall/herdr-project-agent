@@ -27,7 +27,7 @@ TOOLS = os.path.dirname(os.path.realpath(__file__))
 # command -> the tool module whose code runs for it (what install.sh linked it to before t-147)
 COMMANDS = {}
 for _tool, _names in (
-        ("pa", "pa-start pa-session pa-claude pa-codex pa-profile pa-peers pa-pass pa-cleanup pa-doctor pa-task "
+        ("pa", "pa-start pa-session pa-claude pa-codex pa-profile pa-peers pa-pass pa-cleanup pa-doctor pa-task pa-ledger "
                "pa-decide pa-sync pa-core-check pa-stamp pa-restart pa-context"),
         ("pa_hooks", "pa-gate pa-hooks pa-hook pa-full-suite pa-run pa-worktree pa-worktree-allow pa-worker pa-trust"),
         ("pa_costs", "pa-costs"),

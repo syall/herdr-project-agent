@@ -847,9 +847,11 @@ def space_facts(ctx):
     if "journal" not in ctx:
         directory = ctx["directory"]
         try:
-            ctx["ledger"] = pa.read_json(os.path.join(directory, "ledger.json"), {}) or {}
+            ledger = pa.read_json(os.path.join(directory, "ledger.json"), {}) or {}
         except (OSError, ValueError):
-            ctx["ledger"] = {}
+            ledger = {}
+        live = ledger.get("tasks") if isinstance(ledger, dict) and isinstance(ledger.get("tasks"), list) else []
+        ctx["ledger"] = dict(ledger if isinstance(ledger, dict) else {}, tasks=pa.all_tasks(directory, live))
         entries, _bad = read_lines(os.path.join(directory, "journal.jsonl"))
         journal = []
         for e in entries:
@@ -2066,7 +2068,8 @@ def summarize(directory, rows, records, table, price_problem, profile_name, now,
         ledger = pa.read_json(os.path.join(directory, "ledger.json"), {}) or {}
     except (OSError, ValueError):
         ledger = {}
-    tasks = {t.get("id"): t for t in ledger.get("tasks", []) or [] if isinstance(t, dict) and t.get("id")}
+    live = ledger.get("tasks") if isinstance(ledger, dict) and isinstance(ledger.get("tasks"), list) else []
+    tasks = {t.get("id"): t for t in pa.all_tasks(directory, live) if t.get("id")}
     total, recon_money, unpriced, missing = Bucket(), 0.0, 0, set()
     kinds_total = zero()
     acts, task_b, phases, task_phase, task_sessions, task_split = {}, {}, {}, {}, {}, set()
@@ -4513,7 +4516,7 @@ def task_for(directory, name):
     if not name:
         return None
     try:
-        tasks = [t.get("id") for t in (pa.read_json(os.path.join(directory, "ledger.json"), {}) or {}).get("tasks", []) if t.get("id")]
+        tasks = [t.get("id") for t in pa.all_tasks(directory) if t.get("id")]
     except (OSError, ValueError, AttributeError):
         tasks = []
     for tid in sorted(tasks, key=len, reverse=True):

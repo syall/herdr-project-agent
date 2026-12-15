@@ -219,6 +219,14 @@ export function taskSections(tasks, ranking) {
   return out;
 }
 
+// The Tasks tab's tasks: the ledger's, then the archived ones (ledger-archive.json) whose id is not live, the first
+// of each id. Only objects with a string id are taken from the archive.
+export function withArchive(live, archived) {
+  const out = Array.isArray(live) ? [...live] : [], ids = new Set(out.map((t) => t?.id));
+  for (const t of Array.isArray(archived) ? archived : []) if (obj(t) && typeof t.id === "string" && t.id && !ids.has(t.id)) { ids.add(t.id); out.push(t); }
+  return out;
+}
+
 // R18: "waits for t-002 (after)" on a row whose after tasks are not all done; null when none.
 export const afterLine = (ids) => (Array.isArray(ids) && ids.length ? `waits for ${ids.join(", ")} (after)` : null);
 

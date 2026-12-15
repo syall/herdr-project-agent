@@ -21,7 +21,7 @@ import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeSta
 import { RulesPane, arm, armHolds, fieldState, noticeText as rulesNotice, mergeNotices as mergeRuleNotices } from "./rules.js"; // arm, armHolds: the two-click Delete (ARM_WAIT, 10 s)
 import { queueRows, queueLabel, renderQueue, at as atZone } from "./queue.js"; // t-055: the Queue view (read only)
 import { placesRows, renderPlaces, pinsAfter, orderText, NOTICE as ORDER_NOTICE } from "./places.js"; // t-083 J2: places and the start order (Tasks)
-import { readTaskOrder, effectiveTasks, hasTaskOrder, moveTask, startNextOrder, pruneOrder, freshOrder, taskOrderText, taskSections, foldLine, chipText, afterLine, orderLine as taskOrderLine, doneLine, workerItem, NOTICE as TASK_ORDER_NOTICE } from "./tasks.js"; // t-097 J2: the person's task order (Tasks)
+import { readTaskOrder, effectiveTasks, hasTaskOrder, moveTask, startNextOrder, pruneOrder, freshOrder, taskOrderText, taskSections, withArchive, foldLine, chipText, afterLine, orderLine as taskOrderLine, doneLine, workerItem, NOTICE as TASK_ORDER_NOTICE } from "./tasks.js"; // t-097 J2: the person's task order (Tasks)
 import { SetupPane } from "./setup.js";
 import { Keeper, idleShell } from "./keeper.js";
 import { WorkerPane } from "./worker.js";
@@ -54,9 +54,9 @@ const COALESCE = 2000; // t-053: a background trigger (timer, watch) starts at m
 const BG = Object.freeze({ background: true });
 // t-053: the watch batch paths, under the shown local space's folder, that the panel shows (a heartbeat, a log, the lock,
 // the session log, the cost records and other spaces' folders reload nothing; the root itself: everything).
-const SHOWN_PATH = /^(agent\.json|launcher\.json|ledger\.json|schedule\.json|pass-request\.json|rules\.json|queue\.json|decisions(\/[^/]+)?|evidence(\/[^/]+(\/(?!build\.log$)[^/]+)?)?|costs\/summary\.json)$/;
+const SHOWN_PATH = /^(agent\.json|launcher\.json|ledger\.json|ledger-archive\.json|schedule\.json|pass-request\.json|rules\.json|queue\.json|decisions(\/[^/]+)?|evidence(\/[^/]+(\/(?!build\.log$)[^/]+)?)?|costs\/summary\.json)$/;
 // A part of loadSpace's result that did not answer (its `unknown`), and the fields it fills.
-const PARTS = { ledger: ["ledger"], profile: ["profile", "profileDir"], schedule: ["schedule"], request: ["request"] };
+const PARTS = { ledger: ["ledger"], profile: ["profile", "profileDir"], schedule: ["schedule"], request: ["request"], archive: ["archive"] };
 const NOTE = "Note for the Project Agent (optional)";
 // t-046: the Other row every card has, and the hints under Submit while it is picked (the field is the answer then).
 const OTHER_DETAIL = "Your own answer, in your words. The Project Agent acts on it as written; no tool's action runs on it.";
@@ -1706,7 +1706,7 @@ export default class ProjectAgent extends View {
     const stateText = { offline: "Machine offline · status unknown", unknown: "Status unknown", restarting: "Restarting…", restoring: "Restoring…", reopening: "Reopening…", down: "Not running" }[known];
     // Newest first: by when a task last changed (else when it was made), then by id.
     const stamp = (x) => String(x.updated ?? x.created ?? "");
-    const tasks = [...(data.ledger?.tasks ?? [])].sort((x, y) => stamp(y).localeCompare(stamp(x)) || String(y.id ?? "").localeCompare(String(x.id ?? ""), undefined, { numeric: true }));
+    const tasks = withArchive(data.ledger?.tasks, data.archive).sort((x, y) => stamp(y).localeCompare(stamp(x)) || String(y.id ?? "").localeCompare(String(x.id ?? ""), undefined, { numeric: true }));
     // One section per state, in the order that needs you first; ranked sections in the task order (t-097 J2, R5).
     const tasksOrder = this.taskOrderOf(data);
     const sections = taskSections(tasks, tasksOrder.ranking);

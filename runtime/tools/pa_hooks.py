@@ -2090,15 +2090,15 @@ def cmd_gate(args):
     if not space:
         base = os.path.join(pa.ROOT, "spaces")
         owners = [n for n in (os.listdir(base) if os.path.isdir(base) else [])
-                  if any(t.get("id") == args.task for t in (pa.read_json(os.path.join(base, n, "ledger.json"), {}) or {}).get("tasks", []))]
+                  if any(t.get("id") == args.task for t in pa.all_tasks(os.path.join(base, n)))]
         if len(owners) != 1:
             raise pa.Problem("pass --space <id> ({} spaces have a task {})".format(len(owners), args.task))
         space = owners[0]
     directory, _agent, _profile = load_context(space)
     ledger = pa.read_json(os.path.join(directory, "ledger.json"), {}) or {}
-    task = next((t for t in ledger.get("tasks", []) if t.get("id") == args.task), None)
+    task = next((t for t in pa.all_tasks(directory, ledger.get("tasks", [])) if t.get("id") == args.task), None)
     if not task:
-        raise pa.Problem("no task {} in {}".format(args.task, os.path.join(directory, "ledger.json")))
+        raise pa.Problem("no task {} in {} or {}".format(args.task, os.path.join(directory, "ledger.json"), pa.LEDGER_ARCHIVE))
     phase = (args.phase or "review").lower()
     if phase not in PHASES:
         raise pa.Problem("unknown phase {!r}; one of {}".format(phase, ", ".join(PHASES)))

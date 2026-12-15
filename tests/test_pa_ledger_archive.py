@@ -49,7 +49,7 @@ STAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 def done(tid, **extra):
     """A done task whose work is over: every worker finished, no worktree, updated U1."""
     return dict({"id": tid, "title": "Title of {}".format(tid), "state": "done", "worktree": None,
-                 "workers": [{"address": "t5", "role": "build", "name": tid + "-w", "finished": True}],
+                 "workers": [{"address": "t5", "role": "build", "name": "{}-w".format(tid), "finished": True}],
                  "created": U1, "updated": U1}, **extra)
 
 

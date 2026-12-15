@@ -20,7 +20,7 @@ TMP = os.path.realpath(tempfile.mkdtemp(prefix="t147-launch-"))
 # What install.sh linked each command to before t-147 (main 6541313): the launcher must run the same tool.
 BEFORE = {
     "pa.py": "pa-start pa-session pa-claude pa-codex pa-profile pa-peers pa-pass pa-cleanup pa-doctor pa-task "
-             "pa-decide pa-sync pa-core-check pa-stamp pa-restart pa-context",
+             "pa-ledger pa-decide pa-sync pa-core-check pa-stamp pa-restart pa-context",
     "pa_hooks.py": "pa-gate pa-hooks pa-hook pa-full-suite pa-run pa-worktree pa-worktree-allow pa-worker pa-trust",
     "pa_costs.py": "pa-costs",
     "pa_places.py": "pa-places",

@@ -204,10 +204,10 @@ export async function loadProfile(space, profileProp, cx) {
   return bad(profile) ? { answered: false } : { answered: true, profile: profile.value };
 }
 
-// { agent, ledger, profile, errors, unknown } for a space; agent is null when it has no Project Agent
+// { agent, ledger, profile, archive, errors, unknown } for a space; agent is null when it has no Project Agent
 // (timedOut: agent.json did not answer). With `cx`, each read gives up after READ_LIMIT. After
 // agent.json, the other reads run at the same time; the error lines keep their order. unknown: the
-// parts ("ledger", "profile", "schedule", "request") whose read did not answer with content (it timed
+// parts ("ledger", "profile", "schedule", "request", "archive") whose read did not answer with content (it timed
 // out or was not valid JSON; for the profile, also config.json when it was needed): their value is
 // null here, and the caller must not take it for "none". A missing file is an answer. A thrown read
 // rejects the load, as before.
@@ -226,14 +226,16 @@ export async function loadSpace(space, profileProp, cx) {
     }
     return name ? readJson(`${root}/profiles/${name}/profile.json`, on, cx) : { value: null };
   };
-  const [ledger, profile, schedule, request] = await Promise.all([readJson(`${dir}/ledger.json`, on, cx), profileRead(), readJson(`${dir}/schedule.json`, on, cx), readJson(`${dir}/pass-request.json`, on, cx)]);
+  const [ledger, profile, schedule, request, archive] = await Promise.all([readJson(`${dir}/ledger.json`, on, cx), profileRead(), readJson(`${dir}/schedule.json`, on, cx), readJson(`${dir}/pass-request.json`, on, cx), readJson(`${dir}/ledger-archive.json`, on, cx)]);
   if (ledger.error) errors.push(`ledger.json: ${ledger.error}`);
   if (schedule.error) errors.push(`schedule.json: ${schedule.error}`);
   if (profile.error) errors.push(`profile ${name}: ${profile.error}`);
   if (nameUnknown === "timed out") errors.push("config.json: timed out");
   const unanswered = (r) => Boolean(r.timedOut || r.error);
-  const unknown = [["ledger", unanswered(ledger)], ["profile", Boolean(nameUnknown) || unanswered(profile)], ["schedule", unanswered(schedule)], ["request", unanswered(request)]].filter(([, u]) => u).map(([part]) => part);
-  return { agent: agent.value, ledger: ledger.value, profile: profile.value, schedule: schedule.value, request: request.value, profileDir: `${root}/profiles/${name}`, errors, dir, unknown };
+  const unknown = [["ledger", unanswered(ledger)], ["profile", Boolean(nameUnknown) || unanswered(profile)], ["schedule", unanswered(schedule)], ["request", unanswered(request)], ["archive", Boolean(archive.timedOut)]].filter(([, u]) => u).map(([part]) => part);
+  // ledger-archive.json (pa-ledger archive): its tasks; missing or not an object with a tasks list reads as none
+  const archived = Array.isArray(archive.value?.tasks) ? archive.value.tasks : [];
+  return { agent: agent.value, ledger: ledger.value, profile: profile.value, schedule: schedule.value, request: request.value, archive: archived, profileDir: `${root}/profiles/${name}`, errors, dir, unknown };
 }
 
 // Fills "{a.b}" from the task. Returns null when a field is missing or unsafe: a value

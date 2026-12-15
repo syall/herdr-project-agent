@@ -211,6 +211,59 @@ def local_id(value):
     return (value or "").split("/")[-1]
 
 
+# ---- the ledger archive -----------------------------------------------------------------------------------------
+# ledger-archive.json, beside ledger.json: {"version": 1, "tasks": [...]}, done tasks whose work is over, each with
+# `archived` (UTC). Written only by pa-ledger archive and pa-task, under .ledger.lock. Readers that need a done task
+# read both through all_tasks (the live copy wins on id); readers of live work read ledger.json alone.
+LEDGER_ARCHIVE = "ledger-archive.json"
+
+
+def task_id_ok(value):
+    """A task id a tool reads from either ledger file: ID's characters, not starting with "-"."""
+    return isinstance(value, str) and bool(ID.match(value)) and not value.startswith("-")
+
+
+def archive_doc(directory):
+    """(doc, problem) of ledger-archive.json: (None, None) when there is none; (None, why) when it is a symlink (never
+    followed) or not an object with a tasks list; else (doc, None)."""
+    path = os.path.join(directory, LEDGER_ARCHIVE)
+    if os.path.islink(path):
+        return None, "is a symlink"
+    if not os.path.lexists(path):
+        return None, None
+    try:
+        with open(path) as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        return None, "is not valid JSON ({})".format(e)
+    if not isinstance(doc, dict) or not isinstance(doc.get("tasks"), list):
+        return None, "has no tasks list"
+    return doc, None
+
+
+def read_ledger_archive(directory):
+    """(tasks, problem): the archive's task objects with a valid id, the first of each id; [] when there is no
+    readable archive (problem says why, None when there is none)."""
+    doc, problem = archive_doc(directory)
+    out, seen = [], set()
+    for t in (doc or {}).get("tasks") or []:
+        if isinstance(t, dict) and task_id_ok(t.get("id")) and t["id"] not in seen:
+            seen.add(t["id"])
+            out.append(t)
+    return out, problem
+
+
+def all_tasks(directory, live=None):
+    """Every task a reader of done tasks needs: the live ones (ledger.json's, or `live` when given), then the archived
+    ones whose id is not live."""
+    if live is None:
+        ledger = read_json_safe(os.path.join(directory, "ledger.json"))
+        live = ledger.get("tasks") if isinstance(ledger, dict) and isinstance(ledger.get("tasks"), list) else []
+    live = [t for t in live if isinstance(t, dict)]
+    ids = {t.get("id") for t in live}
+    return live + [t for t in read_ledger_archive(directory)[0] if t["id"] not in ids]
+
+
 # ---- profiles ---------------------------------------------------------------------------------
 
 def config():
@@ -5838,9 +5891,32 @@ def cmd_doctor(args):
             for t in [t for t in ledger["tasks"] if isinstance(t, dict)]:
                 if not t.get("id") or t.get("state") not in states:
                     problems.append("ledger.json: task {!r} has state {!r}".format(t.get("id"), t.get("state")))
+            for i in ids:
+                if i and not task_id_ok(i):
+                    problems.append("ledger.json: task id {!r} is not a valid id".format(i))
             if len(ids) != len(set(ids)):
                 problems.append("ledger.json: two tasks share an id")
             notes.append("{} tasks, pass {}".format(len(ids), ledger.get("passCount", 0)))
+    doc, why = archive_doc(directory)
+    if why:
+        problems.append("{}: {} (read as no archive; pa-ledger archive will not write over it)".format(LEDGER_ARCHIVE, why))
+    elif doc is not None:
+        listed = doc["tasks"]
+        for t in listed:
+            if not isinstance(t, dict):
+                problems.append("{}: task {!r} is not an object".format(LEDGER_ARCHIVE, t))
+            elif not task_id_ok(t.get("id")):
+                problems.append("{}: task id {!r} is not a valid id (not read)".format(LEDGER_ARCHIVE, t.get("id")))
+            elif t.get("state") != "done":
+                problems.append("{}: task {!r} has state {!r}".format(LEDGER_ARCHIVE, t.get("id"), t.get("state")))
+        arch_ids = [t["id"] for t in listed if isinstance(t, dict) and task_id_ok(t.get("id"))]
+        for i in sorted({i for i in arch_ids if arch_ids.count(i) > 1}):
+            problems.append("{}: two tasks share an id ({}; the first is read)".format(LEDGER_ARCHIVE, i))
+        live_ids = {t.get("id") for t in (ledger or {}).get("tasks") or [] if isinstance(t, dict)} if isinstance((ledger or {}).get("tasks"), list) else set()
+        both = sorted(set(arch_ids) & live_ids)
+        if both:
+            notes.append("in both ledger.json and {} (the live copy is read; pa-ledger archive settles it): {}".format(LEDGER_ARCHIVE, ", ".join(both)))
+        notes.append("{} archived task(s)".format(len(set(arch_ids))))
     if any(p.startswith("ledger.json") for p in problems) and os.path.exists(os.path.join(directory, "ledger.last-good.json")):
         notes.append("ledger.last-good.json holds the last ledger that parsed; compare it with journal.jsonl before restoring")
     rules = load("rules.json")
@@ -6114,6 +6190,137 @@ def open_cards(directory):
     return out
 
 
+def task_record_above(start):
+    """The worktree task record (.claude/pa-task.json) in start or a folder above it, else None."""
+    folder = os.path.realpath(start)
+    while True:
+        if read_json_safe(os.path.join(folder, ".claude", "pa-task.json")):
+            return folder
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return None
+        folder = parent
+
+
+def refuse_ledger_worker(ledger):
+    """Workers never move tasks between the ledger files: a task record above this folder, or this terminal is a
+    worker of a ledger task."""
+    if task_record_above(os.getcwd()):
+        raise Problem("workers do not run pa-ledger archive (this folder is a task's worktree); say in your report what is done")
+    me = local_id(os.environ.get("HC_TERMINAL_ID") or "")
+    for t in ledger.get("tasks") or [] if me else []:
+        for w in (t.get("workers") or []) if isinstance(t, dict) and isinstance(t.get("workers"), list) else []:
+            if isinstance(w, dict) and local_id(str(w.get("address") or "")) == me:
+                raise Problem("workers do not run pa-ledger archive ({} is a worker of {} in the ledger)".format(me, t.get("id")))
+
+
+def queued_task_ids(directory):
+    """The task ids of queue.json's planned and waiting entries; Problem when the file is not a queue file."""
+    path = os.path.join(directory, "queue.json")
+    if not os.path.lexists(path):
+        return set()
+    data = read_json_safe(path)
+    if not isinstance(data, dict) or not isinstance(data.get("repos"), dict):
+        raise Problem("queue.json is not a valid queue file; nothing was moved")
+    return {e.get("task") for rec in data["repos"].values() if isinstance(rec, dict)
+            for key in ("planned", "entries") if isinstance(rec.get(key), list) for e in rec[key] if isinstance(e, dict)}
+
+
+def work_over(task, queued, cards):
+    """True for a done task with a valid id whose every worker finished, every worktree removed, with no queue entry
+    and no open card."""
+    workers = task.get("workers")
+    return (task_id_ok(task.get("id")) and task.get("state") == "done"
+            and (workers is None or isinstance(workers, list) and all(isinstance(w, dict) and w.get("finished") for w in workers))
+            and (task.get("worktrees") is None or isinstance(task.get("worktrees"), list)) and not task_worktrees(task)
+            and task["id"] not in queued and task["id"] not in cards)
+
+
+def archive_copy_wins(live, archived):
+    """For a task in both files: the archive copy wins only when the live one is done and the archive's `updated` is
+    later (both parsed as UTC; a tie or an unreadable time keeps the live one)."""
+    if live.get("state") != "done":
+        return False
+    times = [parse_time(t.get("updated")) if isinstance(t.get("updated"), str) else None for t in (live, archived)]
+    return None not in times and times[1] > times[0]
+
+
+def cmd_ledger(args):
+    """pa-ledger archive: moves the done tasks whose work is over from ledger.json to ledger-archive.json (the archive
+    written first, then the ledger), and settles a task found in both files. --dry-run lists and writes nothing."""
+    directory, _agent = space_for_command(args.space)
+    ledger_path, archive_path = os.path.join(directory, "ledger.json"), os.path.join(directory, LEDGER_ARCHIVE)
+    with open(os.path.join(directory, ".ledger.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ledger = read_json_safe(ledger_path)
+        if not isinstance(ledger, dict) or not isinstance(ledger.get("tasks"), list):
+            raise Problem("ledger.json is missing or broken; run pa-doctor")
+        if not args.dry_run:
+            refuse_ledger_worker(ledger)
+        doc, problem = archive_doc(directory)
+        if problem:
+            raise Problem("{} {}; nothing was moved (run pa-doctor)".format(LEDGER_ARCHIVE, problem))
+        doc = doc if doc is not None else {"version": 1, "tasks": []}
+        live = ledger["tasks"]
+        counts = {}
+        for t in live:
+            if isinstance(t, dict) and task_id_ok(t.get("id")):
+                counts[t["id"]] = counts.get(t["id"], 0) + 1
+        single = {t["id"]: t for t in live if isinstance(t, dict) and counts.get(t.get("id")) == 1}
+        archived = {t["id"]: t for t in read_ledger_archive(directory)[0]}
+        drop_live = {i for i in set(single) & set(archived) if archive_copy_wins(single[i], archived[i])}
+        drop_archive = (set(single) & set(archived)) - drop_live
+        queued, cards = queued_task_ids(directory), open_cards(directory)
+        moved = [t for i, t in single.items() if i not in drop_live and work_over(t, queued, cards)]
+        ids = [t["id"] for t in moved] + sorted(drop_live)
+        if args.dry_run:
+            print("Would move {} task(s) to {}{}".format(len(ids), LEDGER_ARCHIVE, ": " + ", ".join(ids) if ids else "."))
+            if drop_archive:
+                print("Would drop the archive copy of {} (the live one wins)".format(", ".join(sorted(drop_archive))))
+            return
+        if not ids and not drop_archive:
+            print("Moved 0 task(s) to {}.".format(LEDGER_ARCHIVE))
+            return
+        stamp = now()
+        if moved or drop_archive:
+            doc["tasks"] = [t for t in doc["tasks"] if not (isinstance(t, dict) and t.get("id") in drop_archive)] + \
+                [dict(t, archived=stamp) for t in moved]
+            write_json(archive_path, doc)
+        gone = set(ids)
+        if gone:
+            ledger["tasks"] = [t for t in live if not (isinstance(t, dict) and t.get("id") in gone)]
+            write_json(ledger_path, ledger)
+        line = {"at": stamp, "by": "pa-ledger", "trigger": "archive", "tasks": ids,
+                "why": "moved {} done task(s) to {}".format(len(ids), LEDGER_ARCHIVE)}
+        if drop_archive:
+            line["dropped"] = sorted(drop_archive)
+            line["why"] += "; dropped the archive copy of {} (the live one wins)".format(", ".join(sorted(drop_archive)))
+        with open(os.path.join(directory, "journal.jsonl"), "a") as journal:
+            journal.write(json.dumps(line) + "\n")
+    print("Moved {} task(s) to {}{}".format(len(ids), LEDGER_ARCHIVE, ": " + ", ".join(ids) if ids else "."))
+    if drop_archive:
+        print("Dropped the archive copy of {} (the live one wins).".format(", ".join(sorted(drop_archive))))
+
+
+def unarchive_task(directory, ledger, ledger_path, task_id, action):
+    """Moves task_id from ledger-archive.json back into `ledger` (written first, then the archive without it), drops
+    `archived` and journals it. Called under .ledger.lock. Returns the task, or None when the archive has no such
+    task."""
+    doc, _problem = archive_doc(directory)
+    found = next((t for t in read_ledger_archive(directory)[0] if t["id"] == task_id), None)
+    if doc is None or found is None:
+        return None
+    task = {k: v for k, v in found.items() if k != "archived"}
+    ledger["tasks"].append(task)
+    write_json(ledger_path, ledger)
+    doc["tasks"] = [t for t in doc["tasks"] if not (isinstance(t, dict) and t.get("id") == task_id)]
+    write_json(os.path.join(directory, LEDGER_ARCHIVE), doc)
+    with open(os.path.join(directory, "journal.jsonl"), "a") as journal:
+        journal.write(json.dumps({"at": now(), "by": "person", "trigger": "archive", "tasks": [task_id], "to": "ledger",
+                                  "why": "moved task {} back from {} to ledger.json for pa-task {}".format(task_id, LEDGER_ARCHIVE, action)}) + "\n")
+    return task
+
+
 # t-097 R18, R19, R21: the state each new move takes a task from and to, and the notice the Project Agent gets.
 TASK_MOVES = {"next": (("queued",), "in-progress", "only a queued task"),
               "pause": (("in-progress", "investigating"), "queued", "only an in-progress or investigating task")}
@@ -6174,6 +6381,8 @@ def cmd_task(args):
         if not ledger or not isinstance(ledger.get("tasks"), list):
             raise Problem("ledger.json is missing or broken; run pa-doctor")
         task = next((t for t in ledger["tasks"] if t.get("id") == args.task), None)
+        if task is None and args.action != "restore":
+            task = unarchive_task(directory, ledger, ledger_path, args.task, args.action)
         stamp, note = now(), None
         if args.action == "restore":
             found = sorted(n for n in (os.listdir(trash) if os.path.isdir(trash) else []) if n.startswith(args.task + "@"))
@@ -6581,6 +6790,15 @@ def main():
         parser.add_argument("--days", type=float, default=ARCHIVE_DAYS, help="archive: cards answered more than this many days ago (default {})".format(ARCHIVE_DAYS))
         parser.add_argument("--dry-run", action="store_true", help="archive: list what would move, move nothing")
         return cmd_task(parser.parse_args())
+    if kind == "pa-ledger":
+        parser.description = ("archive: move done tasks whose work is over (every worker finished, every worktree removed, no "
+                              "merge-queue entry, no open card) from ledger.json to {}; a task in both files is settled "
+                              "(the live copy, unless it is done and the archive's updated is later). --dry-run: list, write "
+                              "nothing.".format(LEDGER_ARCHIVE))
+        parser.add_argument("action", choices=("archive",))
+        parser.add_argument("--space")
+        parser.add_argument("--dry-run", action="store_true", help="list what would move, write nothing")
+        return cmd_ledger(parser.parse_args())
     if kind == "pa-decide":
         parser.add_argument("card")
         parser.add_argument("--answer", help="one of the card's option labels, or Other for the person's own answer")
@@ -6646,7 +6864,7 @@ def main():
         parser.add_argument("--dirty", action="store_true", help="the checkout had uncommitted changes")
         parser.add_argument("--synced-from", help="the machine pa-sync copied from")
         return cmd_stamp(parser.parse_args())
-    raise Problem("invoke as pa-start, pa-session, pa-claude, pa-codex, pa-profile, pa-peers, pa-pass, pa-cleanup, pa-doctor, pa-task, pa-decide, pa-sync, pa-core-check, pa-stamp, pa-restart or pa-context")
+    raise Problem("invoke as pa-start, pa-session, pa-claude, pa-codex, pa-profile, pa-peers, pa-pass, pa-cleanup, pa-doctor, pa-task, pa-ledger, pa-decide, pa-sync, pa-core-check, pa-stamp, pa-restart or pa-context")
 
 
 if __name__ == "__main__":

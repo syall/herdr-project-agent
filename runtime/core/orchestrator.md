@@ -28,7 +28,7 @@ worker report, an answered decision ("decision d-007 answered"), or "scheduled p
    `pa-places next`. A task the person reopened is not ready until they have said what they
    want done.
 4. Write the ledger again, with its `context` checkpoint, before you end your turn, and
-   before any long wait.
+   before any long wait. After the last ledger write of a pass that wrote the ledger, run `pa-ledger archive`.
 
 Each pass adds 1 to `passCount` in its first ledger write; every journal line and the
 checkpoint of that pass carry that number. A pass ends with your turn.
@@ -156,7 +156,7 @@ A worker's `place` is the kind of place the worker was started for (`working`, `
 A worker's `finished`, `closed`, `closedBy`, `report`, `keep`, `keptAt`, `keepQuote`,
 `unkeptAt` and `unkeepQuote` are written by `pa-worker close` and `pa-worker keep`, and
 the top-level `workerPolicy` by `pa-worker close --leftovers`; never write them by hand,
-and keep them when you write the ledger.
+and keep them when you write the ledger. `ledger-archive.json` (`{"version": 1, "tasks": [...]}`) holds done tasks whose work is over, each with `archived` (UTC time): `pa-ledger archive` moves them there from `ledger.json`, and `pa-task` moves one back before it changes it. Only those two tools write it, never you or a worker. Read it only when you need a done task's detail; the tools that need done tasks read it themselves.
 `journal.jsonl`, append only, one JSON object per line:
 `{"at":"<UTC time>","pass":12,"trigger":"message|report|decision|scheduled|manual","task":"t-003","from":"plan","to":"build","why":"..."}`
 On a line about a worker, add `worker` (its address), `round` (see Rounds), and for

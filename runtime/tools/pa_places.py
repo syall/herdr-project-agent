@@ -830,8 +830,8 @@ def cmd_limits(args):
 
 def task_rows(st):
     """One row per ranked task (R24): rank (its place in the whole ranking), id, state, source, paused, the after
-    tasks not done (an id not in the ledger counts as not done), its first open card, hidden, quote."""
-    states = {t.get("id"): t.get("state") for t in st.tasks}
+    tasks not done (an id in neither ledger file counts as not done; an archived one is done unless a live one has it), its first open card, hidden, quote."""
+    states = {t.get("id"): t.get("state") for t in pa.all_tasks(st.directory, st.tasks)}
     by_id = {}
     for t in st.tasks:
         by_id.setdefault(t.get("id"), t)

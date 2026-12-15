@@ -7531,8 +7531,8 @@ cases["P211-archived-in-done"] = async () => { // archived tasks show in Done an
   check(text.includes("Archived nine"), `the archived task is drawn (got ${text})`);
   check(text.includes("waits for t-3 (after)") && !text.includes("waits for t-9"), `after an archived task: done; the live t-3 is not (got ${text})`);
   check(!text.includes("Old copy of three"), `the live copy wins (got ${text})`);
-  const done = text.slice(text.indexOf("done"));
-  check(done.includes("Archived nine"), `in Done (got ${text})`);
+  const done = text.indexOf("▾ | done | 1 |");
+  check(done >= 0 && text.indexOf("Archived nine") > done, `in Done (got ${text})`);
   check(g.__issued.some((x) => x.kind === "read" && String(x.path).endsWith("/ledger-archive.json")), "the archive is read");
   ({ v } = await orderWorld({ tasks, archive: "{nope", unfold: ["done"] })); await settle();
   text = look(v).text;
