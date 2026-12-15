@@ -7539,6 +7539,27 @@ cases["P211-archived-in-done"] = async () => { // archived tasks show in Done an
   check(text.includes("waits for t-9, t-3 (after)") && !text.includes("Archived nine"), `a broken archive is no archive (got ${text})`);
 };
 
+cases["P211-2-archived-readers"] = async () => { // round 2 (REVIEW F2): the Queue's Merged item, a closed card's task actions and the Files evidence shortcuts read the archive; live wins on id
+  world();
+  g.__files[`:${DIR}/ledger.json`] = JSON.stringify({ tasks: [{ id: "t-1", title: "Live one", state: "in-progress", updated: "2026-12-01T00:00:00Z" }] });
+  g.__files[`:${DIR}/ledger-archive.json`] = JSON.stringify({ version: 1, tasks: [{ id: "t-9", title: "Archived nine", state: "done", updated: "2026-12-02T00:00:00Z", archived: "2026-12-03T00:00:00Z" },
+    { id: "t-1", title: "Old copy of one", state: "done", updated: "2026-11-01T00:00:00Z" }] });
+  g.__files[`:/home/u/.config/herdr-pa/profiles/test/profile.json`] = JSON.stringify({ name: "test", actions: [{ on: "task", label: "Echo it", run: ["echo", "{id}"] }] });
+  g.__files[QPATH] = qDoc({ [QA]: qRepo([], { merged: [{ task: "t-9", job: null, tip: sha("1"), from: sha("a"), to: sha("b"), at: "2026-12-02T08:00:00Z", by: "queue", card: "d-9" }] }) });
+  g.__files[`:${DIR}/decisions/d-9.json`] = JSON.stringify({ id: "d-9", task: "t-9", status: "answered", answer: "A", question: "Q?", options: [{ label: "A" }], created: "2026-12-01T10:00:00Z", answered: "2026-12-01T11:00:00Z" });
+  g.__ls[`:${DIR}/decisions`] = ["d-9.json"];
+  g.__execOut = { ":evidence": { stdout: "t-9\tVERIFY.md\nt-1\tplan.md\n" } };
+  const v = await mount(); await settle();
+  const spots = (g.__shared["my-files.places"] ?? {})[S] ?? Object.values(g.__shared["my-files.places"] ?? {})[0] ?? [];
+  check(spots.some((x) => x.task === "t-9" && x.path.endsWith("/evidence/t-9") && x.detail === "Archived nine"), `Files: the archived task's evidence shortcut (got ${JSON.stringify(spots)})`);
+  check(!spots.some((x) => x.detail === "Old copy of one"), `Files: the live copy wins (got ${JSON.stringify(spots)})`);
+  await click(v, "pa-older"); await settle();
+  check(Boolean(look(v).clicks["act-t-9-0"]), `a closed card of an archived task: its task's actions (have ${Object.keys(look(v).clicks).filter((k) => k.startsWith("act-"))})`);
+  await click(v, "view-queue"); await settle();
+  const mt = inspect(P142.find(v.render(cx), "queue-merged-0-0") ?? {}).text;
+  check(/^t-9 \| Archived nine \| done \| merged/.test(mt) && Boolean(look(v).clicks["queue-merged-task-0-0"]), `Queue: the archived task's Merged item is linked, with title and state (got ${mt})`);
+};
+
 cases["P97-8-pause"] = async () => { // R19: Pause runs pa-task pause, the rank unchanged; a paused row: the chip, Start next and Unpause
   const tasks = [tq("t-1", "in-progress", 1), tq("t-4", "investigating", 4), tq("t-2", "queued", 2, { paused: { at: "2026-11-19T10:00:00Z", by: "person" } }), tq("t-3", "review", 3)];
   const { v, path } = await orderWorld({ tasks });

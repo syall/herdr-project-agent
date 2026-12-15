@@ -450,5 +450,94 @@ class Readers(LedgerBase):
         self.assertEqual(pa_launch.COMMANDS.get("pa-ledger"), "pa")
 
 
+class RoundTwo(LedgerBase):  # REVIEW-archive F1, F3, F4; VERIFY-archive limit 2
+    def evidence(self, tid):
+        write(os.path.join(self.dir, "evidence", tid, "VERIFY.md"), "ok\n")
+
+    def test_list_shows_an_archived_task_and_its_evidence_is_not_orphaned(self):  # F1
+        self.archive(dict(done("t-9"), archived=U2))
+        self.tasks({"id": "t-2", "title": "Two", "state": "queued", "workers": []})
+        self.evidence("t-9")
+        self.evidence("t-gone")
+        code, out, err = self.run_pa("pa-task", "list", "--space", "sp1")
+        self.assertEqual(code, 0, out + err)
+        rows = out.splitlines()
+        self.assertTrue(any(r.startswith("t-9\tdone\t") for r in rows), out)
+        self.assertFalse(any(r.startswith("(no task)") and "evidence/t-9 " in r for r in rows), out)
+        self.assertTrue(any(r.startswith("(no task)") and "evidence/t-gone " in r for r in rows), out)
+
+    def test_list_live_copy_wins(self):  # F1
+        self.archive(dict(done("t-2"), title="Old copy", archived=U2))
+        self.tasks({"id": "t-2", "title": "Two", "state": "queued", "workers": []})
+        out = self.run_pa("pa-task", "list", "--space", "sp1")[1]
+        self.assertEqual([r.split("\t")[:2] for r in out.splitlines() if r.startswith("t-2")], [["t-2", "queued"]])
+
+    def test_recorded_paths_read_the_archive(self):  # F1 class: a removed worktree of an archived task stays recorded
+        self.archive(dict(done("t-9"), worktrees=[{"path": "/wt/t-9", "removed": U1}]))
+        self.tasks()
+        paths, unreadable = pa_hooks.recorded_paths(self.dir, {})
+        self.assertIn(os.path.realpath("/wt/t-9"), paths)
+        self.assertEqual(unreadable, [])
+
+    def test_recorded_paths_broken_archive_is_unreadable(self):  # F1 class: fails closed, as a broken ledger does
+        self.archive(text="{nope")
+        self.tasks()
+        _paths, unreadable = pa_hooks.recorded_paths(self.dir, {})
+        self.assertEqual([(u[0], u[2]) for u in unreadable], [("sp1", pa.LEDGER_ARCHIVE)])
+
+    def test_old_branches_read_the_archive(self):  # F1 class: removed worktrees of archived tasks are looked at
+        self.archive(dict(done("t-9"), worktrees=[{"path": "/wt/t-9", "removed": U1}]))
+        self.tasks()
+        seen = []
+        saved = pa_hooks.card_listing
+        pa_hooks.card_listing = lambda d: seen.append(d) or {}
+        try:
+            pa_hooks.old_branches(self.dir, {}, {}, {})
+        finally:
+            pa_hooks.card_listing = saved
+        self.assertEqual(seen, [self.dir])
+
+    def restore_world(self):
+        trash = os.path.join(self.dir, "trash", "t-1@2026-12-01T100000Z")
+        dump(done("t-1", state="queued"), os.path.join(trash, "task.json"))
+        os.makedirs(os.path.join(trash, "decisions"))
+        self.archive(dict(done("t-1"), archived=U2), dict(done("t-8"), archived=U2))
+        self.tasks({"id": "t-2", "state": "queued", "workers": []})
+
+    def test_restore_drops_the_archive_copy(self):  # F3
+        self.restore_world()
+        code, out, err = self.run_pa("pa-task", "restore", "t-1", "--space", "sp1")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.live_ids(), ["t-2", "t-1"])
+        self.assertEqual([t["id"] for t in self.archived()], ["t-8"])
+        lines = [l for l in self.journal() if l.get("trigger") == "archive" and l.get("dropped") == ["t-1"]]
+        self.assertEqual(len(lines), 1, self.journal())
+
+    def test_restore_without_an_archive_copy_writes_no_archive(self):  # F3 guard
+        self.restore_world()
+        self.archive(dict(done("t-8"), archived=U2))
+        before = raw(self.apath)
+        self.assertEqual(self.run_pa("pa-task", "restore", "t-1", "--space", "sp1")[0], 0)
+        self.assertEqual(raw(self.apath), before)
+        self.assertFalse([l for l in self.journal() if l.get("dropped")])
+
+    def test_archive_line_carries_pass_and_ledger_updated_is_set(self):  # F4
+        self.tasks(done("t-1"))
+        code, out, err = self.run_archive()
+        self.assertEqual(code, 0, out + err)
+        line = [l for l in self.journal() if l.get("by") == "pa-ledger"][-1]
+        self.assertEqual(line["pass"], 3)
+        self.assertEqual(self.ledger()["updated"], line["at"])
+
+    def test_a_removed_entry_for_the_worktree_path_counts_as_removed(self):  # VERIFY limit 2
+        self.tasks(done("t-1", worktree="/wt/t-1", worktrees=[{"path": "/wt/t-1", "removed": U1}]),
+                   done("t-3", worktree="/wt/t-3", worktrees=[{"path": "/wt/t-3"}]),
+                   done("t-4", worktree="/wt/t-4"))
+        code, out, err = self.run_archive()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.live_ids(), ["t-3", "t-4"])
+        self.assertEqual(self.archived()[0]["worktree"], "/wt/t-1")  # nulls nothing itself
+
+
 if __name__ == "__main__":
     unittest.main()
