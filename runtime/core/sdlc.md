@@ -41,17 +41,13 @@ worktree and reads `VERIFY-<job>.md` and `REVIEW-<job>.md`.
 ## Practices
 
 - Skills advise, hooks enforce: a policy that must always hold gets a hook.
-- A space's active rules bind every phase and outrank these defaults (never the Safety
-  rules): each handoff carries the ones for its job.
+- A space's active rules bind every phase and outrank these defaults (never the Safety rules): each handoff carries the ones for its job.
 - If a mistake cannot be taken back, it is a deny rule, not a prompt.
 - Separation of duties: the worker that wrote the code never reviews or approves it.
 - An agent fixing code cannot weaken the test for it.
+- Simplest build that meets the spec; comments describe code; the why goes in the commit and the change request.
 - Every worker's output ends as a change request with the same CI checks.
 - Add workers only while review keeps up.
-- Worker places and their limits are the rules' (`places`); the person's start order only says
-  which ready job starts first.
-- The full suite may run on another machine the person configured; a pass there counts, and
-  `pa-full-suite --local` runs it on this Mac (for a macOS-only check).
-- Other test commands run as `pa-run -- <command>` (failing-first: `pa-run --commit <base>
-  --overlay <test file> -- <command>`), on such a machine with the worktree's changes;
-  `pa-run --local` runs on this Mac only where a rule allows it.
+- Worker places and their limits are the rules' (`places`); the person's start order only says which ready job starts first.
+- The full suite may run on another machine the person configured; a pass there counts, and `pa-full-suite --local` runs it on this Mac (for a macOS-only check).
+- Other test commands run as `pa-run -- <command>` (failing-first: `pa-run --commit <base> --overlay <test file> -- <command>`), on such a machine with the worktree's changes; `pa-run --local` runs on this Mac only where a rule allows it.

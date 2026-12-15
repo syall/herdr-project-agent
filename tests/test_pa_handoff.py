@@ -456,7 +456,7 @@ class Round2(Base):
         _p, text, _ = self.ok("recheck", "t-1", "--round", "2", "--logic")
         self.assertIn("The round 1 check at {} passed with findings to fix (read {}/REVIEW.md); round 2 fixed them: "
                       "read FINDINGS.md".format(self.c["C2"], self.ev("t-1")), text)
-        self.assertIn("4. Review: each finding to fix is closed and nothing else changed.", text)
+        self.assertIn("4. Review: each finding to fix is closed and nothing else changed;", text)
         self.assertIn("Must-fix bar: breaks a fix, a verification point, safety or security.", text)
         self.assertNotIn("'## Must fix'", text)
 
@@ -484,6 +484,28 @@ class FixEveryFinding(Base):
                     self.assertNotIn(gone, text)
                 if argv[0] != "fix":
                     self.assertIn("Else Recorded limit or Nit: the next fix round fixes every finding.", text)
+
+
+class RightFirstTime(Base):
+    """The fix handoff asks for the builder's self-check; every review step flags needless complexity and task
+    context in new comments."""
+    LINE = "flag needless complexity and task context in new comments (worker.md reviewer role)"
+
+    def test_fix_has_self_check(self):
+        full = git(self.wt, "rev-parse", "HEAD")
+        write(os.path.join(self.ev("t-1"), "REVIEW.md"), "## Must fix\n\nF1\n\nChecked: {}\nVerdict: must fix (1)\n".format(full))
+        _p, text, _ = self.ok("fix", "t-1")
+        self.assertIn(" 4. Self-check (worker.md build role) before the report. 5. Append a 'Round 2' section", text)
+
+    def test_review_lines(self):
+        full = git(self.wt, "rev-parse", "HEAD")
+        write(os.path.join(self.ev("t-1"), "REVIEW.md"), "## Must fix\n\nF1\n\nChecked: {}\nVerdict: must fix (1)\n".format(full))
+        for argv, line in ((("check", "t-1"), "4. Review against each intent item; " + self.LINE + "."),
+                           (("recheck", "t-1", "--round", "2"), "nothing else changed; " + self.LINE + "."),
+                           (("review", "t-2"), "single tests only if you need them. Also " + self.LINE + ".")):
+            with self.subTest(argv=argv):
+                _p, text, _ = self.ok(*argv)
+                self.assertIn(line, text)
 
 
 class QueueWiring(unittest.TestCase):

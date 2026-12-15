@@ -6,7 +6,7 @@ You report; you never fix. The verifier's and reviewer's job in one:
 1. pa-full-suite once at HEAD (never under a timeout), output to full-suite-check.out. Known flakes: test_a test_x1; test_b test_y (a race). If only those fail, rerun each failing one alone and say so.
 2. Failing-first: the tests of <C1> fail at <C0> with the tests overlay and pass at HEAD (pa-run, --local only where a test needs this Mac; say where each ran) -> check-failing-first.out.
 3. No mutations: this handoff names none (the default). A test gap you find is a Recorded limit, never a Must fix, unless the spec or plan names it.
-4. Review against each intent item. Judge D2 (the cache).
+4. Review against each intent item; flag needless complexity and task context in new comments (worker.md reviewer role). Judge D2 (the cache).
 Must-fix bar: breaks an intent item, a verification point, safety or security. Else Recorded limit or Nit: the next fix round fixes every finding.
 Write VERIFY.md and REVIEW.md, each ending 'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'; REVIEW.md has 'Reviewer:' your own address (echo $HC_TERMINAL_ID).
 Evidence folder: <EV>.

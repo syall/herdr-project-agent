@@ -436,9 +436,32 @@ class Worker(unittest.TestCase):
 
     def test_t017_j2fix_m1_build_report(self):  # REVIEW J2 M1, G4 d, e
         roles = flat(self.raw[self.raw.index("## Roles"):self.raw.index("## Verification")])
-        self.assertIn("and `DECISIONS.md` (each judgement call and why). A build or fix worker's report, and its `FINDINGS.md`, name the "
+        self.assertIn("result, under 'Self-check' in `FINDINGS.md`. A build or fix worker's report, and its `FINDINGS.md`, name the "
                       "files it touched, any file of which it rewrote more than half, any file outside the plan or "
                       "the previous round's diff, and whether a rebase conflicted. - **verifier:**", roles)
+
+    def test_build_simplest_self_check_comments(self):
+        roles = flat(self.raw[self.raw.index("## Roles"):self.raw.index("## Verification")])
+        build = roles[roles.index("- **build:**"):roles.index("- **verifier:**")]
+        for sentence in ("Then implement in one pass, the simplest thing that meets the spec and plan: no option, "
+                         "layer, fallback or generality no requirement asks for.",
+                         "Code comments say what the code does and why, in its own terms: no task, round, finding, "
+                         "rule or card ids, no history ('was', 'now', 'round 2'); the why goes in the commit body and "
+                         "the change request; new and changed lines only.",
+                         "Before you report, run on your own diff each verification point of `plan.md`, the spec's "
+                         "hostile cases and every `probe-*` file in the evidence folder; record each, with command and "
+                         "result, under 'Self-check' in `FINDINGS.md`."):
+            self.assertIn(sentence, build)
+        order = [build.index(w) for w in ("plan first", "implement in one pass", "Before you report", "report, and its")]
+        self.assertEqual(order, sorted(order))
+
+    def test_reviewer_flags_complexity_and_task_context(self):
+        roles = flat(self.raw[self.raw.index("## Roles"):self.raw.index("## Verification")])
+        reviewer = roles[roles.index("- **reviewer:**"):roles.index("- **check**")]
+        self.assertIn("Flag needless complexity (code no requirement needs, a layer with one caller, speculative "
+                      "generality) and task context in new or changed comments (`t-123`, `round 2`, \"was X, now Y\"; "
+                      "not in unchanged lines, data, test inputs or commit messages): a Nit, or a Recorded limit if it "
+                      "adds untested branches.", reviewer)
 
     def test_t017_j2fix_m2_handoff_tier(self):  # REVIEW J2 M2, AC6.2
         self.assertIn("Your handoff names the task id, the goal, the tier, your role, the scope, the evidence folder "
@@ -446,7 +469,7 @@ class Worker(unittest.TestCase):
 
     def test_t017_r4_check_role(self):  # AC4.1, L4
         roles = flat(self.raw[self.raw.index("## Roles"):self.raw.index("## Verification")])
-        self.assertIn("On a diff recheck, review the diff from the base commit the handoff names. - **check** (low "
+        self.assertIn("a Recorded limit if it adds untested branches. - **check** (low "
                       "tier only): fresh context, never the author. One worker does the verifier's and the "
                       "reviewer's job and writes both `VERIFY.md` and `REVIEW.md`. - Verifiers, reviewers", roles)
 
@@ -549,6 +572,11 @@ class T025HistoryDoc(unittest.TestCase):  # AC8.1 (AC8.2, that each id resolves 
 
 
 class Sdlc(unittest.TestCase):  # t-017 J1 (R1)
+    def test_practice_simplest_build(self):
+        text = flat(read("runtime", "core", "sdlc.md"))
+        self.assertIn("- Simplest build that meets the spec; comments describe code; the why goes in the commit and "
+                      "the change request.", text)
+
     def test_t017_r1_gate_cell(self):
         text = flat(read("runtime", "core", "sdlc.md"))
         self.assertIn("| Every finding fixed (or accepted on a stall card), checks green, then the person approves "

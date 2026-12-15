@@ -74,6 +74,7 @@ FIX_ALL = "Else Recorded limit or Nit: the next fix round fixes every finding."
 BAR_BUILD = "Must-fix bar: breaks a requirement, the plan, a verification point, safety or security. " + FIX_ALL
 ENDING = "'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'"
 REVIEWER = "'Reviewer:' your own address (echo $HC_TERMINAL_ID)"
+SIMPLE = "flag needless complexity and task context in new comments (worker.md reviewer role)"
 
 
 class Refused(Exception):
@@ -478,7 +479,7 @@ def text_check(f):
         "1. pa-full-suite once at HEAD (never under a timeout), output to full-suite-check{}.out.{}".format(rr, flakes_sentence(f)),
         "2. {} -> check-failing-first{}.out.".format(failing_first(f), rr),
         "3. " + mutations_line(f, "check-mut{}.log".format(rr)),
-        with_items("4. Review against each intent item.", f.items),
+        with_items("4. Review against each intent item; {}.".format(SIMPLE), f.items),
         "Must-fix bar: breaks an intent item, a verification point, safety or security. " + FIX_ALL,
         "Write {} and {}, each ending {}; {} has {}.".format(f.vname, f.rname, ENDING, f.rname, REVIEWER),
         "Evidence folder: {}.".format(f.ev), rules_line(f)]
@@ -502,7 +503,7 @@ def text_recheck(f):
         "1. pa-full-suite once at HEAD (never under a timeout), output to full-suite-check{}.out.{}".format(rr, flakes_sentence(f)),
         "2. {} -> check-failing-first{}.out.".format(failing_first(f), rr),
         "3. " + mutations_line(f, "check-mut{}.log".format(rr)),
-        with_items("4. Review: {} is closed and nothing else changed.".format(each), f.items),
+        with_items("4. Review: {} is closed and nothing else changed; {}.".format(each, SIMPLE), f.items),
         "Must-fix bar: breaks " + bar + ", a verification point, safety or security. " + FIX_ALL,
         "Append '## Round {} recheck (diff {}..{})' to {} and {}, each ending {}; {}'s section has "
         "{}.".format(f.round, f.base, f.head, f.vname, f.rname, ENDING, f.rname, REVIEWER),
@@ -528,9 +529,10 @@ def text_fix(f):
             f.label, f.title, f.checked, found),
         "Worktree {}, branch {}, HEAD {}.{}".format(f.wt, f.branch, f.head, installed),
         with_items(only, f.items),
-        "1. A test first that fails at {}: commit it while failing. 2. The fix. 3. Affected tests ({}). {} 4. Append a "
-        "'Round {}' section to FINDINGS.md, DECISIONS.md and build.log with real output. Commit; report commit ids and "
-        "files touched.".format(f.head, f.runs, suite, f.round),
+        "1. A test first that fails at {}: commit it while failing. 2. The fix. 3. Affected tests ({}). {} 4. "
+        "Self-check (worker.md build role) before the report. 5. Append a 'Round {}' section to FINDINGS.md, "
+        "DECISIONS.md and build.log with real output. Commit; report commit ids and files touched.".format(
+            f.head, f.runs, suite, f.round),
         "Evidence folder: {}.".format(f.ev), rules_line(f, builder=True)]
 
 
@@ -564,7 +566,7 @@ def text_review(f):
         "# {} reviewer (reviewer role, {} tier, round {}, check: {})".format(f.label, f.tier, f.round, "diff" if f.diff else "full"), "",
         "Fresh context; you are not an author of {0}. Task {0}: {1}. {2}".format(f.label, f.title, read_line(f, READS["review"])),
         with_items("{} {}".format(where_line(f), scope), f.items),
-        "Run no suite (the verifier runs it); single tests only if you need them.",
+        "Run no suite (the verifier runs it); single tests only if you need them. Also {}.".format(SIMPLE),
         BAR_BUILD, write,
         "Evidence folder: {}.".format(f.ev), rules_line(f, reviewer=True)]
 
