@@ -455,6 +455,12 @@ class Worker(unittest.TestCase):
         order = [build.index(w) for w in ("plan first", "implement in one pass", "Before you report", "report, and its")]
         self.assertEqual(order, sorted(order))
 
+    def test_one_line_report(self):
+        rules = flat(self.raw[self.raw.index("## Rules of the job"):self.raw.index("## Roles")])
+        self.assertIn('- Report with `hc send <address from the handoff> "..."`, in one line, when done or stuck: a '
+                      "check `<task> <role> r<n>: Verdict <v>; Must fix <m>, limits <l>, nits <k>; <file>`, a build "
+                      "or fix `<task> <job> r<n>: done, commits <ids>; <FINDINGS.md>`, else the blocker.", rules)
+
     def test_reviewer_flags_complexity_and_task_context(self):
         roles = flat(self.raw[self.raw.index("## Roles"):self.raw.index("## Verification")])
         reviewer = roles[roles.index("- **reviewer:**"):roles.index("- **check**")]

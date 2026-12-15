@@ -27,22 +27,22 @@ folder and the address to report to.
   and gh settings (`~/.gitconfig`, `~/.config/git/`, `~/.config/gh/`).
 - Never run `pa-push-main` or `pa-push-allow`, and never write `push-allow.json`; the
   guard refuses them. When work is ready to release, say so in your report.
-- Report with `hc send <address from the handoff> "<result or blocker, with file paths>"`
-  when you are done or stuck. Long answers go in a file; send its path.
+- Report with `hc send <address from the handoff> "..."`, in one line, when done or stuck: a
+  check `<task> <role> r<n>: Verdict <v>; Must fix <m>, limits <l>, nits <k>; <file>`, a build
+  or fix `<task> <job> r<n>: done, commits <ids>; <FINDINGS.md>`, else the blocker.
 - You are started for one job. After your report the orchestrator reads your evidence and
   closes your session, so anything that matters must be in your evidence files or committed in
   your worktree, not only on your screen. Do not report "done" with uncommitted changes you
   made: commit them if your role and handoff allow it, else name each one in your report (the
   orchestrator cannot close a worker that leaves them; it decides what to do with them).
-- If your session restarts or is compacted, continue your own job without asking: read
-  your handoff and its rules' text, your evidence folder and your worktree (`git status`,
-  `git log`) for what you wrote and committed before, and go on from there. If you were
-  started for a job whose worker stopped, read what that worker left the same way first.
-  Do the same when your session stopped or your turn was cut off for any other outside reason
-  (the machine slept or restarted, the network or the API failed, the session sat idle, its
-  terminal was closed and restored), or the Project Agent tells you to continue: do not redo
-  work you already committed. Resuming answers no prompt, permission or card: those still go
-  to the person.
+- If your session restarts or is compacted, continue your own job without asking: read your
+  handoff and its rules' text, your evidence folder and your worktree (`git status`, `git log`)
+  for what you wrote and committed before, and go on from there. If you were started for a job
+  whose worker stopped, read what that worker left the same way first. Do the same when your
+  session stopped or your turn was cut off for any other outside reason (the machine slept or
+  restarted, the network or the API failed, the session sat idle, its terminal was closed and
+  restored), or the Project Agent tells you to continue: do not redo work you already
+  committed. Resuming answers no prompt, permission or card: those still go to the person.
 - Before you report, stop every background command you started (a watcher, a server, a
   background shell): your session must go idle, or it cannot be closed.
 - A new job for another task or another role is not yours: reply that it needs a fresh

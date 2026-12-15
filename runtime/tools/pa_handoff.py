@@ -19,7 +19,11 @@ only its judgement lines (--items). What it reads:
     (check, recheck and verify, up to 3) lists the ones the spec or plan names (t-198); nothing is copied from an
     earlier handoff;
   - <space>/flakes.txt: the known flakes, one per line (blank lines and lines starting with # skipped);
-  - agent.json: the Project Agent's address (`terminal`) and profile (the --public line).
+  - agent.json: the Project Agent's address (`terminal`) and profile (the --public line);
+  - check, recheck, verify and review also carry the brief, before the rules block: `git diff --stat` and `git diff`
+    base..HEAD in fences (no hunks over DIFF_MAX characters), plan.md's first verification section, and for a recheck
+    or a --diff check the previous findings (VERIFY and REVIEW files, each after its last '## ... Round <n>' heading,
+    else whole, at most FINDINGS_MAX characters each).
 queue wraps `pa-queue brief <task> --repo <main checkout>` from the task's queue.json entry (its repository and job;
 --job and --repo choose among several); it reads no git and needs no ledger worktree. A task not in queue.json
 falls back to --repo, else the ledger worktree's main checkout (pa-queue brief then says why it refuses).
@@ -48,6 +52,10 @@ KIND_ROLE = {"check": "check", "recheck": "check", "queue": "check", "fix": "bui
 ROLE_TARGETS = {"design": ("design",), "build": ("build", "plan", "test"), "verifier": ("verifier", "test"),
                 "reviewer": ("reviewer", "review"), "check": ("check", "verifier", "reviewer", "test", "review")}
 BLOCK_MAX = 6000  # characters of the rules block
+BRIEF_KINDS = ("check", "recheck", "verify", "review")  # handoffs that carry the diff and the plan's verification points
+DIFF_MAX = 100000  # characters of diff text copied into a handoff; over it, the stat only
+FINDINGS_MAX = 20000  # characters copied from each previous check file
+ROUND_HEADING = re.compile(r"^## .*\bRound \d+\b")
 FILE_OPTIONS = ("job", "base", "round", "diff", "logic", "no_mutations", "mutation", "public", "items", "items_file",
                 "repo", "force")
 MUTATION_KINDS = ("check", "recheck", "verify")  # t-198 R4: the kinds with a mutation step
@@ -63,9 +71,6 @@ QUEUE_FILE = "queue.json"  # pa-queue's file (read only here)
 MAIN = "main"
 RUNS = "pa-run, --local only where a test needs this Mac; say where each ran"
 RUNS_LOCAL = "pa-run --local; say so"
-READS = {"check": ("intent.md", "spec.md", "plan.md", "FINDINGS.md", "DECISIONS.md", "build.log"),
-         "verify": ("intent.md", "spec.md", "plan.md", "FINDINGS.md", "DECISIONS.md", "build.log"),
-         "review": ("intent.md", "spec.md", "plan.md", "FINDINGS.md", "DECISIONS.md")}
 CHECKS_SUFFIX = ("Scripts in a file under $T, run with sh \"$T\"/x.sh. No rm of a path built by command substitution. "
                  "Leave no background process.")
 HOME_RULES = ("no tool against the real ~/.config/herdr-pa or a real space{}; open no file under ~/.claude, ~/.codex "
@@ -320,6 +325,7 @@ def gather(args, directory, agent):
     built = max(rounds) if rounds else 1
     f.round = args.round or (built + 1 if f.kind == "fix" else built)
     f.diff = f.kind == "recheck" or bool(args.diff)
+    f.prior = f.diff and f.kind in BRIEF_KINDS
     f.items = items_text(args)
     f.flakes = parse_flakes(read_text(os.path.join(directory, FLAKES_FILE)))
     f.notes = []
@@ -392,17 +398,121 @@ def items_text(args):
     return (args.items or "").strip()
 
 
+# ---- the brief: diff, verification points, previous findings ------------------------------------------------------
+
+def fenced(text):
+    """text in a code fence longer than any backtick run inside it, so no line of it can close the fence."""
+    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return [fence] + text.split("\n") + [fence]
+
+
+def git_bytes_text(path, *args):
+    """git's stdout decoded as UTF-8 with undecodable bytes replaced; Refused on a non-zero exit."""
+    code, out, err = pa_hooks.git(path, *args, input=b"")
+    if code:
+        raise Refused("git {} in {}: {}".format(" ".join(args), path, err or "exit {}".format(code)))
+    return out.decode("utf-8", "replace").rstrip("\n")
+
+
+def diff_lines(f):
+    span = "{}..{}".format(f.base, f.head)
+    plain = ("--no-color", "--no-ext-diff", "--no-textconv")
+    stat = git_bytes_text(f.wt, "diff", "--stat=200", *plain, span)
+    if not stat.strip():
+        note = "No changes between {} and {}.".format(f.base, f.head)
+        return ["## Diff stat", note, "", "## Diff", note, ""]
+    lines = ["## Diff stat"] + fenced(stat) + ["", "## Diff"]
+    diff = git_bytes_text(f.wt, "diff", *plain, span)
+    if len(diff) > DIFF_MAX:
+        lines.append("Over {} characters: no hunks here; read the diff with `git diff {}`.".format(DIFF_MAX, span))
+    else:
+        lines += fenced(diff)
+    return lines + [""]
+
+
+def verification_section(text):
+    """The body of the first heading whose title contains 'verification' (any case), up to the next heading of the
+    same or a higher level; None when there is no such heading."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        m = re.match(r"^(#{1,6})\s+(.*)$", line)
+        if m and "verification" in m.group(2).casefold():
+            level, body = len(m.group(1)), []
+            for nxt in lines[i + 1:]:
+                h = re.match(r"^(#{1,6})\s", nxt)
+                if h and len(h.group(1)) <= level:
+                    break
+                body.append(nxt)
+            return line, "\n".join(body).strip("\n")
+    return None
+
+
+def plan_lines(f):
+    path = os.path.join(f.ev, "plan.md")
+    lines = ["## Verification points"]
+    if os.path.islink(path) and not pa_hooks.inside(path, f.ev):
+        return lines + ["{} links outside the evidence folder: not read; read plan.md yourself.".format(path), ""]
+    text = read_text(path) if os.path.isfile(path) else None
+    found = verification_section(text) if text else None
+    if not found:
+        return lines + ["plan.md has no verification section; read plan.md.", ""]
+    heading, body = found
+    return lines + ["From {}, '{}':".format(path, heading)] + fenced(body) + [""]
+
+
+def last_round(text):
+    """(heading, text after it) for the last '## ... Round <n>' heading, else (None, the whole text)."""
+    lines = text.split("\n")
+    marks = [i for i, line in enumerate(lines) if ROUND_HEADING.match(line)]
+    if not marks:
+        return None, text
+    return lines[marks[-1]], "\n".join(lines[marks[-1] + 1:])
+
+
+def findings_lines(f, title):
+    """The previous check's findings: from the file the base came from and its sibling, each the part after its last
+    Round heading (else the whole file), each capped at FINDINGS_MAX characters."""
+    names = (f.checked_in, f.rname if f.checked_in == f.vname else f.vname) if f.checked_in else (f.rname, f.vname)
+    lines = [title]
+    for name in names:
+        path = os.path.join(f.ev, name)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        heading, part = last_round(text)
+        part = part.strip("\n")
+        if len(part) > FINDINGS_MAX:
+            part = part[:FINDINGS_MAX] + "\n(cut; read {})".format(path)
+        where = "after '{}'".format(heading) if heading else "the whole file"
+        lines += ["From {}, {}:".format(path, where)] + fenced(part) + [""]
+    if len(lines) == 1:
+        lines += ["None: no {} or {} in {}.".format(names[0], names[1], f.ev), ""]
+    return lines
+
+
+def brief_lines(f):
+    lines = [""] + diff_lines(f) + plan_lines(f)
+    if f.prior:
+        lines += findings_lines(f, "## Previous findings")
+    return lines
+
+
+def brief_reads(f):
+    """The reading line of a handoff that carries the brief."""
+    held = "the diff, the plan's verification points and the previous findings" if f.prior else \
+        "the diff and the plan's verification points"
+    first = "intent.md" if f.kind in ("check", "recheck") else "spec.md"
+    return ("This file holds {}. Open {}, plan.md or a source file (evidence in {}) only where you need "
+            "more.".format(held, first, f.ev))
+
+
 # ---- text ---------------------------------------------------------------------------------------------------------
 
 def with_items(line, items):
     return "{} {}".format(line, items) if items else line
-
-
-def read_line(f, names):
-    there = [n for n in names if os.path.isfile(os.path.join(f.ev, n))]
-    if not there:
-        return "Read the files in {}.".format(f.ev)
-    return "Read {}.".format(", ".join([os.path.join(f.ev, there[0])] + there[1:]))
 
 
 def flakes_sentence(f):
@@ -441,18 +551,29 @@ def mutations_line(f, out):
     return DEFAULT_MUTATIONS
 
 
-def rules_line(f, builder=False, reviewer=False):
+def report_sentence(f, done):
+    return ("Report with `hc send {}` when done or stuck, in one line: \"{}\" when done, the blocker when "
+            "stuck.".format(f.pa, done))
+
+
+def check_report(f, name):
+    return report_sentence(f, "{} {} r{}: Verdict <pass|must fix (n)>; Must fix <m>, limits <l>, nits <k>; {}".format(
+        f.task, KIND_ROLE[f.kind], f.round, os.path.join(f.ev, name)))
+
+
+def rules_line(f, builder=False, reviewer=False, report=None):
     if builder:
         public = "public repo, nothing {}-specific; ".format(f.profile) if f.public else ""
+        done = "{} {} r{}: done, commits <ids>; {}".format(f.task, f.job, f.round, os.path.join(f.ev, "FINDINGS.md"))
         return ("Rules: " + public + HOME_RULES.format("") + "git commands as plain separate commands. Multi-line "
                 "scripts in a file under $T, run with sh \"$T\"/x.sh. No rm of a path built by command substitution. "
-                "Leave no background process; commit your work; worktree clean at the end. "
-                "Report with `hc send {}` when done or stuck.".format(f.pa))
+                "Leave no background process; commit your work; worktree clean at the end. " +
+                report_sentence(f, done))
     public = "public repo; " if f.public else ""
     clean = "(worktree clean at the end)" if reviewer else "(mutations reverted, worktree clean at the end)"
     return ("Rules: " + public + HOME_RULES.format(" other than pa-full-suite's own run") +
             "edit and commit nothing {}; git commands as plain separate commands. ".format(clean) + CHECKS_SUFFIX +
-            " Report with `hc send {}` when done or stuck.".format(f.pa))
+            " " + report)
 
 
 def r(f):
@@ -473,7 +594,7 @@ def text_check(f):
     rr = r(f)
     return [
         "# {} check (check role, {} tier, round {}, check: full)".format(f.label, f.tier, f.round), "",
-        "Fresh context; you are not an author of {0}. Task {0}: {1}. {2}".format(f.label, f.title, read_line(f, READS["check"])),
+        "Fresh context; you are not an author of {0}. Task {0}: {1}. {2}".format(f.label, f.title, brief_reads(f)),
         "{} Full check: the whole diff {}..{}.".format(where_line(f), f.base, f.head),
         "You report; you never fix. The verifier's and reviewer's job in one:",
         "1. pa-full-suite once at HEAD (never under a timeout), output to full-suite-check{}.out.{}".format(rr, flakes_sentence(f)),
@@ -482,7 +603,7 @@ def text_check(f):
         with_items("4. Review against each intent item; {}.".format(SIMPLE), f.items),
         "Must-fix bar: breaks an intent item, a verification point, safety or security. " + FIX_ALL,
         "Write {} and {}, each ending {}; {} has {}.".format(f.vname, f.rname, ENDING, f.rname, REVIEWER),
-        "Evidence folder: {}.".format(f.ev), rules_line(f)]
+        "Evidence folder: {}.".format(f.ev), rules_line(f, report=check_report(f, f.rname))]
 
 
 def text_recheck(f):
@@ -495,9 +616,9 @@ def text_recheck(f):
         each, bar = "each Must fix", "a Must fix's fix"
     return [
         "# {} recheck (check role, {} tier, round {}, check: diff)".format(f.label, f.tier, f.round), "",
-        "Fresh context; you are not an author of {0}. Task {0}: {1}. The round {2} check at {3} {4} (read "
-        "{5}/{6}); round {7} {8}: read FINDINGS.md, DECISIONS.md, build.log 'Round {7}'.".format(
-            f.label, f.title, prev, f.base, found, f.ev, f.checked_in or f.rname, f.round, closed),
+        "Fresh context; you are not an author of {0}. Task {0}: {1}. The round {2} check at {3} {4}; round {5} {6}: "
+        "read FINDINGS.md, DECISIONS.md, build.log 'Round {5}'. {7}".format(
+            f.label, f.title, prev, f.base, found, f.round, closed, brief_reads(f)),
         "{} Diff check: {}..{}.".format(where_line(f), f.base, f.head),
         "You report; you never fix.",
         "1. pa-full-suite once at HEAD (never under a timeout), output to full-suite-check{}.out.{}".format(rr, flakes_sentence(f)),
@@ -507,7 +628,7 @@ def text_recheck(f):
         "Must-fix bar: breaks " + bar + ", a verification point, safety or security. " + FIX_ALL,
         "Append '## Round {} recheck (diff {}..{})' to {} and {}, each ending {}; {}'s section has "
         "{}.".format(f.round, f.base, f.head, f.vname, f.rname, ENDING, f.rname, REVIEWER),
-        "Evidence folder: {}.".format(f.ev), rules_line(f)]
+        "Evidence folder: {}.".format(f.ev), rules_line(f, report=check_report(f, f.rname))]
 
 
 def text_fix(f):
@@ -544,7 +665,7 @@ def text_verify(f):
     scope = "Diff: {}..{}.".format(f.base, f.head) if f.diff else "Full: the whole diff {}..{}.".format(f.base, f.head)
     return [
         "# {} verifier (verifier role, {} tier, round {}, check: {})".format(f.label, f.tier, f.round, "diff" if f.diff else "full"), "",
-        "Fresh context; you are not an author of {0}. Task {0}: {1}. {2}".format(f.label, f.title, read_line(f, READS["verify"])),
+        "Fresh context; you are not an author of {0}. Task {0}: {1}. {2}".format(f.label, f.title, brief_reads(f)),
         "{} {}".format(where_line(f), scope),
         "You report; you never fix.",
         "1. pa-full-suite once at HEAD (never under a timeout), output to full-suite-verify{}.out.{}".format(sfx, flakes_sentence(f)),
@@ -552,7 +673,7 @@ def text_verify(f):
         "3. " + mutations_line(f, "verify{}-mut.log".format(sfx)),
         with_items("4. Each verification point in plan.md: met or not, with the proof.", f.items),
         BAR_BUILD, write,
-        "Evidence folder: {}.".format(f.ev), rules_line(f)]
+        "Evidence folder: {}.".format(f.ev), rules_line(f, report=check_report(f, f.vname))]
 
 
 def text_review(f):
@@ -564,11 +685,11 @@ def text_review(f):
     f.tests = []  # a reviewer runs no failing-first: the header names the base only
     return [
         "# {} reviewer (reviewer role, {} tier, round {}, check: {})".format(f.label, f.tier, f.round, "diff" if f.diff else "full"), "",
-        "Fresh context; you are not an author of {0}. Task {0}: {1}. {2}".format(f.label, f.title, read_line(f, READS["review"])),
+        "Fresh context; you are not an author of {0}. Task {0}: {1}. {2}".format(f.label, f.title, brief_reads(f)),
         with_items("{} {}".format(where_line(f), scope), f.items),
         "Run no suite (the verifier runs it); single tests only if you need them. Also {}.".format(SIMPLE),
         BAR_BUILD, write,
-        "Evidence folder: {}.".format(f.ev), rules_line(f, reviewer=True)]
+        "Evidence folder: {}.".format(f.ev), rules_line(f, reviewer=True, report=check_report(f, f.rname))]
 
 
 def text_queue(f, repo):
@@ -604,7 +725,8 @@ def cmd_write(args, named):
                 "review": text_review}
     lines = text_queue(f, args.repo) if f.kind == "queue" else builders[f.kind](f)
     block, note = rules_block(directory, f.entry, KIND_ROLE[f.kind])
-    lines[-1:] = block + lines[-1:]  # t-190 R3: before the last line (the Rules: and report line)
+    brief = brief_lines(f) if f.kind in BRIEF_KINDS else []
+    lines[-1:] = brief + block + lines[-1:]  # before the last line (the Rules: and report line)
     if note:
         f.notes.append(note)
     path = os.path.join(f.ev, file_name(f))
