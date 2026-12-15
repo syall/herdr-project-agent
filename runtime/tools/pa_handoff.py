@@ -70,9 +70,8 @@ CHECKS_SUFFIX = ("Scripts in a file under $T, run with sh \"$T\"/x.sh. No rm of 
                  "Leave no background process.")
 HOME_RULES = ("no tool against the real ~/.config/herdr-pa or a real space{}; open no file under ~/.claude, ~/.codex "
               "or ~/.config/herdr-app; start no Claude session; do not reload Herdr; no push, merge or install; ")
-BAR_BUILD = ("Must-fix bar: breaks a requirement, the plan, a verification point, safety or security. Else Recorded "
-             "limit or Nit; say for each whether it is small and inside this task's files (fixed before merge) or "
-             "accepted (no follow-up task).")
+FIX_ALL = "Else Recorded limit or Nit: the next fix round fixes every finding."
+BAR_BUILD = "Must-fix bar: breaks a requirement, the plan, a verification point, safety or security. " + FIX_ALL
 ENDING = "'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'"
 REVIEWER = "'Reviewer:' your own address (echo $HC_TERMINAL_ID)"
 
@@ -169,7 +168,7 @@ def checked_commit(evidence, files=None):
 
 
 def passed(verdict):
-    """The last verdict was a pass (its Recorded limits are what a fix round closes)."""
+    """The last verdict was a pass (its findings are what a fix round closes)."""
     return (verdict or "").strip().lower().startswith("pass")
 
 
@@ -480,8 +479,7 @@ def text_check(f):
         "2. {} -> check-failing-first{}.out.".format(failing_first(f), rr),
         "3. " + mutations_line(f, "check-mut{}.log".format(rr)),
         with_items("4. Review against each intent item.", f.items),
-        "Must-fix bar: breaks an intent item, a verification point, safety or security. Else Recorded limit (name a "
-        "follow-up) or Nit.",
+        "Must-fix bar: breaks an intent item, a verification point, safety or security. " + FIX_ALL,
         "Write {} and {}, each ending {}; {} has {}.".format(f.vname, f.rname, ENDING, f.rname, REVIEWER),
         "Evidence folder: {}.".format(f.ev), rules_line(f)]
 
@@ -489,24 +487,23 @@ def text_check(f):
 def text_recheck(f):
     rr, prev = r(f), max(f.round - 1, 1)
     if passed(f.verdict):
-        found, what, closed = "passed with Recorded limits to fix", "Recorded limits", "fixed them"
-        each, bar = "each Recorded limit to fix", "a fix"
+        found, closed = "passed with findings to fix", "fixed them"
+        each, bar = "each finding to fix", "a fix"
     else:
-        found, what, closed = "found " + must_count(f.verdict), "Must fix", "fixed it"
+        found, closed = "found " + must_count(f.verdict), "fixed it"
         each, bar = "each Must fix", "a Must fix's fix"
     return [
         "# {} recheck (check role, {} tier, round {}, check: diff)".format(f.label, f.tier, f.round), "",
         "Fresh context; you are not an author of {0}. Task {0}: {1}. The round {2} check at {3} {4} (read "
-        "{5}/{6} '## {7}'); round {8} {9}: read FINDINGS.md, DECISIONS.md, build.log 'Round {8}'.".format(
-            f.label, f.title, prev, f.base, found, f.ev, f.checked_in or f.rname, what, f.round, closed),
+        "{5}/{6}); round {7} {8}: read FINDINGS.md, DECISIONS.md, build.log 'Round {7}'.".format(
+            f.label, f.title, prev, f.base, found, f.ev, f.checked_in or f.rname, f.round, closed),
         "{} Diff check: {}..{}.".format(where_line(f), f.base, f.head),
         "You report; you never fix.",
         "1. pa-full-suite once at HEAD (never under a timeout), output to full-suite-check{}.out.{}".format(rr, flakes_sentence(f)),
         "2. {} -> check-failing-first{}.out.".format(failing_first(f), rr),
         "3. " + mutations_line(f, "check-mut{}.log".format(rr)),
         with_items("4. Review: {} is closed and nothing else changed.".format(each), f.items),
-        "Must-fix bar: breaks " + bar + ", a verification point, safety or security. Else Recorded limit or Nit; "
-        "say whether each is small and inside this task's files (fixed before merge) or accepted (no follow-up task).",
+        "Must-fix bar: breaks " + bar + ", a verification point, safety or security. " + FIX_ALL,
         "Append '## Round {} recheck (diff {}..{})' to {} and {}, each ending {}; {}'s section has "
         "{}.".format(f.round, f.base, f.head, f.vname, f.rname, ENDING, f.rname, REVIEWER),
         "Evidence folder: {}.".format(f.ev), rules_line(f)]
@@ -517,13 +514,14 @@ def text_fix(f):
     installed = " Hooks installed." if hooks.get("task") == f.task else ""
     suite = ("pa-full-suite once at the end of the Test phase, before the commit." if f.tier == "high"
              else "No pa-full-suite.")
+    src = f.checked_in or f.rname
+    other = f.vname if src == f.rname else f.rname
     if f.checked_in and passed(f.verdict):
-        found = "passed with Recorded limits to fix: read {}/{} '## Recorded limits' (and Nits)".format(f.ev, f.checked_in)
-        only = "Fix only the Recorded limits and Nits named here; nothing else."
+        found = "passed with findings to fix: read {}/{} (and {})".format(f.ev, src, other)
     else:
-        found = "found {}: read {}/{} '## Must fix' (and {})".format(
-            must_count(f.verdict) if f.checked_in else "Must fix findings", f.ev, f.checked_in or f.rname, f.vname)
-        only = "Fix only the Must fix findings. Recorded limits and Nits stay as they are."
+        found = "found {}: read {}/{} (and {})".format(
+            must_count(f.verdict) if f.checked_in else "Must fix findings", f.ev, src, other)
+    only = "Fix every finding: Must fix, Recorded limits and Nits."
     return [
         "# {} fix (build role, {} tier, round {})".format(f.label, f.tier, f.round), "",
         "Task {}: {}. The check at {} {}. Also read plan.md, FINDINGS.md, DECISIONS.md.".format(

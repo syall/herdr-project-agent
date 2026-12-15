@@ -444,21 +444,46 @@ class Round2(Base):
     def test_n1_fix_after_a_pass(self):
         self.passed_review()
         _p, text, _ = self.ok("fix", "t-1", "--items", "RL1 only.")
-        self.assertIn("The check at {} passed with Recorded limits to fix: read {}/REVIEW.md '## Recorded limits' "
-                      "(and Nits). Also read plan.md".format(self.c["C2"], self.ev("t-1")), text)
-        self.assertIn("\nFix only the Recorded limits and Nits named here; nothing else. RL1 only.\n", text)
-        self.assertNotIn("Must fix", text)
+        self.assertIn("The check at {} passed with findings to fix: read {}/REVIEW.md (and VERIFY.md). Also read "
+                      "plan.md".format(self.c["C2"], self.ev("t-1")), text)
+        self.assertIn("\nFix every finding: Must fix, Recorded limits and Nits. RL1 only.\n", text)
+        self.assertNotIn("Fix only", text)
 
     def test_n1_recheck_after_a_pass(self):
         self.passed_review()
         self.c["C3"] = commit(self.wt, "tests/test_w.py", "x = 2\n", "t-1 round 2 test (failing at {})".format(self.c["C2"]))
         self.c["C4"] = commit(self.wt, "widget.py", "y = 2\n", "t-1 round 2 fix (REVIEW RL1)")
         _p, text, _ = self.ok("recheck", "t-1", "--round", "2", "--logic")
-        self.assertIn("The round 1 check at {} passed with Recorded limits to fix (read {}/REVIEW.md '## Recorded "
-                      "limits'); round 2 fixed them: read FINDINGS.md".format(self.c["C2"], self.ev("t-1")), text)
-        self.assertIn("4. Review: each Recorded limit to fix is closed and nothing else changed.", text)
+        self.assertIn("The round 1 check at {} passed with findings to fix (read {}/REVIEW.md); round 2 fixed them: "
+                      "read FINDINGS.md".format(self.c["C2"], self.ev("t-1")), text)
+        self.assertIn("4. Review: each finding to fix is closed and nothing else changed.", text)
         self.assertIn("Must-fix bar: breaks a fix, a verification point, safety or security.", text)
         self.assertNotIn("'## Must fix'", text)
+
+
+class FixEveryFinding(Base):
+    """The fix round fixes every finding; no handoff asks for a follow-up task or sorts findings for later."""
+
+    def test_fix_says_fix_every_finding(self):
+        full = git(self.wt, "rev-parse", "HEAD")
+        write(os.path.join(self.ev("t-1"), "REVIEW.md"), "## Must fix\n\nF1\n\nChecked: {}\nVerdict: must fix (1)\n".format(full))
+        _p, text, _ = self.ok("fix", "t-1")
+        self.assertIn("\nFix every finding: Must fix, Recorded limits and Nits.\n", text)
+        self.assertNotIn("Fix only", text)
+        self.assertNotIn("stay as they are", text)
+
+    def test_no_kind_asks_for_a_follow_up(self):
+        full = git(self.wt, "rev-parse", "HEAD")
+        write(os.path.join(self.ev("t-1"), "REVIEW.md"), "## Must fix\n\nF1\n\nChecked: {}\nVerdict: must fix (1)\n".format(full))
+        write(os.path.join(self.ev("t-2"), "REVIEW.md"), "## Must fix\n\nF1\n\nChecked: {}\nVerdict: must fix (1)\n".format(full))
+        for argv in (("check", "t-1"), ("recheck", "t-1", "--round", "2"), ("fix", "t-1"), ("verify", "t-2"),
+                     ("verify", "t-2", "--diff", "--round", "2"), ("review", "t-2"), ("review", "t-2", "--diff", "--round", "2")):
+            with self.subTest(argv=argv):
+                _p, text, _ = self.ok(*argv, "--force")
+                for gone in ("follow-up", "fixed before merge", "(no follow-up task)"):
+                    self.assertNotIn(gone, text)
+                if argv[0] != "fix":
+                    self.assertIn("Else Recorded limit or Nit: the next fix round fixes every finding.", text)
 
 
 class QueueWiring(unittest.TestCase):
@@ -549,7 +574,7 @@ class T192JobFiles(Base):
         self.assertIn("REVIEW-j3.md or VERIFY-j3.md; pass --base", err)
         write(os.path.join(self.ev("t-2"), "REVIEW-j3.md"), "## Must fix\n\nChecked: {}\nVerdict: must fix (1)\n".format(head))
         _p, text, _e = self.ok("fix", "t-2", "--job", "j3")
-        self.assertIn("read {}/REVIEW-j3.md '## Must fix' (and VERIFY-j3.md)".format(self.ev("t-2")), text)
+        self.assertIn("read {}/REVIEW-j3.md (and VERIFY-j3.md)".format(self.ev("t-2")), text)
         self.assertIn("The check at {} found 1 Must fix".format(head[:7]), text)
 
     def test_r2_4_a_word_that_is_not_a_recorded_job(self):
