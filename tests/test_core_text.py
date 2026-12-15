@@ -404,14 +404,15 @@ class Worker(unittest.TestCase):
 
     # t-017 J1 (R1, R9)
     def test_t017_r1_finding_labels(self):  # AC1.1, AC1.2
-        self.assertIn("- Verifiers, reviewers and check workers label every finding, numbered `F1`, `F2` ... per "
-                      "file section, **Must fix** (it breaks a requirement, the plan, a verification point, safety or "
-                      "security; say why it blocks the merge), **Recorded limit** (real, not Must fix; the next fix "
-                      "round fixes it) or **Nit**; a recheck marks a finding of the previous check `Again: <its id>` "
-                      "(`Again: REVIEW r2 F3`). What the spec does not ask is **Out of scope**: one line, not a "
-                      "finding. Then end the file with `Checked: <full id of the commit you checked>` and, on the "
-                      "next line, `Verdict: pass` or `Verdict: must fix (<n>)`.",  # t-052 J1 (spec 5.6)
-                      self.text)
+        self.assertIn("- Verifiers, reviewers and check workers number each finding (`F1`, `F2` ... per file "
+                      "section) and label it **Must fix** (it breaks a requirement, the plan, a verification point, "
+                      "safety or security; say why it blocks the merge), **Recorded limit** (real, not Must fix; the "
+                      "next fix round fixes it) or **Nit**; a recheck marks a repeat `Again: <id>` (`Again: REVIEW r2 "
+                      "F3`). What the spec does not ask is **Out of scope**, not a finding.", self.text)
+        self.assertIn("Save each probe you run in the evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a "
+                      "finding names its `file:line`, probe and failing command with its output tail. Then end the "
+                      "file with `Checked: <full id of the commit you checked>` and, on the next line, `Verdict: pass` "
+                      "or `Verdict: must fix (<n>)`.", self.text)
         self.assertIn("compliance with `spec.md` and `plan.md`, and write `REVIEW.md`. On a diff recheck, review "
                       "the diff from the base commit the handoff names.", self.text)
         self.assertNotIn("Important or Nit", self.text)

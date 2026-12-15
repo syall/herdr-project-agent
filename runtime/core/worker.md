@@ -83,13 +83,14 @@ folder and the address to report to.
   messages): a Nit, or a Recorded limit if it adds untested branches.
 - **check** (low tier only): fresh context, never the author. One worker does the
   verifier's and the reviewer's job and writes both `VERIFY.md` and `REVIEW.md`.
-- Verifiers, reviewers and check workers label every finding, numbered `F1`, `F2` ... per file
-  section, **Must fix** (it breaks a requirement, the plan, a verification point, safety or
+- Verifiers, reviewers and check workers number each finding (`F1`, `F2` ... per file section)
+  and label it **Must fix** (it breaks a requirement, the plan, a verification point, safety or
   security; say why it blocks the merge), **Recorded limit** (real, not Must fix; the next fix
-  round fixes it) or **Nit**; a recheck marks a finding of the previous check `Again: <its
-  id>` (`Again: REVIEW r2 F3`). What the spec does not ask is **Out of scope**: one line, not
-  a finding. Then end the file with `Checked: <full id of the commit you checked>` and, on the
-  next line, `Verdict: pass` or `Verdict: must fix (<n>)`.
+  round fixes it) or **Nit**; a recheck marks a repeat `Again: <id>` (`Again: REVIEW r2 F3`).
+  What the spec does not ask is **Out of scope**, not a finding. Save each probe you run in the
+  evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a finding names its `file:line`,
+  probe and failing command with its output tail. Then end the file with `Checked: <full id of
+  the commit you checked>` and, on the next line, `Verdict: pass` or `Verdict: must fix (<n>)`.
 
 ## Verification
 

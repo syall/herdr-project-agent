@@ -23,7 +23,8 @@ only its judgement lines (--items). What it reads:
   - check, recheck, verify and review also carry the brief, before the rules block: `git diff --stat` and `git diff`
     base..HEAD in fences (no hunks over DIFF_MAX characters), plan.md's first verification section, and for a recheck
     or a --diff check the previous findings (VERIFY and REVIEW files, each after its last '## ... Round <n>' heading,
-    else whole, at most FINDINGS_MAX characters each).
+    else whole, at most FINDINGS_MAX characters each); a fix carries the same findings and the checked round's
+    probe files (probe-r<round>-<name>.sh or .py, regular files in the evidence folder).
 queue wraps `pa-queue brief <task> --repo <main checkout>` from the task's queue.json entry (its repository and job;
 --job and --repo choose among several); it reads no git and needs no ledger worktree. A task not in queue.json
 falls back to --repo, else the ledger worktree's main checkout (pa-queue brief then says why it refuses).
@@ -56,6 +57,7 @@ BRIEF_KINDS = ("check", "recheck", "verify", "review")  # handoffs that carry th
 DIFF_MAX = 100000  # characters of diff text copied into a handoff; over it, the stat only
 FINDINGS_MAX = 20000  # characters copied from each previous check file
 ROUND_HEADING = re.compile(r"^## .*\bRound \d+\b")
+PROBE_NAME = r"probe-r{}-[A-Za-z0-9][A-Za-z0-9._-]*\.(sh|py)"  # a check's saved probe, by the check's round
 FILE_OPTIONS = ("job", "base", "round", "diff", "logic", "no_mutations", "mutation", "public", "items", "items_file",
                 "repo", "force")
 MUTATION_KINDS = ("check", "recheck", "verify")  # t-198 R4: the kinds with a mutation step
@@ -72,7 +74,9 @@ MAIN = "main"
 RUNS = "pa-run, --local only where a test needs this Mac; say where each ran"
 RUNS_LOCAL = "pa-run --local; say so"
 CHECKS_SUFFIX = ("Scripts in a file under $T, run with sh \"$T\"/x.sh. No rm of a path built by command substitution. "
-                 "Leave no background process.")
+                 "Leave no background process. Save each probe you run in the evidence folder as "
+                 "`probe-r{}-<name>.sh` (or `.py`); each finding names its `file:line`, the probe file and the failing "
+                 "command with the tail of its output.")
 HOME_RULES = ("no tool against the real ~/.config/herdr-pa or a real space{}; open no file under ~/.claude, ~/.codex "
               "or ~/.config/herdr-app; start no Claude session; do not reload Herdr; no push, merge or install; ")
 FIX_ALL = "Else Recorded limit or Nit: the next fix round fixes every finding."
@@ -493,6 +497,30 @@ def findings_lines(f, title):
     return lines
 
 
+def probe_files(directory, round_):
+    """The names of the regular files (not symlinks) in directory that are round_'s saved probes, sorted."""
+    pattern = re.compile(PROBE_NAME.format(round_))
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    return sorted(n for n in names if pattern.fullmatch(n) and not os.path.islink(os.path.join(directory, n))
+                  and os.path.isfile(os.path.join(directory, n)))
+
+
+def fix_lines(f):
+    """The fix handoff's findings: the previous check's, as a recheck gets them, and that round's probe files."""
+    checked = max(f.round - 1, 1)
+    lines = [""] + findings_lines(f, "## Findings to fix")
+    probes = probe_files(f.ev, checked)
+    if probes:
+        lines += ["Probe files of round {} (run each again before you report):".format(checked)]
+        lines += ["- " + os.path.join(f.ev, n) for n in probes]
+    else:
+        lines += ["Probe files of round {}: none in {}.".format(checked, f.ev)]
+    return lines + [""]
+
+
 def brief_lines(f):
     lines = [""] + diff_lines(f) + plan_lines(f)
     if f.prior:
@@ -572,7 +600,8 @@ def rules_line(f, builder=False, reviewer=False, report=None):
     public = "public repo; " if f.public else ""
     clean = "(worktree clean at the end)" if reviewer else "(mutations reverted, worktree clean at the end)"
     return ("Rules: " + public + HOME_RULES.format(" other than pa-full-suite's own run") +
-            "edit and commit nothing {}; git commands as plain separate commands. ".format(clean) + CHECKS_SUFFIX +
+            "edit and commit nothing {}; git commands as plain separate commands. ".format(clean) +
+            CHECKS_SUFFIX.format(f.round) +
             " " + report)
 
 
@@ -643,7 +672,7 @@ def text_fix(f):
     else:
         found = "found {}: read {}/{} (and {})".format(
             must_count(f.verdict) if f.checked_in else "Must fix findings", f.ev, src, other)
-    only = "Fix every finding: Must fix, Recorded limits and Nits."
+    only = "Fix every finding listed below: Must fix, Recorded limits and Nits."
     return [
         "# {} fix (build role, {} tier, round {})".format(f.label, f.tier, f.round), "",
         "Task {}: {}. The check at {} {}. Also read plan.md, FINDINGS.md, DECISIONS.md.".format(
@@ -725,7 +754,7 @@ def cmd_write(args, named):
                 "review": text_review}
     lines = text_queue(f, args.repo) if f.kind == "queue" else builders[f.kind](f)
     block, note = rules_block(directory, f.entry, KIND_ROLE[f.kind])
-    brief = brief_lines(f) if f.kind in BRIEF_KINDS else []
+    brief = brief_lines(f) if f.kind in BRIEF_KINDS else fix_lines(f) if f.kind == "fix" else []
     lines[-1:] = brief + block + lines[-1:]  # before the last line (the Rules: and report line)
     if note:
         f.notes.append(note)

@@ -447,7 +447,7 @@ class Round2(Base):
         _p, text, _ = self.ok("fix", "t-1", "--items", "RL1 only.")
         self.assertIn("The check at {} passed with findings to fix: read {}/REVIEW.md (and VERIFY.md). Also read "
                       "plan.md".format(self.c["C2"], self.ev("t-1")), text)
-        self.assertIn("\nFix every finding: Must fix, Recorded limits and Nits. RL1 only.\n", text)
+        self.assertIn("\nFix every finding listed below: Must fix, Recorded limits and Nits. RL1 only.\n", text)
         self.assertNotIn("Fix only", text)
 
     def test_n1_recheck_after_a_pass(self):
@@ -469,7 +469,7 @@ class FixEveryFinding(Base):
         full = git(self.wt, "rev-parse", "HEAD")
         write(os.path.join(self.ev("t-1"), "REVIEW.md"), "## Must fix\n\nF1\n\nChecked: {}\nVerdict: must fix (1)\n".format(full))
         _p, text, _ = self.ok("fix", "t-1")
-        self.assertIn("\nFix every finding: Must fix, Recorded limits and Nits.\n", text)
+        self.assertIn("\nFix every finding listed below: Must fix, Recorded limits and Nits.\n", text)
         self.assertNotIn("Fix only", text)
         self.assertNotIn("stay as they are", text)
 
@@ -676,6 +676,63 @@ class Brief(Base):
         path = os.path.join(self.ev("t-1"), "REVIEW.md")
         self.assertIn("\n(cut; read {})\n".format(path), text)
         self.assertLess(len(text), 100000)
+
+
+class FixFindings(Base):
+    """A fix handoff carries the previous check's findings verbatim and that round's probe files."""
+    REVIEW = ("# Review\n## Must fix\nF1 OLD-ROUND\n## Round 2 recheck (diff a..b)\n### Must fix\n"
+              "F1 widget.py:3 the lock is read late. Probe probe-r2-lock.sh; `sh probe-r2-lock.sh` -> FAIL tail\n"
+              "### Nits\nF2 a name\n")
+
+    def setUp(self):
+        super().setUp()
+        full = git(self.wt, "rev-parse", "HEAD")
+        write(os.path.join(self.ev("t-1"), "REVIEW.md"), self.REVIEW + "Checked: {}\nVerdict: must fix (1)\n".format(full))
+        self.task("t-1")["workers"].append({"address": "t1f", "role": "build", "round": 2})
+        self.write_ledger()
+
+    def test_findings_verbatim(self):
+        _p, text, _ = self.ok("fix", "t-1")  # round 3: fixes what the round 2 check found
+        self.assertIn("\nFix every finding listed below: Must fix, Recorded limits and Nits.\n", text)
+        part = text[text.index("## Findings to fix"):text.index("Space rules")]
+        self.assertIn("From {}, after '## Round 2 recheck (diff a..b)':\n```\n### Must fix\nF1 widget.py:3 the lock is "
+                      "read late. Probe probe-r2-lock.sh; `sh probe-r2-lock.sh` -> FAIL tail\n### Nits\nF2 a name\n"
+                      .format(os.path.join(self.ev("t-1"), "REVIEW.md")), part)
+        self.assertNotIn("OLD-ROUND", part)
+        self.assertNotIn("## Findings to fix", "\n".join(l for l in outside_fences(text) if l != "## Findings to fix"))
+
+    def test_probe_files_of_the_round_only(self):
+        ev = self.ev("t-1")
+        listed = ("probe-r2-a..b.sh", "probe-r2-lock.sh", "probe-r2-x.py", "probe-r2-X_9.sh")
+        for name in listed + ("probe-r1-old.sh", "probe-r12-x.sh", "probe-r2--x.sh", "probe-r2-.x.sh",
+                              "probe-r2- x.sh", "PROBE-r2-x.sh", "probe-r2-x.sh.bak", "probe-r2-x.txt", "probe-r2-.sh"):
+            write(os.path.join(ev, name), "true\n")
+        os.makedirs(os.path.join(ev, "probe-r2-dir.sh"))
+        os.symlink(os.path.join(ev, "probe-r2-lock.sh"), os.path.join(ev, "probe-r2-link.sh"))
+        _p, text, _ = self.ok("fix", "t-1")
+        part = text[text.index("## Findings to fix"):text.index("Space rules")]
+        got = [l[2:] for l in part.split("\n") if l.startswith("- " + ev)]
+        self.assertEqual(got, sorted(os.path.join(ev, n) for n in listed))
+        self.assertIn("Probe files of round 2 (run each again before you report):", part)
+
+    def test_no_probe_files(self):
+        _p, text, _ = self.ok("fix", "t-1")
+        self.assertIn("Probe files of round 2: none in {}.".format(self.ev("t-1")), text)
+
+    def test_missing_must_fix_section_carries_the_whole_round(self):
+        full = git(self.wt, "rev-parse", "HEAD")
+        write(os.path.join(self.ev("t-1"), "REVIEW.md"), "## Round 2 recheck\nF1 NO-SECTION\nChecked: {}\nVerdict: must fix "
+              "(1)\n".format(full))
+        _p, text, _ = self.ok("fix", "t-1")
+        self.assertIn("after '## Round 2 recheck':\n```\nF1 NO-SECTION\n", text)
+
+    def test_checks_ask_to_save_probes(self):
+        for argv, n in ((("check", "t-1"), 2), (("verify", "t-2"), 1), (("review", "t-2"), 1)):
+            with self.subTest(argv=argv):
+                _p, text, _ = self.ok(*argv)
+                self.assertIn("Save each probe you run in the evidence folder as `probe-r{}-<name>.sh` (or `.py`); each "
+                              "finding names its `file:line`, the probe file and the failing command with the tail of "
+                              "its output.".format(n), text)
 
 
 class QueueWiring(unittest.TestCase):
