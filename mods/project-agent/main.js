@@ -646,7 +646,7 @@ export default class ProjectAgent extends View {
     if (JSON.stringify(allTrees[space.id] ?? []) !== JSON.stringify(trees)) { if (trees.length) allTrees[space.id] = trees; else delete allTrees[space.id]; setShared("project-agent.worktrees", allTrees); }
     // Folders worth a shortcut in a Files view (shared "my-files.places": { space: [{ label, path, group }] }):
     // all evidence, each task's evidence (newest task first), each task's worktree.
-    const dir = stateDir(space), byNewest = [...(data.ledger?.tasks ?? [])].sort((x, y) => String(y.updated ?? y.created ?? "").localeCompare(String(x.updated ?? x.created ?? "")));
+    const dir = stateDir(space), byNewest = withArchive(data.ledger?.tasks, data.archive).sort((x, y) => String(y.updated ?? y.created ?? "").localeCompare(String(x.updated ?? x.created ?? "")));
     // Evidence unknown (its read timed out, or not read while hidden): the evidence shortcuts the key has stay.
     const had = (shared("my-files.places") ?? {})[space.id] ?? [], known = data.evidence instanceof Map;
     const hadAt = (path) => (Array.isArray(had) ? had : []).find((x) => x?.path === path);
@@ -655,7 +655,8 @@ export default class ProjectAgent extends View {
       const files = known && data.evidence.get(x.id);
       if (files) spots.push({ label: `${x.id} evidence · ${files.length} ${files.length === 1 ? "file" : "files"}`, detail: String(x.title ?? ""), path: `${dir}/evidence/${x.id}`, group: "Project Agent", task: x.id });
       else if (!known && hadAt(`${dir}/evidence/${x.id}`)) spots.push(hadAt(`${dir}/evidence/${x.id}`));
-      for (const w of taskTrees(x)) spots.push(w.main ? { label: `${x.id} worktree`, detail: String(x.title ?? ""), path: w.path, group: "Project Agent", task: x.id }
+      // An archived task's work is over: no worktree shortcut for it.
+      for (const w of x.archived ? [] : taskTrees(x)) spots.push(w.main ? { label: `${x.id} worktree`, detail: String(x.title ?? ""), path: w.path, group: "Project Agent", task: x.id }
         : { label: `${x.id} worktree · ${w.job}`, detail: String(x.title ?? ""), path: w.path, group: "Project Agent", task: x.id, job: w.job });
     }
     const allSpots = { ...(shared("my-files.places") ?? {}) };
@@ -1563,7 +1564,7 @@ export default class ProjectAgent extends View {
     const pushAnswered = push && c.status === "open" ? this.push.answeredHere(space.id, entry.id) ?? (m?.unknown ? null : m?.label) ?? null : null; // a run from here (or another window) answered it
     const pushWords = push && c.status === "open" ? this.push.noteHere(space.id, entry.id) ?? m?.note ?? null : null; // t-131: an Other run's words
     const open = c.status === "open", busy = Boolean(this.busy[entry.id]) || Boolean(running) || (push && (this.push.locked(space.id, entry.id) || Boolean(m)));
-    const task = c.task && (this.data?.ledger?.tasks ?? []).find((x) => x.id === c.task);
+    const task = c.task && withArchive(this.data?.ledger?.tasks, this.data?.archive).find((x) => x.id === c.task); // an archived task too
     // t-100: a push card's run keeps its answer chosen: the label in flight, then the one a run from here answered.
     // A refused or unknown run has neither, and answerPush cleared the choice: nothing chosen, as before.
     const picked = !open ? null : (push && (running ?? this.push.answeredHere(space.id, entry.id))) || (this.choice[entry.id] ?? null);
@@ -1729,7 +1730,7 @@ export default class ProjectAgent extends View {
       if (state === "done" && tasks.filter((x) => x.state === "done").findIndex((x) => x.id === ask.task) >= FINISHED_SHOWN) this.doneArchive.add(space.id); // t-145: past the 10 shown
     }
     const view = this.view ?? (listed.length || !tasks.length ? "decisions" : "tasks");
-    const queue = queueRows(data.queue, data.ledger, this.cardsFor === space.id ? this.cards : []); // t-055: drawn only from what the load read
+    const queue = queueRows(data.queue, { ...data.ledger, tasks: withArchive(data.ledger?.tasks, data.archive) }, this.cardsFor === space.id ? this.cards : []); // t-055: drawn only from what the load read
     const places = this.placesOf(space, data); // t-083 J2: the Places section and the task rows' badges
     const onMachine = (address) => (space.machine ? `${space.machine}/${address}` : address); // t-084: a worker's terminal address, as the task rows'
     this.viewShown = view;

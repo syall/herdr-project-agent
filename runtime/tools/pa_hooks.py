@@ -3410,10 +3410,11 @@ def scan_folders(agent, rows):
 
 
 def recorded_paths(directory, agent):
-    """(paths, unreadable): every worktree path any task records (removed entries too) in this space and in every space
-    under pa.ROOT/spaces whose agent.json names the same project folder; unreadable: [(space, why)] for a same-project
-    space whose ledger cannot be read, or whose agent.json is there but cannot be read (t-131: it may be on this project),
-    as [(space, why, "ledger" | "agent.json")] (D5: then nothing is listed as unrecorded)."""
+    """(paths, unreadable): every worktree path any task records (removed entries too, archived tasks too) in this space
+    and in every space under pa.ROOT/spaces whose agent.json names the same project folder; unreadable: [(space, why)]
+    for a same-project space whose ledger or ledger archive cannot be read, or whose agent.json is there but cannot be
+    read (t-131: it may be on this project), as [(space, why, "ledger" | "ledger-archive.json" | "agent.json")] (D5:
+    then nothing is listed as unrecorded)."""
     folders, unreadable = project_folders(directory, agent)
     paths = set()
     for folder in folders:
@@ -3425,7 +3426,11 @@ def recorded_paths(directory, agent):
         except (OSError, ValueError) as e:
             unreadable.append((os.path.basename(folder), clean(e)[:200], "ledger"))
             continue
-        for task in tasks:
+        _archived, problem = pa.read_ledger_archive(folder)
+        if problem:  # an archived task's removed worktrees are recorded too: unreadable fails closed, as the ledger
+            unreadable.append((os.path.basename(folder), clean(problem)[:200], pa.LEDGER_ARCHIVE))
+            continue
+        for task in pa.all_tasks(folder, tasks):
             if not isinstance(task, dict):
                 continue
             paths.update(t["path"] for t in pa.task_worktrees(task))
@@ -4857,7 +4862,7 @@ def old_branches(directory, agent, profile, rows):
     the project folder or its src/* repositories) where that branch still points at that commit. Returns the names
     deleted."""
     removed = set()
-    for task in ledger_tasks(directory).values():
+    for task in pa.all_tasks(directory):  # archived tasks' removed worktrees too
         for e in task.get("worktrees") or [] if isinstance(task.get("worktrees"), list) else []:
             if isinstance(e, dict) and e.get("removed") and isinstance(e.get("path"), str) and e["path"].strip():
                 removed.add(os.path.realpath(os.path.expanduser(e["path"])))

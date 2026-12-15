@@ -7553,7 +7553,7 @@ cases["P211-2-archived-readers"] = async () => { // round 2 (REVIEW F2): the Que
   const spots = (g.__shared["my-files.places"] ?? {})[S] ?? Object.values(g.__shared["my-files.places"] ?? {})[0] ?? [];
   check(spots.some((x) => x.task === "t-9" && x.path.endsWith("/evidence/t-9") && x.detail === "Archived nine"), `Files: the archived task's evidence shortcut (got ${JSON.stringify(spots)})`);
   check(!spots.some((x) => x.detail === "Old copy of one"), `Files: the live copy wins (got ${JSON.stringify(spots)})`);
-  await click(v, "pa-older"); await settle();
+  await click(v, "view-decisions"); await click(v, "pa-older"); await settle();
   check(Boolean(look(v).clicks["act-t-9-0"]), `a closed card of an archived task: its task's actions (have ${Object.keys(look(v).clicks).filter((k) => k.startsWith("act-"))})`);
   await click(v, "view-queue"); await settle();
   const mt = inspect(P142.find(v.render(cx), "queue-merged-0-0") ?? {}).text;

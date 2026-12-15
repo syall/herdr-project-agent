@@ -6227,12 +6227,14 @@ def queued_task_ids(directory):
 
 
 def work_over(task, queued, cards):
-    """True for a done task with a valid id whose every worker finished, every worktree removed, with no queue entry
-    and no open card."""
-    workers = task.get("workers")
+    """True for a done task with a valid id whose every worker finished, every worktree removed (a `worktrees` entry
+    marked removed counts even when `worktree` still names its path), with no queue entry and no open card."""
+    workers, entries = task.get("workers"), task.get("worktrees")
+    removed = {os.path.realpath(os.path.expanduser(e["path"])) for e in entries or [] if isinstance(e, dict)
+               and e.get("removed") and isinstance(e.get("path"), str) and e["path"].strip()} if isinstance(entries, list) else set()
     return (task_id_ok(task.get("id")) and task.get("state") == "done"
             and (workers is None or isinstance(workers, list) and all(isinstance(w, dict) and w.get("finished") for w in workers))
-            and (task.get("worktrees") is None or isinstance(task.get("worktrees"), list)) and not task_worktrees(task)
+            and (entries is None or isinstance(entries, list)) and not [w for w in task_worktrees(task) if w["path"] not in removed]
             and task["id"] not in queued and task["id"] not in cards)
 
 
@@ -6289,8 +6291,9 @@ def cmd_ledger(args):
         gone = set(ids)
         if gone:
             ledger["tasks"] = [t for t in live if not (isinstance(t, dict) and t.get("id") in gone)]
+            ledger["updated"] = stamp
             write_json(ledger_path, ledger)
-        line = {"at": stamp, "by": "pa-ledger", "trigger": "archive", "tasks": ids,
+        line = {"at": stamp, "by": "pa-ledger", "trigger": "archive", "pass": ledger.get("passCount"), "tasks": ids,
                 "why": "moved {} done task(s) to {}".format(len(ids), LEDGER_ARCHIVE)}
         if drop_archive:
             line["dropped"] = sorted(drop_archive)
@@ -6343,10 +6346,11 @@ def cmd_task(args):
     human = lambda n: "{:.1f} MB".format(n / 1e6) if n >= 1e6 else "{} KB".format(max(1, n // 1000)) if n else "empty"
     if args.action == "list":
         ledger = read_json(ledger_path, {}) or {}
-        for t in ledger.get("tasks", []):
+        tasks = all_tasks(directory, ledger.get("tasks", []))
+        for t in tasks:
             ev = os.path.join(directory, "evidence", str(t.get("id")))
             print("{}\t{}\t{}\tevidence {}".format(t.get("id"), t.get("state"), t.get("title", "")[:60], human(folder_size(ev)) if os.path.isdir(ev) else "none"))
-        known = {str(t.get("id")) for t in ledger.get("tasks", [])}
+        known = {str(t.get("id")) for t in tasks}
         base = os.path.join(directory, "evidence")
         for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
             if name not in known:
@@ -6383,7 +6387,7 @@ def cmd_task(args):
         task = next((t for t in ledger["tasks"] if t.get("id") == args.task), None)
         if task is None and args.action != "restore":
             task = unarchive_task(directory, ledger, ledger_path, args.task, args.action)
-        stamp, note = now(), None
+        stamp, note, dropped = now(), None, False
         if args.action == "restore":
             found = sorted(n for n in (os.listdir(trash) if os.path.isdir(trash) else []) if n.startswith(args.task + "@"))
             if task or not found:
@@ -6398,6 +6402,9 @@ def cmd_task(args):
             task["updated"] = stamp
             ledger["tasks"].append(task)
             before, after = "trash", task.get("state")
+            doc, _problem = archive_doc(directory)
+            if doc is not None and any(t["id"] == args.task for t in read_ledger_archive(directory)[0]):
+                dropped = True  # the restored copy is live now: the archive's goes (after the ledger is written)
         else:
             if not task:
                 raise Problem("no task {} in the ledger".format(args.task))
@@ -6466,9 +6473,15 @@ def cmd_task(args):
                             order["chat"] = [e for e in order["chat"] if not (isinstance(e, dict) and e.get("task") == args.task)]
         ledger["updated"] = stamp
         write_json(ledger_path, ledger)
+        if dropped:
+            doc["tasks"] = [t for t in doc["tasks"] if not (isinstance(t, dict) and t.get("id") == args.task)]
+            write_json(os.path.join(directory, LEDGER_ARCHIVE), doc)
         with open(os.path.join(directory, "journal.jsonl"), "a") as journal:
             journal.write(json.dumps({"at": stamp, "by": "person", "trigger": "panel", "task": args.task, "from": before, "to": after,
                                       "why": "changed by the person with pa-task " + args.action}) + "\n")
+            if dropped:
+                journal.write(json.dumps({"at": stamp, "by": "person", "trigger": "archive", "tasks": [args.task], "dropped": [args.task],
+                                          "why": "dropped the archive copy of {} from {} (pa-task restore made the trash copy live)".format(args.task, LEDGER_ARCHIVE)}) + "\n")
     print("{}: {} -> {}.{}".format(args.task, before, after, " " + note if note else ""))
     term = hc_get(agent.get("terminal"))
     if term.get("state") != "live" or (term.get("labels") or {}).get("herdr.pa") != agent.get("space") or not launcher_alive(directory, agent.get("terminal")):
