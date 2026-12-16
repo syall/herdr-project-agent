@@ -20,7 +20,7 @@ import { Host, gaveUp, read as hostRead, run as hostRun, watch, refusalLine, QUI
 import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadSettings, writeSettings, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, oneLine, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
 import { RulesPane, arm, armHolds, fieldState, noticeText as rulesNotice, mergeNotices as mergeRuleNotices } from "./rules.js"; // arm, armHolds: the two-click Delete (ARM_WAIT, 10 s)
 import { queueRows, queueLabel, renderQueue, at as atZone } from "./queue.js"; // t-055: the Queue view (read only)
-import { loadReviews, reviewRows, reviewsOf, reviewMatcher, renderReviews, reviewLine, runReviews, REVIEWS_EVERY } from "./reviews.js"; // t-213: the Reviews section
+import { loadReviews, reviewRows, reviewsOf, reviewMatcher, renderReviews, reviewLine, runReviews } from "./reviews.js"; // t-213: the Reviews section
 import { placesRows, renderPlaces, pinsAfter, orderText, NOTICE as ORDER_NOTICE, SETTINGS_NOTICE, FIELDS as PLACE_FIELDS, settingsText, fieldValues } from "./places.js"; // t-083 J2: places and the start order (Tasks); t-211: the limits in space.json
 import { readTaskOrder, effectiveTasks, hasTaskOrder, moveTask, startNextOrder, pruneOrder, freshOrder, taskOrderText, taskSections, withArchive, foldLine, chipText, afterLine, orderLine as taskOrderLine, doneLine, workerItem, NOTICE as TASK_ORDER_NOTICE } from "./tasks.js"; // t-097 J2: the person's task order (Tasks)
 import { SetupPane } from "./setup.js";
@@ -207,7 +207,7 @@ export default class ProjectAgent extends View {
     this.costsMarked = {}; // space id -> when this copy last stamped "project-agent.costsShown"
     this.open = new Set(); // expanded task ids
     this.folded = new Set(["done", "parked"]); // task sections folded away (finished work starts folded)
-    this.reviewsRun = {}; // t-213: space id -> { busy, asked, error }: its last pa-reviews run
+    this.reviewsRun = {}; // t-213: space id -> { busy, error }: its last pa-reviews run
     this.older = false; // answered cards shown
     this.doneArchive = new Set(); // t-145: space ids whose done tasks past the 10 most recent are shown
     this.mergedOpen = new Set(); // t-145: `${space id}\0${repo path}`: a queue's merged entries past the 10 most recent shown
@@ -551,21 +551,19 @@ export default class ProjectAgent extends View {
     }, { what: "the suite machines read" });
   }
 
-  // t-213 R6: `pa-reviews refresh` for the space: on Refresh (force), or while the Queue view is drawn on screen and
-  // reviews.json is stale (missing, broken, or written over REVIEWS_EVERY ago), at most one start per REVIEWS_EVERY even
-  // after a failure. One at a time (its own busy mark and the run's host key); the load runs again after it.
-  reviewsWant(space, cx, stale, force = false) {
-    const st = (this.reviewsRun[space.id] ??= { busy: false, asked: 0, error: null }), now = Date.now();
+  // t-213 R6: `pa-reviews refresh` for the space, on the Refresh button only (round 2, the person: manual only). One at
+  // a time (its own busy mark and the run's host key); the load runs again after it.
+  reviewsRefresh(space, cx) {
+    const st = (this.reviewsRun[space.id] ??= { busy: false, error: null });
     if (st.busy) return;
-    if (!force && (!stale || !onScreen() || (st.asked && now - st.asked < REVIEWS_EVERY))) return;
-    st.asked = now; st.busy = true;
+    st.busy = true;
     const started = this.host.spawn(cx, async (cx) => {
       try {
-        const r = await runReviews(space, this.host.ctx(cx, { origin: "reviews", background: !force }));
+        const r = await runReviews(space, this.host.ctx(cx, { origin: "reviews", background: false }));
         if (!r.busy) st.error = r.error ?? null;
       } catch (e) { st.error = `refresh failed: ${String(e?.message ?? e).split("\n")[0].slice(0, 160)}`; }
       finally { st.busy = false; this.reload(cx); cx.notify(); }
-    }, { what: "the pa-reviews run", background: !force });
+    }, { what: "the pa-reviews run", background: false });
     if (!started) st.busy = false;
   }
 
@@ -1790,8 +1788,7 @@ export default class ProjectAgent extends View {
     }
     const view = this.view ?? (listed.length || !tasks.length ? "decisions" : "tasks");
     const queue = queueRows(data.queue, { ...data.ledger, tasks: withArchive(data.ledger?.tasks, data.archive) }, this.cardsFor === space.id ? this.cards : []); // t-055: drawn only from what the load read
-    const reviews = this.reviewsShown = reviewRows(data.reviews, withArchive(data.ledger?.tasks, data.archive), Date.now(), reviewMatcher(data.profile)); // t-213 (the task cards read it too)
-    if (view === "queue") this.reviewsWant(space, cx, reviews.stale);
+    const reviews = this.reviewsShown = reviewRows(data.reviews, withArchive(data.ledger?.tasks, data.archive), reviewMatcher(data.profile)); // t-213 (the task cards read it too)
     const places = this.placesOf(space, data); // t-083 J2: the Places section and the task rows' badges
     const onMachine = (address) => (space.machine ? `${space.machine}/${address}` : address); // t-084: a worker's terminal address, as the task rows'
     this.viewShown = view;
@@ -1892,7 +1889,7 @@ export default class ProjectAgent extends View {
           ];
         }))))
       .when(view === "queue", (el) => el.child(renderQueue(t, queue, { top: renderReviews(t, reviews, { run: this.reviewsRun[space.id], platform: window()?.platform, // t-213
-          onRefresh: (cx) => { this.reviewsWant(space, cx, true, true); cx.notify(); }, onOpen: (url, cx) => this.openLink(url, cx), onTask: (task, cx) => this.costs.openTask(space, task, cx) }),
+          onRefresh: (cx) => { this.reviewsRefresh(space, cx); cx.notify(); }, onOpen: (url, cx) => this.openLink(url, cx), onTask: (task, cx) => this.costs.openTask(space, task, cx) }),
         isLive: (a) => terminals().some((x) => x.address === onMachine(a) && x.state === "live"), onWorker: (a) => this.showAgent(onMachine(a)),
         statusOf: (a) => terminals().find((x) => x.address === onMachine(a) && x.state === "live")?.status ?? null, onTask: (task, cx) => this.costs.openTask(space, task, cx), // t-154: the worker dot; a task link (Costs's "project-agent.show")
         evidence: data.evidence, onFile: (task, file) => this.showEvidence(space, task, file), // t-084: worker and evidence links

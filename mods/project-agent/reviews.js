@@ -2,8 +2,9 @@
 // last wrote them to the state folder's reviews.json (pa-reviews is its only writer; the panel only reads it and starts
 // the tool). Drawn first in the Queue view (queue.js renderQueue's o.top) and, per task, as one line on the task card.
 // Pull requests are github.com links; change requests are recognised only by the profile's "reviewLinks"
-// ({ "id": "<regex>", "url": "<regex whose group 1 is the id>" }); without it there are none. Every link drawn is a
-// url that parses again to its row's key, so a hand-edited reviews.json cannot plant another link.
+// ({ "id": "<regex>", "url": "<regex whose group 1 is the id>" }, the url one starting with a literal ^https://<host>/);
+// without it there are none. Every link drawn is a url that parses again to its row's key, so a hand-edited reviews.json
+// cannot plant another link. The panel starts pa-reviews only on the Refresh button (the person: manual only).
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -12,7 +13,6 @@ import { capped, gaveUp, TIMED_OUT, GRACE, stateDir, paHome, localId, missingToo
 import { at, slotBox, taskLink } from "./queue.js";
 import { stateChip } from "./tasks.js";
 
-export const REVIEWS_EVERY = 600000; // ms: reviews.json older than this is stale; at most one automatic run per this
 export const REVIEWS_LIMIT = 200000; // ms: one pa-reviews run
 export const ROWS_MAX = 50, CLOSED_SHOWN = 5, TITLE_MAX = 120, ERROR_MAX = 160;
 export const RUN_SCRIPT = 'exec pa-reviews refresh "$HOME/$1"';
@@ -29,11 +29,19 @@ const SAFE_URL = /^https:\/\/[A-Za-z0-9.-]+(\/[\x21-\x7e]*)?$/;
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const safeUrl = (u) => SAFE_URL.test(u) && !/[?#%@\\]/.test(u) && !u.slice(8).split("/").some((p) => p === "." || p === "..");
 
-// The profile's change-request matcher { id, url } (RegExps), or null: none recognised.
+// The url pattern's host: it must start with ^https://<host>/ (letters, digits, - and \. only), so a loose or
+// alternated pattern cannot accept another host; a link is a change request only on that host.
+const HOST_ANCHOR = /^\^https:\/\/((?:[A-Za-z0-9-]|\\\.)+)(?:\/|\\\/)/;
+
+// The profile's change-request matcher { id, url (RegExps), host, link }, or null: none recognised. link (optional,
+// pa-reviews' contract): an https url template with {0} for the key, the url of a CR named only by id.
 export function reviewMatcher(profile) {
   const l = obj(profile) && obj(profile.reviewLinks) ? profile.reviewLinks : null;
   if (!l || typeof l.id !== "string" || typeof l.url !== "string") return null;
-  try { return { id: new RegExp(l.id), url: new RegExp(l.url) }; } catch { return null; }
+  const h = HOST_ANCHOR.exec(l.url);
+  if (!h) return null;
+  try { return { id: new RegExp(l.id), url: new RegExp(l.url), host: h[1].replace(/\\\./g, "."),
+    link: typeof l.link === "string" && l.link.startsWith("https://") && l.link.includes("{0}") ? l.link : null }; } catch { return null; }
 }
 
 // One link or id -> { key, kind: "pr" | "cr", url (null for a bare id) }, or null. PR keys are lower case.
@@ -43,8 +51,11 @@ export function parseReview(value, cr = null) {
   if (p) return p[2] === "." || p[2] === ".." ? null : { key: `${p[1].toLowerCase()}/${p[2].toLowerCase()}#${p[3]}`, kind: "pr", url: value };
   if (!cr) return null;
   const isId = (k) => typeof k === "string" && SAFE_ID.test(k) && cr.id.test(k);
-  if (safeUrl(value)) { const m = cr.url.exec(value); return m && isId(m[1]) ? { key: m[1], kind: "cr", url: value } : null; }
-  return isId(value) ? { key: value, kind: "cr", url: null } : null;
+  const crUrl = (u) => { const m = safeUrl(u) && u.startsWith(`https://${cr.host}/`) ? cr.url.exec(u) : null; return m && isId(m[1]) ? m[1] : null; };
+  if (safeUrl(value)) { const key = crUrl(value); return key ? { key, kind: "cr", url: value } : null; }
+  if (!isId(value)) return null;
+  const url = cr.link ? cr.link.split("{0}").join(value) : null; // a bare id: the profile's link, when it parses back to the id
+  return { key: value, kind: "cr", url: url && crUrl(url) === value ? url : null };
 }
 
 // A task's review keys, each once: changeRequest.url, changeRequest.id, each links[].url; wrong types read as none.
@@ -91,10 +102,10 @@ function facts(it, kind) {
 }
 
 // What the section and the task cards draw, from loadReviews' result (null or a give-up: loading), every task of the
-// ledger and the archive, the panel's now (ms) and the profile's matcher. Pure.
-// { state: loading | missing | error | ok, error, stale, open, closed, closedMore, count, more, readLine, fileError,
+// ledger and the archive and the profile's matcher. Pure.
+// { state: loading | missing | error | ok, error, open, closed, closedMore, count, more, readLine, fileError,
 //   warning, all (key -> row), byTask (task id -> keys) }
-export function reviewRows(r, tasks, now, cr = null) {
+export function reviewRows(r, tasks, cr = null) {
   const byTask = new Map(), named = new Map(), known = new Set();
   for (const t of list(tasks)) {
     if (!obj(t) || typeof t.id !== "string" || !t.id) continue;
@@ -103,8 +114,8 @@ export function reviewRows(r, tasks, now, cr = null) {
     if (keys.length && !byTask.has(t.id)) byTask.set(t.id, keys);
     for (const k of keys) { const ids = named.get(k) ?? []; if (!ids.includes(t.id)) ids.push(t.id); named.set(k, ids); }
   }
-  const base = { error: null, stale: true, open: [], closed: [], closedMore: 0, count: null, more: 0, readLine: null, fileError: null, warning: null, all: new Map(), byTask };
-  if (!r || gaveUp(r)) return { ...base, state: "loading", stale: false };
+  const base = { error: null, open: [], closed: [], closedMore: 0, count: null, more: 0, readLine: null, fileError: null, warning: null, all: new Map(), byTask };
+  if (!r || gaveUp(r)) return { ...base, state: "loading" };
   if (r.missing) return { ...base, state: "missing" };
   if (r.error || !obj(r.doc)) return { ...base, state: "error", error: clean(r.error ?? "reviews.json is not readable", 200) };
   const doc = r.doc, written = when(doc.written) ? Date.parse(doc.written) : null;
@@ -126,8 +137,7 @@ export function reviewRows(r, tasks, now, cr = null) {
   }
   const newest = (a, b) => (b.updatedMs ?? -Infinity) - (a.updatedMs ?? -Infinity);
   const rows = [...all.values()], open = rows.filter((x) => !final(x.state)).sort(newest), closedAll = rows.filter((x) => final(x.state)).sort(newest);
-  return { ...base, state: "ok", stale: written === null || Math.max(0, now - written) > REVIEWS_EVERY,
-    open, closed: closedAll.slice(0, CLOSED_SHOWN), closedMore: Math.max(0, closedAll.length - CLOSED_SHOWN), count: open.length,
+  return { ...base, state: "ok", open, closed: closedAll.slice(0, CLOSED_SHOWN), closedMore: Math.max(0, closedAll.length - CLOSED_SHOWN), count: open.length,
     more: count(doc.more) ?? 0, readLine: `Read by pa-reviews at ${written === null ? "an unknown time" : at(doc.written)}${machine ? ` on ${machine}` : ""}`,
     fileError: typeof doc.error === "string" && doc.error ? clean(doc.error, ERROR_MAX) : null,
     warning: typeof doc.warning === "string" && doc.warning ? clean(doc.warning, ERROR_MAX) : null, all };
