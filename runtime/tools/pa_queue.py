@@ -2444,14 +2444,16 @@ def limit_line(line):
 
 
 def recorded_limits(directory, tid, names=None):
-    """The Recorded limit finding lines (pa_hooks.FINDING in a file in the form, else LIMIT_LINE) of the last round of
+    """The Recorded limit finding lines (pa_hooks.FINDING in a round in the form, else LIMIT_LINE) of the last round of
     the task's REVIEW.md and VERIFY.md (Q3: the one-line report lists them; an earlier round's were fixed since; the PA
     adds findings accepted on a stall card); names (t-192 R2): a job's (verify, review, ...) file names (entry_files)."""
     out = []
     for name in ((names[1], names[0]) if names else ("REVIEW.md", "VERIFY.md")):
         whole = pa.read_text(os.path.join(directory, "evidence", tid, name)) or ""
-        lines = pa_hooks.last_round(whole)[1].splitlines()
-        if pa_hooks.findings(whole.splitlines()):
+        heading, part = pa_hooks.last_round(whole)
+        lines = part.splitlines()
+        # A round is in the form when it has FINDING lines, or has the form heading in a file in the form.
+        if pa_hooks.findings(lines) or (heading and pa_hooks.ROUND_FORM.match(heading) and pa_hooks.findings(whole.splitlines())):
             rows = [m.string[2:] for m in pa_hooks.findings(lines) if m.group(1) == "Recorded limit"]
         else:
             rows = [line for line in lines if limit_line(pa_hooks.clean(line))]

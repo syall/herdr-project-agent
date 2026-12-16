@@ -84,14 +84,14 @@ folder and the address to report to.
   messages): a Nit, or a Recorded limit if it adds untested branches.
 - **check** (low tier only): fresh context, never the author. One worker does the
   verifier's and the reviewer's job and writes both `VERIFY.md` and `REVIEW.md`.
-- Verifiers, reviewers and check workers append a section per check, headed exactly
-  `## Round <n> <review|verify|check>` (subsections `###`); write each finding as one line:
-  `- F<n> [Must fix|Recorded limit|Nit] <text>`. Must fix breaks a requirement, the plan, a
-  verification point, safety or security (say why); a Recorded limit is real, not Must fix. A
-  repeat is marked `Again: <id>`; what the spec does not ask is **Out of scope**. Save each
-  probe in the evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a finding names its
-  `file:line`, probe and failing command. Then end the file with `Checked: <full id of the
-  commit you checked>` and, on the next line, `Verdict: pass` or `Verdict: must fix (<n>)`.
+- Verifiers, reviewers and check workers append a section headed exactly as the handoff says,
+  `## Round <n> <review|verify|check>`; each finding is one line `- F<n> [Must fix|Recorded
+  limit|Nit] <text>`. Must fix breaks a requirement, the plan, a verification point, safety or
+  security (say why); a Recorded limit is real, not Must fix; the next fix round fixes it. Mark
+  a repeat `Again: <id>`; what the spec does not ask is **Out of scope**. Save probes in the
+  evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a finding names its `file:line`,
+  probe and failing command with its output tail. Then end the file with `Checked: <full id of
+  the commit you checked>` and, on the next line, `Verdict: pass` or `Verdict: must fix (<n>)`.
 
 ## Verification
 

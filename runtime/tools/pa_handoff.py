@@ -605,10 +605,11 @@ def r(f):
 
 
 def write_line(f, kind, names, who=""):
-    """The one form a check writes (pa_hooks.ROUND_FORM, pa_queue.FINDING): its section heading and finding lines."""
-    return ("Append a section headed exactly '## Round {} {}' to {}{}; end each file with {}. No other heading starts "
+    """The one form a check writes (pa_hooks.ROUND_FORM, pa_hooks.FINDING): its section heading and finding lines."""
+    shared = f.job != MAIN and not getattr(f, "fjob", None)  # a job on the task's worktree writes main's files
+    return ("Append a section headed exactly '## Round {} {}{}' to {}{}; end each file with {}. No other heading starts "
             "a round (subsections use '###'); each finding is one line '- F<n> [Must fix|Recorded limit|Nit] <text>'."
-            .format(f.round, kind, " and ".join(names), who, ENDING))
+            .format(f.round, kind, " " + f.job if shared else "", " and ".join(names), who, ENDING))
 
 
 def text_check(f):
