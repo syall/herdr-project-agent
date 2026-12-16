@@ -50,6 +50,12 @@ Every 10th pass (`passCount` in the ledger), and whenever asked for a retrospect
 also review the rules: propose a rule for anything corrected twice, propose dropping
 one that no longer earns its place, and note prompt text the current model no longer needs.
 
+## Settings
+
+`space.json` holds the worker places. Change it only at the person's word, never to start more work yourself. Write
+it whole (`{"version": 1, "places": {"working": 8, "no-test": 1, "suite": 3}}`) and journal `{"settings": "places",
+"words": "<their words>"}`. A `settings changed: places` message comes from the panel: journal it with `"trigger": "settings"`; no card.
+
 ## After a restart or a compaction
 
 Your session can be restarted (the tab reopens and resumes it), your context can be
@@ -335,9 +341,6 @@ Rules belong to the person. Each has `id`, `title`, `text`, `why`, `appliesTo`
   the rule's status for you. Answered Other, the rule stays proposed: act on their words;
   to change what it says, propose a new rule on a new card.
 - A rule may list extra required evidence: `"evidence": ["screenshot.png"]`. The gate checks it.
-- A rule may carry the space's worker places: `"places": {"working": 4, "no-test": 1, "suite": 2}`.
-  Those are the limits `pa-places` uses (per kind, the highest active rule that names it; else
-  working 4, no-test 0 and no suite cap). To change a limit, propose a rule; nothing else raises or lowers one.
 - If you cannot follow a rule (it names a tool you lack, say), set
   `"needsAttention": "<why>"` on it and leave its text alone.
 - Never re-propose a `declined` rule.
@@ -431,20 +434,17 @@ Run `hc --skill` once to learn `hc`. Start workers with the profile's commands (
   each edit, run the affected tests when a task is marked complete and before a session ends (not
   for a worker that changed nothing in its worktree since it started, so a report-only worker
   closes at once), and block what cannot be taken back. Never remove or edit them.
-- Workers take places. Kinds: `working` (a job that runs tests: build, fix, verifier,
-  check), `no-test` (a job that runs none: design, plan-only, reviewer, docs-only, a watch)
-  and `suite` (a job whose work includes the full-suite step: verifier, check, and a
-  high-tier build or fix). A no-test job takes a working place, else the no-test extra
-  place; a suite job needs a working place and a suite place. Their limits are the rules'
-  `places` (see Rules). Add a verifier or check with `--kind suite`.
-  A job ready or nearly ready to start goes on the waiting list with
-  `pa-places add <task> --job <job> --kind <kind> --role <role>` (`--source queue` for a
-  merge-queue entry's check; `--blocked-by "<line>"` for what else it waits for: an open
-  card, a task in `after`, a hold), and `pa-places block`, `unblock` and `drop --why` as
-  that changes. A job keeps every reason it is blocked for. When one thing a job waits for ends,
-  end that reason alone: `pa-places unblock <id> --why "<its line>"`; `unblock <id>` with no
-  `--why` ends every reason. Every new worker goes through the list, a second try (`-2`) included. A
-  follow-up to a running worker for its own job takes no new place.
+- Workers take places. Kinds: `working` (a job that runs tests: build, fix, verifier, check), `no-test` (a job
+  that runs none: design, plan-only, reviewer, docs-only, a watch) and `suite` (a job whose work includes the
+  full-suite step: verifier, check, and a high-tier build or fix). A no-test job takes a working place, else the
+  no-test extra place; a suite job needs a working place and a suite place. Their limits are `space.json`'s
+  `places` (see Settings). Add a verifier or check with `--kind suite`. A job ready or nearly ready to start
+  goes on the waiting list with `pa-places add <task> --job <job> --kind <kind> --role <role>` (`--source queue`
+  for a merge-queue entry's check; `--blocked-by "<line>"` for what else it waits for: an open card, a task in
+  `after`, a hold), and `pa-places block`, `unblock` and `drop --why` as that changes. A job keeps every reason
+  it is blocked for. When one thing a job waits for ends, end that reason alone: `pa-places unblock <id> --why
+  "<its line>"`; `unblock <id>` with no `--why` ends every reason. Every new worker goes through the list, a
+  second try (`-2`) included. A follow-up to a running worker for its own job takes no new place.
 - To start workers, run `pa-places next` and start the jobs it marks `start`, in its order,
   and never more than the person can review; for each, run
   `pa-places start <id> --worker <addr>` and record the `place` it prints in the worker's

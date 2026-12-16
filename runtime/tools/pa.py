@@ -593,6 +593,70 @@ def seed_rules(p):
     return {"version": 1, "rules": rules}
 
 
+SETTINGS_FILE = "space.json"  # the space's settings: the worker places (pa_places.py reads them)
+PLACE_KINDS = ("working", "no-test", "suite")
+
+
+def rules_places(doc):
+    """(places, ids) from a rules.json document: per kind, the active rule with the highest order that names it with a
+    whole number >= 0 (equal orders keep the file's order); ids: the rules they came from, in kind order, once each."""
+    rules = doc.get("rules") if isinstance(doc, dict) else None
+    rules = [r for r in rules if isinstance(r, dict) and r.get("status") == "active"] if isinstance(rules, list) else []
+    order = lambda r: r.get("order") if isinstance(r.get("order"), (int, float)) and not isinstance(r.get("order"), bool) else 0
+    places, came = {}, {}
+    for r in sorted(rules, key=order, reverse=True):
+        given = r.get("places")
+        for kind, value in given.items() if isinstance(given, dict) else ():
+            if kind in PLACE_KINDS and kind not in places and isinstance(value, int) and not isinstance(value, bool) \
+                    and value >= 0:
+                places[kind], came[kind] = value, r.get("id")
+    places = {k: places[k] for k in PLACE_KINDS if k in places}
+    return places, list(dict.fromkeys(came[k] for k in places))
+
+
+def migrate_places(directory):
+    """Write space.json from the places of rules.json, once: only when there is no space.json (a link or a folder
+    counts as one) and rules.json is a file (not a link) of a rules list that names places. Never replaces a file.
+    Returns the journal line it appended, or None."""
+    target, source = os.path.join(directory, SETTINGS_FILE), os.path.join(directory, "rules.json")
+    if os.path.lexists(target) or os.path.islink(source):
+        return None
+    try:
+        with open(source, encoding="utf-8") as f:
+            doc = json.loads(f.read())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("rules"), list):
+        return None
+    places, ids = rules_places(doc)
+    if not places:
+        return None
+    fd, tmp = tempfile.mkstemp(prefix="." + SETTINGS_FILE + ".", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(json.dumps({"version": 1, "places": places}, indent=2) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(tmp, target)  # fails when a space.json appeared meanwhile: it is kept
+        except FileExistsError:
+            return None
+    finally:
+        os.unlink(tmp)
+    line = {"at": now(), "by": "launcher", "migrated": "places", "places": places, "from": ids}
+    with open(os.path.join(directory, "journal.jsonl"), "a") as journal:
+        journal.write(json.dumps(line) + "\n")
+    return line
+
+
+def places_notes(directory):
+    """pa-doctor's note on a rules.json link the launcher did not move places from (no space.json yet)."""
+    if os.path.islink(os.path.join(directory, "rules.json")) and not os.path.lexists(os.path.join(directory, SETTINGS_FILE)):
+        return ["rules.json is a symlink: its places were not moved to space.json (the default limits apply until "
+                "space.json is written)"]
+    return []
+
+
 # ---- what must be on disk before a context is dropped (t-041 J2: R7, R8, R9) ----------------------------------
 
 STANDING_FILE = "standing.md"
@@ -769,6 +833,7 @@ def context_notes(directory, ledger, environ=None):
     except Exception:  # noqa: BLE001 - notes only
         pass
     notes.extend(rules_notes(directory, ledger))
+    notes.extend(places_notes(directory))
     return notes
 
 
@@ -904,6 +969,7 @@ def init_state(space, project, p, name=None, terminal=None, tab=None, adopt=True
         target = os.path.join(directory, name_)
         if not os.path.exists(target):
             write_text(target, make())
+    migrate_places(directory)
     entry = {k: agent.get(k) for k in ("space", "name", "project", "profile", "terminal", "tab", "updated")}
     entry["address"] = agent.get("terminal")
     registry_update(lambda agents: [a for a in agents if a.get("space") not in (space, adopted)] + [entry])

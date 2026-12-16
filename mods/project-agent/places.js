@@ -1,14 +1,15 @@
 // Worker places and the start order in the Tasks tab (t-083 J2). Each kind of place with its limit and holders, the
 // Project Agent's waiting list in effective order with why each job waits, and the person's ↑ ↓ ⤒ moves. Pure: the
-// panel's load reads the files (store.js loadWaiting, loadStartOrder, loadRules), this file draws and computes; the
-// one write (start-order.json, compare-and-write) is main.js's. limitsFrom, readOrder, effectiveOrder and allocate
-// are runtime/tools/pa_places.py's limits_from, read_order, effective_order and allocate: both are checked against
+// panel's load reads the files (store.js loadWaiting, loadStartOrder, loadSettings), this file draws and computes; the
+// writes (start-order.json, and space.json from the three limit fields, compare-and-write) are main.js's. readSpace,
+// limitsFrom, readOrder, effectiveOrder and allocate are runtime/tools/pa_places.py's read_space, limits_from,
+// read_order, effective_order and allocate: both are checked against
 // tests/samples/places-cases.json, so the panel and pa-places give the same answer. t-097 J2: the movable jobs follow
 // their task's place in the task order once one exists (R9), and a ↑ ↓ ⤒ writes one pin for that job (version 2, R10). The panel does not read the
 // journal: its reasons assume no hold (J2-D2); pa-places next decides.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, Input } from "gpui-base";
 import { gaveUp } from "./host.js";
 import { at, slotBox, taskLink } from "./queue.js"; // t-156: the Waiting list's jobs in the Queue's slots
 import { workerItem } from "./tasks.js"; // t-142: a worker line is the task card's worker item
@@ -16,6 +17,7 @@ import { workerItem } from "./tasks.js"; // t-142: a worker line is the task car
 export const KINDS = ["working", "no-test", "suite"];
 export const DEFAULTS = { working: 4, "no-test": 0, suite: null }; // suite null: no cap beyond working
 export const NOTICE = "start order changed";
+export const SETTINGS_NOTICE = "settings changed: places"; // a saved space.json (t-211 rules R1)
 export const MISSING_WAITING = "No waiting list yet: the Project Agent writes it with pa-places.";
 export const RANK_WAIT = "moves wait for the task order to be read"; // t-120: Places moves while task-order.json is not known
 export const MOVES_KEPT = 20;
@@ -29,24 +31,86 @@ const KIND = { working: "working", "no-test": "no-test", suite: "suite step" }; 
 
 const obj = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
 const whole = (v) => Number.isInteger(v) && v >= 0; // true, 1.5, "4" and -1 are not
-const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 const stamp = () => new Date(Date.now()).toISOString().replace(/\.\d+Z$/, "Z");
 
-// { limits, sources, notes } from a rules.json document: per kind, the active rule with the highest order that names
-// it with a whole number >= 0; else the default. Bad values and unknown kinds are named, once each.
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const USED = "; the default limits are used";
+const defaults = (note) => ({ limits: { ...DEFAULTS }, sources: Object.fromEntries(KINDS.map((k) => [k, "default"])), notes: note ? [note] : [] });
+const byCodePoint = (a, b) => {
+  const x = [...a], y = [...b];
+  for (let i = 0; i < Math.min(x.length, y.length); i++) { const d = x[i].codePointAt(0) - y[i].codePointAt(0); if (d) return d; }
+  return x.length - y.length;
+};
+// { limits, sources, notes } from space.json's document (pa_places.limits_from): per kind, its places value when it is
+// a whole number >= 0 that a number holds exactly (source "space.json"); else the default. Not a version 1 object: the
+// defaults and one note. Bad values and unknown kinds are named once each: the known kinds in KINDS order, then the
+// unknown ones by code point (the order of an object's keys puts integer-like ones first).
 export function limitsFrom(doc) {
-  const limits = { ...DEFAULTS }, sources = Object.fromEntries(KINDS.map((k) => [k, "default"])), notes = [], taken = new Set();
-  const rules = obj(doc) && Array.isArray(doc.rules) ? doc.rules.filter((r) => obj(r) && r.status === "active") : [];
-  for (const r of [...rules].sort((a, b) => num(b.order) - num(a.order))) { // stable: equal orders keep the file's order
-    if (!("places" in r)) continue;
-    if (!obj(r.places)) { notes.push(`${r.id}: places is not an object; ignored`); continue; }
-    for (const [kind, value] of Object.entries(r.places)) {
-      if (!KINDS.includes(kind)) notes.push(`${r.id}: places.${kind} is not a known kind; ignored`);
-      else if (!whole(value)) notes.push(`${r.id}: places.${kind} is not a whole number >= 0; ignored`);
-      else if (!taken.has(kind)) { taken.add(kind); limits[kind] = value; sources[kind] = r.id; }
-    }
+  if (!obj(doc)) return defaults(`space.json is not a JSON object${USED}`);
+  if (doc.version !== 1) return defaults(`space.json is not version 1${USED}`);
+  const out = defaults();
+  if (!own(doc, "places")) return out;
+  const places = doc.places;
+  if (!obj(places)) return { ...out, notes: ["space.json: places is not an object; ignored"] };
+  for (const kind of KINDS) {
+    if (!own(places, kind)) continue;
+    if (Number.isSafeInteger(places[kind]) && places[kind] >= 0) { out.limits[kind] = places[kind]; out.sources[kind] = "space.json"; }
+    else out.notes.push(`space.json: places.${kind} is not a whole number >= 0; ignored`);
   }
-  return { limits, sources, notes };
+  for (const kind of Object.keys(places).filter((k) => !KINDS.includes(k)).sort(byCodePoint)) out.notes.push(`space.json: places has an unknown kind ${JSON.stringify(kind)}; ignored`);
+  return out;
+}
+
+// The text with every number token that has a fraction or an exponent (outside strings) made a string, so JSON.parse
+// keeps 8.0 and 1e3 apart from 8 and 1000, as Python's json reads them (floats).
+function floatsAsText(text) {
+  const num = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  let out = "", i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"') { let j = i + 1; while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1; out += text.slice(i, j + 1); i = j + 1; continue; }
+    if (c === "-" || (c >= "0" && c <= "9")) {
+      num.lastIndex = i;
+      const m = num.exec(text);
+      if (m) { out += /[.eE]/.test(m[0]) ? JSON.stringify(m[0]) : m[0]; i += m[0].length; continue; }
+    }
+    out += c; i++;
+  }
+  return out;
+}
+
+// { limits, sources, notes } from space.json's text (pa_places.read_space; null: no file, the defaults and no note).
+// Not JSON, empty, or not a version 1 object: the defaults and one note.
+export function readSpace(text) {
+  if (text === null || text === undefined) return defaults();
+  if (!String(text).trim()) return defaults(`space.json is empty${USED}`);
+  let doc;
+  try { doc = JSON.parse(floatsAsText(String(text))); } catch { return defaults(`space.json is not valid JSON${USED}`); }
+  return limitsFrom(doc);
+}
+
+// The three limit fields of the Places section (label, placeholder: the default).
+export const FIELDS = [["working", "Working", "4 (default)"], ["no-test", "No-test extra", "0 (default)"], ["suite", "Suite step", "none (default)"]];
+// { text, error }: space.json's new text from the fields ({ working, "no-test", suite }: what was typed; empty: the
+// default, not written) over the text read (old; null: no file). A version 1 object keeps its other keys; any other
+// file is replaced whole. A field that is not a whole number: { text: null, error }.
+export function settingsText(old, fields) {
+  const places = {};
+  for (const [k, label] of FIELDS) {
+    const v = String(fields?.[k] ?? "").trim();
+    if (!v) continue;
+    if (!/^\d+$/.test(v) || !Number.isSafeInteger(Number(v))) return { text: null, error: `${label}: a whole number 0 or more, or empty for the default` };
+    places[k] = Number(v);
+  }
+  let doc = null;
+  try { doc = old === null || old === undefined ? null : JSON.parse(old); } catch { doc = null; }
+  const base = obj(doc) && doc.version === 1 ? doc : {};
+  return { text: `${JSON.stringify({ ...base, version: 1, places }, null, 2)}\n`, error: null };
+}
+// What the three fields start with: the file's number for a kind it sets, else empty (the default).
+export function fieldValues(settingsLoad) {
+  const r = readSpace(settingsLoad && !gaveUp(settingsLoad) && !settingsLoad.missing ? settingsLoad.text : null);
+  return Object.fromEntries(KINDS.map((k) => [k, r.sources[k] === "space.json" ? String(r.limits[k]) : ""]));
 }
 
 // { start, error, line, doc } from start-order.json's text (null: no file). start, when readable: { version: 1,
@@ -188,17 +252,8 @@ function holderLine(h, inSuite = false) {
 }
 const holderKey = (h) => `holder:${h.address}`, jobKey = (j) => `job:${j.id}`;
 
-// The limits the load's rules give: loadRules's result (null or a give-up: the defaults, said once). A file that only
-// fails the Rules view's checks (rules.doc kept) gives the limits pa-places reads from it (t-133, t-083 J2 RL1).
-function limitsOf(rules) {
-  if (!rules || gaveUp(rules)) return { ...limitsFrom({}), notes: [] };
-  if (rules.error && rules.doc && Array.isArray(rules.doc.rules)) {
-    const got = limitsFrom(rules.doc);
-    return { ...got, notes: [`${rules.error}; the limits are read as pa-places reads them`, ...got.notes] };
-  }
-  if (rules.error) return { ...limitsFrom({}), notes: [`${rules.error}; the default limits are used`] };
-  return limitsFrom(rules.doc ?? { rules: rules.rules });
-}
+// The limits space.json gives: loadSettings's result ({ text, missing }; null or a give-up: the defaults, no note).
+const limitsOf = (settings) => readSpace(settings && !gaveUp(settings) && !settings.missing ? settings.text : null);
 
 // The suite machines' slots (t-119 R4-R6), from loadMachines's answers as main.js keeps them: m = { doc, error, at }
 // (doc: the last good answer, error: the last read's, at: when doc was read) or null (not answered yet). isLive(address):
@@ -243,13 +298,13 @@ export function machinesRows(m, { isLive = () => false, statusOf = () => null, h
   return out;
 }
 
-// What the section draws (pure). waiting, startOrder: the load's results (null or a give-up: not known yet); rules:
-// loadRules's; isLive(address): the worker's terminal is live; statusOf(address): that terminal's status (t-142); rank: the ranked task ids once a task order exists
+// What the section draws (pure). waiting, startOrder: the load's results (null or a give-up: not known yet); settings:
+// loadSettings's (space.json); isLive(address): the worker's terminal is live; statusOf(address): that terminal's status (t-142); rank: the ranked task ids once a task order exists
 // (t-097 R9, J1-D10), else null (the added order); machines, here: machinesRows's (t-119). shown: false with no
 // waiting list, no holder and no suite machine or slot holder (D3, t-119 R6).
-export function placesRows({ waiting, startOrder, rules, ledger, isLive, statusOf = () => null, rank = null, rankKnown = true, machines = null, here = "this Mac" }) {
+export function placesRows({ waiting, startOrder, settings, ledger, isLive, statusOf = () => null, rank = null, rankKnown = true, machines = null, here = "this Mac" }) {
   const holders = holdersFrom(ledger, isLive);
-  const { limits, sources, notes } = limitsOf(rules);
+  const { limits, sources, notes } = limitsOf(settings);
   const w = limits.working, x = limits["no-test"], cap = limits.suite;
   const [b, n, s] = counts(holders.map((h) => h.place)), used = workingUsed(b, n, w);
   const inWorking = holders.filter((h) => h.place !== "no-test"), noTest = holders.filter((h) => h.place === "no-test");
@@ -258,12 +313,10 @@ export function placesRows({ waiting, startOrder, rules, ledger, isLive, statusO
   const kinds = [{ kind: "working", head: `Working · ${used} of ${w}${sources.working === "default" ? " (default)" : ""}`, over: used > w, holders: seated.map((h) => line(h)) }];
   if (x || extra.length) kinds.push({ kind: "no-test", head: `No-test extra · ${extra.length} of ${x}`, over: extra.length > x, holders: extra.map((h) => line(h)) });
   if (cap !== null) kinds.push({ kind: "suite", head: `Suite step · ${s} of ${cap}  (held within Working)`, over: s > cap, holders: holders.filter((h) => h.place === "suite").map((h) => line(h, true)) });
-  const named = [...new Set(KINDS.map((k) => sources[k]).filter((v) => v !== "default"))];
-  // t-156 (d-272): the rule ids link to their rules when the Rules view lists them (rules.json read without an error)
-  const ruleLinks = Boolean(rules && !gaveUp(rules) && !rules.error) && named.length > 0;
+  const named = KINDS.some((k) => sources[k] !== "default");
   const tasksKnown = new Set((Array.isArray(ledger?.tasks) ? ledger.tasks : []).filter((x) => obj(x) && typeof x.id === "string").map((x) => x.id));
   const slots = machinesRows(machines, { isLive, statusOf, here, ledger }); // t-119: the suite machines' slots
-  const out = { shown: false, state: "loading", kinds, slots, notes, limitsLine: `limits: ${named.length ? named.join(", ") : "default"}`, limitRules: ruleLinks ? named : [], jobs: [], badges: {}, effective: [], orderKnown: false,
+  const out = { shown: false, state: "loading", kinds, slots, notes, limitsLine: `limits: ${named ? "space.json" : "default"}`, jobs: [], badges: {}, effective: [], orderKnown: false,
     orderLine: null, reset: false, orderTextRead: null, waitingLine: null, head: `Places · ${used} of ${w} working` };
   const badge = (task, b) => { (out.badges[task] ??= []).push(b); };
   for (const h of holders) badge(h.task, { key: holderKey(h), text: `running · ${h.recorded ? KIND[h.place] : "working"}` });
@@ -319,7 +372,9 @@ function slotsBlock(t, s, o, line, marked, items) {
 }
 
 // Draws the section (R1, R9). o: { folded, mark (a line key or null), busy, error, asOf, onFold, onMove(id, move, cx), onReset(cx),
-// onWorker(address), onTask(task, cx) (t-156: a job's task id), onRule(id, cx) (t-156: a limits rule id) } (each handler gets its click's cx: a cx is valid only for the call that gave it). t-084 R5: a
+// onWorker(address), onTask(task, cx) (t-156: a job's task id), edit (the limit fields: { inputs: { working, "no-test",
+// suite } input states, error } or null), onEdit(cx), onSave(cx), onCancel(cx) } (each handler gets its click's cx: a
+// cx is valid only for the call that gave it). t-084 R5: a
 // holder line opens its worker in the Agents view (a holder's terminal is live: holdersFrom). t-172: a suite holder is
 // drawn under Working and under Suite step; its Suite step row's id is places-suite-<address>, so each row has its own.
 
@@ -334,7 +389,7 @@ export function renderPlaces(t, rows, o) {
     .child(h_flex().id("places-head").gap(8).items_center().cursor_pointer().on_click(o.onFold)
       .child(div().flex_none().text_size(11).text_color(t.dim).child(o.folded ? "▸" : "▾"))
       .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(rows.head))
-      .child(limitsEl(t, rows, o)));
+      .child(div().flex_none().text_size(11).text_color(t.dim).child(rows.limitsLine)));
   if (o.folded) return box;
   return box
     .children(rows.notes.map((x) => line(x, t.blocked)))
@@ -343,6 +398,7 @@ export function renderPlaces(t, rows, o) {
       ...(k.holders.length ? [items(k.holders.map((h) => markedItem(workerItem(t, { id: `places-${k.kind === "suite" ? "suite" : "holder"}-${h.address}`, text: `${h.text} ↗`, live: true, status: h.status, onClick: () => o.onWorker?.(h.address) }), h.key)))]
         : [div().pl(12).child(line("free", t.dim))]),
     ]))
+    .children(limitFields(t, o, line, btn))
     .children(slotsBlock(t, rows.slots, o, line, markedItem, items))
     .when(Boolean(o.error), (el) => el.child(line(o.error ?? "", t.blocked)))
     .when(rows.state === "loading", (el) => el.child(line("Loading waiting list…", t.dim)))
@@ -368,13 +424,18 @@ export function renderPlaces(t, rows, o) {
         .child(line(j.reason, t.dim)))));
 }
 
-// t-156 (d-272): "limits: r-a, r-b" with each rule id a link to its rule (the click stopped there: the head folds);
-// "limits: default", or rules the Rules view does not list, as plain text.
-function limitsEl(t, rows, o) {
-  const plain = div().flex_none().text_size(11).text_color(t.dim);
-  if (!rows.limitRules?.length) return plain.child(rows.limitsLine);
-  const link = (id) => div().id(`places-rule-${id}`).flex_none().text_color(t.accent).cursor_pointer().hover((s) => s.text_color(t.foreground))
-    .on_click((_e, cx) => { cx?.stop_propagation?.(); o.onRule?.(id, cx); }).child(id);
-  return h_flex().flex_none().text_size(11).text_color(t.dim).child(div().flex_none().pr(4).child("limits:"))
-    .children(rows.limitRules.flatMap((id, k) => [...(k ? [div().flex_none().pr(4).child(",")] : []), link(id)]));
+// The limits' editor (t-211 rules R1): Edit limits, or the three fields with Save and Cancel and what a refused save
+// said. The fields' states and the write are main.js's.
+function limitFields(t, o, line, btn) {
+  if (!o.edit) return [h_flex().pt(2).gap(8).items_center().child(div().flex_1()).child(btn("places-edit", "Edit limits", (_e, cx) => o.onEdit?.(cx)))];
+  return [
+    ...FIELDS.map(([k, label]) => h_flex().pt(2).gap(8).items_center()
+      .child(div().w(110).flex_none().text_size(12).text_color(t.foreground).child(label))
+      .child(Input.new(o.edit.inputs[k]).w(120).h(26).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground))),
+    h_flex().pt(2).gap(8).items_center()
+      .child(div().flex_1().min_w(0).child(line("Empty: the default. Saved to space.json; the Project Agent is told.", t.dim)))
+      .child(btn("places-cancel", "Cancel", (_e, cx) => o.onCancel?.(cx)))
+      .child(btn("places-save", "Save", (_e, cx) => o.onSave?.(cx))),
+    ...(o.edit.error ? [line(o.edit.error, t.blocked)] : []),
+  ];
 }

@@ -4,22 +4,22 @@ Python standard library only (3.7+).
 
   pa-places show [--json]                     places with their limits and holders, then the waiting list
   pa-places next [--json]                     the waiting jobs in effective order, each `start` or why not
-  pa-places limits [--json]                   the limits per kind, the rule each comes from, ignored values
+  pa-places limits [--json]                   the limits per kind, where each comes from, ignored values
   pa-places tasks [--json]                    the task ranking (the person's task order over the Project Agent's)
   pa-places add <task> --job J --kind K --role R [--source pa|queue] [--blocked-by LINE]   wait at the end
   pa-places block <id> --why LINE | unblock <id> [--why LINE] | drop <id> --why LINE   (a job keeps every reason it
                                               is blocked for; unblock --why ends one, unblock alone all)
   pa-places start <id> --worker ADDR          take it off the list; prints the place to record in the ledger
 
-Kinds of place (their meaning is here, their numbers in the rules' `places`): working (a job that runs tests),
+Kinds of place (their meaning is here, their numbers in space.json's `places`): working (a job that runs tests),
 no-test (a job that runs none: it takes a working place, else the no-test extra place), suite (a job at the
 full-suite step: a working place and one of the suite places). Seats are pooled: working and suite holders together
 stay within `working`; all holders within `working` + `no-test`; suite holders within `suite`.
 
 waiting.json, in the space's state folder, is written by this tool only, under <state>/.places.lock, whole (temp file
 and rename); each change appends one journal line ("trigger": "places"). Workers' shells are refused the writes.
-start-order.json and task-order.json are the person's (the panel writes them); rules.json is the person's: this tool
-reads them and writes none of them. The waiting list's movable jobs follow their task's place in the task ranking
+start-order.json and task-order.json are the person's (the panel writes them); space.json is the space's settings
+(the panel, or the Project Agent at the person's word): this tool reads them and writes none of them. The waiting list's movable jobs follow their task's place in the task ranking
 (task-order.json over the ledger's taskOrder, then created order) once a task order exists (a readable task-order.json
 or a ledger taskOrder); until then they keep the added order. The start order's pins then move single jobs. The hold: the last journal line with a "hold" key ("on" or "off") decides; when that cannot be told,
 `hold unknown` and nothing starts.
@@ -40,11 +40,12 @@ import pa_hooks  # noqa: E402
 WAITING_FILE = "waiting.json"
 ORDER_FILE = "start-order.json"
 TASK_ORDER_FILE = "task-order.json"
-RULES_FILE = "rules.json"
+SPACE_FILE = "space.json"
 LOCK_FILE = ".places.lock"
 LOCK_WAIT = 30  # seconds a write command waits for another one
 KINDS = ("working", "no-test", "suite")
 DEFAULTS = {"working": 4, "no-test": 0, "suite": None}  # suite None: no cap beyond working
+SAFE_WHOLE = 2 ** 53 - 1  # the largest limit places.js holds exactly (Number.isSafeInteger)
 SOURCES = ("pa", "queue")
 ORDER_WHY = {"missing": "no start order yet", "empty": "start-order.json is empty",
              "not-json": "start-order.json is not JSON", "not-object": "start-order.json is not a JSON object",
@@ -78,30 +79,59 @@ def whole(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def limits_from(doc):
-    """(limits, sources, notes) from a rules.json document: per kind, the active rule with the highest order that
-    names it with a whole number >= 0; else the default. Bad values and unknown kinds are named, once each."""
-    limits, sources, notes = dict(DEFAULTS), {k: "default" for k in KINDS}, []
-    rules = doc.get("rules") if isinstance(doc, dict) else None
-    rules = [r for r in rules if isinstance(r, dict) and r.get("status") == "active"] if isinstance(rules, list) else []
-    order = lambda r: r.get("order") if isinstance(r.get("order"), (int, float)) and not isinstance(r.get("order"), bool) else 0
-    taken = set()
-    for r in sorted(rules, key=order, reverse=True):  # stable: equal orders keep the file's order
-        if "places" not in r:
+def defaults(note=None):
+    return dict(DEFAULTS), {k: "default" for k in KINDS}, [note] if note else []
+
+
+def limits_from(space_doc):
+    """(limits, sources, notes) from space.json's document: per kind, its `places` value when it is a whole number
+    >= 0 (source "space.json"); else the default. A document that is not a version 1 object gives the defaults and one
+    note; bad values and unknown kinds are named once each: the known kinds in KINDS order, then the unknown ones by
+    code point (places.js limitsFrom gives the same notes in the same order)."""
+    if not isinstance(space_doc, dict):
+        return defaults("space.json is not a JSON object; the default limits are used")
+    version = space_doc.get("version")
+    if type(version) is not int or version != 1:
+        return defaults("space.json is not version 1; the default limits are used")
+    limits, sources, notes = defaults()
+    if "places" not in space_doc:
+        return limits, sources, notes
+    places = space_doc["places"]
+    if not isinstance(places, dict):
+        return limits, sources, ["space.json: places is not an object; ignored"]
+    for kind in KINDS:
+        if kind not in places:
             continue
-        rid, places = r.get("id"), r["places"]
-        if not isinstance(places, dict):
-            notes.append("{}: places is not an object; ignored".format(rid))
-            continue
-        for kind, value in places.items():
-            if kind not in KINDS:
-                notes.append("{}: places.{} is not a known kind; ignored".format(rid, kind))
-            elif not whole(value):
-                notes.append("{}: places.{} is not a whole number >= 0; ignored".format(rid, kind))
-            elif kind not in taken:
-                taken.add(kind)
-                limits[kind], sources[kind] = value, rid
+        if whole(places[kind]) and places[kind] <= SAFE_WHOLE:
+            limits[kind], sources[kind] = places[kind], "space.json"
+        else:
+            notes.append("space.json: places.{} is not a whole number >= 0; ignored".format(kind))
+    for kind in sorted(k for k in places if k not in KINDS):
+        notes.append("space.json: places has an unknown kind {}; ignored".format(quoted(kind)))
     return limits, sources, notes
+
+
+def quoted(text):
+    """The text as JSON.stringify writes it: JSON quotes, a lone surrogate as \\uXXXX, every other character as is."""
+    return re.sub("[\ud800-\udfff]", lambda m: "\\u{:04x}".format(ord(m.group())), json.dumps(text, ensure_ascii=False))
+
+
+def no_constant(name):
+    raise ValueError("{} is not JSON".format(name))
+
+
+def read_space(text):
+    """(limits, sources, notes) from space.json's text (None: no file, the defaults and no note). Not JSON (NaN and
+    Infinity included, as JSON.parse), empty, or not a version 1 object: the defaults and one note."""
+    if text is None:
+        return defaults()
+    if not text.strip():
+        return defaults("space.json is empty; the default limits are used")
+    try:
+        doc = json.loads(text, parse_constant=no_constant)
+    except ValueError:
+        return defaults("space.json is not valid JSON; the default limits are used")
+    return limits_from(doc)
 
 
 def strings(value):
@@ -498,21 +528,12 @@ def save_waiting(directory, data):
     pa.write_json(os.path.join(directory, WAITING_FILE), data)
 
 
-def load_rules(directory):
-    """(limits, sources, notes); a missing or broken rules.json gives the defaults and one note."""
+def load_space(directory):
+    """(limits, sources, notes) from the space's space.json; one that cannot be read gives the defaults and one note."""
     try:
-        text = read_text(os.path.join(directory, RULES_FILE))
+        return read_space(read_text(os.path.join(directory, SPACE_FILE)))
     except Unreadable as e:
-        return limits_from({})[:2] + (["rules.json cannot be read ({}); the default limits are used".format(e)],)
-    if text is None:
-        return limits_from({})[:2] + (["rules.json is missing; the default limits are used"],)
-    try:
-        doc = json.loads(text)
-    except ValueError:
-        return limits_from({})[:2] + (["rules.json is not valid JSON; the default limits are used"],)
-    if not isinstance(doc, dict) or not isinstance(doc.get("rules"), list):
-        return limits_from({})[:2] + (['rules.json needs a "rules" list; the default limits are used'],)
-    return limits_from(doc)
+        return defaults("space.json cannot be read ({}); the default limits are used".format(e))
 
 
 def holders_from(ledger, live, skip=None):
@@ -538,7 +559,7 @@ class State:
     def __init__(self, directory, skip=None):
         self.directory = directory
         self.waiting = load_waiting(directory)
-        self.limits, self.sources, self.notes = load_rules(directory)
+        self.limits, self.sources, self.notes = load_space(directory)
         self.start, self.order_error, _ = read_order(read_or_unreadable(os.path.join(directory, ORDER_FILE)))
         ledger = pa_hooks.read_ledger(directory)
         ledger = ledger if isinstance(ledger, dict) else {}
@@ -736,11 +757,11 @@ def cmd_start(args):
     return 0
 
 
-def next_lines(st):
+def next_lines(st, notes=True):
     lines = []
     note = order_line(st.order_error)
     lines.append("order: {}".format("the person's" if note is None else note))
-    lines += st.notes
+    lines += st.notes if notes else []
     if st.hold != "off":
         lines.append("{}: nothing starts".format(HOLD_WHY[st.hold]))
     if not st.jobs:
@@ -809,14 +830,14 @@ def cmd_show(args):
         out += [holder_line(h, suite=True) for h in st.holders if h["place"] == "suite"]
     out.append("")
     out.append("Waiting · {}".format(len(st.jobs)))
-    out += next_lines(st)
+    out += next_lines(st, notes=False)  # the notes are under the limits line already
     print("\n".join(out))
     return 0
 
 
 def cmd_limits(args):
     st_dir = space(args)
-    limits, sources, notes = load_rules(st_dir)
+    limits, sources, notes = load_space(st_dir)
     if args.json:
         print(json.dumps({"limits": limits, "sources": sources, "notes": notes}, indent=2))
         return 0

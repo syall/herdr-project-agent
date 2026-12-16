@@ -151,6 +151,16 @@ export async function loadStartOrder(space, cx) {
   if (r.timedOut) return TIMED_OUT;
   return { text: r.text, missing: r.text === null };
 }
+// The space's settings (t-211 rules R1, places.js readSpace): space.json, written by this panel (writeSettings) or the
+// Project Agent at the person's word. One keyed, capped read: { text, missing } (the raw text, for the
+// compare-and-write), or TIMED_OUT on a give-up (never "missing").
+export async function loadSettings(space, cx) {
+  const r = await readJson(`${stateDir(space)}/space.json`, space.machine ?? null, cx);
+  if (r.timedOut) return TIMED_OUT;
+  return { text: r.text, missing: r.text === null };
+}
+// expected: the text read (null: no file then). A file changed since is refused (replaceFile's "changed on disk").
+export const writeSettings = (space, text, expected) => replaceFile(`${stateDir(space)}/space.json`, text, expected, space.machine ?? null);
 // The suite machines' slots (t-119, places.js machinesRows): `pa-full-suite --places --json` on the space's machine,
 // the same probe and peek as `pa-full-suite --places` (one hc exec per configured machine: slow, so main.js asks at
 // most every MACHINES_EVERY). One keyed, capped call. { doc, error }: error (doc null) on a non-zero exit (its first

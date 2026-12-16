@@ -17,10 +17,10 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { spaces, panes, agents, terminals, machines, theme, run, props, home, notify, shared, setShared, closeOverlay, openOverlay, window, layout } from "herdr";
 import { Host, gaveUp, read as hostRead, run as hostRun, watch, refusalLine, QUIET_MS } from "./host.js";
-import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, oneLine, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
+import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadSettings, writeSettings, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, oneLine, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
 import { RulesPane, arm, armHolds, fieldState, noticeText as rulesNotice, mergeNotices as mergeRuleNotices } from "./rules.js"; // arm, armHolds: the two-click Delete (ARM_WAIT, 10 s)
 import { queueRows, queueLabel, renderQueue, at as atZone } from "./queue.js"; // t-055: the Queue view (read only)
-import { placesRows, renderPlaces, pinsAfter, orderText, NOTICE as ORDER_NOTICE } from "./places.js"; // t-083 J2: places and the start order (Tasks)
+import { placesRows, renderPlaces, pinsAfter, orderText, NOTICE as ORDER_NOTICE, SETTINGS_NOTICE, FIELDS as PLACE_FIELDS, settingsText, fieldValues } from "./places.js"; // t-083 J2: places and the start order (Tasks); t-211: the limits in space.json
 import { readTaskOrder, effectiveTasks, hasTaskOrder, moveTask, startNextOrder, pruneOrder, freshOrder, taskOrderText, taskSections, withArchive, foldLine, chipText, afterLine, orderLine as taskOrderLine, doneLine, workerItem, NOTICE as TASK_ORDER_NOTICE } from "./tasks.js"; // t-097 J2: the person's task order (Tasks)
 import { SetupPane } from "./setup.js";
 import { Keeper, idleShell } from "./keeper.js";
@@ -226,7 +226,7 @@ export default class ProjectAgent extends View {
     this.failed = {}; // card id -> why the answer wasn't written
     // t-083 J2: the Places section of the Tasks view (open unless folded), a start-order write in flight per space, its
     // refusal line, and the line a task-row badge marks for 3 s ({ space, key, until }).
-    this.placesFolded = false; this.placesBusy = {}; this.placesError = {}; this.placeMark = null;
+    this.placesFolded = false; this.placesBusy = {}; this.placesError = {}; this.placeMark = null; this.placesEdit = null; // placesEdit: t-211, the limits' fields
     this.machines = {}; // t-119: space id -> { doc, error, at, asked }: the suite machines' slots as last read
     // t-097 J2: a task-order.json write in flight per space, its refusal, and the follow-up folds the person opened.
     this.taskOrderBusy = {}; this.taskOrderError = {}; this.foldOpen = new Set();
@@ -487,7 +487,7 @@ export default class ProjectAgent extends View {
         }
         if (data.agent && current() && shown()) { // first paint: the header and the tasks
           const same = this.space === space.id;
-          this.data = { ...data, evidence: same ? this.data?.evidence : undefined, stale: same ? this.data?.stale : undefined, code: same ? this.data?.code : undefined, context: same ? this.data?.context : undefined, queue: same ? this.data?.queue : undefined, waiting: same ? this.data?.waiting : undefined, startOrder: same ? this.data?.startOrder : undefined, taskOrder: same ? this.data?.taskOrder : undefined };
+          this.data = { ...data, evidence: same ? this.data?.evidence : undefined, stale: same ? this.data?.stale : undefined, code: same ? this.data?.code : undefined, context: same ? this.data?.context : undefined, queue: same ? this.data?.queue : undefined, waiting: same ? this.data?.waiting : undefined, startOrder: same ? this.data?.startOrder : undefined, settings: same ? this.data?.settings : undefined, taskOrder: same ? this.data?.taskOrder : undefined };
           if (this.cardsFor !== space.id) { this.cards = []; this.cardsFor = null; this.rules.data = null; }
           if (!same) this.dataAt = Date.now();
           this.space = space.id;
@@ -497,8 +497,8 @@ export default class ProjectAgent extends View {
           // A read that times out or fails keeps the last known value: the kept load's, else what is shown for the space.
           const cap = (p, fallback) => p.then((v) => (gaveUp(v) ? fallback() : v), () => fallback()); // each read capped in the store
           const known = [...(kept && !kept.cardsUnknown ? kept.cards : []), ...(this.space === space.id && this.cardsFor === space.id ? this.cards : [])];
-          let evidence, stale, code, queue, waiting, startOrder, context, taskOrder;
-          [cards, rules, evidence, stale, code, queue, waiting, startOrder, context, taskOrder] = await Promise.all([
+          let evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings;
+          [cards, rules, evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings] = await Promise.all([
             loadDecisions(space, { cx: rcx, live: current, known, out: cardsOut }),
             cap(loadRules(space, rcx), () => kept?.rules ?? (this.space === space.id && this.cardsFor === space.id ? this.rules.data : null) ?? null), // null: the Rules view says Loading…
             cap(evidenceTasks(space, rcx), () => kept?.data?.evidence ?? shownNow()?.evidence), // undefined: unknown
@@ -509,8 +509,9 @@ export default class ProjectAgent extends View {
             cap(loadStartOrder(space, rcx), () => kept?.data?.startOrder ?? shownNow()?.startOrder ?? null), // t-083 J2: start-order.json's text (the panel writes it)
             cap(loadContext(space, rcx), () => kept?.data?.context ?? shownNow()?.context ?? null), // t-041 J5: context.json (no costs file: t-009 R11)
             cap(loadTaskOrder(space, rcx), () => kept?.data?.taskOrder ?? shownNow()?.taskOrder ?? null), // t-097 J2: task-order.json's text (the panel writes it)
+            cap(loadSettings(space, rcx), () => kept?.data?.settings ?? shownNow()?.settings ?? null), // t-211: space.json's text (the limits; the panel writes it)
           ]);
-          data.evidence = evidence; data.stale = stale; data.code = code; data.queue = queue; data.waiting = waiting; data.startOrder = startOrder; data.context = context; data.taskOrder = taskOrder;
+          data.evidence = evidence; data.stale = stale; data.code = code; data.queue = queue; data.waiting = waiting; data.startOrder = startOrder; data.context = context; data.taskOrder = taskOrder; data.settings = settings;
         }
       }
       catch (e) { data = { agent: null, errors: [String(e.message ?? e)], failed: true }; } // a read in the first round threw
@@ -1078,12 +1079,12 @@ export default class ProjectAgent extends View {
     cx.notify();
   }
 
-  // t-083 J2: the Places section's rows for the space as loaded: limits from the load's rules, holders from the ledger
+  // t-083 J2: the Places section's rows for the space as loaded: limits from space.json (t-211), holders from the ledger
   // with their terminals looked up as the task rows do (the machine prefix on a remote space).
   placesOf(space, data) {
     const term = (address) => { const a = space.machine ? `${space.machine}/${address}` : address; return terminals().find((x) => x.address === a && x.state === "live"); };
     const o = this.taskOrderOf(data);
-    return placesRows({ waiting: data?.waiting, startOrder: data?.startOrder, rules: this.rules.data, ledger: data?.ledger, isLive: (a) => Boolean(term(a)), statusOf: (a) => term(a)?.status ?? null, rank: o.has ? o.ranking.map((r) => r.id) : null, rankKnown: o.known,
+    return placesRows({ waiting: data?.waiting, startOrder: data?.startOrder, settings: data?.settings, ledger: data?.ledger, isLive: (a) => Boolean(term(a)), statusOf: (a) => term(a)?.status ?? null, rank: o.has ? o.ranking.map((r) => r.id) : null, rankKnown: o.known,
       machines: this.machines[space.id] ?? null, here: space.machine ? `${space.machine} (the space's machine)` : "this Mac" }); // t-119: the suite machines' slots
   }
 
@@ -1156,6 +1157,41 @@ export default class ProjectAgent extends View {
         if (!this.unsent.some((u) => u.spaceId === space.id && u.message === ORDER_NOTICE)) this.unsent.push({ spaceId: space.id, message: ORDER_NOTICE });
         this.resend(cx);
       } catch (e) { this.placesError[space.id] = String(e.message ?? e); }
+      finally { delete this.placesBusy[space.id]; this.reload(cx); cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  // t-211 rules R1: the limits' three fields. Edit makes them (outside render) from space.json as loaded and keeps that
+  // text; Save writes the new file by compare-and-write against it (a file changed since: refused, said, the fields
+  // closed, reloaded);
+  // then one "settings changed: places" notice per space while unsent, and a reload. A bad field: said, nothing
+  // written. One write per space in flight (placesBusy, shared with the start order).
+  editPlaces(space, cx) {
+    if (this.placesBusy[space.id] || this.space !== space.id) return;
+    const settings = this.data?.settings;
+    if (!settings || gaveUp(settings)) { this.placesError[space.id] = "space.json is not read yet; try again in a moment."; cx.notify(); return; }
+    const values = fieldValues(settings);
+    const inputs = Object.fromEntries(PLACE_FIELDS.map(([k, , placeholder]) => [k, this.field({ placeholder, value: values[k] })]));
+    this.placesEdit = { space: space.id, text: settings.missing ? null : settings.text, inputs, error: null };
+    delete this.placesError[space.id];
+    cx.notify();
+  }
+  closePlacesEdit() { for (const s of Object.values(this.placesEdit?.inputs ?? {})) s.release?.(); this.placesEdit = null; }
+  savePlaces(space, cx) {
+    const e = this.placesEdit;
+    if (!e || e.space !== space.id || this.placesBusy[space.id]) return;
+    const r = settingsText(e.text, Object.fromEntries(Object.entries(e.inputs).map(([k, s]) => [k, s.value()])));
+    if (r.error) { e.error = r.error; cx.notify(); return; }
+    this.placesBusy[space.id] = true; e.error = null;
+    cx.spawn(async (cx) => {
+      try {
+        await writeSettings(space, r.text, e.text);
+        if (this.placesEdit === e) this.closePlacesEdit();
+        if (this.space === space.id && this.data) this.data = { ...this.data, settings: { text: r.text, missing: false } }; // drawn now; the reload reads it again
+        if (!this.unsent.some((u) => u.spaceId === space.id && u.message === SETTINGS_NOTICE)) this.unsent.push({ spaceId: space.id, message: SETTINGS_NOTICE });
+        this.resend(cx);
+      } catch (err) { if (this.placesEdit === e) this.closePlacesEdit(); this.placesError[space.id] = String(err.message ?? err); } // Edit again reads the file anew
       finally { delete this.placesBusy[space.id]; this.reload(cx); cx.notify(); }
     });
     cx.notify();
@@ -1797,7 +1833,8 @@ export default class ProjectAgent extends View {
           mark: this.placeMark?.space === space.id && Date.now() < this.placeMark.until ? this.placeMark.key : null, asOf: atZone(new Date(this.dataAt ?? Date.now()).toISOString()).slice(6),
           onFold: (_e, cx) => { this.placesFolded = !this.placesFolded; this.machinesWant(space, cx); cx.notify(); }, onMove: (id, move, cx) => this.moveJob(space, id, move, cx), onReset: (cx) => this.moveJob(space, null, "reset", cx),
           onWorker: (address) => this.showAgent(onMachine(address)), onTask: (task, cx) => this.costs.openTask(space, task, cx), // t-156: a job's task id, as the Queue's
-          onRule: (id, cx) => { this.view = "rules"; this.disarm(); this.push.leave(space.id); this.rules.open.add(id); this.rules.reveal(space.id, id); this.rules.wantAllow(space, cx); cx.notify(); } }))) // t-156: a limits rule id opens that rule
+          edit: this.placesEdit?.space === space.id ? this.placesEdit : null, onEdit: (cx) => this.editPlaces(space, cx), onSave: (cx) => this.savePlaces(space, cx), // t-211: the limits' fields
+          onCancel: (cx) => { this.closePlacesEdit(); cx.notify(); } })))
         .when(!tasks.length, (e) => e.child(note("No tasks yet. Give the Project Agent a goal in its tab.")))
         // t-097 J2 (R2, R15): the order line once, above the sections; Reset order over an unreadable file; a refused write.
         .when(tasks.length > 0, (e) => e.child(h_flex().id("task-order-line").px(4).gap(8).items_center()
