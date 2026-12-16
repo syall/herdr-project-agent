@@ -6779,7 +6779,7 @@ const qCard = (id, status, entries, extra = {}) => JSON.stringify({ id, status, 
 async function queueWorld(text, { ledger = null, cards = {}, open = true, opts = {}, reviews } = {}) {
   world(opts);
   if (text !== undefined) g.__files[QPATH] = text;
-  if (reviews !== undefined) g.__files[`:${DIR}/reviews.json`] = reviews; // t-213
+  if (reviews !== undefined) g.__files[`:${DIR}/reviews.json`] = reviews; // the Reviews section's file
   if (ledger) g.__files[`:${DIR}/ledger.json`] = JSON.stringify(ledger);
   for (const [id, c] of Object.entries(cards)) g.__files[`:${DIR}/decisions/${id}.json`] = c;
   g.__ls[`:${DIR}/decisions`] = Object.keys(cards).map((id) => `${id}.json`);
@@ -6921,8 +6921,8 @@ cases["Q55-9-hung"] = async () => { // R5: a hung read is never "no queue"; afte
   check(/\| t-A \| passed/.test(text) && /Queue · 3/.test(text), `the last known stays (got ${text})`);
 };
 
-cases["Q55-10-read-only"] = async () => { // R4: the view writes nothing and runs nothing (t-213 R6: no pa-reviews run either)
-  const v = await queueWorld(twoRepos(), { open: false }); // round 3: no reviews.json seed (it was there only for the automatic run)
+cases["Q55-10-read-only"] = async () => { // R4: the view writes nothing and runs nothing (no pa-reviews run either)
+  const v = await queueWorld(twoRepos(), { open: false }); // no reviews.json: the view reads it but runs nothing
   const writes = g.__writes.length, execs = g.__execs.length, hcs = g.__hcs.length;
   await click(v, "view-queue");
   for (const id of Object.keys(look(v).clicks).filter((k) => /^queue-/.test(k))) { look(v).clicks[id]?.({}, cx); await flush(); }
@@ -7475,7 +7475,7 @@ cases["P83-11-badges"] = async () => { // R11: badges on task rows; a click unfo
   check(!v.placeMark, "the mark ends after 3 s");
 };
 
-// ---- t-213 C2: the Reviews section above the queues (reviews.json, pa-reviews; R4-R8) ----
+// ---- The Reviews section above the queues (reviews.json, pa-reviews; R4-R8) ----
 const RVPATH = `:${DIR}/reviews.json`;
 // The profile's change-request links (reviewLinks: the host is the profile's, never this repository's).
 const RVLINKS = { id: "^CR-[0-9]{6,10}$", url: "^https://reviews\\.example\\.test/r/(CR-[0-9]{6,10})(/revisions/[0-9]{1,4})?/?$" };
@@ -7516,10 +7516,10 @@ const textOf = (v) => look(v).text;
 cases["RV213-1-parse"] = async () => { // R1 (the panel's copy): accepted links and ids, every hostile input refused
   const RV = await RVM();
   const cr = RV.reviewMatcher({ reviewLinks: RVLINKS });
-  // Round 2 (PA update): the parse table pa-reviews' tests read too (tests/samples/review-refs.json); round 3: its
+  // The parse table pa-reviews' tests read too (tests/samples/review-refs.json); its
   // absence fails the case (test_panel_shards copies this file alone, but only lists cases or runs others). Every case's key and kind; a bare id's url is the profile's link with
   // the key (a link as written stays as written). Its "loose" pattern has no ^https://<host>/ anchor: the panel
-  // recognises no change request with it (VERIFY limit 2), so every loose case reads as none here.
+  // recognises no change request with it, so every loose case reads as none here.
   const REFS = path.join(here, "..", "samples", "review-refs.json");
   check(fs.existsSync(REFS), `the shared parse table is here (${REFS})`);
   if (fs.existsSync(REFS)) {
@@ -7574,7 +7574,7 @@ cases["RV213-1-parse"] = async () => { // R1 (the panel's copy): accepted links 
     "https://reviews.example.test/r/CR-123456/../x", "https://reviews.example.test/r/CR-123456 x", CRU("XX-123456"), "https://reviews.example.test/r/CR-123456\n"])
     check(RV.parseReview(value, loose) === null, `loose pattern: ${JSON.stringify(value)} refused (got ${JSON.stringify(RV.parseReview(value, loose))})`);
   check(RV.parseReview(CRU("CR-123456"), loose)?.key === "CR-123456", "loose pattern: a plain link still parses");
-  // Round 2 (VERIFY limit 2): the host is the profile pattern's literal `^https://<host>/`; a pattern without one recognises no
+  // The host is the profile pattern's literal `^https://<host>/`; a pattern without one recognises no
   // change-request link, and a link on any other host is refused even when the rest of the pattern would match it.
   const ID = "^CR-[0-9]{6,10}$", G = "(CR-[0-9]{6,10})";
   for (const url of [`https://reviews\\.example\\.test/r/${G}$`, `^https?://reviews\\.example\\.test/r/${G}$`, `^https://reviews.example.test/r/${G}$`,
@@ -7706,7 +7706,7 @@ cases["RV213-6-placement"] = async () => { // R7: the section first, above the q
   check(QM.queueLabel(ok) === "Queue · 3", "the tab label as it is");
 };
 
-cases["RV213-7-run"] = async () => { // R6 (round 2, the person: manual only): pa-reviews starts only on Refresh
+cases["RV213-7-run"] = async () => { // R6 (manual only): pa-reviews starts only on Refresh
   // Refresh: one run, on the space's machine, its argv; then reviews.json is read again.
   const reads = () => g.__issued.filter((x) => x.kind === "read" && x.path === `${DIR}/reviews.json`).length;
   let v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")], { written: rvIso(11 * 60000) }) });
@@ -7783,7 +7783,7 @@ cases["RV213-9-tasks"] = async () => { // R8: each review tied to its tasks, bot
   check(RV.reviewsOf(rows, "t-5").length === 0 && RV.reviewsOf(rows, "t-gone").length === 0, "none for t-5 and t-gone");
 };
 
-cases["RV213-10-manual"] = async () => { // R6 (round 2, the person: manual only): no file age starts a run; loading is its own state
+cases["RV213-10-manual"] = async () => { // R6 (manual only): no file age starts a run; loading is its own state
   const RV = await RVM(), { TIMED_OUT } = await import(path.join(dst, "store.js"));
   for (const reviews of [undefined, "{", rvDoc([rvCR("CR-123456")], { written: rvIso(11 * 60000) }), rvDoc([rvCR("CR-123456")], { written: "nope" }),
     rvDoc([rvCR("CR-123456")], { written: rvIso(-86400000) }), rvDoc([rvCR("CR-123456")])]) {
@@ -7794,7 +7794,7 @@ cases["RV213-10-manual"] = async () => { // R6 (round 2, the person: manual only
   check(RV.reviewRows(null, []).state === "loading" && RV.reviewRows(TIMED_OUT, []).state === "loading", "nothing read yet, or a give-up: loading");
 };
 
-cases["RV213-11-run-fails"] = async () => { // R6: a refused start and an unexpected exec error (VERIFY limit 3)
+cases["RV213-11-run-fails"] = async () => { // R6: a refused start and an unexpected exec error
   // Host.spawn refused (the runtime's task limit): nothing starts, the button is not stuck on Refreshing…, the next Refresh runs.
   let v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]) });
   g.__pool = { full: true };
@@ -7812,7 +7812,7 @@ cases["RV213-11-run-fails"] = async () => { // R6: a refused start and an unexpe
   check(!/not installed/.test(t), "not read as not installed");
 };
 
-// Round 3 (split in round 4, VERIFY-panel r3 limit F3, so each give-up fails on its own at 3b54e2e): every give-up
+// Every give-up (one case each, so each fails on its own)
 // of a Refresh says so. A capped call inside runReviews that the Host refuses, skips or finds busy: a line, never a silent { busy }.
 const rvGaveUp = (name) => async () => {
   const RV = await RVM(), H = await import(path.join(dst, "host.js"));
@@ -7839,7 +7839,7 @@ cases["RV213-12d-spawn-refused"] = async () => { // the Host's spawn refused (th
   check(rvRuns().length === 1 && !/refresh failed: /.test(textOf(v)), `then Refresh runs and the line goes (got ${rvRuns().length}, ${textOf(v).slice(0, 300)})`);
 };
 
-cases["RV213-12-round3"] = async () => { // round 3: shown text has no bidi or format characters
+cases["RV213-12-round3"] = async () => { // shown text has no bidi or format characters
   const RV = await RVM();
   let v;
   // Bidi controls, marks and line separators are stripped from every shown text: title, check names, error, machine, task ids, refresh error.
@@ -7858,18 +7858,18 @@ cases["RV213-12-round3"] = async () => { // round 3: shown text has no bidi or f
   check(rows.all.get("CR-123456")?.title === "abc", `the row's title (got ${JSON.stringify(rows.all.get("CR-123456")?.title)})`);
 };
 
-cases["RV213-13-catch-clean"] = async () => { // round 4 (r3 nit F1): a throw past runReviews' own catch is shown cleaned
+cases["RV213-13-catch-clean"] = async () => { // a throw past runReviews' own catch is shown cleaned
   const BAD = "\u202e\u2066\u200f\u0007\u2028";
   const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), tool: rvTool(() => ({ code: 1, get stderr() { throw new Error(`odd${BAD} throw\nsecond line`); } })) });
   await click(v, "reviews-refresh"); await settle(); look(v); await settle();
   const t = textOf(v);
-  // Round 5 (REVIEW r4 F1): the U+2028 in BAD ends the first line, so " throw" is not shown.
+  // The U+2028 in BAD ends the first line, so " throw" is not shown.
   check(v.reviewsRun[S]?.error === "refresh failed: odd" && t.includes("refresh failed: odd") && !t.includes("odd throw") && !t.includes("second line") && v.reviewsRun[S]?.busy === false,
     `the failure line (got ${JSON.stringify(v.reviewsRun[S])}, ${t.slice(0, 300)})`);
   check(![...BAD].some((c) => t.includes(c) || String(v.reviewsRun[S]?.error).includes(c)), `no control or bidi character (got ${JSON.stringify(v.reviewsRun[S]?.error)})`);
 };
 
-cases["RV213-14-host-shape"] = async () => { // round 5: the host in ^https://<host>/ has pa-reviews' shape (t-213-crs 2127fbd)
+cases["RV213-14-host-shape"] = async () => { // the host in ^https://<host>/ has pa-reviews' shape
   const RV = await RVM(), ID = "^CR-[0-9]{6,10}$";
   // pa-reviews' own cases (test_r1_host_anchor_needs_a_well_formed_host), then more of the same class: dot-separated labels
   // of letters, digits and -, each starting and ending with a letter or digit.
@@ -7887,7 +7887,7 @@ cases["RV213-14-host-shape"] = async () => { // round 5: the host in ^https://<h
   }
 };
 
-cases["RV213-15-firstline-breaks"] = async () => { // round 5 (REVIEW r4 F1, VERIFY r4 F1): every line break ends the first line
+cases["RV213-15-firstline-breaks"] = async () => { // every line break ends the first line
   const RV = await RVM();
   for (const br of ["\n", "\r\n", "\r", "\u2028", "\u2029", "\u0085", "\u000b", "\u000c"]) {
     const name = JSON.stringify(br), a = RV.firstLine(`one${br}two`), b = RV.firstLine(`${br}${br} ${br}one${br}two`);
@@ -7994,6 +7994,29 @@ cases["RV213-22-stderr-format-only"] = async () => { // a stderr of only format 
   { const { v: pv } = await placesWorld({ exec: suiteExec({ code: 2, stdout: "usage: x\n", stderr: fmt }) });
     const { text } = look(pv);
     check(text.includes("Suite machines: could not read them (usage: x)"), `machines: stdout's line (got ${text.slice(0, 1200)})`); }
+};
+
+cases["RV213-23-unformat-spacing"] = async () => { // shown text: a control that separates words becomes a space; ZWJ and ZWNJ stay
+  const ST = await import(path.join(dst, "store.js")), RV = await RVM();
+  // Whitespace controls inside a line (tab, VT, FF, the C0 separators, NEL) become one space each; edges are trimmed.
+  for (const [inp, want] of [["error:\tpermission denied", "error: permission denied"], ["FAILED\ttest_x\t2.1s", "FAILED test_x 2.1s"], ["a\x1fb\x1cc", "a b c"], ["\tlead and trail\t", "lead and trail"]])
+    check(ST.firstLine(inp) === want, `firstLine ${JSON.stringify(inp)} -> ${JSON.stringify(want)} (got ${JSON.stringify(ST.firstLine(inp))})`);
+  check(ST.unformat("a\tb\nc\rd\vf\fg\u0085h") === "a b c d f g h", `unformat spaces whitespace controls (got ${JSON.stringify(ST.unformat("a\tb\nc\rd\vf\fg\u0085h"))})`);
+  // ZWJ and ZWNJ join or part letters and emoji; they stay. Every other control and format character still goes.
+  for (const keep of ["Fix \u{1F468}\u200d\u{1F4BB} flow", "می\u200cخواهم"])
+    check(ST.unformat(keep) === keep && ST.firstLine(keep) === keep, `${JSON.stringify(keep)} kept (got ${JSON.stringify(ST.unformat(keep))})`);
+  const gone = "a\u202eb\u2069c\u200bd\u2060e\u00adf\ufeffg\u0007h\u0000i\u001bj\u2028k\u2029l\u200em";
+  check(ST.unformat(gone) === "abcdefghijklm", `the rest removed (got ${JSON.stringify(ST.unformat(gone))})`);
+  // firstLine always cleans: there is no second argument that turns it off.
+  check(ST.firstLine("\u202e\nx\ty", (l) => l) === "x y", `firstLine ignores a second argument (got ${JSON.stringify(ST.firstLine("\u202e\nx\ty", (l) => l))})`);
+  // Through a site: the costs run line keeps the tab's word break; a review title keeps its ZWJ.
+  { const { v } = await costsWorld({ machine: M, summary: null, tool: { reconstruct: () => ({ code: 2, stdout: "", stderr: "error:\tpermission denied" }) } });
+    await click(v, "costs-reconstruct"); await settle();
+    const { text } = costsView(v);
+    check(text.includes("Reconstruct failed: error: permission denied"), `costs: the tab is a space (got ${text.slice(0, 1200)})`); }
+  const title = "Fix \u{1F468}\u200d\u{1F4BB} flow";
+  const rows = RV.reviewRows({ doc: { version: 1, items: [rvCR("CR-123456", { title: `${title}\t2` })] } }, rvTasks(), RV.reviewMatcher({ reviewLinks: RVLINKS }));
+  check(rows.all.get("CR-123456")?.title === `${title} 2`, `the row's title (got ${JSON.stringify(rows.all.get("CR-123456")?.title)})`);
 };
 
 // ---- t-097 J2: the person's task order and the category moves in the Tasks tab ----
