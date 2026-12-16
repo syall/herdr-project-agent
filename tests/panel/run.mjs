@@ -7944,6 +7944,22 @@ cases["RV213-19-machines-firstline"] = async () => { // store.js shows a tool's 
   }
 };
 
+cases["RV213-20-stderr-blank-stdout"] = async () => { // a stderr with no line to show gives way to stdout's first line
+  // reviews.js: stderr blank once cleaned (format characters only) or only spaces and breaks.
+  for (const stderr of ["\u202e\u2069", " \n\t\n", "  \u200f"]) {
+    const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), tool: rvTool({ code: 1, stdout: "pa-reviews: the real reason\nmore", stderr }) });
+    await click(v, "reviews-refresh"); await settle(); look(v); await settle();
+    check(v.reviewsRun[S]?.error === "refresh failed: pa-reviews: the real reason", `reviews ${JSON.stringify(stderr)}: stdout's line (got ${JSON.stringify(v.reviewsRun[S]?.error)})`);
+  }
+  // costs.js: a run's failure line.
+  for (const stderr of [" \n", "\r\n\u00a0"]) {
+    const { v } = await costsWorld({ machine: M, summary: null, tool: { reconstruct: () => ({ code: 2, stdout: "pa-costs: the real reason\nmore", stderr }) } });
+    await click(v, "costs-reconstruct"); await settle();
+    const { text } = costsView(v);
+    check(text.includes("Reconstruct failed: pa-costs: the real reason") && !text.includes("exited with"), `costs ${JSON.stringify(stderr)}: stdout's line (got ${text.slice(0, 1200)})`);
+  }
+};
+
 // ---- t-097 J2: the person's task order and the category moves in the Tasks tab ----
 // The shared cases files, read when a case runs (test_panel_shards copies this file without tests/samples and only lists it).
 const sample = (name) => JSON.parse(fs.readFileSync(path.join(here, "..", "samples", name), "utf8"));
