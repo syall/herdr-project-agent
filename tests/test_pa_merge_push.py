@@ -1877,5 +1877,64 @@ class A14PushBatch(Standing):
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
 
+    # round 6 (VERIFY-push-gate r5 F1): D23, a batch tip that is not a commit id is not held, in both ancestor checks.
+    # gather never builds such a batch (queue_labels drops it), so the batch is widened with a mock (D24). A short id
+    # of a held commit (and HEAD) would be held if it reached git: these fail if D23's HEX check is removed.
+    NOT_IDS = (None, "--all", "HEAD", "main", "")
+
+    def widened(self, pushed, extra, also=None):
+        real = pa_push.queue_labels
+
+        def wider(s, path, remote, commit, merged):
+            labels, batch = real(s, path, remote, commit, merged)
+            return labels, extra + (also(batch) if also else batch)
+
+        with pa_push.push_lock(self.dir), mock.patch.object(pa_push, "queue_labels", wider):
+            with self.assertRaises(pa_push.Refused) as e:
+                pa_push.plan_card(self.dir, SPACE, pushed, self.proj)
+        return e.exception
+
+    def test_r6_d23_the_pushed_tasks_merge_at_a_non_commit_tip_refuses(self):
+        self.joined("t-A", "fa.txt")
+        self.passed("t-A")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        for tip in self.NOT_IDS + (self.m0[:12],):
+            with self.subTest(tip=tip):
+                e = self.widened("t-A", [{"task": "t-A", "job": None, "tip": tip, "count": 1}])
+                self.assertEqual(e.check, "C8e", e.message)
+                self.assertIn("does not hold", e.message)
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
+    def test_r6_d23_an_earlier_merge_at_a_non_commit_tip_refuses(self):
+        self.merged_two()
+        for tip in self.NOT_IDS + (self.m0[:12],):
+            with self.subTest(tip=tip):
+                e = self.widened("t-B", [{"task": "t-A", "job": None, "tip": tip, "count": 1}])
+                self.assertEqual(e.check, "C8e", e.message)
+                self.assertIn("t-A job main was merged at", e.message)
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
+    # round 6 (REVIEW-push-gate r5 F2): held() checks the holding tip too. A last merged tip that is not a commit id
+    # (a short id, pinned so by a GATE file edited by hand) does not hold an earlier merge, even one git would resolve.
+    def test_r6_a_last_merge_at_a_non_commit_tip_holds_nothing(self):
+        self.merged_two()
+        a = [m["tip"] for m in self.qrepo()["merged"] if m["task"] == "t-A"][0]
+        path = os.path.join(self.evidence("t-A"), "GATE.json")
+        with open(path) as f:
+            gate = json.load(f)
+        for c in gate["commits"]:
+            if c.get("commit") == a:
+                c["commit"] = a[:12]
+        write(path, json.dumps(gate))
+
+        def short_last(batch):
+            return [dict(i, tip=a[:12]) if i["task"] == "t-A" and i["tip"] == a else i for i in batch]
+
+        e = self.widened("t-B", [{"task": "t-A", "job": None, "tip": a, "count": 1}], short_last)
+        self.assertEqual(e.check, "C8e", e.message)
+        self.assertIn("t-A job main was merged at " + a, e.message)
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
 if __name__ == "__main__":
     unittest.main()
