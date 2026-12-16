@@ -50,4 +50,4 @@ worktree and reads `VERIFY-<job>.md` and `REVIEW-<job>.md`.
 - Add workers only while review keeps up.
 - Worker places and their limits are the space's settings (`space.json`); the person's start order only says which ready job starts first.
 - The full suite may run on another machine the person configured; a pass there counts, and `pa-full-suite --local` runs it on this Mac (for a macOS-only check).
-- Other test commands run as `pa-run -- <command>` (failing-first: `pa-run --commit <base> --overlay <test file> -- <command>`), on such a machine with the worktree's changes; `pa-run --local` runs on this Mac only where a rule allows it.
+- Other test commands run as `pa-run -- <command>` (failing-first: `pa-run --commit <base> --overlay <test file> -- <command>`), on such a machine with the worktree's changes; `pa-run --local` runs on this Mac only when a test needs this Mac (say why).

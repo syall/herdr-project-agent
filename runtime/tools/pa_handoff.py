@@ -14,8 +14,8 @@ only its judgement lines (--items). What it reads:
   - git in that worktree: the branch, HEAD, the base (--base; else the merge-base with main; a recheck, a --diff
     verify or review and a fix: the last `Checked:` commit in REVIEW.md, else VERIFY.md) and the test commits in
     base..HEAD (a commit whose files are all under tests/; its subject is not read);
-  - rules.json: r-test-runs (pa-run, --local only where a test needs this Mac) when active; an active
-    r-few-mutations is not read (a note asks to retire it): no mutations unless --mutation names one; --mutation
+  - rules.json: an active r-few-mutations is not read (a note asks to retire it): no mutations unless --mutation
+    names one; --mutation
     (check, recheck and verify, up to 3) lists the ones the spec or plan names (t-198); nothing is copied from an
     earlier handoff;
   - <space>/flakes.txt: the known flakes, one per line (blank lines and lines starting with # skipped);
@@ -72,7 +72,6 @@ FLAKES_FILE = "flakes.txt"
 QUEUE_FILE = "queue.json"  # pa-queue's file (read only here)
 MAIN = "main"
 RUNS = "pa-run, --local only where a test needs this Mac; say where each ran"
-RUNS_LOCAL = "pa-run --local; say so"
 CHECKS_SUFFIX = ("Scripts in a file under $T, run with sh \"$T\"/x.sh. No rm of a path built by command substitution. "
                  "Leave no background process. Save each probe you run in the evidence folder as "
                  "`probe-r{}-<name>.sh` (or `.py`); each finding names its `file:line`, the probe file and the failing "
@@ -359,7 +358,7 @@ def gather(args, directory, agent):
     # rules and flakes
     rules = pa.read_json_safe(os.path.join(directory, "rules.json")) or {}
     f.few = active_rule(rules, "r-few-mutations") is not None  # t-198 (d-306 Q1 b): ignored, with a note
-    f.runs = RUNS if active_rule(rules, "r-test-runs") else RUNS_LOCAL
+    f.runs = RUNS
     return f
 
 

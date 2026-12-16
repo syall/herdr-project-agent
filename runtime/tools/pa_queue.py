@@ -625,7 +625,6 @@ def span(run):
 
 # ---- t-203: r-flake-not-must-fix from tool records (spec R2-R8) ---------------------------------------------------
 
-FLAKE_RULE = "r-flake-not-must-fix"
 FLAKES_FILE = "flakes.txt"
 TEST_RUNS = "test-runs.jsonl"  # pa_suite.test_runs_path: HERDR_PA_HOME's, written by pa-run
 FLAKE_RERUNS = 3
@@ -711,13 +710,11 @@ def full_run(r):
 
 
 def flake_pass(ctx, run, diffs):
-    """R2: whether a failed suite run counts as passed under r-flake-not-must-fix, from tool records read now:
+    """R2: whether a failed suite run counts as passed as a known flake, from tool records read now:
     {ok, wait, why, tests: [{id, line, reruns}]}. diffs: the (a, b) commit pairs whose changed files must not
     hold a failing test's file (R6). wait: only re-runs are missing (R8: never a stop)."""
     def no(why, wait=False):
         return {"ok": False, "wait": wait, "why": why, "tests": []}
-    if not pa_hooks.rule_active(ctx.directory, FLAKE_RULE):
-        return no(FLAKE_RULE + " is off")
     if run.get("exit") != 1 or isinstance(run.get("exit"), bool):
         return no("exit {} is not the run-all failure exit 1".format(run.get("exit")))
     if not TREE.match(str(run.get("tree") or "")):

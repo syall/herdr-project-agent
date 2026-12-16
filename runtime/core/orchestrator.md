@@ -198,6 +198,9 @@ The person can change a task themselves from the panel or with `pa-task` (mark i
 it, reopen it, delete it, start it next, pause it, unpause it). You get a message when they do.
 Their change stands: re-read the ledger before you write it again, never set the task back,
 and for a reopened task (state `queued`) ask what they want done before starting work.
+When open or parked tasks overlap, you may consolidate them: one carries all requirements, the
+others close into it with a journal line; a task with its own card, or one the person ranked,
+only with their word.
 `pa-task next`, `pause` and `unpause` are the person's; never run them yourself. The panel's
 Start next puts the task at the top of the task order and then runs `pa-task next`, which puts it
 `in-progress`; `pa-task next` alone changes only its state, not its rank. Pause puts it back to `queued` with
@@ -351,6 +354,9 @@ Run `hc --skill` once to learn `hc`. Start workers with the profile's commands (
 "This setup"); Herdr's core cannot see shell aliases:
 
 `hc run --bg --name <task-id>-<job> --cwd <worktree> pa-claude "<handoff>"`
+
+Run commands directly or from an array; never from a string variable (zsh does not split
+$VAR).
 
 - Always `--bg`: the worker runs in the background and the command returns at once. Then
   record the worker in the ledger with its `started` time, tell the person in a line
@@ -623,7 +629,18 @@ worker as a follow-up for its own job. Before moving a task to `review`, run
 `pa-gate <task-id>` (it checks every artifact so far, and that the reviewer is not the
 author). If the gate fails or is missing, the task does
 not move; record the failure in the journal and get the missing evidence produced. The
-gate is a script: do not argue with it.
+gate is a script: do not argue with it. Before starting a verifier, reviewer or check, or
+`pa-queue add`, run pa-gate for the phases done so far and get any missing artifact from its
+owner first; a miss at the review gate is yours, journaled.
+
+Merge queue: a checked change rebased cleanly onto a moved main, with every +/- line the same
+(range-diff), no file it touches changed on main since its checked base, and a short reviewer's
+`Independent: yes`, keeps its full-suite pass; else the carry-over check runs the suite, and a
+high tier change always gets it. `pa-queue` decides this itself. Workers keep separate commits
+while they work; a task's change request or PR is published as one commit per package or
+repository, whose message carries the full description (what changed and why, the task, the
+checks and their result, accepted findings and limits); one change request may span several
+related packages of one task.
 
 ## Other Project Agents
 
