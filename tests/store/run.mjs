@@ -1172,6 +1172,28 @@ cases["S211-settings-text"] = async () => { // rules R1: the panel's three field
   check(same(placesMod.readSpace(r.text).limits, { working: 4, "no-test": 0, suite: 0 }), "what it writes reads back (0 kept)");
 };
 
+cases["S211-settings-text-as-read"] = async () => { // round 2 (VERIFY N1): "version 1" as readSpace reads it; other numbers kept as written
+  check(typeof placesMod?.settingsText === "function", "places.js exports settingsText");
+  const two = { working: "2", "no-test": "", suite: "" };
+  for (const v of ["1.0", "1e0", "1E0", "10e-1", "1.00"]) { // readSpace: not version 1, so the file is replaced whole
+    const old = `{"version": ${v}, "places": {"working": 8}, "other": true}`;
+    check(placesMod.readSpace(old).notes[0] === "space.json is not version 1; the default limits are used", `${v}: readSpace says not version 1`);
+    const r = placesMod.settingsText(old, two);
+    check(r.error === null && same(JSON.parse(r.text), { version: 1, places: { working: 2 } }), `version ${v}: replaced whole (got ${JSON.stringify(r)})`);
+  }
+  const old = '{"version": 1, "places": {"working": 8.0}, "other": 8.0, "deep": {"x": [1.5e3, -0.0, 2, 1E+2]}, "s": "8.0", "t": "\\u0000f:1.5"}';
+  const r = placesMod.settingsText(old, two);
+  check(r.error === null, `a version 1 file with fractions (got ${JSON.stringify(r)})`);
+  const text = r.text ?? "";
+  check(/"other": 8\.0,/.test(text) && /1\.5e3,/.test(text) && /-0\.0,/.test(text) && /1E\+2\n/.test(text), `other keys' numbers kept as written (got ${text})`);
+  check(/"s": "8\.0"/.test(text) && /"t": "\\u0000f:1\.5"/.test(text), `strings stay strings, one that looks like a marker too (got ${text})`);
+  const doc = JSON.parse(text);
+  check(doc.version === 1 && same(doc.places, { working: 2 }) && doc.other === 8 && doc.s === "8.0" && doc.t === "\u0000f:1.5" && same(doc.deep, { x: [1500, -0, 2, 100] }), `the document (got ${text})`);
+  check(same(placesMod.readSpace(text).limits, { working: 2, "no-test": 0, suite: null }) && placesMod.readSpace(text).notes.length === 0, "what it writes reads back");
+  const bad = placesMod.settingsText('{"version": 1, "places": {}, 1.5: 2}', two); // readSpace: not JSON
+  check(same(JSON.parse(bad.text ?? "null"), { version: 1, places: { working: 2 } }), `a fraction key: not JSON, replaced whole (got ${JSON.stringify(bad)})`);
+};
+
 // ---- t-097 J2: the person's task order (tasks.js, store.js) and the start order's version 2 pins (places.js) ----
 const tasksMod = await import(path.join(dst, "tasks.js")).catch(() => null);
 const TSHARED = JSON.parse(fs.readFileSync(path.join(here, "..", "samples", "task-order-cases.json"), "utf8"));

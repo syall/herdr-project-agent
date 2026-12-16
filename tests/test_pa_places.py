@@ -1225,6 +1225,75 @@ class T211Migration(Base):
                 if kind == "dangling":
                     self.assertFalse(os.path.exists(os.path.join(TMP, "no-such-file.json")))
 
+    def temps(self):
+        return sorted(n for n in os.listdir(self.dir) if n.startswith(".space.json."))
+
+    def test_no_hard_links_still_moved_and_the_launch_goes_on(self):  # round 2 (VERIFY N2): os.link refused
+        import errno
+        from unittest import mock
+        for err in (errno.EPERM, errno.ENOTSUP, errno.EXDEV, errno.EMLINK):
+            with self.subTest(err=errno.errorcode[err]):
+                if os.path.lexists(self.path("space.json")):
+                    os.unlink(self.path("space.json"))
+                write(self.path("journal.jsonl"), "")
+                self.rules(PLACES_8)
+                with mock.patch.object(pa.os, "link", side_effect=OSError(err, os.strerror(err))):
+                    self.launch()  # does not raise
+                self.assertEqual(json.loads(read(self.path("space.json"))),
+                                 {"version": 1, "places": {"working": 8, "no-test": 1, "suite": 3}})
+                self.assertEqual(len(self.migrated()), 1)
+                self.assertEqual(self.temps(), [])
+
+    def test_no_temp_file_still_moved(self):  # round 2 (VERIFY N2): mkstemp refused (e.g. no space for a second file)
+        import errno
+        from unittest import mock
+        self.rules(PLACES_8)
+        with mock.patch.object(pa.tempfile, "mkstemp", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            self.launch()
+        self.assertEqual(json.loads(read(self.path("space.json")))["places"], {"working": 8, "no-test": 1, "suite": 3})
+        self.assertEqual(len(self.migrated()), 1)
+
+    def test_nothing_writable_ends_nothing(self):  # round 2 (VERIFY N2): every write refused: None, no exception
+        import errno
+        from unittest import mock
+        self.rules(PLACES_8)
+        refused = OSError(errno.EACCES, "Permission denied")
+        with mock.patch.object(pa.tempfile, "mkstemp", side_effect=refused), \
+                mock.patch.object(pa.os, "open", side_effect=refused):
+            self.assertIsNone(pa.migrate_places(self.dir))
+        self.assertFalse(os.path.lexists(self.path("space.json")))
+        self.assertEqual(self.migrated(), [])
+        with mock.patch.object(pa.os, "link", side_effect=OSError(errno.EPERM, "Operation not permitted")), \
+                mock.patch.object(pa.os, "open", side_effect=refused):
+            self.assertIsNone(pa.migrate_places(self.dir))
+        self.assertFalse(os.path.lexists(self.path("space.json")))
+        self.assertEqual(self.temps(), [])
+
+    def test_fallback_never_overwrites(self):  # round 2: the no-link fallback keeps a space.json that appeared meanwhile
+        import errno
+        from unittest import mock
+        self.rules(PLACES_8)
+        real_link = os.link
+
+        def appears(src, dst):
+            write(dst, '{"version": 1, "places": {"working": 2}}')  # the person saved one just now
+            raise OSError(errno.EPERM, "Operation not permitted")
+        with mock.patch.object(pa.os, "link", side_effect=appears):
+            self.assertIsNone(pa.migrate_places(self.dir))
+        self.assertEqual(read(self.path("space.json")), '{"version": 1, "places": {"working": 2}}')
+        self.assertEqual(self.migrated(), [])
+        self.assertEqual(self.temps(), [])
+        self.assertIs(os.link, real_link)
+
+    def test_journal_not_writable_keeps_the_move(self):  # round 2 (VERIFY N2): the journal append fails
+        self.rules(PLACES_8)
+        os.unlink(self.path("journal.jsonl"))
+        os.makedirs(self.path("journal.jsonl"))  # an append to it raises IsADirectoryError
+        line = pa.migrate_places(self.dir)  # does not raise
+        self.assertEqual(line["places"], {"working": 8, "no-test": 1, "suite": 3})
+        self.assertEqual(json.loads(read(self.path("space.json")))["places"], {"working": 8, "no-test": 1, "suite": 3})
+        self.assertEqual(self.temps(), [])
+
     def test_symlinked_rules_not_moved_and_noted(self):  # rules R2 hostile: a symlink; pa-doctor names it
         real = os.path.join(TMP, "real-rules.json")
         dump({"version": 1, "rules": [PLACES_8]}, real)

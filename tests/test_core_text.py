@@ -1111,8 +1111,9 @@ class T041Tune(unittest.TestCase):  # t-041 J7 (card d-274): R2, R4 (a, b), R5 (
 
     def test_t7_3_numbers_from_the_active_rules(self):
         text = flat(section(self.raw, "## Workers"))
-        self.assertIn("Never copy a handoff, or a number a rule sets (mutations, tiers, places), from an older "
-                      "one.", text)  # t-190 R4
+        self.assertIn("Never copy a handoff, a number a rule sets (mutations, tiers) or the places in `space.json`, "
+                      "from an older one.", text)  # t-190 R4; t-211 rules round 2 (VERIFY R-L2): places are a setting
+        self.assertNotIn("tiers, places)", text)
 
     def test_t7_4_each_pass_adds_one(self):
         text = flat(section(self.raw, "## The pass"))
@@ -1567,8 +1568,8 @@ T190_WORKERS = ("Write check, recheck, fix, verify, review and queue handoffs wi
                 "in the ledger, git, known flakes from `flakes.txt` and the space's rules for the job) and add only your "
                 "judgement with `--items`. Every other handoff (design, build, plan, investigation) carries the block "
                 "`pa-handoff rules <task> --role <role>` prints. A second try of a stopped worker's job gets its "
-                "handoff written again the same way. Never copy a handoff, or a number a rule sets (mutations, tiers, "
-                "places), from an older one.")
+                "handoff written again the same way. Never copy a handoff, a number a rule sets (mutations, tiers) or the "
+                "places in `space.json`, from an older one.")
 T190_WORKER_BULLET = ("- Your handoff lists the space's active rules for your job (`rules.json` in the Project Agent's "
                       "state folder). Read each one's text before you start and follow it. An active rule outranks a "
                       "default in this file; it never lowers the Safety rules. Where your handoff and an active rule "
