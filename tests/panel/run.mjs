@@ -7812,14 +7812,23 @@ cases["RV213-11-run-fails"] = async () => { // R6: a refused start and an unexpe
   check(!/not installed/.test(t), "not read as not installed");
 };
 
-cases["RV213-12-round3"] = async () => { // round 3: every give-up of a Refresh says so; shown text has no bidi or format characters
+// Round 3 (split in round 4, VERIFY-panel r3 limit F3, so each give-up fails on its own at 3b54e2e): every give-up
+// of a Refresh says so. A capped call inside runReviews that the Host refuses, skips or finds busy: a line, never a silent { busy }.
+const rvGaveUp = (name) => async () => {
   const RV = await RVM(), H = await import(path.join(dst, "host.js"));
-  // A capped call inside runReviews that the Host refuses, skips or finds busy: a line, never a silent { busy }.
-  for (const [name, gave] of [["REFUSED", H.REFUSED], ["SKIPPED", H.SKIPPED], ["BUSY", H.BUSY]]) {
-    const r = await RV.runReviews({ id: S, machine: null }, { host: { call: async () => gave } });
-    check(typeof r.error === "string" && /^refresh failed: /.test(r.error) && !r.busy && !r.missing, `${name}: a refresh-failed line (got ${JSON.stringify(r)})`);
-  }
-  // In the panel: the Host's spawn refused (the runtime's task limit) shows the line too, and the next Refresh runs.
+  const r = await RV.runReviews({ id: S, machine: null }, { host: { call: async () => H[name] } });
+  check(typeof r.error === "string" && /^refresh failed: /.test(r.error) && !r.busy && !r.missing, `${name}: a refresh-failed line (got ${JSON.stringify(r)})`);
+  // In the panel too: the Host's capped call answers the give-up; the line shows under the header, not busy.
+  const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]) });
+  const call = v.host.call.bind(v.host); // only the pa-reviews run gives up; every read answers as usual
+  v.host.call = (cx, key, ...rest) => (/^reviews:reviews:/.test(String(key ?? "")) ? Promise.resolve(H[name]) : call(cx, key, ...rest));
+  await click(v, "reviews-refresh"); await settle(); look(v); await settle();
+  check(/refresh failed: /.test(textOf(v)) && v.reviewsRun[S]?.busy === false, `${name} in the panel: the line, not busy (got ${JSON.stringify(v.reviewsRun[S])}, ${textOf(v).slice(0, 300)})`);
+};
+cases["RV213-12a-refused"] = rvGaveUp("REFUSED");
+cases["RV213-12b-skipped"] = rvGaveUp("SKIPPED");
+cases["RV213-12c-busy"] = rvGaveUp("BUSY");
+cases["RV213-12d-spawn-refused"] = async () => { // the Host's spawn refused (the runtime's task limit) shows the line too, and the next Refresh runs
   let v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]) });
   g.__pool = { full: true };
   await click(v, "reviews-refresh"); await settle();
@@ -7828,6 +7837,11 @@ cases["RV213-12-round3"] = async () => { // round 3: every give-up of a Refresh 
   check(/refresh failed: /.test(textOf(v)) && v.reviewsRun[S]?.busy === false && rvRuns().length === 0, `spawn refused: the line, not busy (got ${JSON.stringify(v.reviewsRun[S])}, ${textOf(v).slice(0, 300)})`);
   await click(v, "reviews-refresh"); await settle(); look(v); await settle();
   check(rvRuns().length === 1 && !/refresh failed: /.test(textOf(v)), `then Refresh runs and the line goes (got ${rvRuns().length}, ${textOf(v).slice(0, 300)})`);
+};
+
+cases["RV213-12-round3"] = async () => { // round 3: shown text has no bidi or format characters
+  const RV = await RVM();
+  let v;
   // Bidi controls, marks and line separators are stripped from every shown text: title, check names, error, machine, task ids, refresh error.
   const BIDI = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c\u2028\u2029";
   const mix = (a, b) => `${a}${BIDI}${b}`;
@@ -7840,6 +7854,15 @@ cases["RV213-12-round3"] = async () => { // round 3: every give-up of a Refresh 
   check(![...BIDI].some((c) => t.includes(c)), `no bidi or format character drawn (got ${JSON.stringify([...BIDI].filter((c) => t.includes(c)))})`);
   const rows = RV.reviewRows({ doc: { version: 1, items: [rvCR("CR-123456", { title: `a\u202eb\u2069c` })] } }, rvTasks(), RV.reviewMatcher({ reviewLinks: RVLINKS }));
   check(rows.all.get("CR-123456")?.title === "abc", `the row's title (got ${JSON.stringify(rows.all.get("CR-123456")?.title)})`);
+};
+
+cases["RV213-13-catch-clean"] = async () => { // round 4 (r3 nit F1): a throw past runReviews' own catch is shown cleaned
+  const BAD = "\u202e\u2066\u200f\u0007\u2028";
+  const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), tool: rvTool(() => ({ code: 1, get stderr() { throw new Error(`odd${BAD} throw\nsecond line`); } })) });
+  await click(v, "reviews-refresh"); await settle(); look(v); await settle();
+  const t = textOf(v);
+  check(t.includes("refresh failed: odd throw") && !t.includes("second line") && v.reviewsRun[S]?.busy === false, `the failure line (got ${JSON.stringify(v.reviewsRun[S])}, ${t.slice(0, 300)})`);
+  check(![...BAD].some((c) => t.includes(c) || String(v.reviewsRun[S]?.error).includes(c)), `no control or bidi character (got ${JSON.stringify(v.reviewsRun[S]?.error)})`);
 };
 
 // ---- t-097 J2: the person's task order and the category moves in the Tasks tab ----
