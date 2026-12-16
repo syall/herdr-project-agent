@@ -7849,8 +7849,10 @@ cases["RV213-12-round3"] = async () => { // round 3: shown text has no bidi or f
     { machine: mix("ma", "c1"), warning: mix("war", "ning"), error: mix("file ", "error") }), tool: rvTool(() => { throw new Error(mix("ssh ", "down")); }) });
   await click(v, "reviews-refresh"); await settle(); look(v); await settle();
   const t = textOf(v);
-  for (const want of ["Review", "bad news", "t-x", "checks failing: Check", "on mac1", "warning", "file error", "refresh failed: ssh down"])
+  for (const want of ["Review", "bad news", "t-x", "checks failing: Check", "on mac1", "warning", "file error", "refresh failed: ssh"])
     check(t.includes(want), `shows ${JSON.stringify(want)} (got ${t.slice(0, 600)})`);
+  // Round 5 (REVIEW r4 F1): the refresh line is its first line, and U+2028 in BIDI ends it (the space before it is the message's own).
+  check(v.reviewsRun[S]?.error === "refresh failed: ssh ", `the refresh line ends at U+2028 (got ${JSON.stringify(v.reviewsRun[S]?.error)})`);
   check(![...BIDI].some((c) => t.includes(c)), `no bidi or format character drawn (got ${JSON.stringify([...BIDI].filter((c) => t.includes(c)))})`);
   const rows = RV.reviewRows({ doc: { version: 1, items: [rvCR("CR-123456", { title: `a\u202eb\u2069c` })] } }, rvTasks(), RV.reviewMatcher({ reviewLinks: RVLINKS }));
   check(rows.all.get("CR-123456")?.title === "abc", `the row's title (got ${JSON.stringify(rows.all.get("CR-123456")?.title)})`);
@@ -7861,7 +7863,9 @@ cases["RV213-13-catch-clean"] = async () => { // round 4 (r3 nit F1): a throw pa
   const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), tool: rvTool(() => ({ code: 1, get stderr() { throw new Error(`odd${BAD} throw\nsecond line`); } })) });
   await click(v, "reviews-refresh"); await settle(); look(v); await settle();
   const t = textOf(v);
-  check(t.includes("refresh failed: odd throw") && !t.includes("second line") && v.reviewsRun[S]?.busy === false, `the failure line (got ${JSON.stringify(v.reviewsRun[S])}, ${t.slice(0, 300)})`);
+  // Round 5 (REVIEW r4 F1): the U+2028 in BAD ends the first line, so " throw" is not shown.
+  check(v.reviewsRun[S]?.error === "refresh failed: odd" && t.includes("refresh failed: odd") && !t.includes("odd throw") && !t.includes("second line") && v.reviewsRun[S]?.busy === false,
+    `the failure line (got ${JSON.stringify(v.reviewsRun[S])}, ${t.slice(0, 300)})`);
   check(![...BAD].some((c) => t.includes(c) || String(v.reviewsRun[S]?.error).includes(c)), `no control or bidi character (got ${JSON.stringify(v.reviewsRun[S]?.error)})`);
 };
 
