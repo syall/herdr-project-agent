@@ -1468,6 +1468,93 @@ class A14PushJob(Standing):
         self.assertIn("job j2", out["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
+    # round 2 (REVIEW-push-gate M1, VERIFY-push-gate Must fix 1): a caller that knows the job, the main job included,
+    # gates that job, never a stale merged record of another job at local main's tip
+
+    def pushed_job_then_main_ready(self):
+        """t-J job j2 merged on the rule and pushed; t-J's main job rebased onto main and gated. j2's tip."""
+        wt = self.merged_job("j2", "fj2.txt")
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        j2tip = sh(wt, "git", "rev-parse", "HEAD")
+        self.assertEqual(self.remote(), "refs/heads/main " + j2tip)
+        sh(self.trees["t-J"], "git", "rebase", "-q", "main")
+        self.checked("t-J")
+        code, out, _err = self.gate("t-J")
+        self.assertEqual(code, 0, out)
+        return j2tip
+
+    def main_entry_card(self):
+        self.add("t-J")
+        self.passed("t-J")
+        self.rules([])
+        self.tool_on_path()
+        code, out, err = self.make_card("Recorded limits: t-J none")
+        self.assertEqual(code, 0, out + err)
+        return self.queue_cards()[-1]
+
+    def test_r2_queue_card_check_of_a_job_entry_gates_that_job(self):  # VERIFY Q1, REVIEW L2
+        wt = self.job_tree("t-J", "j2", "fj2.txt")
+        self.main_job_mid_fix()
+        self.rules([])
+        self.tool_on_path()
+        code, out, err = self.make_card("Recorded limits: t-J none")
+        self.assertEqual(code, 0, out + err)
+        opt = self.check(self.queue_cards()[0])["options"][0]
+        self.assertTrue(opt["push"]["ok"], opt["push"])
+        self.assertEqual(opt["push"]["commit"], sh(wt, "git", "rev-parse", "HEAD"))
+
+    def test_r2_queue_card_check_of_the_main_entry_after_a_pushed_job(self):  # VERIFY Q2, REVIEW M1
+        self.pushed_job_then_main_ready()
+        opt = self.check(self.main_entry_card())["options"][0]
+        self.assertEqual(opt["mergeNow"], ["t-J"])
+        self.assertTrue(opt["push"]["ok"], opt["push"])
+        self.assertEqual(opt["push"]["commit"], self.tip("t-J"))
+
+    def test_r2_queue_card_run_pushes_what_its_check_showed(self):  # VERIFY Q3
+        self.pushed_job_then_main_ready()
+        cid = self.main_entry_card()
+        r = self.check(cid)
+        opt = r["options"][0]
+        code, out = self.run_card(opt["label"], cid, seen=r["seen"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote(), "refs/heads/main " + self.tip("t-J"))
+        self.assertEqual(opt["push"]["commit"], self.tip("t-J"), opt["push"])
+
+    def test_r2_plan_of_the_main_job_ahead_of_local_main(self):  # VERIFY Q4: pa-push-main plan t-J
+        self.pushed_job_then_main_ready()
+        with pa_push.push_lock(self.dir):
+            card, _replaced = pa_push.plan_card(self.dir, SPACE, "t-J", self.proj)
+        self.assertEqual((card["push"]["job"], card["push"]["commit"], card["evidence"]),
+                         ("main", self.tip("t-J"), ["GATE.json", "REVIEW.md"]))
+        report = self.check(card["id"])
+        self.assertTrue(report["ok"], report)
+
+
+class A14PushBatch(Standing):
+    """t-211 push-gate round 2 (Recorded limit D5): every task the queue merged into the push is re-gated."""
+
+    merged_two = A14Push.merged_two
+
+    def test_r2_an_earlier_task_of_the_batch_moved_after_its_merge_refuses(self):
+        self.merged_two()
+        self.change("t-A", "fa.txt", "later\n")
+        code, out = self.spush()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["refusal"]["check"], "C8a", out)
+        self.assertIn("t-A", out["refusal"]["message"])
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+        self.assertEqual(len(self.stops()), 1)
+
+    def test_r2_an_earlier_task_of_the_batch_without_its_gate_refuses(self):
+        self.merged_two()
+        os.remove(os.path.join(self.evidence("t-A"), "GATE.json"))
+        code, out = self.spush()
+        self.assertEqual(code, 1, out)
+        self.assertIn(out["refusal"]["check"], ("C8a", "C8b"), out)
+        self.assertIn("t-A", out["refusal"]["message"])
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
 
 if __name__ == "__main__":
     unittest.main()
