@@ -2071,6 +2071,22 @@ class T192Branch(Standing):
               "worktreeRemoved": "2026-11-01T00:00:00Z"}, self.path("d-wt-" + tid))
         return sha
 
+    def test_q5_old_branches_of_archived_tasks_deleted_or_kept(self):  # t-211 REVIEW-archive round 2 N2: the outcome
+        agent = load(os.path.join(self.dir, "agent.json"))
+        agent["project"] = self.proj
+        dump(agent, os.path.join(self.dir, "agent.json"))
+        self.old_removed("t-030")
+        self.old_removed("t-032", merged=False)
+        led = self.ledger()
+        dump({"version": 1, "tasks": led["tasks"]}, os.path.join(self.dir, "ledger-archive.json"))
+        led["tasks"] = []
+        self.ledger(led)
+        code, out, err = self.standing()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("deleted 1 merged and pushed branch of worktrees removed before: t-030", out)
+        self.assertEqual(self.branch("t-030"), "")
+        self.assertNotEqual(self.branch("t-032"), "", "not merged: kept")
+
     def test_q5_standing_deletes_old_merged_branches_of_removed_worktrees(self):
         agent = load(os.path.join(self.dir, "agent.json"))
         agent["project"] = self.proj  # the main checkout searched (no live worktree row names it)

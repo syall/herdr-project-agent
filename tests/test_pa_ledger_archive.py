@@ -539,5 +539,53 @@ class RoundTwo(LedgerBase):  # REVIEW-archive F1, F3, F4; VERIFY-archive limit 2
         self.assertEqual(self.archived()[0]["worktree"], "/wt/t-1")  # nulls nothing itself
 
 
+class RoundThree(LedgerBase):  # REVIEW-archive round 2 N1; VERIFY-archive round 2 limit
+    def test_keep_stays_live_even_when_its_entry_is_marked_removed(self):  # N1: keep is read before removed entries go
+        self.tasks(done("t-1", worktree="/wt/t-1", keepWorktree=True, worktrees=[{"path": "/wt/t-1", "removed": U1}]),
+                   done("t-2", worktree="/wt/t-2", worktrees=[{"path": "/wt/t-2", "keep": True, "removed": U1}]),
+                   done("t-3", worktree="/wt/t-3", worktrees=[{"path": "/wt/t-3", "removed": U1}]))
+        code, out, err = self.run_archive()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.live_ids(), ["t-1", "t-2"])
+        self.assertEqual([t["id"] for t in self.archived()], ["t-3"])
+
+    def test_restore_leaves_a_broken_or_symlinked_archive_alone(self):  # limit: archive_doc gives None, restore skips it
+        target = os.path.join(self.tmp, "elsewhere.json")
+        for name in ("not json", "symlink"):
+            with self.subTest(name):
+                RoundTwo.restore_world(self)
+                os.unlink(self.apath)
+                dump({"version": 1, "tasks": [dict(done("t-1"), archived=U2)]}, target)
+                if name == "symlink":
+                    os.symlink(target, self.apath)
+                else:
+                    write(self.apath, '{"tasks": [{"id": "t-1"}')
+                before, target_before = raw(self.apath), raw(target)
+                code, out, err = self.run_pa("pa-task", "restore", "t-1", "--space", "sp1")
+                self.assertEqual(code, 0, out + err)
+                self.assertIn("t-1", self.live_ids())
+                self.assertEqual(os.path.islink(self.apath), name == "symlink")
+                self.assertEqual((raw(self.apath), raw(target)), (before, target_before))
+                self.assertFalse([l for l in self.journal() if l.get("dropped")])
+                os.unlink(self.apath)
+
+    def test_a_removed_entry_matches_other_spellings_of_the_worktree_path(self):  # limit 2: ~, trailing /, symlink
+        real = os.path.join(self.tmp, "wt-real")
+        os.makedirs(real)
+        link = os.path.join(self.tmp, "wt-link")
+        os.symlink(real, link)
+        home = os.path.expanduser("~/pa-t211-none/wt")
+        self.tasks(done("t-1", worktree="~/pa-t211-none/wt", worktrees=[{"path": home, "removed": U1}]),
+                   done("t-2", worktree=home, worktrees=[{"path": "~/pa-t211-none/wt", "removed": U1}]),
+                   done("t-3", worktree="/wt/t-3/", worktrees=[{"path": "/wt/t-3", "removed": U1}]),
+                   done("t-4", worktree="/wt/t-4", worktrees=[{"path": "/wt/t-4/", "removed": U1}]),
+                   done("t-5", worktree=link, worktrees=[{"path": real, "removed": U1}]),
+                   done("t-6", worktree=real, worktrees=[{"path": link + "/", "removed": U1}]),
+                   done("t-7", worktree="/wt/t-7", worktrees=[{"path": "/wt/t-7x", "removed": U1}]))
+        code, out, err = self.run_archive()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.live_ids(), ["t-7"])
+
+
 if __name__ == "__main__":
     unittest.main()
