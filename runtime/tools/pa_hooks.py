@@ -1393,6 +1393,28 @@ def stored_records(directory, task_id):
     return [r for r in records if isinstance(r, dict)] if isinstance(records, list) else []
 
 
+SQUASH_SOURCE = "squash"  # a stored record of the commit a queue squash replaced; its `squash` names the new commit
+
+
+def squash_source(run, path, now, stored):
+    """The record of the commit that HEAD's one commit squashes, computed now from git, or None. now: HEAD's content
+    record. A stored record (source squash) names HEAD as the squash of a commit T; T's record on now's base must have
+    the same base, the same change digest and the same tree as HEAD, and HEAD must be one commit on that base. The
+    stored record only names T: every fact compared is read from git now."""
+    if now.get("error") or len(now.get("commits") or []) != 1 or not now.get("tree"):
+        return None
+    for r in stored:
+        t = r.get("commit")
+        if r.get("source") != SQUASH_SOURCE or r.get("squash") != now["commit"] or r.get("common") != now.get("common") \
+                or not isinstance(t, str) or t == now["commit"] or r.get("base") != now["base"]:
+            continue
+        found = content_record(run, path, t, now["onto"], now["base"])
+        if not found.get("error") and found["base"] == now["base"] and found["change"] == now["change"] \
+                and found.get("tree") == now["tree"]:
+            return found
+    return None
+
+
 def compare_records(checked, now):
     """'' when both digests are equal, else why: the files whose entry differs and what happened to the commits."""
     if checked.get("change") == now.get("change") and checked.get("sequence") == now.get("sequence"):
@@ -1530,6 +1552,12 @@ def content_check(directory, task, pins, runner=None, records=None, cache=None, 
                 continue
             if checked is computed:
                 keep.append(dict(computed, source="verify"))
+            squashed = squash_source(run, path, now, mine) if compare_records(checked, now) else None
+            if squashed:  # HEAD squashes the commits of T: T's content is compared, under T's id
+                entry["squash"] = squashed["commit"]
+                notes.append("{}HEAD {} squashes {} (one commit, the same base, change and tree)".format(
+                    label, head[:7], squashed["commit"][:7]))
+                now, head = squashed, squashed["commit"]
             why = compare_records(checked, now)
             entry["same"] = not why
             if why:
@@ -2084,6 +2112,19 @@ def stamp_content(directory):
             pa.write_json(path, {"version": 1, "at": pa.now()})
 
 
+def write_gate(directory, task, phase, job=None, runner=None, cache=None):
+    """pa-gate's run for one task: the content records it computed stored, its verdict written to the task's
+    GATE.json (GATE-<job>.json for a job) when the evidence folder exists; the verdict returned."""
+    stamp_content(directory)
+    records = []
+    result = evaluate_gate(directory, task, phase, runner=runner, records=records, cache=cache, job=job)
+    evidence = os.path.join(directory, "evidence", task["id"])
+    store_records(directory, task["id"], records)
+    if os.path.isdir(evidence):
+        pa.write_json(os.path.join(evidence, check_files(job)[2]), result)
+    return result
+
+
 def cmd_gate(args):
     record = find_task(os.getcwd())
     space = pa.local_id(args.space or (record or {}).get("space") or space_from_terminal() or "")
@@ -2104,13 +2145,8 @@ def cmd_gate(args):
         raise pa.Problem("unknown phase {!r}; one of {}".format(phase, ", ".join(PHASES)))
     job = getattr(args, "job", None)
     job = job if gate_job(task, job) else None  # t-192 R2: refused here, before any file is read, unless recorded
-    stamp_content(directory)
-    records = []
-    result = evaluate_gate(directory, task, phase, records=records, job=job)
-    evidence, checks, ok = os.path.join(directory, "evidence", args.task), result["checks"], result["passed"]
-    store_records(directory, args.task, records)
-    if os.path.isdir(evidence):
-        pa.write_json(os.path.join(evidence, check_files(job)[2]), result)
+    result = write_gate(directory, task, phase, job=job)
+    checks, ok = result["checks"], result["passed"]
     for c in checks:
         print("{}  {}{}".format("ok  " if c["ok"] else "FAIL", c["check"],
                                 "  ({})".format(c["why"]) if not c["ok"] else "  ({})".format(c["note"]) if c.get("note") else ""))

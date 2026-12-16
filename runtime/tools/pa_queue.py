@@ -22,8 +22,9 @@ queue.json, in the space's state folder, is written by this tool only, under <st
 appends one journal line ("trigger": "queue"). Workers' shells are refused. Clean is decided here and nowhere else:
 from git, never from a worker's report. The tool rebases only branches of queue entries, in their own clean worktrees
 with no open worker, with the old tip journalled first; on a conflict it aborts. It never pushes, fetches or touches
-a remote. The one command that moves main is `merge` (J3b): `git merge --ff-only` of an approved, passed entry's tip
-in the main checkout (hooks off, no GIT_*), under the queue lock and the push lock, each of R9's tests read from git
+a remote. The one command that moves main is `merge` (J3b): it squashes an approved, passed entry's branch into one
+commit on main with the checked tree and the task's COMMIT.md message (the gate then runs again), then `git merge
+--ff-only` of that tip in the main checkout (hooks off, no GIT_*), under the queue lock and the push lock, each of R9's tests read from git
 and the files at that moment; after a merge it opens (or replaces) the push card through pa-push-main's plan.
 
 d-166 (t-052 J3c): a rebase conflict a rebase worker resolved by keeping both sides unchanged is `union` (the tool
@@ -422,11 +423,13 @@ def differing(a, b):
     return sorted(p for p in set(x) | set(y) if x.get(p) != y.get(p) and isinstance(p, str))
 
 
-def decide(ctx, checked, tip, onto, onto_tip):
+def decide(ctx, checked, tip, onto, onto_tip, task_id=None):
     """R6, the shared-file rule and d-166: {result: clean|moved|union|changed|stale, files, why, record, shared,
-    unions, commitUnions, checked}. commitUnions (t-116): each commit's own union regions (pa_hooks.union_check)."""
+    unions, commitUnions, checked, squash}. commitUnions (t-116): each commit's own union regions (pa_hooks.union_check).
+    task_id: when tip is the queue's squash of a commit T (pa_hooks.squash_source, from the task's stored records),
+    T's content is the one compared, and squash names T."""
     out = {"result": "changed", "files": [], "why": "", "record": None, "shared": [], "unions": [], "commitUnions": [],
-           "checked": checked.get("commit")}
+           "checked": checked.get("commit"), "squash": None}
     if not tip or not onto_tip or ctx.merge_base(tip, onto_tip) != onto_tip:
         return dict(out, result="stale", why="it does not sit on the tip of {}".format(onto))
     now_rec = pa_hooks.content_record(ctx.run, ctx.repo, tip, onto)
@@ -436,6 +439,11 @@ def decide(ctx, checked, tip, onto, onto_tip):
     seen = full_checked(ctx, checked, onto)
     if seen.get("error"):
         return dict(out, why=seen["error"])
+    if task_id and (seen["change"], seen["sequence"]) != (now_rec["change"], now_rec["sequence"]):
+        stored = [r for r in pa_hooks.stored_records(ctx.directory, task_id) if not r.get("error")]
+        source = pa_hooks.squash_source(ctx.run, ctx.repo, now_rec, stored)
+        if source:
+            out["squash"], now_rec = source["commit"], source
     if (seen["change"], seen["sequence"]) == (now_rec["change"], now_rec["sequence"]):
         return dict(out, result="clean")
     moved, why, shared = pa_hooks.moved_only(ctx.run, ctx.repo, seen, now_rec)
@@ -832,7 +840,7 @@ def derive(ctx, rec):
         elif ctx.merge_base(n["tip"], n["ontoTip"]) != n["ontoTip"]:
             n.update(state="invalidated", why="it does not sit on the tip of {}".format(e.get("onto")))
         else:
-            d = decide(ctx, e["checked"], n["tip"], e["onto"], n["ontoTip"])
+            d = decide(ctx, e["checked"], n["tip"], e["onto"], n["ontoTip"], e["task"])
             n.update(content=d["result"], files=d["files"])
             if d["result"] not in ("clean", "moved", "union"):
                 n.update(state="changed", why="content changed: {}".format(d["why"] or ", ".join(d["files"])))
@@ -1678,7 +1686,7 @@ def cmd_verify(args):
         entry = next((e for e in rec["entries"] if same(e, args.task, args.job)), None)
         if entry:
             tip, onto = ctx.tip(entry["branch"]), entry["onto"]
-            d = decide(ctx, entry["checked"], tip, onto, ctx.tip(onto))
+            d = decide(ctx, entry["checked"], tip, onto, ctx.tip(onto), entry["task"])
             if tip != entry.get("tip"):
                 entry["rebases"].append({"at": now(), "from": entry.get("tip"), "to": tip, "onto": onto, "ontoTip": ctx.tip(onto),
                                          "result": d["result"], "files": d["files"]})
@@ -2027,7 +2035,7 @@ def merge_check(ctx, rec, e, main_tip, suites, reviews, onto=None, expected=None
     if not tip or tip != e.get("tip"):
         return "a commit after the check: {} is at {}, the queue recorded {}".format(e["branch"], short(tip), short(e.get("tip"))), True, None
     bad = [r for r in e.get("rebases") or [] if isinstance(r, dict) and after(r.get("at"), a)
-           and r.get("result") not in ("clean", "moved", "union")]
+           and r.get("result") not in ("clean", "moved", "union", "squash")]
     if bad:
         return "a rebase that was not clean ({}, at {})".format(bad[-1].get("result"), bad[-1].get("at")), True, None
     # (3) its onto is main (the entries ahead merged) and it sits on the commit main is at
@@ -2036,7 +2044,7 @@ def merge_check(ctx, rec, e, main_tip, suites, reviews, onto=None, expected=None
     if ctx.merge_base(tip, main_tip) != main_tip:
         return "it does not sit on {} at {}: pa-queue restack".format(rec["main"], short(main_tip)), False, None
     # (1)-(2) its content now is the one checked, and the checks saw it
-    d = decide(ctx, c, tip, onto, main_tip)
+    d = decide(ctx, c, tip, onto, main_tip, e["task"])
     if d["result"] not in ("clean", "moved", "union"):
         return "content changed: " + (d["why"] or ", ".join(d["files"])), True, None
     task = ctx.task(e["task"])
@@ -2098,6 +2106,74 @@ def ff_merge(ctx, rec, e, tip):
     return None
 
 
+def commit_file(ctx, e):
+    """The task's message source for its merge commit: COMMIT.md (COMMIT-<job>.md for a job) in its evidence."""
+    cfiles = entry_files(ctx, e["task"], e.get("job"))
+    gate = cfiles[2] if cfiles else "GATE.json"
+    return "COMMIT" + gate[len("GATE"):-len(".json")] + ".md"
+
+
+def squash(ctx, data, rec, e, main_tip):
+    """Before the fast-forward of e (R9 held at its tip T, on main_tip): its branch becomes one commit on main_tip with
+    T's tree and the task's commit message, unless it already is one commit on main_tip with that message. T's content
+    record is stored (source squash, naming the new commit) and the squash recorded like a rebase before the branch
+    moves (update-ref from T only); then the gate runs again. (why it did not, whether e's tip changed)."""
+    tip, name = e["tip"], commit_file(ctx, e)
+    try:
+        with open(os.path.join(ctx.directory, "evidence", e["task"], name), encoding="utf-8") as f:
+            message = f.read().strip()
+    except (OSError, ValueError):
+        message = ""
+    if not message:
+        return "no commit message: {} is missing or empty in the evidence of {}".format(name, e["task"]), False
+    own = (ctx.out("rev-list", "--reverse", main_tip + ".." + tip) or "").split()
+    if not own:
+        return "{} has no commit of its own on {}".format(e["branch"], short(main_tip)), False
+    if len(own) == 1 and ctx.out("rev-parse", tip + "^") == main_tip and \
+            (ctx.out("log", "-1", "--format=%B", tip) or "").strip() == message:
+        return None, False
+    tree = ctx.tree(tip)
+    who = (ctx.out("log", "-1", "--format=%an%x00%ae", own[0]) or "").split("\x00")
+    if not tree or len(who) != 2 or not all(who):
+        return "the tree or author of {} cannot be read".format(short(tip)), False
+    code, new, err = ctx.s.git(ctx.repo, ["-c", "user.name=" + who[0], "-c", "user.email=" + who[1],
+                                          "commit-tree", tree, "-p", main_tip, "-m", message])
+    new = new.strip()
+    if code or not pa_push.HEX.match(new):
+        return "git commit-tree did not make the squash of {} ({})".format(short(tip), pa_hooks.clean(err).strip()[-200:]), False
+    if ctx.tree(new) != tree:
+        return "the squash {} does not have the tree of {}".format(short(new), short(tip)), False
+    record = pa_hooks.content_record(ctx.run, ctx.repo, tip, rec["main"], main_tip)
+    if record.get("error"):
+        return "the content of {}: {}".format(short(tip), record["error"]), False
+    pa_hooks.store_records(ctx.directory, e["task"], [dict(record, source=pa_hooks.SQUASH_SOURCE, squash=new, by="pa-queue")])
+    e.setdefault("rebases", []).append({"at": now(), "from": tip, "to": new, "onto": rec["main"], "ontoTip": main_tip,
+                                        "result": "squash", "files": []})
+    save(ctx, data, rec)
+    ctx.journal_now("squash", e, **{"from": tip, "to": new, "commits": len(own), "message": name})
+    code, _out, err = ctx.s.git(e["worktree"], ["update-ref", "-m", "pa-queue squash", "refs/heads/" + e["branch"], new, tip])
+    if code or ctx.tip(e["branch"]) != new:
+        return "{} was not moved to its squash {} ({})".format(e["branch"], short(new), pa_hooks.clean(err).strip()[-200:]), False
+    e["tip"], e["base"] = new, main_tip
+    save(ctx, data, rec)
+    task = ctx.task(e["task"])
+    try:
+        pa_hooks.write_gate(ctx.directory, task, "review", job=e.get("job"), runner=ctx.s.gate_git, cache=ctx.s.cache)
+    except pa.Problem as err:
+        return "the gate after the squash: " + str(err), True
+    return None, True
+
+
+def squash_and_check(ctx, data, rec, e, main_tip, suites, reviews, expected):
+    """squash, then R9 again at the squashed tip: (why, void, suite) as merge_check gives them; (None, ...) to merge."""
+    why, moved = squash(ctx, data, rec, e, main_tip)
+    if why:
+        return why, False, None
+    if not moved:
+        return None, False, None
+    return merge_check(ctx, rec, e, main_tip, suites, reviews, expected=expected)
+
+
 def push_card(ctx, rec, task_id, job=None):
     """R20 (Q-J3-4): the push card for the last merged task, through pa-push-main's plan (J5: it replaces an open card
     of this repository whose commits it lists), in the caller's hold of the push lock; or why there is none."""
@@ -2156,6 +2232,9 @@ def merge_front(ctx, data, rec, only=None):
             why, void = "local {} moved during the run (at {}, expected {})".format(rec["main"], short(main_tip), short(expected)), False
         else:
             why, void, suite = merge_check(ctx, rec, e, main_tip, suites, reviews, expected=expected)
+            if not why:
+                why, void, again = squash_and_check(ctx, data, rec, e, main_tip, suites, reviews, expected)
+                suite = again or suite
         approved = card_approval(e)
         if not why:
             why = ff_merge(ctx, rec, e, e["tip"])
@@ -2537,6 +2616,9 @@ def merge_standing(ctx, data, rec, rule, binding, space_id):
         main_tip = ctx.tip(rec["main"])
         if card_approval(e):
             why, void, suite = merge_check(ctx, rec, e, main_tip, suites, reviews)
+            if not why:
+                why, void, again = squash_and_check(ctx, data, rec, e, main_tip, suites, reviews, main_tip)
+                suite = again or suite
             why = why or ff_merge(ctx, rec, e, e["tip"])
             if why:
                 stop_at(ctx, e, why, void, main_tip, lines)
@@ -2586,6 +2668,13 @@ def merge_standing(ctx, data, rec, rule, binding, space_id):
                 # t-170: asked early (pair_stacked) or now, the wait names the question and the file each time
                 lines += standing_lines(e, need)
                 why = "stacked: waiting for its independence review {}".format(need["file"])
+        if not why:
+            why, void, again = squash_and_check(ctx, data, rec, e, main_tip, suites, reviews, main_tip)
+            suite = again or suite
+            if why and stop_cause(why, void):
+                stop_at(ctx, e, why, True, main_tip, lines)
+                stopped = "{}: {}".format(e["task"], why)
+                break
         why = why or ff_merge(ctx, rec, e, e["tip"])
         if why:
             e["approval"] = None  # a wait: the standing approval is not kept (R11 (5))
