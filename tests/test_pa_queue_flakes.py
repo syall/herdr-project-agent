@@ -248,13 +248,16 @@ class V2Predicate(FBase):
             os.remove(os.path.join(self.dir, "flakes.txt"))
             self.refused("not in flakes.txt: " + L1)
 
-    def test_v2f_the_rule_must_be_active(self):  # H14
+    def test_v2f_a_flake_pass_needs_no_rule(self):  # the flake rule is core text: no rules.json entry is read
         for name, rules in (("off", [person_rule(), flake_rule("off")]), ("Active", [person_rule(), flake_rule("Active")]),
                             ("missing", [person_rule()])):
             with self.subTest(name):
                 self.rules(rules)
+                self.reset_runs()
                 self.three(self.t, self.end)
-                self.refused(FLAKE + " is off")
+                f = self.fp("t-A")
+                self.assertTrue(f["ok"], f)
+                self.assertNotIn("is off", f["why"])
 
 
 # ---- V2, V3, V4 through the queue's commands (R2, R6, R7, R8) --------------------------------------------------------

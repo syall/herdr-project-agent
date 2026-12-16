@@ -1556,7 +1556,7 @@ class T131WorktreesShape(unittest.TestCase):  # t-131 (t-020 J6 RL1): RECIPE.md 
 
 
 CORE_LINES_AT_BASE = {"orchestrator.md": 646, "worker.md": 112, "sdlc.md": 55}  # main 9928f7f, before t-190
-CORE_GROWTH_MAX = 19  # t-190 R9; 12 -> 19 for t-198's R1 + R2.2 text (card d-307 A)
+CORE_GROWTH_MAX = 61  # t-190 R9; 12 -> 19 for t-198's R1 + R2.2 text (card d-307 A); 19 -> 61 for t-211's general rules in core (card d-323, d-324)
 T190_STEP3 = ("decision card. Check each against the text of the active rules that govern it (a new task, a "
               "handoff's numbers, a merge, a card). Take new work from `pa-places tasks`")
 T190_RESTART = ("A rule `pa-doctor` lists as changed since your checkpoint is a `rules changed` notice you have not "
@@ -1656,6 +1656,86 @@ class T211LedgerArchive(unittest.TestCase):  # done tasks move to ledger-archive
     def test_restart_reads_the_live_ledger_only(self):
         self.assertNotIn("ledger-archive.json", self.restart)
         self.assertNotIn("pa-ledger", self.restart)
+
+
+HOSTILE = ("A design worker's spec.md, for every requirement that refuses, filters, parses or matches input (argv, "
+           "paths, file names, flags, user text), lists the hostile inputs it must refuse (other spellings, '..', "
+           "absolute and symlinked paths, empty and option-like words, wrappers) as acceptance cases. For every "
+           "displayed or compared time, it names which instant it is (written, read, now) and its zone. The plan "
+           "cites those cases, and the first check tests them.")
+FIX_CLASS = ("a fix round's handoff names each Must fix finding and its class (for example 'a path or argv spelling "
+             "that bypasses the refusal', 'a timestamp taken from the wrong instant'). The fix worker closes the "
+             "class: before writing the fix it lists the other inputs of that class it can find (other spellings, "
+             "options, paths, encodings, boundary values, other callers of the same function) in FINDINGS.md, writes "
+             "a failing test for each it judges reachable, and fixes them together. Before it reports, it probes its "
+             "own fix the way the reviewer did (the reviewer's probe files are in the evidence folder) and says in "
+             "FINDINGS what it tried.")
+FLAKE = ("A full-suite failure that is only in tests listed in the space's `flakes.txt`, where each failing test passes "
+         "when re-run alone 3 times out of 3 at the same commit and lies outside the change's diff, is a Recorded "
+         "limit, not a Must fix: the verifier records the three re-runs in VERIFY.md and the round passes. Any other "
+         "failure, or a flake test the change touched, stays Must fix.")
+SHELL = "Run commands directly or from an array; never from a string variable (zsh does not split $VAR)."
+RUNS = "Runs go through pa-run without --local; use --local only when a test needs this Mac, and say why."
+COMMITS = ("keep separate commits while you work (failing tests first, then the fix): the checks prove failing-first "
+           "with them. A change request or PR is prepared as one commit per package or repository, with the checked "
+           "tree, whose message carries the full description: what changed and why, the task, the checks and their "
+           "result, the accepted findings and limits. One change request may span several related packages of one "
+           "task.")
+PREFLIGHT = ("Before starting a verifier, reviewer or check, or `pa-queue add`, run pa-gate for the phases done so far "
+             "and get any missing artifact from its owner first; a miss at the review gate is yours, journaled.")
+CARRY = ("Merge queue: a checked change rebased cleanly onto a moved main, with every +/- line the same (range-diff), "
+         "no file it touches changed on main since its checked base, and a short reviewer's `Independent: yes`, keeps "
+         "its full-suite pass; else the carry-over check runs the suite, and a high tier change always gets it. "
+         "`pa-queue` decides this itself.")
+PUBLISH = ("Workers keep separate commits while they work; a task's change request or PR is published as one commit "
+           "per package or repository, whose message carries the full description (what changed and why, the task, "
+           "the checks and their result, accepted findings and limits); one change request may span several related "
+           "packages of one task.")
+CONSOLIDATE = ("When open or parked tasks overlap, you may consolidate them: one carries all requirements, the others "
+               "close into it with a journal line; a task with its own card, or one the person ranked, only with "
+               "their word.")
+
+
+class T211CoreRules(unittest.TestCase):  # the space rules that every space follows live in the core text
+    def setUp(self):
+        self.worker_raw = read("runtime", "core", "worker.md")
+        self.orch_raw = read("runtime", "core", "orchestrator.md")
+        self.worker = flat(self.worker_raw)
+        self.orch = flat(self.orch_raw)
+
+    def test_worker_design_role_hostile_cases(self):
+        self.assertIn(HOSTILE, part(self.worker_raw, "- **design:**", "- **build:**"))
+
+    def test_worker_fix_rounds_close_the_class(self):
+        roles = part(self.worker_raw, "## Roles", "## Verification")
+        self.assertIn("- **Fix rounds:** " + FIX_CLASS, roles)
+        self.assertNotIn("It still fixes nothing outside the Must fix findings' classes", self.worker)
+
+    def test_worker_verifier_flake(self):
+        self.assertIn(FLAKE, part(self.worker_raw, "- **verifier:**", "- **reviewer:**"))
+
+    def test_worker_runs_through_pa_run(self):
+        self.assertIn(RUNS, part(self.worker_raw, "## Verification", "## Safety"))
+        self.assertNotIn("only where a rule allows it", self.worker)
+        self.assertNotIn("only where a rule allows it", flat(read("runtime", "core", "sdlc.md")))
+        self.assertIn("`pa-run --local` runs on this Mac only when a test needs this Mac (say why).",
+                      flat(read("runtime", "core", "sdlc.md")))
+
+    def test_shell_arrays_in_both(self):
+        self.assertIn("- " + SHELL, part(self.worker_raw, "## Rules of the job", "## Roles"))
+        self.assertIn(SHELL, part(self.orch_raw, "## Workers", "## Phases and gates"))
+
+    def test_worker_commits_one_per_package_at_publish(self):
+        self.assertIn("- **Commits:** " + COMMITS, part(self.worker_raw, "## Roles", "## Verification"))
+
+    def test_orchestrator_preflight_carry_publish(self):
+        gates = part(self.orch_raw, "## Phases and gates", "## Other Project Agents")
+        self.assertIn(PREFLIGHT, gates)
+        self.assertIn(CARRY, gates)
+        self.assertIn(PUBLISH, gates)
+
+    def test_orchestrator_consolidate(self):
+        self.assertIn(CONSOLIDATE, part(self.orch_raw, "## Files", "## Decision cards"))
 
 
 if __name__ == "__main__":

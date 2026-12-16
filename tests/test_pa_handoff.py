@@ -303,7 +303,16 @@ class Numbers(Base):
         self.assertNotIn("At most", text)
         self.assertNotIn("A few mutations", text)
         self.assertEqual(err, "")
-        self.assertIn("(pa-run --local; say so)", text)  # no r-test-runs: the old wording
+        self.assertIn("(pa-run, --local only where a test needs this Mac; say where each ran)", text)
+        self.assertNotIn("pa-run --local; say so", text)
+
+    def test_n2b_runs_with_no_rules_json(self):  # where test runs go is core text, read from no rule
+        os.remove(os.path.join(self.space, "rules.json"))
+        for kind in ("check", "verify"):
+            with self.subTest(kind):
+                _p, text, _err = self.ok(kind, "t-1")
+                self.assertIn("(pa-run, --local only where a test needs this Mac; say where each ran)", text)
+                self.assertNotIn("pa-run --local; say so", text)
 
     def test_n3_unparsed_text_is_noted(self):
         doc = json.loads(json.dumps(RULES))
