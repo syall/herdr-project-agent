@@ -7516,6 +7516,31 @@ const textOf = (v) => look(v).text;
 cases["RV213-1-parse"] = async () => { // R1 (the panel's copy): accepted links and ids, every hostile input refused
   const RV = await RVM();
   const cr = RV.reviewMatcher({ reviewLinks: RVLINKS });
+  // Round 2 (PA update): the parse table pa-reviews' tests read too (tests/samples/review-refs.json), when it is here
+  // (test_panel_shards copies this file alone). Every case's key and kind; a bare id's url is the profile's link with
+  // the key (a link as written stays as written). Its "loose" pattern has no ^https://<host>/ anchor: the panel
+  // recognises no change request with it (VERIFY limit 2), so every loose case reads as none here.
+  const REFS = path.join(here, "..", "samples", "review-refs.json");
+  if (fs.existsSync(REFS)) {
+    const refs = JSON.parse(fs.readFileSync(REFS, "utf8")), m = RV.reviewMatcher({ reviewLinks: refs.reviewLinks });
+    check(m !== null && refs.cases.length > 50, `the table's profile is recognised (${refs.cases.length} cases)`);
+    for (const c of refs.cases) {
+      const p = RV.parseReview(c.in, m), want = c.key === null ? null : { key: c.key, kind: c.kind, url: typeof c.in === "string" && c.in.startsWith("https://") ? c.in : c.url };
+      check(JSON.stringify(p) === JSON.stringify(want), `table: ${JSON.stringify(c.in)} -> ${JSON.stringify(want)} (got ${JSON.stringify(p)})`);
+    }
+    const lm = RV.reviewMatcher({ reviewLinks: refs.loose.reviewLinks });
+    for (const c of refs.loose.cases) check(RV.parseReview(c.in, lm) === null, `table loose: ${JSON.stringify(c.in)} none (got ${JSON.stringify(RV.parseReview(c.in, lm))})`);
+  }
+  // reviewLinks.link (C1's contract): https, with {0}; a bare id's url is it with the key when that url parses back to
+  // the key; else the id has no url. A link as written keeps its own url.
+  const L = (link) => RV.reviewMatcher({ reviewLinks: { ...RVLINKS, link } });
+  check(RV.parseReview("CR-123456", L("https://reviews.example.test/r/{0}"))?.url === CRU("CR-123456"), "link: a bare id gets its url");
+  check(RV.parseReview(`${CRU("CR-123456")}/revisions/3`, L("https://reviews.example.test/r/{0}"))?.url === `${CRU("CR-123456")}/revisions/3`, "link: a url as written stays");
+  for (const link of [undefined, null, 5, "", "https://reviews.example.test/r/", "http://reviews.example.test/r/{0}", "https://evil.example/r/{0}", "https://reviews.example.test/r/{0}?x=1",
+    "https://reviews.example.test/r/{0}/../x", "https://reviews.example.test/x/{0}", "javascript:{0}"]) {
+    const p = RV.parseReview("CR-123456", L(link));
+    check(p?.key === "CR-123456" && p.url === null, `link ${JSON.stringify(link)}: the id parses, no url (got ${JSON.stringify(p)})`);
+  }
   const ok = [
     [CRU("CR-123456"), "CR-123456", "cr"], [`${CRU("CR-123456")}/`, "CR-123456", "cr"], [`${CRU("CR-123456")}/revisions/3`, "CR-123456", "cr"],
     [`${CRU("CR-123456")}/revisions/3/`, "CR-123456", "cr"], [CRU("CR-1234567890"), "CR-1234567890", "cr"], ["CR-123456", "CR-123456", "cr"],
