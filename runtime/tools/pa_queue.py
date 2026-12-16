@@ -2602,7 +2602,7 @@ def merge_standing(ctx, data, rec, rule, binding, space_id):
             "; no Recorded limits in the last check"
         lines.append("report: merged {} into {} on rule {}{}".format(label(e), rec["main"], rid, found))
     if any(not on_rule for _e, on_rule in merged):
-        lines += push_card(ctx, rec, merged[-1][0]["task"], merged[-1][0].get("job"))  # D13: the push card is for the last merge of the run
+        lines += push_card(ctx, rec, merged[-1][0]["task"], merged[-1][0].get("job"))  # the push card is for the last merge of the run
     elif merged and not stopped:
         lines.append("next: pa-push-main run --standing {} --repo {} --space {} (pushes the rule's merges; then "
                      "pa-install-all as r-pa-installs-2 says)".format(rid, ctx.repo, space_id))

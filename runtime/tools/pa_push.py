@@ -74,7 +74,7 @@ def queue_tool():
         _QUEUE[0] = _QUEUE[0] or pa_queue
     return _QUEUE[0]
 ENTRY_REQUIRED = ("path", "url", "branch", "space", "enabled")
-URL = re.compile(r"^(ssh://\S+|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:\S+|https://\S+|file:///\S+)$")
+URL = re.compile(r"^(ssh://\S+|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:\S+|https://\S+|file:///\S+)\Z")
 PLACEHOLDERS = ("path", "repo", "commit", "url", "branch")
 PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 
@@ -172,7 +172,7 @@ def entry_problem(e):
     if "standing" in e:
         b = e["standing"]
         if not isinstance(b, dict) or sorted(b) != sorted(STANDING_KEYS) or not isinstance(b.get("rule"), str) or \
-                not pa.ID.fullmatch(b["rule"]) or not isinstance(b.get("textSha"), str) or not re.match(r"^[0-9a-f]{64}$", b["textSha"]):
+                not pa.ID.fullmatch(b["rule"]) or not isinstance(b.get("textSha"), str) or not re.match(r"^[0-9a-f]{64}\Z", b["textSha"]):
             return "standing must be {\"rule\": <rule id>, \"textSha\": <SHA-256 of its text>} (pa-push-allow set --standing)"
     return None
 
@@ -529,7 +529,7 @@ FACT_KEYS = ("path", "url", "branch", "originUrl", "remoteNow", "localNow", "com
              "gate", "commits", "count", "allow", "commands", "checkedAt")
 COMMITS_MAX = 200  # commits recorded on a card
 CONTEXT_COMMITS = 20  # commits written into the card's context
-HEX = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
+HEX = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})\Z")  # \Z: $ would let a final "\n" through
 RISKY = re.compile(r"^(core\.(hookspath|sshcommand|fsmonitor|gitproxy|askpass|editor|pager)|url\..*|credential\..*|include(if)?\..*"
                    r"|remote\..*\.(receivepack|uploadpack|pushurl|vcs)|push\..*|gpg\..*|filter\..*|protocol\..*|http\..*\.proxy|http\.proxy)$",
                    re.I)
@@ -765,10 +765,10 @@ def batch_gates(s, real, directory, tasks, task, job, common, batch, commit):
     """The gate of each task and job that the queue merged into the push (task's own job: only that the push commit holds
     each of its merges, see the end): its worktree's settings, its gate now, and its GATE file (phase review, passed,
     pinning the merged tip with nothing uncommitted). tasks: the ledger's tasks. Raises Refused at the first that fails,
-    in the order of each task and job's first merge (round 5). A task and job merged more than once is checked at its
-    last merge (round 3), the tip its GATE file pins now; an earlier merge of it is covered by that gate only when the
-    last merged tip holds it (round 4: else C8e). The pushed task's job is gated by gather at the push commit; each of
-    its merges here gets the same check against that commit, the tip its gate pins (round 5: else C8e)."""
+    in the order of each task and job's first merge. A task and job merged more than once is checked at its last merge,
+    the tip its GATE file pins now; an earlier merge of it is covered by that gate only when the last merged tip holds
+    it (else C8e). The pushed task's job is gated by gather at the push commit; each of its merges here gets the same
+    check against that commit, the tip its gate pins (else C8e)."""
     mine = (task["id"], job)
 
     def held(tip, by):  # a tip or holder that is not a commit id: not held (fail-closed, never a git argument)
@@ -899,7 +899,7 @@ def gather(s, directory, space, push, facts, plan=False, ontos=None):
         raise Refused("C8a", "no task {} in this space's ledger".format(task_id))
     # t-192 R2: a repository only a recorded job's worktree holds is gated as that job (pa-gate --job: its worktree,
     # its GATE-<job>.json); read from the gate files alone, so the main job's path runs exactly as before
-    # t-211: a job the card or the caller names ("main" included) is the one gated; else implied_job (the queue's
+    # A job the card or the caller names ("main" included) is the one gated; else implied_job (the queue's
     # merge at the push branch's local tip, unless the default job's gate is ahead of it). A plan names it on the card.
     if "job" in push:
         if push["job"] not in (None, "main") and not job_word(push["job"]):
@@ -1085,10 +1085,10 @@ def queue_labels(s, path, remote, commit, merged):
     return labels, batch
 
 
-REBASED = re.compile(r"^rebase\b.*\(finish\): refs/heads/(\S+) onto ([0-9a-f]{40}|[0-9a-f]{64})$")
+REBASED = re.compile(r"^rebase\b.*\(finish\): refs/heads/(\S+) onto ([0-9a-f]{40}|[0-9a-f]{64})\Z")
 # Reflog entries of the task branch. A move onto main: where main stood then is a base point. The branch's own move:
 # its own commit (or a merge into it), passed over. Any other entry newer than the newest base point: unknown.
-MOVED_ONTO = re.compile(r"^(branch: Created from |reset: moving to |branch: Reset to |(merge|pull)\b[^:]*: Fast-forward$)")
+MOVED_ONTO = re.compile(r"^(branch: Created from |reset: moving to |branch: Reset to |(merge|pull)\b[^:]*: Fast-forward\Z)")
 OWN_MOVE = re.compile(r"^(commit( \([a-z ]+\))?: |(merge|pull)\b[^:]*: Merge made |cherry-pick: |revert: |branch: renamed )")
 
 
