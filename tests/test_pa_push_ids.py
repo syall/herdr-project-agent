@@ -192,5 +192,38 @@ class Ids(unittest.TestCase):
                     self.assertIn("no Project Agent state for space", out["refusal"]["message"])
 
 
+    # ---- commit ids, the standing rule's text SHA, an allowlist URL and the rebase reflog entry ----
+    def test_a_commit_id_with_a_line_end_is_not_a_commit_id(self):
+        for sha in (TIP, SHA):
+            self.assertTrue(pa_push.HEX.match(sha), "control")
+            for end in self.ends():
+                with self.subTest(sha=len(sha), end=end):
+                    self.assertIsNone(pa_push.HEX.match(sha + end))
+                    self.assertIsNone(pa_push.HEX.fullmatch(sha + end))
+
+    def test_a_merged_tip_with_a_line_end_labels_nothing(self):
+        for end in self.ends():
+            with self.subTest(end=end):
+                self.assertEqual(self.labels([{"task": "t-1", "job": "w1", "tip": TIP + end}]), ({}, []))
+
+    def test_entry_standing_text_sha_with_a_line_end_is_a_problem(self):
+        for end in self.ends():
+            with self.subTest(end=end):
+                why = pa_push.entry_problem(entry(standing={"rule": "r-x", "textSha": SHA + end}))
+                self.assertIn("standing must be", why or "")
+
+    def test_entry_url_with_a_line_end_is_a_problem(self):
+        for end in self.ends():
+            with self.subTest(end=end):
+                self.assertIn("url must be", pa_push.entry_problem(entry(url="ssh://git.example/repo" + end)) or "")
+
+    def test_a_rebase_onto_a_commit_id_with_a_line_end_is_no_base_point(self):
+        subject = "rebase (finish): refs/heads/t-1 onto " + TIP
+        self.assertEqual(pa_push.REBASED.match(subject).groups(), ("t-1", TIP), "control")
+        for end in self.ends():
+            with self.subTest(end=end):
+                self.assertIsNone(pa_push.REBASED.match(subject + end))
+
+
 if __name__ == "__main__":
     unittest.main()
