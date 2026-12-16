@@ -224,6 +224,17 @@ class Ids(unittest.TestCase):
             with self.subTest(end=end):
                 self.assertIsNone(pa_push.REBASED.match(subject + end))
 
+    def test_a_fast_forward_with_a_line_end_is_no_move_onto_main(self):
+        for subject in ("merge main: Fast-forward", "pull --rebase origin main: Fast-forward"):
+            self.assertTrue(pa_push.MOVED_ONTO.match(subject), "control")
+            for end in self.ends():
+                with self.subTest(subject=subject, end=end):
+                    self.assertIsNone(pa_push.MOVED_ONTO.match(subject + end))
+        # The other alternatives are prefixes: text after them, a line end included, still matches.
+        for subject in ("branch: Created from main", "reset: moving to main", "branch: Reset to main"):
+            with self.subTest(subject=subject):
+                self.assertTrue(pa_push.MOVED_ONTO.match(subject + "\n"))
+
 
 if __name__ == "__main__":
     unittest.main()
