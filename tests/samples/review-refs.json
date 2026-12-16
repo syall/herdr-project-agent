@@ -313,8 +313,7 @@
   "cases": [
    {
     "in": "https://reviews.example.test/r/CR-123456",
-    "key": "CR-123456",
-    "kind": "cr"
+    "key": null
    },
    {
     "in": "https://reviews.example.test/r/CR-123456?x=1",

@@ -224,6 +224,26 @@ class R1Parse(Base):
                                      task("t-1", "2026-12-01T00:00:00Z", links=["https://reviews.example.com/r/RV-123456"])], nolink)
         self.assertEqual(rows[0]["url"], "https://reviews.example.com/r/RV-123456")
 
+    def test_r1_url_pattern_needs_a_host_anchor_and_links_its_host(self):
+        # PA update (round 2): as the panel (t-213-panel 3b54e2e), reviewLinks.url starts with a literal
+        # ^https://<host>/ and a CR link is on that host; a pattern without the anchor recognises nothing.
+        for url in ("^https?://reviews\\.example\\.com/r/(RV-[0-9]{6,10})$", "https://reviews\\.example\\.com/r/(RV-[0-9]{6,10})$",
+                    "^https://(?:reviews|evil)\\.example\\.com/r/(RV-[0-9]{6,10})$",
+                    "^https://reviews\\.example\\.com(?:/x)?/r/(RV-[0-9]{6,10})$", "^https://reviews.example.com/r/(RV-[0-9]{6,10})$",
+                    "^.*(RV-[0-9]{6,10})$", "^https://reviews\\.example\\.com:8443/r/(RV-[0-9]{6,10})$"):
+            links = self.tool.review_links({"reviewLinks": {"id": LINKS["id"], "url": url}})
+            self.assertIsNone(self.tool.parse("https://reviews.example.com/r/RV-123456", links), url)
+            self.assertIsNone(self.tool.parse("RV-123456", links), url)
+        alt = {"id": LINKS["id"], "url": "^https://reviews\\.example\\.com/|^https://evil\\.example/r/(RV-[0-9]{6,10})$"}
+        self.assertIsNone(self.tool.parse("https://evil.example/r/RV-123456", self.tool.review_links({"reviewLinks": alt})))
+        slash = {"id": LINKS["id"], "url": "^https://reviews\\.example\\.com\\/r\\/(RV-[0-9]{6,10})$"}
+        self.assertEqual(self.tool.parse("https://reviews.example.com/r/RV-123456", self.tool.review_links({"reviewLinks": slash}))[0],
+                         "RV-123456")
+        other = self.tool.review_links({"reviewLinks": dict(LINKS, link="https://evil.example/r/{0}")})
+        self.assertEqual(self.tool.parse("RV-123456", other), ("RV-123456", "cr", None))
+        self.assertEqual(self.tool.parse("https://reviews.example.com/r/RV-123456/", other),
+                         ("RV-123456", "cr", "https://reviews.example.com/r/RV-123456"))
+
     def test_r1_a_url_key_must_match_the_id_pattern(self):
         links = self.tool.review_links({"reviewLinks": dict(LINKS, url="^https://reviews\\.example\\.com/r/([A-Z]+-[0-9]+)$")})
         self.assertIsNone(self.tool.parse("https://reviews.example.com/r/XX-123456", links))
@@ -805,6 +825,180 @@ class R3Errors(Base):
         self.assertNotIn("\x1b", title)
         self.assertNotIn("\n", title)
         self.assertLessEqual(len(title), 200)
+
+
+class R2Forged(Base):
+    """Round 2 (REVIEW M1, L2 and the class): a wrong-typed value read from reviews.json, ledger.json,
+    ledger-archive.json or reviews.lock is skipped (or the row reads 'not read'); the run never crashes."""
+
+    WRONG = ([1], {"a": 1}, 5, 1.5, None, True, "")
+
+    def prev(self, items):
+        self.write(os.path.join(self.state, "reviews.json"), {"version": 1, "items": items})
+
+    def test_r2_wrong_typed_previous_keys_are_skipped(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.prev([{"key": k, "kind": "cr", "state": "merged", "fetched": "2026-12-01T00:00:00Z"} for k in self.WRONG]
+                  + ["row", None, [1]])
+        for _ in range(2):
+            self.assertEqual(self.run_main(), 0)
+            self.assertEqual(self.items()["RV-123456"]["state"], "open")
+
+    def test_r2_wrong_typed_task_ids_are_skipped(self):
+        bad = [dict(task("t-x", cr={"id": "RV-111111"}), id=i) for i in self.WRONG]
+        self.ledger(bad + [task("t-1", cr={"id": "RV-123456"})],
+                    archive=bad + [task("t-1", cr={"id": "RV-222222"}), task("t-0", cr={"id": "RV-654321"})])
+        self.assertEqual(self.run_main(), 0)
+        rows = self.items()
+        self.assertEqual(sorted(rows), ["RV-123456", "RV-654321"])
+        self.assertEqual(rows["RV-654321"]["tasks"], ["t-0"])
+
+    def test_r2_deeply_nested_files_are_not_read(self):
+        deep = "[" * 100000 + "]" * 100000
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.write(os.path.join(self.state, "reviews.json"), deep)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.items()["RV-123456"]["state"], "open")
+        self.write(os.path.join(self.state, "ledger-archive.json"), deep)
+        self.assertEqual(self.run_main(), 0)
+        self.assertIn("ledger-archive.json", self.doc()["warning"])
+        self.write(os.path.join(self.state, "ledger.json"), deep)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.doc()["error"], "ledger.json is not readable")
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        sc = default_scenario()
+        sc["rv-read"]["*"] = {"code": 0, "stdout": deep}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.items()["RV-123456"]["error"], "CR answer not understood")
+
+    def test_r2_final_row_with_a_wrong_fetched_is_read_again(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        for fetched in ({"x": 1}, [1], 1, True, "yes", "2026-12-01"):
+            self.prev([{"key": "RV-123456", "kind": "cr", "state": "merged", "fetched": fetched}])
+            self.clear_log()
+            self.assertEqual(self.run_main(), 0)
+            self.assertEqual(len(self.log()), 1, fetched)
+            self.assertEqual(self.items()["RV-123456"]["state"], "open", fetched)
+
+    def test_r2_kept_fields_with_wrong_types_are_absent(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        sc = default_scenario()
+        sc["rv-read"]["*"] = {"code": 3, "stderr": "down\n"}
+        self.scenario(sc)
+        self.prev([{"key": "RV-123456", "kind": "cr", "state": ["open"], "title": {"x": 1},
+                    "approvals": {"given": "2", "needed": [1]}, "decision": ["APPROVED"], "unresolved": -1,
+                    "checks": {"state": "passing", "failed": "x"}, "updated": 5, "fetched": {"t": 1},
+                    "error": ["e"]}])
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["RV-123456"]
+        self.assertEqual(row["state"], "unknown")
+        for k in ("title", "approvals", "decision", "unresolved", "updated", "fetched"):
+            self.assertIsNone(row[k], k)
+        self.assertEqual(row["checks"], {"state": "passing", "failed": []})
+        self.assertEqual(row["error"], "down")
+        self.prev([{"key": "RV-123456", "kind": "cr", "state": "open", "title": "t\x1b[2J" + "y" * 500,
+                    "error": "e" * 500}])
+        sc["rv-read"]["*"] = {"code": 0, "stdout": "not json"}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["RV-123456"]
+        self.assertNotIn("\x1b", row["title"])
+        self.assertLessEqual(len(row["title"]), 200)
+
+    def test_r2_missing_ledger_keeps_only_well_formed_items(self):
+        good = {"key": "RV-123456", "kind": "cr", "title": "kept"}
+        self.prev([good, {"key": [1]}, "x"])
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.doc()["items"], [good])
+
+    def test_r2_wrong_typed_lock_values_do_not_crash_or_hold(self):
+        self.ledger([])
+        lock = os.path.join(self.state, "reviews.lock")
+        for held in ({"pid": 10 ** 30, "start": time.time()}, {"pid": -(10 ** 30), "start": time.time()},
+                     {"pid": True, "start": time.time()}, {"pid": [1], "start": time.time()},
+                     {"pid": os.getpid(), "start": 10 ** 400}, {"pid": 1, "start": time.time() - 301},
+                     '{"pid": 1, "start": 1e400}', {"pid": 1, "start": time.time() + 10 ** 6},
+                     {"pid": 1, "start": True}):
+            self.write(lock, held)
+            old = time.time() - 301
+            os.utime(lock, (old, old))
+            self.drop_reviews()
+            self.assertEqual(self.run_main(), 0, held)
+            self.assertTrue(os.path.exists(os.path.join(self.state, "reviews.json")), held)
+
+
+class R3Round2(Base):
+    """Round 2: REVIEW L3 (stdout cap while reading), N1 (deadline-cut timeout line), N2 (relative reader path),
+    N3 (non-ASCII state path), N4 (rate limit read from stderr only)."""
+
+    def test_r3_reader_past_the_output_cap_is_stopped(self):
+        script = os.path.join(self.bin, "rv-read")
+        with open(script, "w") as f:
+            f.write("#!%s\nimport sys, time\nsys.stdout.write('x' * (3 << 20))\nsys.stdout.flush()\ntime.sleep(30)\n"
+                    % sys.executable)
+        os.chmod(script, 0o755)
+        self.tool.CALL_TIMEOUT = 10
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        t = time.time()
+        self.assertEqual(self.run_main(), 0)
+        self.assertLess(time.time() - t, 6)
+        self.assertEqual(self.items()["RV-123456"]["error"], "CR answer not understood")
+
+    def test_r3_long_stderr_is_cut_not_waited_on(self):
+        script = os.path.join(self.bin, "rv-read")
+        with open(script, "w") as f:
+            f.write("#!%s\nimport sys\nsys.stderr.write('boom\\n' + 'e' * (3 << 20))\nsys.exit(2)\n" % sys.executable)
+        os.chmod(script, 0o755)
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.items()["RV-123456"]["error"], "boom")
+
+    def test_r3_deadline_cut_timeout_says_its_real_limit(self):
+        self.ledger([task("t-1", links=["https://github.com/a/b/pull/1"])])
+        self.tool.RUN_TIMEOUT = 2
+        self.tool.CALL_TIMEOUT = 10
+        sc = default_scenario()
+        sc["gh"]["*"] = dict(pr_answer(), sleep=5)
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.items()["a/b#1"]["error"], "timed out after 2 s")
+
+    def test_r3_relative_reader_path_is_refused(self):
+        for argv0 in ("tools/rv-read", "./rv-read", "../bin/rv-read"):
+            self.profile({"name": "p1", "reviewLinks": LINKS, "reviewReader": dict(READER, argv=[argv0])})
+            self.ledger([task("t-1", cr={"id": "RV-123456"})])
+            self.clear_log()
+            self.assertEqual(self.run_main(), 0)
+            self.assertEqual(self.items()["RV-123456"]["error"], "no CR reader in this space's profile", argv0)
+            self.assertEqual(self.log(), [])
+        self.profile({"name": "p1", "reviewLinks": LINKS,
+                      "reviewReader": dict(READER, argv=[os.path.join(self.bin, "rv-read")])})
+        self.assertEqual(self.run_main(), 0)
+        self.assertIsNone(self.items()["RV-123456"]["error"])
+
+    def test_r3_non_ascii_state_folder_is_accepted(self):
+        folder = os.path.join(self.pa_home, "spaces", "sp-été x")
+        os.makedirs(folder)
+        self.write(os.path.join(folder, "agent.json"), {"space": "sp", "profile": "p1"})
+        self.write(os.path.join(folder, "ledger.json"), {"version": 1, "tasks": [task("t-1", cr={"id": "RV-123456"})]})
+        self.assertEqual(self.tool.main(["refresh", folder]), 0)
+        with open(os.path.join(folder, "reviews.json")) as f:
+            self.assertEqual([i["key"] for i in json.load(f)["items"]], ["RV-123456"])
+        for bad in (folder + "\t", folder + "‮"):
+            self.assertEqual(self.tool.main(["refresh", bad]), 64, bad)
+
+    def test_r3_rate_limit_words_in_stdout_do_not_stop_gh(self):
+        self.ledger([task("t-1", links=["https://github.com/a/b/pull/1"]),
+                     task("t-2", links=["https://github.com/c/d/pull/2"])])
+        sc = default_scenario()
+        sc["gh"]["a/b#1"] = {"code": 1, "stderr": "gh: Something went wrong\n",
+                             "stdout": '{"data":{"repository":{"pullRequest":{"title":"Fix the rate limit"}}}}'}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        rows = self.items()
+        self.assertEqual(rows["a/b#1"]["error"], "gh: Something went wrong")
+        self.assertIsNone(rows["c/d#2"]["error"])
 
 
 if __name__ == "__main__":
