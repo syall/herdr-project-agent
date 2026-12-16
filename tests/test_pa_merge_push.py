@@ -1379,6 +1379,12 @@ class A14PushJob(Standing):
         t = next(t for t in led["tasks"] if t["id"] == tid)
         t["worktrees"] = (t.get("worktrees") or [{"path": t["worktree"], "job": "main"}]) + [{"path": wt, "job": job}]
         self.set_ledger(led)
+        self.job_round(tid, job, wt)
+        return wt
+
+    def job_round(self, tid, job, wt):
+        """The job's checked state at its worktree's HEAD: VERIFY-<job>.md and REVIEW-<job>.md, its pa-gate --job,
+        its queue entry and a passed suite."""
         ev = self.evidence(tid)
         write(os.path.join(ev, "VERIFY-{}.md".format(job)), "text\nChecked: {}\nVerdict: pass\n".format(sh(wt, "git", "rev-parse", "HEAD")))
         write(os.path.join(ev, "REVIEW-{}.md".format(job)), "text\n")
@@ -1391,7 +1397,6 @@ class A14PushJob(Standing):
         pa_hooks.suite_record(self.dir, {"task": tid, "root": wt}, "full", 0, 1.0, found, {"start": stamp, "end": stamp})
         code, out, err = self.refresh("--no-merge")
         self.assertEqual(code, 0, out + err)
-        return wt
 
     def merged_job(self, job, f):
         wt = self.job_tree("t-J", job, f)
@@ -1459,6 +1464,52 @@ class A14PushJob(Standing):
 
     def test_vp4_two_merged_jobs_the_earlier_one_moved_refuses(self):
         w2, w3 = self.two_jobs()
+        write(os.path.join(w2, "fj2.txt"), "later\n")
+        sh(w2, "git", "add", "fj2.txt")
+        sh(w2, "git", "commit", "-q", "-m", "later")
+        code, out = self.spush()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["refusal"]["check"], "C8a", out)
+        self.assertIn("job j2", out["refusal"]["message"])
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
+    # round 3 (VERIFY-push-gate r2 Must fix 1 = REVIEW-push-gate r2 M1): a (task, job) merged twice in the batch is
+    # checked at its last merge, the tip its GATE file pins, never at an earlier one
+
+    def job_merged_twice(self, job, f):
+        """job merged on the rule, then its next round (one more commit, checked, gated, queued, suite) merged too."""
+        wt = self.merged_job(job, f)
+        write(os.path.join(wt, f), "round 2\n")
+        sh(wt, "git", "add", f)
+        sh(wt, "git", "commit", "-q", "-m", "{} round 2".format(job))
+        self.job_round("t-J", job, wt)
+        code, out, err = self.smerge()
+        self.assertEqual([(m["task"], m.get("job")) for m in self.qrepo().get("merged") or [] if m.get("standing") == RULE],
+                         [("t-J", job), ("t-J", job)], out + err)
+        return wt
+
+    def test_r3_a_job_merged_twice_then_another_job_of_the_task(self):  # round 1's other_job_gates shape
+        self.job_merged_twice("j2", "fj2.txt")
+        w3 = self.merged_job("j3", "fj3.txt")
+        self.main_job_mid_fix()
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote(), "refs/heads/main " + sh(w3, "git", "rev-parse", "HEAD"))
+        self.assertEqual(self.stops(), [])
+
+    def test_r3_a_job_merged_twice_then_another_task(self):
+        self.job_merged_twice("j2", "fj2.txt")
+        b = self.joined("t-B", "fb.txt")
+        self.passed("t-B")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged()[-1:], ["t-B"], out + err)
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote(), "refs/heads/main " + b)
+
+    def test_r3_a_job_merged_twice_then_moved_refuses(self):  # the fix checks the last merge, still fail-closed
+        w2 = self.job_merged_twice("j2", "fj2.txt")
+        self.merged_job("j3", "fj3.txt")
         write(os.path.join(w2, "fj2.txt"), "later\n")
         sh(w2, "git", "add", "fj2.txt")
         sh(w2, "git", "commit", "-q", "-m", "later")
@@ -1567,6 +1618,101 @@ class A14PushBatch(Standing):
         self.assertIn("t-A", out["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
+    # round 3 (VERIFY-push-gate r2 Must fix 1 = REVIEW-push-gate r2 M1, probes P1 and the reviewer's D11 probe): a task
+    # merged twice in the batch is checked at its last merge
+
+    def merge_round(self, tid, f, text):
+        """tid's next round: one more commit, checked, gated, queued, suite passed, merged on the rule."""
+        self.change(tid, f, text)
+        self.checked(tid)
+        self.assertEqual(self.gate(tid)[0], 0)
+        self.add(tid)
+        self.passed(tid)
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged()[-2:], [tid, tid], out + err)
+
+    def merged_twice(self, f="fa2.txt"):
+        self.joined("t-A", "fa.txt")
+        self.passed("t-A")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.merge_round("t-A", f, "round 2\n")
+
+    def test_r3_p1_earlier_task_merged_twice_then_another_task(self):
+        self.merged_twice()
+        b = self.joined("t-B", "fb.txt")
+        self.passed("t-B")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A", "t-A", "t-B"], out + err)
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote(), "refs/heads/main " + b)
+        self.assertEqual(self.stops(), [])
+
+    def test_r3_reviewer_probe_same_file_round_then_another_task(self):
+        self.merged_twice("fa.txt")
+        b = self.joined("t-B", "fb.txt")
+        self.passed("t-B")
+        self.smerge()
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote(), "refs/heads/main " + b)
+
+    def test_r3_p1_control_pushed_as_the_task_merged_twice(self):
+        self.merged_twice()
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote(), "refs/heads/main " + self.tip("t-A"))
+
+    def test_r3_earlier_task_merged_twice_then_moved_refuses(self):
+        self.merged_twice()
+        self.joined("t-B", "fb.txt")
+        self.passed("t-B")
+        self.smerge()
+        self.change("t-A", "fa.txt", "later\n")
+        code, out = self.spush()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["refusal"]["check"], "C8a", out)
+        self.assertIn("t-A", out["refusal"]["message"])
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
+    # round 3 (VERIFY-push-gate r2 Recorded limit 2, kept): a record pa-queue wrote for a hand merge is re-gated like
+    # any other merged record (a push card's check; a standing push refuses a commit not merged on the rule before
+    # this); its tip is the entry branch's tip, so a gated branch merged by hand goes through and one whose gate is
+    # gone refuses (fail-closed: the push never carries a task's commit unchecked)
+
+    def hand_merged_then_rule(self):
+        self.two()
+        sh(self.proj, "git", "merge", "-q", "--ff-only", "t-A-x")
+        code, out, err = self.refresh("--no-merge")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([(m["task"], m.get("by")) for m in self.qrepo()["merged"]], [("t-A", "hand")])
+        if self.entry("t-B").get("needs"):
+            self.independence("t-B")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-B"], out + err)
+
+    def card_check(self):
+        with pa_push.push_lock(self.dir):
+            card, _replaced = pa_push.plan_card(self.dir, SPACE, "t-B", self.proj)
+        self.assertEqual([i["task"] for i in card["push"].get("batch") or []], ["t-A", "t-B"], card["push"])
+        return self.check(card["id"])
+
+    def test_r3_a_hand_merged_gated_task_in_the_batch_goes_through(self):
+        self.hand_merged_then_rule()
+        report = self.card_check()
+        self.assertTrue(report["ok"], report)
+
+    def test_r3_a_hand_merged_task_without_its_gate_refuses(self):
+        self.hand_merged_then_rule()
+        with pa_push.push_lock(self.dir):
+            card, _replaced = pa_push.plan_card(self.dir, SPACE, "t-B", self.proj)
+        os.remove(os.path.join(self.evidence("t-A"), "GATE.json"))
+        report = self.check(card["id"])
+        self.assertFalse(report["ok"], report)
+        self.assertIn(report["refusal"]["check"], ("C8a", "C8b"), report)
+        self.assertIn("t-A", report["refusal"]["message"])
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
 if __name__ == "__main__":
     unittest.main()
