@@ -7,9 +7,9 @@ The reviews are the ones the tasks of ledger.json and ledger-archive.json name i
 `links[].url`, at most MAX_REVIEWS (tasks newest `updated` first). A GitHub PR link is recognised here; a CR link only
 by the space's profile (profile.json, the profile agent.json names):
 
-  "reviewLinks":  {"id": "<regex a CR id matches>", "url": "<regex a CR url matches, group 1 its id>",
+  "reviewLinks":  {"id": "<regex a CR id matches>", "url": "^https://<host>/<regex a CR url matches, group 1 its id>",
                    "link": "<optional: the CR's url, {0} for its id>"}
-  "reviewReader": {"argv": ["<program>", "<arg>", ...],
+  "reviewReader": {"argv": ["<program on PATH, /absolute or ~/path>", "<arg>", ...],
                    "signIn": {"match": "<regex on its error text>", "line": "<the row's line, {machine} for the host>"},
                    "notFound": "<regex on its error text>"}
 
@@ -17,10 +17,14 @@ A CR is read by running reviewReader.argv with the CR's id as one more argument.
 JSON object: {"state": "draft|open|merged|closed|unknown", "title", "approvals": {"given", "needed"},
 "unresolved", "checks": {"state": "passing|failing|pending|none", "failed": [names]}, "updated": "<UTC>"}; any field but
 state may be null or absent. Else it exits non-zero with its reason on stderr. Without reviewLinks (id and url) no CR
-is listed; without a usable reviewReader the CRs are listed and not read. A CR url is https with a plain host and a path
-of printable ASCII without ? # % @ \\ or a . or .. segment, and every CR key matches CR_KEY and the id regex (the
-panel's reviews.js parseReview reads links the same way; tests/samples/review-refs.json is their shared table). A row's
-url is the link for its key, else the url a task names; a CR named only by id has no url without a link.
+is listed; the url regex must start with a literal ^https://<host>/ (HOST_ANCHOR), else no CR is listed either; without
+a usable reviewReader the CRs are listed and not read. A CR url is https on that host with a path of printable ASCII
+without ? # % @ \\ or a . or .. segment, and every CR key matches CR_KEY and the id regex (the panel's reviews.js
+parseReview reads links the same way; tests/samples/review-refs.json is their shared table). A row's url is the link for
+its key when that parses back to the key, else the url a task names; a CR named only by id has no url without one.
+
+Every value read from reviews.json, ledger.json, ledger-archive.json and reviews.lock is type-checked before it is used
+as a key, compared or kept: a wrong type is skipped or reads as absent, never a crash.
 
 A PR is read with one `gh api graphql` of PR_QUERY (a query; nothing here writes to a review). Ids reach an argv only
 after the parse below. The environment passes through unchanged. A review read merged or closed is not read again.
@@ -30,6 +34,7 @@ than LOCK_STALE seconds or whose pid is gone is taken over). Exit 0 written, 1 n
 """
 import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -38,6 +43,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -47,6 +53,8 @@ MAX_REVIEWS = 50
 CALL_TIMEOUT = 30
 RUN_TIMEOUT = 180
 LOCK_STALE = 300
+OUT_MAX = 1 << 20  # a reader's stdout past this is stopped and reads as an answer not understood
+ERR_MAX = 1 << 16  # its stderr past this is read and dropped
 LINE_MAX = 160
 TITLE_MAX = 200
 STATES = ("draft", "open", "merged", "closed", "unknown")
@@ -60,7 +68,8 @@ USAGE = "usage: pa-reviews refresh <absolute state folder of a space>"
 
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,8})/?")
 CR_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-SAFE_TEXT = re.compile(r"[!-~]+")  # printable ASCII, no space
+HOST_ANCHOR = re.compile(r"\^https://((?:[A-Za-z0-9-]|\\\.)+)(?:/|\\/)")  # the panel's HOST_ANCHOR
+NO_LINKS = (None, None, None, None)
 SAFE_URL = re.compile(r"https://[A-Za-z0-9.-]+(?:/[!-~]*)?")
 UTC_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z")
 RATE = re.compile(r"rate limit|HTTP 429|X-RateLimit-Remaining: 0", re.I)
@@ -117,24 +126,28 @@ def read_json(path):
     try:
         with os.fdopen(fd) as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
 # ---- R1: which reviews ---------------------------------------------------------------------------
 
 def review_links(profile):
-    """The profile's CR patterns as (id regex, url regex, link template); (None, None, None) unless id and url compile."""
+    """The profile's CR patterns as (id regex, url regex, link template, host); NO_LINKS unless id and url compile and
+    url starts with a literal ^https://<host>/."""
     spec = profile.get("reviewLinks") if isinstance(profile, dict) else None
     if not isinstance(spec, dict) or not isinstance(spec.get("id"), str) or not isinstance(spec.get("url"), str):
-        return (None, None, None)
+        return NO_LINKS
+    anchor = HOST_ANCHOR.match(spec["url"])
+    if not anchor:
+        return NO_LINKS
     try:
         id_rx, url_rx = re.compile(spec["id"]), re.compile(spec["url"])
     except re.error:
-        return (None, None, None)
+        return NO_LINKS
     link = spec.get("link")
     link = link if isinstance(link, str) and link.startswith("https://") and "{0}" in link else None
-    return (id_rx, url_rx, link)
+    return (id_rx, url_rx, link, anchor.group(1).replace("\\.", "."))
 
 
 def safe_url(value):
@@ -145,7 +158,7 @@ def safe_url(value):
 
 def parse(value, links):
     """(key, kind, url) for a PR url, a CR url or a CR id; None for anything else. A CR's url is the profile's link
-    for its key (else the url as written, rstrip /; None for a bare id with no link)."""
+    for its key when that parses back to the key (else the url as written, rstrip /; None for a bare id)."""
     if not isinstance(value, str) or not value:
         return None
     m = PR_URL.fullmatch(value)
@@ -155,23 +168,29 @@ def parse(value, links):
             return None
         return ("%s/%s#%s" % (owner.lower(), repo.lower(), number), "pr",
                 "https://github.com/%s/%s/pull/%s" % (owner, repo, number))
-    id_rx, url_rx, link = links
+    id_rx, url_rx, link, host = links
     if id_rx is None:
         return None
 
     def is_id(k):
         return isinstance(k, str) and CR_KEY.fullmatch(k) is not None and id_rx.search(k) is not None
-    if safe_url(value):
-        m = url_rx.search(value)
+
+    def cr_key(u):
+        if not safe_url(u) or not u.startswith("https://%s/" % host):
+            return None
+        m = url_rx.search(u)
         key = m.group(1) if m and m.re.groups >= 1 else None
-        if not is_id(key):
+        return key if is_id(key) else None
+    if safe_url(value):
+        key = cr_key(value)
+        if key is None:
             return None
         url = value.rstrip("/")
     elif is_id(value):
         key, url = value, None
     else:
         return None
-    if link:
+    if link and cr_key(link.replace("{0}", key)) == key:
         url = link.replace("{0}", key)
     return (key, "cr", url)
 
@@ -193,7 +212,7 @@ def collect(tasks, links):
     """The reviews tasks name, tasks newest `updated` first: ([{key, kind, url, tasks}], how many more)."""
     if not isinstance(tasks, list):
         return [], 0
-    tasks = [t for t in tasks if isinstance(t, dict) and isinstance(t.get("id"), str)]
+    tasks = [t for t in tasks if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]]
     tasks.sort(key=lambda t: t.get("updated") if isinstance(t.get("updated"), str) else "", reverse=True)
     rows = {}
     for t in tasks:
@@ -218,7 +237,7 @@ def state_folder(argv):
     path = argv[1]
     if not isinstance(path, str) or not path or path.startswith("-") or not os.path.isabs(path):
         raise Usage(USAGE)
-    if not SAFE_TEXT.fullmatch(path.replace(" ", "!")) or ".." in path.split(os.sep):
+    if not path.isprintable() or ".." in path.split(os.sep):
         raise Usage(USAGE)
     real = os.path.realpath(path)
     spaces = os.path.realpath(os.path.join(pa_home(), "spaces"))
@@ -230,13 +249,27 @@ def state_folder(argv):
 
 
 def pid_alive(pid):
+    """True for a live process; False for a value that is not a pid."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid < 1 << 31:
+        return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
     except PermissionError:
         return True
+    except (OSError, OverflowError):
+        return False
     return True
+
+
+def lock_start(start):
+    """A lock's start time, or None when it is not a finite number of the past."""
+    if not isinstance(start, (int, float)) or isinstance(start, bool):
+        return None
+    try:
+        start = float(start)
+    except OverflowError:
+        return None
+    return start if math.isfinite(start) and start <= time.time() else None
 
 
 def take_lock(folder):
@@ -252,10 +285,10 @@ def take_lock(folder):
             except OSError:
                 continue
             pid = held.get("pid") if isinstance(held, dict) else None
-            start = held.get("start") if isinstance(held, dict) else None
-            if isinstance(start, (int, float)):
+            start = lock_start(held.get("start")) if isinstance(held, dict) else None
+            if start is not None:
                 age = time.time() - start
-            live = isinstance(pid, int) and pid > 0 and pid_alive(pid)
+            live = pid_alive(pid)
             if age <= LOCK_STALE and (live or not isinstance(held, dict)):
                 return False
             try:
@@ -300,6 +333,8 @@ def reader_of(profile):
     argv = spec.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
         return None
+    if "/" in argv[0] and not argv[0].startswith(("/", "~/")):
+        return None  # a relative path would resolve against the caller's folder
 
     def rx(v):
         try:
@@ -317,33 +352,68 @@ class Run:
         self.machine = machine
         self.deadline = time.time() + RUN_TIMEOUT
         self.gh_stopped = None
+        self.limit = CALL_TIMEOUT
+
+    def timeout_line(self):
+        return "timed out after %d s" % max(1, round(self.limit))
 
     def call(self, argv):
-        """(code, stdout, stderr) of argv, or ("missing" | "timeout", "", "")."""
+        """(code, stdout, stderr) of argv, or ("missing" | "timeout" | "too long", "", ""). stdout is read up to
+        OUT_MAX (past it the call is stopped: "too long"), stderr up to ERR_MAX (the rest is read and dropped)."""
         prog = argv[0]
         if prog.startswith("~"):
             prog = os.path.expanduser(prog)
         found = prog if os.sep in prog else shutil.which(prog)
         if not found or not os.access(found, os.X_OK) or os.path.isdir(found):
             return "missing", "", ""
-        limit = min(CALL_TIMEOUT, max(0.1, self.deadline - time.time()))
+        self.limit = limit = min(CALL_TIMEOUT, max(0.1, self.deadline - time.time()))
+        end = time.time() + limit
         try:
             p = subprocess.Popen([found] + argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, start_new_session=True)
         except OSError:
             return "missing", "", ""
-        try:
-            out, err = p.communicate(timeout=limit)
-        except subprocess.TimeoutExpired:
+        out, err, over = bytearray(), bytearray(), threading.Event()
+
+        def drain(stream, buf, cap, stop):
+            while True:
+                try:
+                    chunk = os.read(stream.fileno(), 65536)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                if len(buf) + len(chunk) > cap and stop:
+                    over.set()
+                    return
+                buf += chunk[:max(0, cap - len(buf))]
+        readers = [threading.Thread(target=drain, args=(p.stdout, out, OUT_MAX, True), daemon=True),
+                   threading.Thread(target=drain, args=(p.stderr, err, ERR_MAX, False), daemon=True)]
+        for r in readers:
+            r.start()
+        readers[0].join(max(0, end - time.time()))
+        if not over.is_set():
+            readers[1].join(max(0, end - time.time()))
+        done = not over.is_set() and not any(r.is_alive() for r in readers)
+        if done:
+            try:
+                p.wait(max(0.01, end - time.time()))
+            except subprocess.TimeoutExpired:
+                done = False
+        if not done:
             try:
                 os.killpg(p.pid, signal.SIGKILL)
             except OSError:
                 pass
             p.wait()
-            for stream in (p.stdout, p.stderr):
+            for r in readers:
+                r.join(1)
+        for stream, r in zip((p.stdout, p.stderr), readers):
+            if not r.is_alive():  # a reader still blocked on its fd keeps it (an escaped grandchild holds the pipe)
                 stream.close()
-            return "timeout", "", ""
-        return (p.returncode, out.decode("utf-8", "replace")[:1 << 20], err.decode("utf-8", "replace")[:1 << 16])
+        if not done:
+            return ("too long" if over.is_set() else "timeout"), "", ""
+        return p.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
 
 def missing_line(argv, machine):
@@ -353,7 +423,7 @@ def missing_line(argv, machine):
 def json_object(text):
     try:
         v = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return v if isinstance(v, dict) else None
 
@@ -391,7 +461,9 @@ def read_cr(run, reader, key):
     if code == "missing":
         return None, missing_line(reader["argv"], run.machine), True
     if code == "timeout":
-        return None, "timed out after %d s" % CALL_TIMEOUT, True
+        return None, run.timeout_line(), True
+    if code == "too long":
+        return None, "CR answer not understood", False
     if code != 0:
         text = err + "\n" + out
         if reader["signIn"] and reader["signIn"][0].search(text):
@@ -457,10 +529,12 @@ def read_pr(run, key, url):
     if code == "missing":
         return None, missing_line(["gh"], run.machine), True
     if code == "timeout":
-        return None, "timed out after %d s" % CALL_TIMEOUT, True
+        return None, run.timeout_line(), True
+    if code == "too long":
+        return None, "GitHub answer not understood", True
     text = err + "\n" + out
     if code != 0:
-        if RATE.search(text):
+        if RATE.search(err):
             run.gh_stopped = "GitHub rate limit; the next refresh tries again"
             return None, run.gh_stopped, True
         if GH_SIGN_IN.search(text):
@@ -478,17 +552,23 @@ def read_pr(run, key, url):
         return None, "GitHub answer not understood", True
 
 
+def kept(old):
+    """The KEEP fields of a previous row, each checked as a fresh answer's is (a wrong type reads as absent)."""
+    row = fields_of(dict(old, state=old.get("state") if old.get("state") in STATES else "unknown"))
+    row["decision"] = old.get("decision") if old.get("decision") in DECISIONS else None
+    fetched = old.get("fetched")
+    row["fetched"] = fetched if isinstance(fetched, str) and UTC_TIME.fullmatch(fetched) else None
+    return row
+
+
 def build_items(found, previous, run, reader):
     items = []
     for f in found:
         old = previous.get(f["key"])
         old = old if isinstance(old, dict) and old.get("kind") == f["kind"] else {}
         row = {"key": f["key"], "kind": f["kind"], "url": f["url"], "tasks": f["tasks"]}
-        for k in KEEP:
-            row[k] = old.get(k)
-        if row["state"] not in STATES:
-            row["state"] = "unknown"
-        row["error"] = old.get("error") if isinstance(old.get("error"), str) else None
+        row.update(kept(old))
+        row["error"] = clean(old.get("error")) or None
         if row["state"] in FINAL and row["fetched"] and not row["error"]:
             items.append(row)
             continue
@@ -532,6 +612,7 @@ def refresh(folder):
     machine = clean(socket.gethostname(), 80) or "this machine"
     prev_doc = read_json(os.path.join(folder, OUT_FILE))
     prev_items = prev_doc.get("items") if isinstance(prev_doc, dict) and isinstance(prev_doc.get("items"), list) else []
+    prev_items = [i for i in prev_items if isinstance(i, dict) and isinstance(i.get("key"), str)]
     doc = {"version": VERSION, "written": None, "machine": machine, "error": None, "warning": None, "more": 0, "items": []}
     ledger = read_json(os.path.join(folder, "ledger.json"))
     if not isinstance(ledger, dict) or not isinstance(ledger.get("tasks"), list):
@@ -543,13 +624,14 @@ def refresh(folder):
         if os.path.lexists(archive_path):
             archive = read_json(archive_path)
             if isinstance(archive, dict) and isinstance(archive.get("tasks"), list):
-                live = {t.get("id") for t in tasks if isinstance(t, dict)}
-                tasks += [t for t in archive["tasks"] if isinstance(t, dict) and t.get("id") not in live]
+                live = {t["id"] for t in tasks if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]}
+                tasks += [t for t in archive["tasks"]
+                          if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"] and t["id"] not in live]
             else:
                 doc["warning"] = "ledger-archive.json is not readable; its tasks were not read"
         profile = space_profile(folder)
         found, doc["more"] = collect(tasks, review_links(profile))
-        previous = {i.get("key"): i for i in prev_items if isinstance(i, dict)}
+        previous = {i["key"]: i for i in prev_items}
         doc["items"] = build_items(found, previous, Run(machine), reader_of(profile))
     doc["written"] = now()
     write_doc(folder, doc)
