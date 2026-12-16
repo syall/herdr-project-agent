@@ -764,9 +764,11 @@ def implied_job(s, real, directory, task, common, local):
 def batch_gates(s, directory, tasks, task, job, common, batch):
     """The gate of each other task and job that the queue merged into the push (the batch items other than task's
     job): its worktree's settings, its gate now, and its GATE file (phase review, passed, pinning the merged tip with
-    nothing uncommitted). tasks: the ledger's tasks. Raises Refused at the first that fails."""
+    nothing uncommitted). tasks: the ledger's tasks. Raises Refused at the first that fails. The batch is in merge
+    order: a task and job merged more than once is checked at its last merge (round 3), the tip its GATE file pins
+    now; an earlier merge of it was gated when the queue merged it, and its GATE file has moved on since."""
     done = {(task["id"], job)}
-    for item in batch:
+    for item in reversed(batch):
         tid = item.get("task")
         t = task if tid == task["id"] else next((x for x in tasks if isinstance(x, dict) and x.get("id") == tid), None)
         other = job_word(item.get("job"))
