@@ -7960,6 +7960,18 @@ cases["RV213-20-stderr-blank-stdout"] = async () => { // a stderr with no line t
   }
 };
 
+cases["RV213-21-collector-stderr-blank"] = async () => { // the timer's collect record: stdout's first line when stderr has none, and a first line that is blank skipped
+  const { tick } = await timerMod();
+  let n = 0;
+  for (const [stderr, stdout, want] of [[" \n", "pa-costs: the real reason\nmore", "pa-costs: the real reason"], ["\n  \npa-costs: the lock is busy\n", "", "pa-costs: the lock is busy"],
+    ["pa-costs: one\u2028two", "", "pa-costs: one"], ["\r\n", "\n", undefined]]) {
+    timerWorld({ tool: { collect: () => ({ code: 2, stdout, stderr }) } });
+    await tickAt(tick, T0 + 3600000 * 5 * n++);
+    const rec = (g.__shared["project-agent.costs"] ?? {})[S];
+    check(rec && rec.ok === false && rec.code === 2 && (want === undefined ? !rec.error : rec.error === want), `${JSON.stringify([stderr, stdout])}: the record (got ${JSON.stringify(rec)})`);
+  }
+};
+
 // ---- t-097 J2: the person's task order and the category moves in the Tasks tab ----
 // The shared cases files, read when a case runs (test_panel_shards copies this file without tests/samples and only lists it).
 const sample = (name) => JSON.parse(fs.readFileSync(path.join(here, "..", "samples", name), "utf8"));
