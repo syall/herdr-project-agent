@@ -6921,8 +6921,8 @@ cases["Q55-9-hung"] = async () => { // R5: a hung read is never "no queue"; afte
   check(/\| t-A \| passed/.test(text) && /Queue · 3/.test(text), `the last known stays (got ${text})`);
 };
 
-cases["Q55-10-read-only"] = async () => { // R4: the view writes nothing and runs nothing (t-213 R6: with a fresh reviews.json, no pa-reviews run either)
-  const v = await queueWorld(twoRepos(), { open: false, reviews: JSON.stringify({ version: 1, written: new Date(T0).toISOString(), items: [] }) });
+cases["Q55-10-read-only"] = async () => { // R4: the view writes nothing and runs nothing (t-213 R6: no pa-reviews run either)
+  const v = await queueWorld(twoRepos(), { open: false }); // round 3: no reviews.json seed (it was there only for the automatic run)
   const writes = g.__writes.length, execs = g.__execs.length, hcs = g.__hcs.length;
   await click(v, "view-queue");
   for (const id of Object.keys(look(v).clicks).filter((k) => /^queue-/.test(k))) { look(v).clicks[id]?.({}, cx); await flush(); }
@@ -7516,11 +7516,12 @@ const textOf = (v) => look(v).text;
 cases["RV213-1-parse"] = async () => { // R1 (the panel's copy): accepted links and ids, every hostile input refused
   const RV = await RVM();
   const cr = RV.reviewMatcher({ reviewLinks: RVLINKS });
-  // Round 2 (PA update): the parse table pa-reviews' tests read too (tests/samples/review-refs.json), when it is here
-  // (test_panel_shards copies this file alone). Every case's key and kind; a bare id's url is the profile's link with
+  // Round 2 (PA update): the parse table pa-reviews' tests read too (tests/samples/review-refs.json); round 3: its
+  // absence fails the case (test_panel_shards copies this file alone, but only lists cases or runs others). Every case's key and kind; a bare id's url is the profile's link with
   // the key (a link as written stays as written). Its "loose" pattern has no ^https://<host>/ anchor: the panel
   // recognises no change request with it (VERIFY limit 2), so every loose case reads as none here.
   const REFS = path.join(here, "..", "samples", "review-refs.json");
+  check(fs.existsSync(REFS), `the shared parse table is here (${REFS})`);
   if (fs.existsSync(REFS)) {
     const refs = JSON.parse(fs.readFileSync(REFS, "utf8")), m = RV.reviewMatcher({ reviewLinks: refs.reviewLinks });
     check(m !== null && refs.cases.length > 50, `the table's profile is recognised (${refs.cases.length} cases)`);
@@ -7809,6 +7810,36 @@ cases["RV213-11-run-fails"] = async () => { // R6: a refused start and an unexpe
   check(t.includes("refresh failed: ssh: connect to host m1 port 22: Connection refused") && !t.includes("second line") && !t.includes("\u0007") && t.includes("Review CR-123456") && !t.includes("Refreshing…"),
     `the failure line (got ${t.slice(0, 400)})`);
   check(!/not installed/.test(t), "not read as not installed");
+};
+
+cases["RV213-12-round3"] = async () => { // round 3: every give-up of a Refresh says so; shown text has no bidi or format characters
+  const RV = await RVM(), H = await import(path.join(dst, "host.js"));
+  // A capped call inside runReviews that the Host refuses, skips or finds busy: a line, never a silent { busy }.
+  for (const [name, gave] of [["REFUSED", H.REFUSED], ["SKIPPED", H.SKIPPED], ["BUSY", H.BUSY]]) {
+    const r = await RV.runReviews({ id: S, machine: null }, { host: { call: async () => gave } });
+    check(typeof r.error === "string" && /^refresh failed: /.test(r.error) && !r.busy && !r.missing, `${name}: a refresh-failed line (got ${JSON.stringify(r)})`);
+  }
+  // In the panel: the Host's spawn refused (the runtime's task limit) shows the line too, and the next Refresh runs.
+  let v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]) });
+  g.__pool = { full: true };
+  await click(v, "reviews-refresh"); await settle();
+  g.__pool = null;
+  look(v); await settle();
+  check(/refresh failed: /.test(textOf(v)) && v.reviewsRun[S]?.busy === false && rvRuns().length === 0, `spawn refused: the line, not busy (got ${JSON.stringify(v.reviewsRun[S])}, ${textOf(v).slice(0, 300)})`);
+  await click(v, "reviews-refresh"); await settle(); look(v); await settle();
+  check(rvRuns().length === 1 && !/refresh failed: /.test(textOf(v)), `then Refresh runs and the line goes (got ${rvRuns().length}, ${textOf(v).slice(0, 300)})`);
+  // Bidi controls, marks and line separators are stripped from every shown text: title, check names, error, machine, task ids, refresh error.
+  const BIDI = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c\u2028\u2029";
+  const mix = (a, b) => `${a}${BIDI}${b}`;
+  v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456", { title: mix("Rev", "iew"), error: mix("bad", " news"), tasks: ["t-1", mix("t-", "x")], checks: { state: "failing", failed: [mix("Ch", "eck")] } })],
+    { machine: mix("ma", "c1"), warning: mix("war", "ning"), error: mix("file ", "error") }), tool: rvTool(() => { throw new Error(mix("ssh ", "down")); }) });
+  await click(v, "reviews-refresh"); await settle(); look(v); await settle();
+  const t = textOf(v);
+  for (const want of ["Review", "bad news", "t-x", "checks failing: Check", "on mac1", "warning", "file error", "refresh failed: ssh down"])
+    check(t.includes(want), `shows ${JSON.stringify(want)} (got ${t.slice(0, 600)})`);
+  check(![...BIDI].some((c) => t.includes(c)), `no bidi or format character drawn (got ${JSON.stringify([...BIDI].filter((c) => t.includes(c)))})`);
+  const rows = RV.reviewRows({ doc: { version: 1, items: [rvCR("CR-123456", { title: `a\u202eb\u2069c` })] } }, rvTasks(), RV.reviewMatcher({ reviewLinks: RVLINKS }));
+  check(rows.all.get("CR-123456")?.title === "abc", `the row's title (got ${JSON.stringify(rows.all.get("CR-123456")?.title)})`);
 };
 
 // ---- t-097 J2: the person's task order and the category moves in the Tasks tab ----
