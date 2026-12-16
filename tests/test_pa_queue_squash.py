@@ -687,5 +687,6 @@ class S15CardResume(SBase, Base):
         self.assertEqual(self.entry("t-A")["tip"], tip)
         self.assertIsNone(self.entry("t-A")["approval"].get("void"))
 
+
 if __name__ == "__main__":
     unittest.main()

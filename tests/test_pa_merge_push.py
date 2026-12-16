@@ -1934,5 +1934,6 @@ class A14PushBatch(Standing):
         self.assertIn("t-A job main was merged at " + a, e.message)
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
+
 if __name__ == "__main__":
     unittest.main()
