@@ -2101,7 +2101,7 @@ def ff_merge(ctx, rec, e, tip):
     return None
 
 
-def push_card(ctx, rec, task_id):
+def push_card(ctx, rec, task_id, job=None):
     """R20 (Q-J3-4): the push card for the last merged task, through pa-push-main's plan (J5: it replaces an open card
     of this repository whose commits it lists), in the caller's hold of the push lock; or why there is none."""
     data, problem, _sha, _mtime = pa_push.load_allow()
@@ -2113,7 +2113,7 @@ def push_card(ctx, rec, task_id):
         return ["pushing is the person's step: no enabled push allowlist entry for {} in this space (with one, "
                 "pa-push-main plan {} --repo {} opens the push card)".format(ctx.repo, task_id, ctx.repo)]
     try:
-        card, replaced = pa_push.plan_card(ctx.directory, space, task_id, ctx.repo)
+        card, replaced = pa_push.plan_card(ctx.directory, space, task_id, ctx.repo, job=job or "main")
     except pa_push.Refused as r:
         return ["push card not opened: {} (the merges stand; pushing is the person's step)".format(r.message)]
     return ["push card {} opened: {}{}".format(card["id"], card["question"], " It replaces {}, now withdrawn.".format(replaced) if replaced else "")]
@@ -2135,7 +2135,7 @@ def merge_run(ctx, data, rec):
         more, merged = merge_front(ctx, data, rec)
         lines += more
         if merged:
-            lines += push_card(ctx, rec, merged[-1]["task"])
+            lines += push_card(ctx, rec, merged[-1]["task"], merged[-1].get("job"))
     save(ctx, data, rec)
     return lines
 
@@ -2602,7 +2602,7 @@ def merge_standing(ctx, data, rec, rule, binding, space_id):
             "; no Recorded limits in the last check"
         lines.append("report: merged {} into {} on rule {}{}".format(label(e), rec["main"], rid, found))
     if any(not on_rule for _e, on_rule in merged):
-        lines += push_card(ctx, rec, merged[-1][0]["task"])  # D13: the push card is for the last merge of the run
+        lines += push_card(ctx, rec, merged[-1][0]["task"], merged[-1][0].get("job"))  # D13: the push card is for the last merge of the run
     elif merged and not stopped:
         lines.append("next: pa-push-main run --standing {} --repo {} --space {} (pushes the rule's merges; then "
                      "pa-install-all as r-pa-installs-2 says)".format(rid, ctx.repo, space_id))

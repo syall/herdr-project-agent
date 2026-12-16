@@ -742,40 +742,61 @@ def merged_job(directory, task_id, common, tip):
     return job_word(mine[-1].get("job")) if mine else None
 
 
-def other_job_gates(s, directory, task, job, common, batch):
-    """The gate of each other job of task that the queue merged into the push (batch items of task): its worktree's
-    settings, its gate now, and its GATE file (phase review, passed, pinning the merged tip with nothing
-    uncommitted). Raises Refused at the first that fails."""
-    done = {job}
+def implied_job(s, real, directory, task, common, local):
+    """The job a push of task gates when no caller names it (pa-push-main plan <task>, a card made before cards named
+    their job): the default job (push_job) when its gate pins a commit strictly ahead of local main (that commit is
+    the push, and a merged record at local main's tip is an earlier merge); else the job the queue merged at local
+    main's tip (merged_job); else the default job."""
+    default = push_job(directory, task, common)
+    try:
+        name = pa_hooks.check_files(pa_hooks.files_job(task, default) if default else None)[2]
+    except pa.Problem:
+        name = None
+    gate = pa.read_json_safe(os.path.join(directory, "evidence", task["id"], name)) if name else None
+    pins = [c.get("commit") for c in (gate.get("commits") or [] if isinstance(gate, dict) else [])
+            if isinstance(c, dict) and isinstance(c.get("common"), str) and os.path.realpath(c["common"]) == common]
+    if local and len(pins) == 1 and isinstance(pins[0], str) and HEX.match(pins[0]) and pins[0] != local \
+            and s.is_ancestor(real, local, pins[0]):
+        return default
+    return merged_job(directory, task["id"], common, local) or default
+
+
+def batch_gates(s, directory, tasks, task, job, common, batch):
+    """The gate of each other task and job that the queue merged into the push (the batch items other than task's
+    job): its worktree's settings, its gate now, and its GATE file (phase review, passed, pinning the merged tip with
+    nothing uncommitted). tasks: the ledger's tasks. Raises Refused at the first that fails."""
+    done = {(task["id"], job)}
     for item in batch:
-        if item.get("task") != task["id"]:
-            continue
+        tid = item.get("task")
+        t = task if tid == task["id"] else next((x for x in tasks if isinstance(x, dict) and x.get("id") == tid), None)
         other = job_word(item.get("job"))
+        if not t:
+            raise Refused("C8a", "no task {} in this space's ledger; the push holds its queue merge (tip {})".format(tid, short(item.get("tip"))))
         try:
-            other = pa_hooks.files_job(task, other) if other else None
+            other = pa_hooks.files_job(t, other) if other else None
         except pa.Problem as e:
-            raise Refused("C8a", "the gate of {} job {} cannot be read: {}".format(task["id"], other, e))
-        if other in done:
+            raise Refused("C8a", "the gate of {} job {} cannot be read: {}".format(tid, other, e))
+        if (tid, other) in done:
             continue
-        done.add(other)
-        again = task["id"] + (" --job " + other if other else "")
-        tree = pa_hooks.gate_job(task, other) if other else task.get("worktree")
+        done.add((tid, other))
+        again = tid + (" --job " + other if other else "")
+        tree = pa_hooks.gate_job(t, other) if other else t.get("worktree")
         files = pa_hooks.check_files(other)
         why = task_settings_refusal(s, tree)
         if why:
             raise Refused("C8a", why)
-        now_gate = pa_hooks.evaluate_gate(directory, task, "review", runner=s.gate_git, cache=s.cache, job=other)
+        now_gate = pa_hooks.evaluate_gate(directory, t, "review", runner=s.gate_git, cache=s.cache, job=other)
         if not now_gate["passed"]:
             failed = ["{} ({})".format(c["check"], c.get("why")) for c in now_gate["checks"] if not c["ok"]]
-            raise Refused("C8a", "the full gate for {} job {} does not pass now: {}".format(task["id"], other or "main", "; ".join(failed)))
-        gate = pa.read_json_safe(os.path.join(directory, "evidence", task["id"], files[2]))
+            raise Refused("C8a", "the full gate for {} job {} does not pass now: {}".format(tid, other or "main", "; ".join(failed)))
+        gate = pa.read_json_safe(os.path.join(directory, "evidence", tid, files[2]))
         if not isinstance(gate, dict) or gate.get("phase") != "review" or gate.get("passed") is not True:
-            raise Refused("C8b", "{} for {} is missing, not from phase review, or did not pass; run pa-gate {}".format(files[2], task["id"], again))
+            raise Refused("C8b", "{} for {} is missing, not from phase review, or did not pass; run pa-gate {}".format(files[2], tid, again))
         pins = [c for c in gate.get("commits") or [] if isinstance(c, dict) and isinstance(c.get("common"), str)
                 and os.path.realpath(c["common"]) == common]
         if len(pins) != 1 or pins[0].get("commit") != item.get("tip") or pins[0].get("uncommitted") != 0:
             raise Refused("C8e", "{} for {} does not pin the merged tip {} of job {} with nothing uncommitted; run pa-gate {} again".format(
-                files[2], task["id"], short(item.get("tip")), other or "main", again))
+                files[2], tid, short(item.get("tip")), other or "main", again))
 
 
 def gather(s, directory, space, push, facts, plan=False, ontos=None):
@@ -847,15 +868,20 @@ def gather(s, directory, space, push, facts, plan=False, ontos=None):
         raise Refused("C8a", "no task {} in this space's ledger".format(task_id))
     # t-192 R2: a repository only a recorded job's worktree holds is gated as that job (pa-gate --job: its worktree,
     # its GATE-<job>.json); read from the gate files alone, so the main job's path runs exactly as before
-    # t-211: the job the queue merged at the push branch's local tip (or the card's or caller's job) is the one gated
-    job = job_word(push.get("job")) or merged_job(directory, task_id, common, s.sha(real, "refs/heads/" + branch)) \
-        or push_job(directory, task, common)
+    # t-211: a job the card or the caller names ("main" included) is the one gated; else implied_job (the queue's
+    # merge at the push branch's local tip, unless the default job's gate is ahead of it). A plan names it on the card.
+    if "job" in push:
+        if push["job"] not in (None, "main") and not job_word(push["job"]):
+            raise Refused("C8a", "the card names job {!r} for {}, not a job id".format(push["job"], task_id))
+        job = job_word(push["job"]) or push_job(directory, task, common)
+    else:
+        job = implied_job(s, real, directory, task, common, s.sha(real, "refs/heads/" + branch))
     try:
         job = pa_hooks.files_job(task, job) if job else None
     except pa.Problem as e:
         raise Refused("C8a", "the gate of {} job {} cannot be read: {}".format(task_id, job, e))
-    if plan and job:
-        push["job"] = job
+    if plan:
+        push["job"] = job or "main"
     tree = pa_hooks.gate_job(task, job) if job else task.get("worktree")
     s.check_files = pa_hooks.check_files(job)
     gname, again = s.check_files[2], task_id + (" --job " + job if job else "")
@@ -974,7 +1000,7 @@ def gather(s, directory, space, push, facts, plan=False, ontos=None):
         raise Refused("C11d", "{} commits to push ({}..{}); a card lists at most {} commits, and it never pushes a commit it does "
                               "not list: push fewer at a time".format(facts["count"], short(remote), short(commit), COMMITS_MAX))
     labels, batch = queue_labels(s, real, remote, commit, queue_merged(directory, common))
-    other_job_gates(s, directory, task, job, common, batch)
+    batch_gates(s, directory, ledger.get("tasks") or [], task, job, common, batch)
     for c in facts["commits"]:
         if c["sha"] in labels:
             c["queueTask"], c["queueJob"] = labels[c["sha"]]
@@ -1284,12 +1310,13 @@ def cmd_plan(args):
     return 0
 
 
-def plan_card(directory, space, task_id, path):
+def plan_card(directory, space, task_id, path, job=None):
     """The push card for task_id and the main checkout path, written; the caller holds the push lock (cmd_plan, and
     pa-queue's merge in the same hold as its merges). An open push card of the same repository whose commits the new
     one lists is withdrawn as replaced, after every check of the new card passed and the new card is written (t-052
-    J5); any other open card of it refuses. (card, replaced id or None), or Refused with nothing written."""
-    push = {"version": 1, "space": space, "task": task_id, "path": path}
+    J5); any other open card of it refuses. (card, replaced id or None), or Refused with nothing written. job: the
+    job the caller merged (pa-queue's push card; "main" or a job word), else the one gather implies."""
+    push = dict({"version": 1, "space": space, "task": task_id, "path": path}, **({"job": job} if job else {}))
     facts = blank_facts()
     s = Session(deadline=time.monotonic() + 120)
     try:
@@ -1725,7 +1752,7 @@ def queue_facts(s, Q, ctx, data, rec, directory, space, card):
                 "mergeNow": [e["task"] for e in merged], "waits": waits, "extra": extra,
                 "push": {"ok": False, "refusal": None, "commit": None, "commits": [], "count": 0}}
         if merged:
-            push = {"version": 1, "space": space, "task": merged[-1]["task"], "path": repo, "job": merged[-1].get("job")}
+            push = {"version": 1, "space": space, "task": merged[-1]["task"], "path": repo, "job": merged[-1].get("job") or "main"}
             pf = blank_facts()
             ahead = {e["branch"] for e in merged[:-1]}
             try:
@@ -1918,7 +1945,7 @@ def queue_merge_and_push(s, Q, ctx, data, rec, directory, space, card, option, n
         result["message"] = "nothing merged now{}; nothing was pushed".format(": " + stop if stop else "")
     else:
         facts = blank_facts()
-        push = {"version": 1, "space": space, "task": merged[-1]["task"], "path": repo}
+        push = {"version": 1, "space": space, "task": merged[-1]["task"], "path": repo, "job": merged[-1].get("job") or "main"}
         try:
             try:
                 gather(s, directory, space, push, facts, plan=True)
@@ -1946,7 +1973,7 @@ def queue_merge_and_push(s, Q, ctx, data, rec, directory, space, card, option, n
         result.update(**{"from": facts.get("remoteNow"), "to": facts.get("commit"), "commits": facts.get("count") or 0})
         if result["state"] in ("refused", "failed"):
             before = {i for i, _c in open_push_cards(directory, repo)}
-            said = Q.push_card(ctx, rec, merged[-1]["task"])  # R5 rows 3-4: one more click, never a retry
+            said = Q.push_card(ctx, rec, merged[-1]["task"], merged[-1].get("job"))  # R5 rows 3-4: one more click, never a retry
             new = [i for i, _c in open_push_cards(directory, repo) if i not in before]
             result["pushCard"] = new[-1] if new else None
             result["message"] += "; " + "; ".join(said)
@@ -2372,7 +2399,7 @@ def run_standing(space, rule_id, repo, env, ancs, cwd=None, deadline=None):
                     return 0, outcome(True, False, None, result={"state": "none"},
                                       message="nothing merged on the rule; nothing to push ({})".format(repo))
                 task = last.get("task")
-                push = {"version": 1, "space": space, "task": task, "path": repo}
+                push = {"version": 1, "space": space, "task": task, "path": repo, "job": last.get("job") or "main"}
                 try:
                     gather(s, directory, space, push, facts, plan=True)
                 except Refused as r:
