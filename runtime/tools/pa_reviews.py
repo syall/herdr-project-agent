@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""The change requests (CRs) and pull requests (PRs) of a space's tasks (t-213). Python standard library only (3.7+).
+
+  pa-reviews refresh <state folder>   read every review the space's tasks name and write <state>/reviews.json
+
+The reviews are the ones the tasks of ledger.json and ledger-archive.json name in `changeRequest` (`url`, `id`) or
+`links[].url`, at most MAX_REVIEWS (tasks newest `updated` first). A GitHub PR link is recognised here; a CR link only
+by the space's profile (profile.json, the profile agent.json names):
+
+  "reviewLinks":  {"id": "<regex a CR id matches>", "url": "<regex a CR url matches, group 1 its id>",
+                   "link": "<optional: the CR's url, {0} for its id>"}
+  "reviewReader": {"argv": ["<program>", "<arg>", ...],
+                   "signIn": {"match": "<regex on its error text>", "line": "<the row's line, {machine} for the host>"},
+                   "notFound": "<regex on its error text>"}
+
+A CR is read by running reviewReader.argv with the CR's id as one more argument. On success it exits 0 and prints one
+JSON object: {"state": "draft|open|merged|closed|unknown", "title", "approvals": {"given", "needed"},
+"unresolved", "checks": {"state": "passing|failing|pending|none", "failed": [names]}, "updated": "<UTC>"}; any field but
+state may be null or absent. Else it exits non-zero with its reason on stderr. Without reviewLinks (id and url) no CR
+is listed; without a usable reviewReader the CRs are listed and not read. A CR url is https with a plain host and a path
+of printable ASCII without ? # % @ \\ or a . or .. segment, and every CR key matches CR_KEY and the id regex (the
+panel's reviews.js parseReview reads links the same way; tests/samples/review-refs.json is their shared table). A row's
+url is the link for its key, else the url a task names; a CR named only by id has no url without a link.
+
+A PR is read with one `gh api graphql` of PR_QUERY (a query; nothing here writes to a review). Ids reach an argv only
+after the parse below. The environment passes through unchanged. A review read merged or closed is not read again.
+
+reviews.json (version 1) is written by temp file and os.replace, under reviews.lock (one run per space; a lock older
+than LOCK_STALE seconds or whose pid is gone is taken over). Exit 0 written, 1 not written, 64 usage.
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+
+VERSION = 1
+MAX_REVIEWS = 50
+CALL_TIMEOUT = 30
+RUN_TIMEOUT = 180
+LOCK_STALE = 300
+LINE_MAX = 160
+TITLE_MAX = 200
+STATES = ("draft", "open", "merged", "closed", "unknown")
+FINAL = ("merged", "closed")
+CHECK_STATES = ("passing", "failing", "pending", "none")
+DECISIONS = ("APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED")
+KEEP = ("title", "state", "approvals", "decision", "unresolved", "checks", "updated", "fetched")
+LOCK_FILE = "reviews.lock"
+OUT_FILE = "reviews.json"
+USAGE = "usage: pa-reviews refresh <absolute state folder of a space>"
+
+PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,8})/?")
+CR_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+SAFE_TEXT = re.compile(r"[!-~]+")  # printable ASCII, no space
+SAFE_URL = re.compile(r"https://[A-Za-z0-9.-]+(?:/[!-~]*)?")
+UTC_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z")
+RATE = re.compile(r"rate limit|HTTP 429|X-RateLimit-Remaining: 0", re.I)
+GH_SIGN_IN = re.compile(r"gh auth login|not logged in|authentication required|HTTP 401", re.I)
+GH_NOT_FOUND = re.compile(r"Could not resolve to|NOT_FOUND|HTTP 404", re.I)
+
+PR_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      title state isDraft merged updatedAt reviewDecision
+      latestReviews(first: 100) { nodes { state } }
+      reviewThreads(first: 100) { nodes { isResolved } }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state
+        contexts(first: 100) { nodes { __typename
+          ... on CheckRun { name status conclusion }
+          ... on StatusContext { context state } } } } } } }
+    }
+  }
+}"""
+FAILED_RUN = ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR")
+FAILED_STATUS = ("FAILURE", "ERROR")
+
+
+class Usage(Exception):
+    pass
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pa_home():
+    return os.environ.get("HERDR_PA_HOME") or os.path.join(os.path.expanduser("~"), ".config", "herdr-pa")
+
+
+def clean(text, limit=LINE_MAX):
+    """The first non-empty line of text, control characters removed, at most limit characters."""
+    if not isinstance(text, str):
+        return ""
+    for line in text.splitlines():
+        line = "".join(c for c in line if c.isprintable()).strip()
+        line = re.sub(r"\s+", " ", line)
+        if line:
+            return line[:limit]
+    return ""
+
+
+def read_json(path):
+    """The JSON value of a regular file (not a symlink), or None when it is missing or broken."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+# ---- R1: which reviews ---------------------------------------------------------------------------
+
+def review_links(profile):
+    """The profile's CR patterns as (id regex, url regex, link template); (None, None, None) unless id and url compile."""
+    spec = profile.get("reviewLinks") if isinstance(profile, dict) else None
+    if not isinstance(spec, dict) or not isinstance(spec.get("id"), str) or not isinstance(spec.get("url"), str):
+        return (None, None, None)
+    try:
+        id_rx, url_rx = re.compile(spec["id"]), re.compile(spec["url"])
+    except re.error:
+        return (None, None, None)
+    link = spec.get("link")
+    link = link if isinstance(link, str) and link.startswith("https://") and "{0}" in link else None
+    return (id_rx, url_rx, link)
+
+
+def safe_url(value):
+    """https, a plain host (no user, no port), a path of printable ASCII without ? # % @ \\ and no . or .. segment."""
+    return (SAFE_URL.fullmatch(value) is not None and not re.search(r"[?#%@\\]", value)
+            and not any(p in (".", "..") for p in value[8:].split("/")))
+
+
+def parse(value, links):
+    """(key, kind, url) for a PR url, a CR url or a CR id; None for anything else. A CR's url is the profile's link
+    for its key (else the url as written, rstrip /; None for a bare id with no link)."""
+    if not isinstance(value, str) or not value:
+        return None
+    m = PR_URL.fullmatch(value)
+    if m:
+        owner, repo, number = m.groups()
+        if repo in (".", ".."):
+            return None
+        return ("%s/%s#%s" % (owner.lower(), repo.lower(), number), "pr",
+                "https://github.com/%s/%s/pull/%s" % (owner, repo, number))
+    id_rx, url_rx, link = links
+    if id_rx is None:
+        return None
+
+    def is_id(k):
+        return isinstance(k, str) and CR_KEY.fullmatch(k) is not None and id_rx.search(k) is not None
+    if safe_url(value):
+        m = url_rx.search(value)
+        key = m.group(1) if m and m.re.groups >= 1 else None
+        if not is_id(key):
+            return None
+        url = value.rstrip("/")
+    elif is_id(value):
+        key, url = value, None
+    else:
+        return None
+    if link:
+        url = link.replace("{0}", key)
+    return (key, "cr", url)
+
+
+def task_refs(t):
+    cr = t.get("changeRequest")
+    if isinstance(cr, dict):
+        for k in ("url", "id"):
+            if isinstance(cr.get(k), str):
+                yield cr[k]
+    links = t.get("links")
+    if isinstance(links, list):
+        for link in links:
+            if isinstance(link, dict) and isinstance(link.get("url"), str):
+                yield link["url"]
+
+
+def collect(tasks, links):
+    """The reviews tasks name, tasks newest `updated` first: ([{key, kind, url, tasks}], how many more)."""
+    if not isinstance(tasks, list):
+        return [], 0
+    tasks = [t for t in tasks if isinstance(t, dict) and isinstance(t.get("id"), str)]
+    tasks.sort(key=lambda t: t.get("updated") if isinstance(t.get("updated"), str) else "", reverse=True)
+    rows = {}
+    for t in tasks:
+        for ref in task_refs(t):
+            got = parse(ref, links)
+            if not got:
+                continue
+            key, kind, url = got
+            row = rows.setdefault(key, {"key": key, "kind": kind, "url": url, "tasks": []})
+            row["url"] = row["url"] or url
+            if t["id"] not in row["tasks"]:
+                row["tasks"].append(t["id"])
+    rows = list(rows.values())
+    return rows[:MAX_REVIEWS], max(0, len(rows) - MAX_REVIEWS)
+
+
+# ---- R2: the command -----------------------------------------------------------------------------
+
+def state_folder(argv):
+    if len(argv) != 2 or argv[0] != "refresh":
+        raise Usage(USAGE)
+    path = argv[1]
+    if not isinstance(path, str) or not path or path.startswith("-") or not os.path.isabs(path):
+        raise Usage(USAGE)
+    if not SAFE_TEXT.fullmatch(path.replace(" ", "!")) or ".." in path.split(os.sep):
+        raise Usage(USAGE)
+    real = os.path.realpath(path)
+    spaces = os.path.realpath(os.path.join(pa_home(), "spaces"))
+    if os.path.dirname(real) != spaces or not os.path.isdir(real):
+        raise Usage("pa-reviews: not a space's state folder: " + clean(path))
+    if not os.path.isfile(os.path.join(real, "agent.json")):
+        raise Usage("pa-reviews: no agent.json in " + clean(path))
+    return real
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def take_lock(folder):
+    """True when this run holds the lock; False when another live run does."""
+    path = os.path.join(folder, LOCK_FILE)
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            held = read_json(path)
+            try:
+                age = time.time() - os.lstat(path).st_mtime
+            except OSError:
+                continue
+            pid = held.get("pid") if isinstance(held, dict) else None
+            start = held.get("start") if isinstance(held, dict) else None
+            if isinstance(start, (int, float)):
+                age = time.time() - start
+            live = isinstance(pid, int) and pid > 0 and pid_alive(pid)
+            if age <= LOCK_STALE and (live or not isinstance(held, dict)):
+                return False
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        with os.fdopen(fd, "w") as f:
+            json.dump({"pid": os.getpid(), "start": time.time()}, f)
+        return True
+    return False
+
+
+def drop_lock(folder):
+    path = os.path.join(folder, LOCK_FILE)
+    held = read_json(path)
+    if isinstance(held, dict) and held.get("pid") == os.getpid():
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def space_profile(folder):
+    agent = read_json(os.path.join(folder, "agent.json"))
+    name = agent.get("profile") if isinstance(agent, dict) else None
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        return {}
+    try:
+        with open(os.path.join(pa_home(), "profiles", name, "profile.json")) as f:
+            p = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return p if isinstance(p, dict) else {}
+
+
+def reader_of(profile):
+    """The profile's CR reader: {argv, signIn (regex, line) or None, notFound regex or None}, or None."""
+    spec = profile.get("reviewReader")
+    if not isinstance(spec, dict):
+        return None
+    argv = spec.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+        return None
+
+    def rx(v):
+        try:
+            return re.compile(v) if isinstance(v, str) and v else None
+        except re.error:
+            return None
+    sign = spec.get("signIn") if isinstance(spec.get("signIn"), dict) else {}
+    line = sign.get("line") if isinstance(sign.get("line"), str) else None
+    sign_rx = rx(sign.get("match"))
+    return {"argv": argv, "signIn": (sign_rx, line) if sign_rx and line else None, "notFound": rx(spec.get("notFound"))}
+
+
+class Run:
+    def __init__(self, machine):
+        self.machine = machine
+        self.deadline = time.time() + RUN_TIMEOUT
+        self.gh_stopped = None
+
+    def call(self, argv):
+        """(code, stdout, stderr) of argv, or ("missing" | "timeout", "", "")."""
+        prog = argv[0]
+        if prog.startswith("~"):
+            prog = os.path.expanduser(prog)
+        found = prog if os.sep in prog else shutil.which(prog)
+        if not found or not os.access(found, os.X_OK) or os.path.isdir(found):
+            return "missing", "", ""
+        limit = min(CALL_TIMEOUT, max(0.1, self.deadline - time.time()))
+        try:
+            p = subprocess.Popen([found] + argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, start_new_session=True)
+        except OSError:
+            return "missing", "", ""
+        try:
+            out, err = p.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            p.wait()
+            for stream in (p.stdout, p.stderr):
+                stream.close()
+            return "timeout", "", ""
+        return (p.returncode, out.decode("utf-8", "replace")[:1 << 20], err.decode("utf-8", "replace")[:1 << 16])
+
+
+def missing_line(argv, machine):
+    return "%s is not installed on %s" % (clean(os.path.basename(argv[0]), 60), machine)
+
+
+def json_object(text):
+    try:
+        v = json.loads(text)
+    except ValueError:
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def count(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def fields_of(answer):
+    """The row fields of a CR reader's answer, or None when its state is not one of STATES."""
+    state = answer.get("state")
+    if state not in STATES:
+        return None
+    title = answer.get("title")
+    ap = answer.get("approvals")
+    approvals = None
+    if isinstance(ap, dict) and count(ap.get("given")) is not None and (ap.get("needed") is None or count(ap.get("needed")) is not None):
+        approvals = {"given": ap["given"], "needed": ap.get("needed")}
+    ch = answer.get("checks")
+    checks = None
+    if isinstance(ch, dict) and ch.get("state") in CHECK_STATES:
+        failed = ch.get("failed") if isinstance(ch.get("failed"), list) else []
+        checks = {"state": ch["state"], "failed": [clean(f, 80) for f in failed if isinstance(f, str) and clean(f, 80)][:20]}
+    updated = answer.get("updated")
+    return {"state": state, "title": clean(title, TITLE_MAX) or None if isinstance(title, str) else None,
+            "approvals": approvals, "decision": None, "unresolved": count(answer.get("unresolved")),
+            "checks": checks, "updated": updated if isinstance(updated, str) and UTC_TIME.fullmatch(updated) else None}
+
+
+def read_cr(run, reader, key):
+    """(fields, None) or (None, error line, keep approvals)."""
+    if reader is None:
+        return None, "no CR reader in this space's profile", True
+    code, out, err = run.call(reader["argv"] + [key])
+    if code == "missing":
+        return None, missing_line(reader["argv"], run.machine), True
+    if code == "timeout":
+        return None, "timed out after %d s" % CALL_TIMEOUT, True
+    if code != 0:
+        text = err + "\n" + out
+        if reader["signIn"] and reader["signIn"][0].search(text):
+            return None, clean(reader["signIn"][1].replace("{machine}", run.machine)), True
+        if reader["notFound"] and reader["notFound"].search(text):
+            return None, "%s not found or not visible to you" % key, True
+        return None, clean(err) or clean(out) or "%s failed (exit %s)" % (clean(os.path.basename(reader["argv"][0]), 60), code), True
+    answer = json_object(out)
+    fields = fields_of(answer) if answer is not None else None
+    if fields is None:
+        return None, "CR answer not understood", False
+    return fields, None, True
+
+
+def pr_checks(pr):
+    nodes = ((pr.get("commits") or {}).get("nodes") or [])
+    rollup = None
+    if nodes and isinstance(nodes[-1], dict):
+        rollup = (nodes[-1].get("commit") or {}).get("statusCheckRollup")
+    if not isinstance(rollup, dict):
+        return {"state": "none", "failed": []}
+    state = {"SUCCESS": "passing", "FAILURE": "failing", "ERROR": "failing", "PENDING": "pending",
+             "EXPECTED": "pending"}.get(rollup.get("state"), "none")
+    failed = []
+    for c in ((rollup.get("contexts") or {}).get("nodes") or []):
+        if not isinstance(c, dict):
+            continue
+        if c.get("__typename") == "CheckRun" and c.get("conclusion") in FAILED_RUN:
+            failed.append(clean(c.get("name"), 80))
+        elif c.get("__typename") == "StatusContext" and c.get("state") in FAILED_STATUS:
+            failed.append(clean(c.get("context"), 80))
+    return {"state": state, "failed": [f for f in failed if f][:20]}
+
+
+def pr_fields(pr):
+    state = pr.get("state")
+    if state not in ("OPEN", "CLOSED", "MERGED") or not isinstance(pr.get("title"), str):
+        raise ValueError
+    if pr.get("merged") is True or state == "MERGED":
+        state = "merged"
+    elif state == "CLOSED":
+        state = "closed"
+    else:
+        state = "draft" if pr.get("isDraft") is True else "open"
+    reviews = (pr.get("latestReviews") or {}).get("nodes") or []
+    threads = (pr.get("reviewThreads") or {}).get("nodes") or []
+    updated = pr.get("updatedAt")
+    return {"state": state, "title": clean(pr["title"], TITLE_MAX) or None,
+            "approvals": {"given": sum(1 for r in reviews if isinstance(r, dict) and r.get("state") == "APPROVED"),
+                          "needed": None},
+            "decision": pr.get("reviewDecision") if pr.get("reviewDecision") in DECISIONS else None,
+            "unresolved": sum(1 for t in threads if isinstance(t, dict) and t.get("isResolved") is False),
+            "checks": pr_checks(pr),
+            "updated": updated if isinstance(updated, str) and UTC_TIME.fullmatch(updated) else None}
+
+
+def read_pr(run, key, url):
+    if run.gh_stopped:
+        return None, run.gh_stopped, True
+    owner, repo, number = PR_URL.fullmatch(url).groups()
+    code, out, err = run.call(["gh", "api", "graphql", "-f", "query=" + PR_QUERY, "-f", "owner=" + owner,
+                               "-f", "name=" + repo, "-F", "number=" + number])
+    if code == "missing":
+        return None, missing_line(["gh"], run.machine), True
+    if code == "timeout":
+        return None, "timed out after %d s" % CALL_TIMEOUT, True
+    text = err + "\n" + out
+    if code != 0:
+        if RATE.search(text):
+            run.gh_stopped = "GitHub rate limit; the next refresh tries again"
+            return None, run.gh_stopped, True
+        if GH_SIGN_IN.search(text):
+            return None, "GitHub sign-in needed on %s: run gh auth login" % run.machine, True
+        if GH_NOT_FOUND.search(text):
+            return None, "%s not found or not visible to you" % key, True
+        return None, clean(err) or clean(out) or "gh failed (exit %s)" % code, True
+    answer = json_object(out)
+    try:
+        repo_v = answer["data"]["repository"]
+        if repo_v is None or (isinstance(repo_v, dict) and repo_v.get("pullRequest", False) is None):
+            return None, "%s not found or not visible to you" % key, True
+        return pr_fields(repo_v["pullRequest"]), None, True
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return None, "GitHub answer not understood", True
+
+
+def build_items(found, previous, run, reader):
+    items = []
+    for f in found:
+        old = previous.get(f["key"])
+        old = old if isinstance(old, dict) and old.get("kind") == f["kind"] else {}
+        row = {"key": f["key"], "kind": f["kind"], "url": f["url"], "tasks": f["tasks"]}
+        for k in KEEP:
+            row[k] = old.get(k)
+        if row["state"] not in STATES:
+            row["state"] = "unknown"
+        row["error"] = old.get("error") if isinstance(old.get("error"), str) else None
+        if row["state"] in FINAL and row["fetched"] and not row["error"]:
+            items.append(row)
+            continue
+        if time.time() >= run.deadline:
+            row["error"] = "not refreshed this run"
+            items.append(row)
+            continue
+        if f["kind"] == "cr":
+            fields, error, keep_approvals = read_cr(run, reader, f["key"])
+        else:
+            fields, error, keep_approvals = read_pr(run, f["key"], f["url"])
+        if fields is not None:
+            row.update(fields)
+            row["fetched"] = now()
+            row["error"] = None
+        else:
+            row["error"] = error
+            if not keep_approvals:
+                row["approvals"] = None
+        items.append(row)
+    return items
+
+
+def write_doc(folder, doc):
+    fd, tmp = tempfile.mkstemp(prefix="." + OUT_FILE + ".", dir=folder)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f, indent=1)
+            f.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(folder, OUT_FILE))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def refresh(folder):
+    machine = clean(socket.gethostname(), 80) or "this machine"
+    prev_doc = read_json(os.path.join(folder, OUT_FILE))
+    prev_items = prev_doc.get("items") if isinstance(prev_doc, dict) and isinstance(prev_doc.get("items"), list) else []
+    doc = {"version": VERSION, "written": None, "machine": machine, "error": None, "warning": None, "more": 0, "items": []}
+    ledger = read_json(os.path.join(folder, "ledger.json"))
+    if not isinstance(ledger, dict) or not isinstance(ledger.get("tasks"), list):
+        doc["error"] = "ledger.json is not readable"
+        doc["items"] = prev_items
+    else:
+        tasks = list(ledger["tasks"])
+        archive_path = os.path.join(folder, "ledger-archive.json")
+        if os.path.lexists(archive_path):
+            archive = read_json(archive_path)
+            if isinstance(archive, dict) and isinstance(archive.get("tasks"), list):
+                live = {t.get("id") for t in tasks if isinstance(t, dict)}
+                tasks += [t for t in archive["tasks"] if isinstance(t, dict) and t.get("id") not in live]
+            else:
+                doc["warning"] = "ledger-archive.json is not readable; its tasks were not read"
+        profile = space_profile(folder)
+        found, doc["more"] = collect(tasks, review_links(profile))
+        previous = {i.get("key"): i for i in prev_items if isinstance(i, dict)}
+        doc["items"] = build_items(found, previous, Run(machine), reader_of(profile))
+    doc["written"] = now()
+    write_doc(folder, doc)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        folder = state_folder(argv)
+    except Usage as e:
+        print(str(e), file=sys.stderr)
+        return 64
+    try:
+        held = take_lock(folder)
+    except OSError as e:
+        print("pa-reviews: cannot take %s: %s" % (LOCK_FILE, clean(str(e))), file=sys.stderr)
+        return 1
+    if not held:
+        print("pa-reviews: already running for this space")
+        return 0
+    try:
+        refresh(folder)
+    except OSError as e:
+        print("pa-reviews: cannot write %s: %s" % (OUT_FILE, clean(str(e))), file=sys.stderr)
+        return 1
+    finally:
+        drop_lock(folder)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

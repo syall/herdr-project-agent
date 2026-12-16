@@ -1,75 +1,101 @@
 {
- "note": "pa-reviews R1 parse table, shared by tests/test_pa_reviews.py and the panel tests; reviewLinks is a sample profile value (profile.json reviewLinks)",
+ "note": "R1 parse table (t-213): every case's key and kind, for pa-reviews (tests/test_pa_reviews.py) and the panel's reviews.js parseReview; reviewLinks is a sample profile value. url is pa-reviews' url for the row (the panel keeps the link as written).",
  "reviewLinks": {
-  "id": "^RV-[0-9]{6,10}$",
-  "url": "^https://reviews\\.example\\.com/r/(RV-[0-9]{6,10})(/rev/[0-9]{1,4})?/?$",
-  "link": "https://reviews.example.com/r/{0}"
+  "id": "^CR-[0-9]{6,10}$",
+  "url": "^https://reviews\\.example\\.test/r/(CR-[0-9]{6,10})(/revisions/[0-9]{1,4})?/?$",
+  "link": "https://reviews.example.test/r/{0}"
  },
  "cases": [
   {
-   "in": "https://reviews.example.com/r/RV-123456",
-   "key": "RV-123456",
-   "url": "https://reviews.example.com/r/RV-123456"
+   "in": "https://reviews.example.test/r/CR-123456",
+   "key": "CR-123456",
+   "kind": "cr",
+   "url": "https://reviews.example.test/r/CR-123456"
   },
   {
-   "in": "https://reviews.example.com/r/RV-123456/",
-   "key": "RV-123456",
-   "url": "https://reviews.example.com/r/RV-123456"
+   "in": "https://reviews.example.test/r/CR-123456/",
+   "key": "CR-123456",
+   "kind": "cr",
+   "url": "https://reviews.example.test/r/CR-123456"
   },
   {
-   "in": "https://reviews.example.com/r/RV-1234567890",
-   "key": "RV-1234567890",
-   "url": "https://reviews.example.com/r/RV-1234567890"
+   "in": "https://reviews.example.test/r/CR-123456/revisions/3",
+   "key": "CR-123456",
+   "kind": "cr",
+   "url": "https://reviews.example.test/r/CR-123456"
   },
   {
-   "in": "https://reviews.example.com/r/RV-345678/rev/2",
-   "key": "RV-345678",
-   "url": "https://reviews.example.com/r/RV-345678"
+   "in": "https://reviews.example.test/r/CR-123456/revisions/3/",
+   "key": "CR-123456",
+   "kind": "cr",
+   "url": "https://reviews.example.test/r/CR-123456"
   },
   {
-   "in": "https://reviews.example.com/r/RV-345678/rev/2/",
-   "key": "RV-345678",
-   "url": "https://reviews.example.com/r/RV-345678"
+   "in": "https://reviews.example.test/r/CR-1234567890",
+   "key": "CR-1234567890",
+   "kind": "cr",
+   "url": "https://reviews.example.test/r/CR-1234567890"
   },
   {
-   "in": "RV-123456",
-   "key": "RV-123456",
-   "url": "https://reviews.example.com/r/RV-123456"
+   "in": "CR-123456",
+   "key": "CR-123456",
+   "kind": "cr",
+   "url": "https://reviews.example.test/r/CR-123456"
   },
   {
-   "in": "https://github.com/owner1/proj/pull/12",
-   "key": "owner1/proj#12",
-   "url": "https://github.com/owner1/proj/pull/12"
+   "in": "https://github.com/Owner/Repo/pull/12",
+   "key": "owner/repo#12",
+   "kind": "pr",
+   "url": "https://github.com/Owner/Repo/pull/12"
   },
   {
-   "in": "https://github.com/Owner1/Proj/pull/12/",
-   "key": "owner1/proj#12",
-   "url": "https://github.com/Owner1/Proj/pull/12"
+   "in": "https://github.com/Owner/Repo/pull/12/",
+   "key": "owner/repo#12",
+   "kind": "pr",
+   "url": "https://github.com/Owner/Repo/pull/12"
+  },
+  {
+   "in": "https://github.com/a/b.c_d-e/pull/1/",
+   "key": "a/b.c_d-e#1",
+   "kind": "pr",
+   "url": "https://github.com/a/b.c_d-e/pull/1"
   },
   {
    "in": "https://github.com/a-b/c.d_e-f/pull/123456789",
    "key": "a-b/c.d_e-f#123456789",
+   "kind": "pr",
    "url": "https://github.com/a-b/c.d_e-f/pull/123456789"
+  },
+  {
+   "in": "https://github.com/a/.x/pull/2",
+   "key": "a/.x#2",
+   "kind": "pr",
+   "url": "https://github.com/a/.x/pull/2"
   },
   {
    "in": "https://github.com/a/.github/pull/1",
    "key": "a/.github#1",
+   "kind": "pr",
    "url": "https://github.com/a/.github/pull/1"
   },
   {
-   "in": "http://reviews.example.com/r/RV-123456",
+   "in": "http://reviews.example.test/r/CR-123456",
    "key": null
   },
   {
-   "in": "http://github.com/a/b/pull/1",
+   "in": "https://reviews.example.test.evil.example/r/CR-123456",
    "key": null
   },
   {
-   "in": "https://reviews.example.com.evil.example/r/RV-123456",
+   "in": "https://user@reviews.example.test/r/CR-123456",
    "key": null
   },
   {
    "in": "https://user@github.com/a/b/pull/1",
+   "key": null
+  },
+  {
+   "in": "http://github.com/a/b/pull/1",
    "key": null
   },
   {
@@ -85,7 +111,7 @@
    "key": null
   },
   {
-   "in": "https://other.example.com/r/RV-123456",
+   "in": "https://other.example/r/CR-123456",
    "key": null
   },
   {
@@ -98,14 +124,6 @@
   },
   {
    "in": "https://github.com/a/b/pull/1#discussion",
-   "key": null
-  },
-  {
-   "in": "https://reviews.example.com/r/RV-123456?tab=1",
-   "key": null
-  },
-  {
-   "in": "https://reviews.example.com/r/RV-123456#x",
    "key": null
   },
   {
@@ -129,27 +147,27 @@
    "key": null
   },
   {
-   "in": "RV-\uff11\uff12\uff13\uff14\uff15\uff16",
+   "in": "CR-\uff11\uff12\uff13\uff14\uff15\uff16",
    "key": null
   },
   {
-   "in": "RV-12345",
+   "in": "CR-12345",
    "key": null
   },
   {
-   "in": "RV-12345678901",
+   "in": "CR-12345678901",
    "key": null
   },
   {
-   "in": "rv-123456",
+   "in": "cr-123456",
    "key": null
   },
   {
-   "in": "-RV-123456",
+   "in": "-CR-123456",
    "key": null
   },
   {
-   "in": "--cr=RV-123456",
+   "in": "--cr=CR-123456",
    "key": null
   },
   {
@@ -157,19 +175,19 @@
    "key": null
   },
   {
-   "in": " RV-123456",
+   "in": " CR-123456",
    "key": null
   },
   {
-   "in": "RV-123456 ",
+   "in": "CR-123456 ",
    "key": null
   },
   {
-   "in": "RV-123456\n",
+   "in": "CR-123456\n",
    "key": null
   },
   {
-   "in": "https://reviews.example.com/r/RV-123456\n",
+   "in": "https://reviews.example.test/r/CR-123456\n",
    "key": null
   },
   {
@@ -177,7 +195,11 @@
    "key": null
   },
   {
-   "in": "RV-123\u0007456",
+   "in": "CR-123\u0000456",
+   "key": null
+  },
+  {
+   "in": "CR-123456\u0007",
    "key": null
   },
   {
@@ -201,23 +223,35 @@
    "key": null
   },
   {
+   "in": "https://github.com/a/b%20c/pull/1",
+   "key": null
+  },
+  {
    "in": "https://github.com/a/b%41/pull/1",
    "key": null
   },
   {
-   "in": "https://reviews.example.com/r/RV-123456%2F",
+   "in": "https://reviews.example.test/r/CR-123456%2F",
    "key": null
   },
   {
-   "in": "https://reviews.example.com/r/RV-123456/rev/12345",
+   "in": "https://reviews.example.test/r/CR-123456/revisions/12345",
    "key": null
   },
   {
-   "in": "https://reviews.example.com/r/RV-123456/rev/",
+   "in": "https://reviews.example.test/r/CR-123456/revisions/",
    "key": null
   },
   {
-   "in": "https://reviews.example.com/r/RV-123456/files",
+   "in": "https://reviews.example.test/r/CR-123456/files",
+   "key": null
+  },
+  {
+   "in": "https://reviews.example.test/r/CR-123456?x=1",
+   "key": null
+  },
+  {
+   "in": "https://reviews.example.test/r/CR-123456#c",
    "key": null
   },
   {
@@ -237,16 +271,95 @@
    "key": null
   },
   {
+   "in": "javascript:alert(1)",
+   "key": null
+  },
+  {
    "in": "HTTPS://github.com/a/b/pull/1",
    "key": null
   },
   {
-   "in": "https://GITHUB.COM/a/b/pull/1",
+   "in": "https://GITHUB.com/a/b/pull/1",
    "key": null
   },
   {
-   "in": "javascript:alert(1)",
+   "in": 123456,
+   "key": null
+  },
+  {
+   "in": null,
+   "key": null
+  },
+  {
+   "in": {},
+   "key": null
+  },
+  {
+   "in": [
+    "CR-123456"
+   ],
+   "key": null
+  },
+  {
+   "in": true,
    "key": null
   }
- ]
+ ],
+ "loose": {
+  "reviewLinks": {
+   "id": "^CR-[0-9]{6,10}$",
+   "url": "^https?://reviews\\.example\\.test.*/r/([A-Za-z0-9-]+).*$"
+  },
+  "cases": [
+   {
+    "in": "https://reviews.example.test/r/CR-123456",
+    "key": "CR-123456",
+    "kind": "cr"
+   },
+   {
+    "in": "https://reviews.example.test/r/CR-123456?x=1",
+    "key": null
+   },
+   {
+    "in": "https://reviews.example.test/r/CR-123456#c",
+    "key": null
+   },
+   {
+    "in": "https://reviews.example.test/r/CR-123456/%2e%2e",
+    "key": null
+   },
+   {
+    "in": "http://reviews.example.test/r/CR-123456",
+    "key": null
+   },
+   {
+    "in": "https://reviews.example.test:8443/r/CR-123456",
+    "key": null
+   },
+   {
+    "in": "https://reviews.example.test/r/CR-123456/../x",
+    "key": null
+   },
+   {
+    "in": "https://reviews.example.test/r/CR-123456 x",
+    "key": null
+   },
+   {
+    "in": "https://reviews.example.test/r/XX-123456",
+    "key": null
+   },
+   {
+    "in": "https://reviews.example.test/r/CR-123456\n",
+    "key": null
+   },
+   {
+    "in": "https://u@reviews.example.test/r/CR-123456",
+    "key": null
+   },
+   {
+    "in": "https://reviews.example.test/r/CR-123456\\x",
+    "key": null
+   }
+  ]
+ }
 }

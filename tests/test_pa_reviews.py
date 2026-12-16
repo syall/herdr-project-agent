@@ -24,15 +24,15 @@ REPO = os.path.realpath(os.path.join(HERE, ".."))
 TOOL = os.path.join(REPO, "runtime", "tools", "pa_reviews.py")
 REFS = os.path.join(HERE, "samples", "review-refs.json")
 MACHINE = socket.gethostname()
-with open(REFS) as _f:
-    LINKS = json.load(_f)["reviewLinks"]
+LINKS = {"id": "^RV-[0-9]{6,10}$", "url": "^https://reviews\\.example\\.com/r/(RV-[0-9]{6,10})(/rev/[0-9]{1,4})?/?$",
+         "link": "https://reviews.example.com/r/{0}"}
 READER = {"argv": ["rv-read", "--json"], "signIn": {"match": "(?i)sign-?in expired|run rv-login",
                                                      "line": "Review sign-in needed on {machine}: run rv-login"},
           "notFound": "(?i)not ?found|access denied"}
 
 FAKE = r'''#!PYTHON
 import json, os, sys, time
-here = os.path.dirname(os.path.abspath(__file__))
+here = os.path.dirname(os.path.realpath(__file__))
 root = os.path.dirname(here)
 tool = os.path.basename(sys.argv[0])
 scen = json.load(open(os.path.join(root, "scenario.json")))
@@ -110,7 +110,7 @@ class Base(unittest.TestCase):
                 f.write(text)
             os.chmod(p, 0o755)
         self.scenario(default_scenario())
-        self.env = {"HOME": self.home, "HERDR_PA_HOME": self.pa_home, "PATH": self.bin, "LANG": "C",
+        self.env = {"HOME": self.home, "HERDR_PA_HOME": self.pa_home, "PATH": self.bin, "LANG": "C.UTF-8",
                     "T213_MARKER": "kept"}
         saved = dict(os.environ)
         os.environ.clear()
@@ -178,19 +178,19 @@ def task(tid, updated="2026-12-15T00:00:00Z", cr=None, links=()):
 class R1Parse(Base):
     def test_r1_table_shared_with_the_panel(self):
         with open(REFS) as f:
-            cases = json.load(f)["cases"]
-        self.assertGreater(len(cases), 40)
-        links = self.tool.review_links({"reviewLinks": LINKS})
-        for case in cases:
-            got = self.tool.parse(case["in"], links)
-            if case["key"] is None:
-                self.assertIsNone(got, repr(case["in"]))
-            else:
+            table = json.load(f)
+        self.assertGreater(len(table["cases"]), 60)
+        for part in (table, table["loose"]):
+            links = self.tool.review_links({"reviewLinks": part["reviewLinks"]})
+            for case in part["cases"]:
+                got = self.tool.parse(case["in"], links)
+                if case["key"] is None:
+                    self.assertIsNone(got, repr(case["in"]))
+                    continue
                 self.assertIsNotNone(got, repr(case["in"]))
-                key, kind, url = got
-                self.assertEqual(key, case["key"], repr(case["in"]))
-                self.assertEqual(url, case["url"], repr(case["in"]))
-                self.assertEqual(kind, "pr" if "#" in key else "cr")
+                self.assertEqual(got[:2], (case["key"], case["kind"]), repr(case["in"]))
+                if "url" in case:
+                    self.assertEqual(got[2], case["url"], repr(case["in"]))
 
     def test_r1_parse_refuses_non_strings(self):
         links = self.tool.review_links({"reviewLinks": LINKS})
@@ -213,11 +213,21 @@ class R1Parse(Base):
             self.assertIsNone(self.tool.parse("https://h.example/" + bad, links), repr(bad))
         self.assertEqual(self.tool.parse("Ab-1.2_3", links)[0], "Ab-1.2_3")
 
-    def test_r1_id_without_a_link_template_is_skipped(self):
-        links = self.tool.review_links({"reviewLinks": {"id": LINKS["id"], "url": LINKS["url"]}})
-        self.assertIsNone(self.tool.parse("RV-123456", links))
-        self.assertEqual(self.tool.parse("https://reviews.example.com/r/RV-123456/rev/3", links),
+    def test_r1_url_of_a_cr_named_by_id(self):
+        links = self.tool.review_links({"reviewLinks": LINKS})
+        self.assertEqual(self.tool.parse("RV-123456", links), ("RV-123456", "cr", "https://reviews.example.com/r/RV-123456"))
+        nolink = self.tool.review_links({"reviewLinks": {"id": LINKS["id"], "url": LINKS["url"]}})
+        self.assertEqual(self.tool.parse("RV-123456", nolink), ("RV-123456", "cr", None))
+        self.assertEqual(self.tool.parse("https://reviews.example.com/r/RV-123456/rev/3/", nolink),
                          ("RV-123456", "cr", "https://reviews.example.com/r/RV-123456/rev/3"))
+        rows, _ = self.tool.collect([task("t-2", "2026-12-02T00:00:00Z", cr={"id": "RV-123456"}),
+                                     task("t-1", "2026-12-01T00:00:00Z", links=["https://reviews.example.com/r/RV-123456"])], nolink)
+        self.assertEqual(rows[0]["url"], "https://reviews.example.com/r/RV-123456")
+
+    def test_r1_a_url_key_must_match_the_id_pattern(self):
+        links = self.tool.review_links({"reviewLinks": dict(LINKS, url="^https://reviews\\.example\\.com/r/([A-Z]+-[0-9]+)$")})
+        self.assertIsNone(self.tool.parse("https://reviews.example.com/r/XX-123456", links))
+        self.assertEqual(self.tool.parse("https://reviews.example.com/r/RV-123456", links)[0], "RV-123456")
 
     def test_r1_collect_reads_change_request_and_links_and_merges_keys(self):
         tasks = [
@@ -462,8 +472,11 @@ class R2ReadOnly(Base):
 
     def test_r2_reader_argv_tilde(self):
         tb = os.path.join(self.home, "tools")
+        other = os.path.join(self.fakes, "other")
         os.makedirs(tb)
-        shutil.move(os.path.join(self.bin, "rv-read"), os.path.join(tb, "rv-read"))
+        os.makedirs(other)
+        shutil.move(os.path.join(self.bin, "rv-read"), os.path.join(other, "rv-read"))
+        os.symlink(os.path.join(other, "rv-read"), os.path.join(tb, "rv-read"))
         self.profile({"name": "p1", "reviewLinks": LINKS, "reviewReader": dict(READER, argv=["~/tools/rv-read"])})
         self.ledger([task("t-1", cr={"id": "RV-123456"})])
         self.assertEqual(self.run_main(), 0)
@@ -706,6 +719,7 @@ class R3Errors(Base):
 
     def test_r3_timeouts(self):
         self.tool.CALL_TIMEOUT = 1
+        line = "timed out after 1 s"  # "timed out after 30 s" at the real CALL_TIMEOUT
         self.ledger(self.two())
         sc = default_scenario()
         sc["gh"]["a/b#1"] = {"sleep": 5, "code": 0}
@@ -715,10 +729,23 @@ class R3Errors(Base):
         self.assertEqual(self.run_main(), 0)
         self.assertLess(time.time() - t, 12)
         rows = self.items()
-        self.assertEqual(rows["a/b#1"]["error"], "timed out after 30 s")
-        self.assertEqual(rows["RV-123456"]["error"], "timed out after 30 s")
+        self.assertEqual(rows["a/b#1"]["error"], line)
+        self.assertEqual(rows["RV-123456"]["error"], line)
+        self.assertEqual(self.tool.CALL_TIMEOUT, 1)
         self.assertIsNone(rows["RV-654321"]["error"])
         self.assertIsNone(rows["c/d#2"]["error"])
+
+    def test_r3_timeout_stops_a_reader_whose_child_holds_the_pipe(self):
+        self.tool.CALL_TIMEOUT = 1
+        script = os.path.join(self.bin, "rv-read")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\n/bin/sleep 30 &\n/bin/sleep 30\n")
+        os.chmod(script, 0o755)
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        t = time.time()
+        self.assertEqual(self.run_main(), 0)
+        self.assertLess(time.time() - t, 10)
+        self.assertEqual(self.items()["RV-123456"]["error"], "timed out after 1 s")
 
     def test_r3_run_limit_leaves_the_rest_not_refreshed(self):
         before = self.first_run(self.two())

@@ -33,6 +33,7 @@ mkdir -p "$PA/spaces" "$HOME/.local/bin"
 # that runs their code from the compiled-code cache (see pa_launch.py); it lists them itself.
 for n in $("$PA/tools/pa_launch.py" --names); do ln -sfn "$PA/tools/pa_launch.py" "$HOME/.local/bin/$n"; done
 for n in pa-queue; do ln -sfn "$PA/tools/pa_queue.py" "$HOME/.local/bin/$n"; done
+for n in pa-reviews; do ln -sfn "$PA/tools/pa_reviews.py" "$HOME/.local/bin/$n"; done
 for n in pa-push-main pa-push-allow; do ln -sfn "$PA/tools/pa_push.py" "$HOME/.local/bin/$n"; done
 "$HOME/.local/bin/pa-core-check"
 # Last: installed.json, the hashes of what is installed now, and the commit it came from (t-037).
