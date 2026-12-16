@@ -1530,6 +1530,18 @@ class A14PushJob(Standing):
         report = self.check(card["id"])
         self.assertTrue(report["ok"], report)
 
+    def test_r2_a_card_naming_a_job_that_is_not_a_job_id_refuses(self):  # the class: a job spelling gather misreads
+        self.pushed_job_then_main_ready()
+        with pa_push.push_lock(self.dir):
+            card, _replaced = pa_push.plan_card(self.dir, SPACE, "t-J", self.proj)
+        path = pa_push.card_file(self.dir, card["id"])
+        data = pa.read_json(path)
+        data["push"]["job"] = "../j2"
+        dump(data, path)
+        report = self.check(card["id"])
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["refusal"]["check"], "C8a", report)
+
 
 class A14PushBatch(Standing):
     """t-211 push-gate round 2 (Recorded limit D5): every task the queue merged into the push is re-gated."""
