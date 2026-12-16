@@ -1363,5 +1363,111 @@ class LimitForms(unittest.TestCase):
                          "F1 **Recorded limit**: EXACT-HEADING")  # t-168's heading, findings not in the form
 
 
+class A14PushJob(Standing):
+    """t-211 push-gate: a standing push gates the job(s) the queue merged, not the task's main job."""
+
+    def job_tree(self, tid, job, f, start="main"):
+        """A recorded job of tid: its own worktree on <tid>-<job> from start, one commit, VERIFY-<job>.md and
+        REVIEW-<job>.md, its pa-gate --job, its queue entry and a passed suite."""
+        wt = os.path.join(self.tmp, "wt-{}-{}".format(tid, job))
+        sh(self.proj, "git", "worktree", "add", "-q", "-b", "{}-{}".format(tid, job), wt, start)
+        self.trees[tid + "/" + job] = wt
+        write(os.path.join(wt, f), job + "\n")
+        sh(wt, "git", "add", f)
+        sh(wt, "git", "commit", "-q", "-m", "{} job {}".format(tid, job))
+        led = self.ledger()
+        t = next(t for t in led["tasks"] if t["id"] == tid)
+        t["worktrees"] = (t.get("worktrees") or [{"path": t["worktree"], "job": "main"}]) + [{"path": wt, "job": job}]
+        self.set_ledger(led)
+        ev = self.evidence(tid)
+        write(os.path.join(ev, "VERIFY-{}.md".format(job)), "text\nChecked: {}\nVerdict: pass\n".format(sh(wt, "git", "rev-parse", "HEAD")))
+        write(os.path.join(ev, "REVIEW-{}.md".format(job)), "text\n")
+        code, out, err = self.run_main(pa_hooks, ["pa-gate", tid, "--job", job, "--space", SPACE])
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.queue("add", tid, "--job", job, "--repo", self.proj)
+        self.assertEqual(code, 0, out + err)
+        found = pa_suite_module.pins(types.SimpleNamespace(**vars(pa_hooks)), wt)
+        stamp = pa.now()
+        pa_hooks.suite_record(self.dir, {"task": tid, "root": wt}, "full", 0, 1.0, found, {"start": stamp, "end": stamp})
+        code, out, err = self.refresh("--no-merge")
+        self.assertEqual(code, 0, out + err)
+        return wt
+
+    def merged_job(self, job, f):
+        wt = self.job_tree("t-J", job, f)
+        code, out, err = self.smerge()
+        self.assertEqual([(m["task"], m.get("job")) for m in self.qrepo().get("merged") or [] if m.get("standing") == RULE][-1:],
+                         [("t-J", job)], out + err)
+        return wt
+
+    def main_job_mid_fix(self):
+        self.change("t-J", "fj0.txt", "mid-fix\n")
+
+    def setUp(self):
+        super().setUp()
+        self.task("t-J", [("fj0.txt", "main job\n")])
+
+    def test_vp1_a_job_merged_on_the_rule_is_gated_as_that_job(self):
+        wt = self.merged_job("j2", "fj2.txt")
+        self.main_job_mid_fix()
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote(), "refs/heads/main " + sh(wt, "git", "rev-parse", "HEAD"))
+        self.assertEqual(self.stops(), [])
+
+    def test_vp1b_the_push_card_after_a_jobs_merge_gates_that_job(self):
+        wt = self.merged_job("j2", "fj2.txt")
+        self.main_job_mid_fix()
+        with pa_push.push_lock(self.dir):
+            card, _replaced = pa_push.plan_card(self.dir, SPACE, "t-J", self.proj)
+        self.assertEqual((card["push"].get("job"), card["push"]["commit"], card["evidence"]),
+                         ("j2", sh(wt, "git", "rev-parse", "HEAD"), ["GATE-j2.json", "REVIEW-j2.md"]))
+        report = self.check(card["id"])
+        self.assertTrue(report["ok"], report)
+
+    def test_vp2_the_jobs_content_moved_after_its_gate_refuses(self):
+        wt = self.merged_job("j2", "fj2.txt")
+        write(os.path.join(wt, "fj2.txt"), "later\n")
+        sh(wt, "git", "add", "fj2.txt")
+        sh(wt, "git", "commit", "-q", "-m", "later")
+        code, out = self.spush()
+        self.assertEqual(code, 1, out)
+        self.assertIn(out["refusal"]["check"], ("C8a", "C8f"), out)
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+        self.assertEqual(len(self.stops()), 1)
+
+    def test_vp3_the_main_job_is_gated_as_before(self):
+        self.add("t-J")
+        self.passed("t-J")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-J"], out + err)
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote(), "refs/heads/main " + self.tip("t-J"))
+
+    def two_jobs(self):
+        w2 = self.merged_job("j2", "fj2.txt")
+        w3 = self.merged_job("j3", "fj3.txt")
+        return w2, w3
+
+    def test_vp4_two_merged_jobs_both_pass(self):
+        w2, w3 = self.two_jobs()
+        self.main_job_mid_fix()
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote(), "refs/heads/main " + sh(w3, "git", "rev-parse", "HEAD"))
+
+    def test_vp4_two_merged_jobs_the_earlier_one_moved_refuses(self):
+        w2, w3 = self.two_jobs()
+        write(os.path.join(w2, "fj2.txt"), "later\n")
+        sh(w2, "git", "add", "fj2.txt")
+        sh(w2, "git", "commit", "-q", "-m", "later")
+        code, out = self.spush()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["refusal"]["check"], "C8a", out)
+        self.assertIn("job j2", out["refusal"]["message"])
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
+
 if __name__ == "__main__":
     unittest.main()
