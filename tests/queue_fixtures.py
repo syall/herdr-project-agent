@@ -240,6 +240,8 @@ class QBase(unittest.TestCase):
         self.set_ledger(led)
         for name in REVIEW_FILES:
             write(os.path.join(self.evidence(tid), name), "text\n")
+        # the merge commit's message: the tip's own, so a one-commit entry merges as it is
+        write(os.path.join(self.evidence(tid), "COMMIT.md"), sh(wt, "git", "log", "-1", "--format=%B", "HEAD") + "\n")
         self.checked(tid)
         if gate:
             code, out, _err = self.gate(tid)

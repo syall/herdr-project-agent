@@ -646,11 +646,14 @@ class M10Safety(MBase):
         self.assertEqual(self.remote(), remote)
         self.assertEqual(sh(self.proj, "git", "status", "--porcelain", "--untracked-files=no"), "")
 
-    def test_m10b_the_code_moves_refs_only_by_rebase_and_ff_merge(self):
+    def test_m10b_the_code_moves_refs_only_by_rebase_ff_merge_and_the_squash(self):
         text = read(os.path.join(TOOLS, "pa_queue.py"))
-        for word in ('"push"', '"fetch"', '"reset"', '"update-ref"', '"branch", "-f"', '"pull"', '"--force"'):
+        for word in ('"push"', '"fetch"', '"reset"', '"branch", "-f"', '"pull"', '"--force"'):
             self.assertNotIn(word, text, word)
         self.assertIn('"merge", "--ff-only"', text)
+        # one update-ref: the squash moves the entry's branch, only from the tip it read (old value given)
+        self.assertEqual(text.count('"update-ref"'), 1)
+        self.assertIn('"update-ref", "-m", "pa-queue squash", "refs/heads/" + e["branch"], new, tip]', text)
 
 
 # ---- M11, M12: brief, and no rerun (Wanted 2, the standing words) -----------------------------------

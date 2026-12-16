@@ -1388,6 +1388,7 @@ class A14PushJob(Standing):
         ev = self.evidence(tid)
         write(os.path.join(ev, "VERIFY-{}.md".format(job)), "text\nChecked: {}\nVerdict: pass\n".format(sh(wt, "git", "rev-parse", "HEAD")))
         write(os.path.join(ev, "REVIEW-{}.md".format(job)), "text\n")
+        write(os.path.join(ev, "COMMIT-{}.md".format(job)), sh(wt, "git", "log", "-1", "--format=%B", "HEAD") + "\n")
         code, out, err = self.run_main(pa_hooks, ["pa-gate", tid, "--job", job, "--space", SPACE])
         self.assertEqual(code, 0, out + err)
         code, out, err = self.queue("add", tid, "--job", job, "--repo", self.proj)

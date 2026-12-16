@@ -1556,7 +1556,7 @@ class T131WorktreesShape(unittest.TestCase):  # t-131 (t-020 J6 RL1): RECIPE.md 
 
 
 CORE_LINES_AT_BASE = {"orchestrator.md": 646, "worker.md": 112, "sdlc.md": 55}  # main 9928f7f, before t-190
-CORE_GROWTH_MAX = 61  # t-190 R9; 12 -> 19 for t-198's R1 + R2.2 text (card d-307 A); 19 -> 61 for t-211's general rules in core (card d-323, d-324)
+CORE_GROWTH_MAX = 64  # t-190 R9; 12 -> 19 for t-198's R1 + R2.2 text (card d-307 A); 19 -> 64 for t-211's general rules in core (card d-323, d-324)
 T190_STEP3 = ("decision card. Check each against the text of the active rules that govern it (a new task, a "
               "handoff's numbers, a merge, a card). Take new work from `pa-places tasks`")
 T190_RESTART = ("A rule `pa-doctor` lists as changed since your checkpoint is a `rules changed` notice you have not "
@@ -1687,10 +1687,13 @@ CARRY = ("Merge queue: a checked change rebased cleanly onto a moved main, with 
          "no file it touches changed on main since its checked base, and a short reviewer's `Independent: yes`, keeps "
          "its full-suite pass; else the carry-over check runs the suite, and a high tier change always gets it. "
          "`pa-queue` decides this itself.")
-PUBLISH = ("Workers keep separate commits while they work; a task's change request or PR is published as one commit "
-           "per package or repository, whose message carries the full description (what changed and why, the task, "
-           "the checks and their result, accepted findings and limits); one change request may span several related "
-           "packages of one task.")
+PUBLISH = ("Workers keep separate commits while they work; a task's change request or PR is published, and a queue "
+           "entry merges, as one commit per package or repository, whose message carries the full description (what "
+           "changed and why, the task, the checks and their result, accepted findings and limits); one change request "
+           "may span several related packages of one task. Before `pa-queue add`, write that message to `COMMIT.md` "
+           "(`COMMIT-<job>.md` for a job) in the task's evidence folder: `pa-queue merge` squashes the entry into one "
+           "commit with the checked tree and that message, runs the gate again and fast-forwards; with no message it "
+           "merges nothing.")
 CONSOLIDATE = ("When open or parked tasks overlap, you may consolidate them: one carries all requirements, the others "
                "close into it with a journal line; a task with its own card, or one the person ranked, only with "
                "their word.")
