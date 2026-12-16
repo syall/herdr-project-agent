@@ -1364,7 +1364,7 @@ class LimitForms(unittest.TestCase):
 
 
 class A14PushJob(Standing):
-    """t-211 push-gate: a standing push gates the job(s) the queue merged, not the task's main job."""
+    """A standing push gates the job(s) the queue merged, not the task's main job."""
 
     def job_tree(self, tid, job, f, start="main"):
         """A recorded job of tid: its own worktree on <tid>-<job> from start, one commit, VERIFY-<job>.md and
@@ -1473,8 +1473,7 @@ class A14PushJob(Standing):
         self.assertIn("job j2", out["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
-    # round 3 (VERIFY-push-gate r2 Must fix 1 = REVIEW-push-gate r2 M1): a (task, job) merged twice in the batch is
-    # checked at its last merge, the tip its GATE file pins, never at an earlier one
+    # A (task, job) merged twice in the batch is checked at its last merge, the tip its GATE file pins, never at an earlier one
 
     def job_merged_twice(self, job, f):
         """job merged on the rule, then its next round (one more commit, checked, gated, queued, suite) merged too."""
@@ -1488,7 +1487,7 @@ class A14PushJob(Standing):
                          [("t-J", job), ("t-J", job)], out + err)
         return wt
 
-    def test_r3_a_job_merged_twice_then_another_job_of_the_task(self):  # round 1's other_job_gates shape
+    def test_r3_a_job_merged_twice_then_another_job_of_the_task(self):
         self.job_merged_twice("j2", "fj2.txt")
         w3 = self.merged_job("j3", "fj3.txt")
         self.main_job_mid_fix()
@@ -1519,8 +1518,7 @@ class A14PushJob(Standing):
         self.assertIn("job j2", out["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
-    # round 2 (REVIEW-push-gate M1, VERIFY-push-gate Must fix 1): a caller that knows the job, the main job included,
-    # gates that job, never a stale merged record of another job at local main's tip
+    # A caller that knows the job, the main job included, gates that job, never a stale merged record of another job at local main's tip
 
     def pushed_job_then_main_ready(self):
         """t-J job j2 merged on the rule and pushed; t-J's main job rebased onto main and gated. j2's tip."""
@@ -1544,7 +1542,7 @@ class A14PushJob(Standing):
         self.assertEqual(code, 0, out + err)
         return self.queue_cards()[-1]
 
-    def test_r2_queue_card_check_of_a_job_entry_gates_that_job(self):  # VERIFY Q1, REVIEW L2
+    def test_r2_queue_card_check_of_a_job_entry_gates_that_job(self):
         wt = self.job_tree("t-J", "j2", "fj2.txt")
         self.main_job_mid_fix()
         self.rules([])
@@ -1555,14 +1553,14 @@ class A14PushJob(Standing):
         self.assertTrue(opt["push"]["ok"], opt["push"])
         self.assertEqual(opt["push"]["commit"], sh(wt, "git", "rev-parse", "HEAD"))
 
-    def test_r2_queue_card_check_of_the_main_entry_after_a_pushed_job(self):  # VERIFY Q2, REVIEW M1
+    def test_r2_queue_card_check_of_the_main_entry_after_a_pushed_job(self):
         self.pushed_job_then_main_ready()
         opt = self.check(self.main_entry_card())["options"][0]
         self.assertEqual(opt["mergeNow"], ["t-J"])
         self.assertTrue(opt["push"]["ok"], opt["push"])
         self.assertEqual(opt["push"]["commit"], self.tip("t-J"))
 
-    def test_r2_queue_card_run_pushes_what_its_check_showed(self):  # VERIFY Q3
+    def test_r2_queue_card_run_pushes_what_its_check_showed(self):
         self.pushed_job_then_main_ready()
         cid = self.main_entry_card()
         r = self.check(cid)
@@ -1572,7 +1570,7 @@ class A14PushJob(Standing):
         self.assertEqual(self.remote(), "refs/heads/main " + self.tip("t-J"))
         self.assertEqual(opt["push"]["commit"], self.tip("t-J"), opt["push"])
 
-    def test_r2_plan_of_the_main_job_ahead_of_local_main(self):  # VERIFY Q4: pa-push-main plan t-J
+    def test_r2_plan_of_the_main_job_ahead_of_local_main(self):  # pa-push-main plan t-J
         self.pushed_job_then_main_ready()
         with pa_push.push_lock(self.dir):
             card, _replaced = pa_push.plan_card(self.dir, SPACE, "t-J", self.proj)
@@ -1594,7 +1592,7 @@ class A14PushJob(Standing):
         self.assertEqual(report["refusal"]["check"], "C8a", report)
 
 
-    # round 4 (REVIEW-push-gate r3 L2, the plan command's half): with no job named, the default job's gate ahead of
+    # The plan command: with no job named, the default job's gate ahead of
     # local main wins even when it no longer passes (implied_job does not run the gate): the person's plan of the task
     # refuses C8a naming the main job, fail-closed, while the Project Agent's path, which names the job, pushes j2
 
@@ -1617,7 +1615,7 @@ class A14PushJob(Standing):
 
 
 class A14PushBatch(Standing):
-    """t-211 push-gate round 2 (Recorded limit D5): every task the queue merged into the push is re-gated."""
+    """Every task the queue merged into the push is re-gated."""
 
     merged_two = A14Push.merged_two
 
@@ -1640,8 +1638,7 @@ class A14PushBatch(Standing):
         self.assertIn("t-A", out["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
-    # round 3 (VERIFY-push-gate r2 Must fix 1 = REVIEW-push-gate r2 M1, probes P1 and the reviewer's D11 probe): a task
-    # merged twice in the batch is checked at its last merge
+    # A task merged twice in the batch is checked at its last merge
 
     def merge_round(self, tid, f, text):
         """tid's next round: one more commit, checked, gated, queued, suite passed, merged on the rule."""
@@ -1698,7 +1695,7 @@ class A14PushBatch(Standing):
         self.assertIn("t-A", out["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
-    # round 3 (VERIFY-push-gate r2 Recorded limit 2, kept): a record pa-queue wrote for a hand merge is re-gated like
+    # A record pa-queue wrote for a hand merge is re-gated like
     # any other merged record (a push card's check; a standing push refuses a commit not merged on the rule before
     # this); its tip is the entry branch's tip, so a gated branch merged by hand goes through and one whose gate is
     # gone refuses (fail-closed: the push never carries a task's commit unchecked)
@@ -1736,8 +1733,8 @@ class A14PushBatch(Standing):
         self.assertIn("t-A", report["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
-    # round 4 (REVIEW-push-gate r3 L1, D13): a hand-merged task whose worktree moved on after the hand merge refuses a
-    # push card for another task, naming the task (fail-closed, the same rule as a queue merge that moved: r2 L1)
+    # A hand-merged task whose worktree moved on after the hand merge refuses a
+    # push card for another task, naming the task (fail-closed, the same rule as a queue merge that moved)
     def test_r4_a_hand_merged_task_moved_after_its_merge_refuses(self):
         self.hand_merged_then_rule()
         with pa_push.push_lock(self.dir):
@@ -1749,7 +1746,7 @@ class A14PushBatch(Standing):
         self.assertIn("for t-A job main", report["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
-    # round 4 (VERIFY-push-gate r3 Recorded limit 1): a task merged twice is gated at its last merge; that gate covers
+    # A task merged twice is gated at its last merge; that gate covers
     # the earlier merge only when the later tip holds it. The queue path always does (the later entry is rebased onto
     # main, which holds the earlier merge): pinned here. A later merge that does not hold the earlier one (a branch
     # rewritten and merged by hand with a merge commit) refuses C8e, naming both tips.
@@ -1790,7 +1787,7 @@ class A14PushBatch(Standing):
         self.assertIn(first[:12], e.exception.message)
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
-    # round 4 (REVIEW-push-gate r3 N1): with several failing batch items the refusal names the oldest merge first
+    # With several failing batch items the refusal names the oldest merge first
     def test_r4_two_failing_earlier_tasks_name_the_oldest(self):
         self.merged_two()
         self.joined("t-C", "fc.txt")
@@ -1806,7 +1803,7 @@ class A14PushBatch(Standing):
         self.assertNotIn("t-B", out["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
-    # round 5 (VERIFY-push-gate r4 F1 = REVIEW r4 F2): the pushed (task, job)'s own merges in the batch get the same
+    # The pushed (task, job)'s own merges in the batch get the same
     # ancestor check as any other (task, job)'s earlier merges, against the commit its gate pins (the push commit).
     # gather never builds such a batch (queue_labels only takes a tip the push commit holds), so the batch is
     # widened here with a merge of the pushed task at a commit the push does not hold.
@@ -1843,7 +1840,7 @@ class A14PushBatch(Standing):
         report = self.check(card["id"])
         self.assertTrue(report["ok"], report)
 
-    # round 5 (REVIEW-push-gate r4 F1 = VERIFY r4 F2): "oldest first" is by each (task, job)'s first merge: a batch
+    # "Oldest first" is by each (task, job)'s first merge: a batch
     # A1, B1, A2, C with A and B both failing names A
     def merge_next(self, tid, f, text=None):
         if text is None:
@@ -1877,9 +1874,9 @@ class A14PushBatch(Standing):
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
 
-    # round 6 (VERIFY-push-gate r5 F1): D23, a batch tip that is not a commit id is not held, in both ancestor checks.
-    # gather never builds such a batch (queue_labels drops it), so the batch is widened with a mock (D24). A short id
-    # of a held commit (and HEAD) would be held if it reached git: these fail if D23's HEX check is removed.
+    # A batch tip that is not a commit id is not held, in both ancestor checks. gather never builds such a batch
+    # (queue_labels drops it), so the batch is widened with a mock. A short id of a held commit (and HEAD) would be
+    # held if it reached git: these fail if held() stops checking the tip is a commit id.
     NOT_IDS = (None, "--all", "HEAD", "main", "")
 
     def widened(self, pushed, extra, also=None):
@@ -1915,7 +1912,7 @@ class A14PushBatch(Standing):
                 self.assertIn("t-A job main was merged at", e.message)
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
-    # round 6 (REVIEW-push-gate r5 F2): held() checks the holding tip too. A last merged tip that is not a commit id
+    # held() checks the holding tip too. A last merged tip that is not a commit id
     # (a short id, pinned so by a GATE file edited by hand) does not hold an earlier merge, even one git would resolve.
     def test_r6_a_last_merge_at_a_non_commit_tip_holds_nothing(self):
         self.merged_two()
