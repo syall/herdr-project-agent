@@ -169,11 +169,12 @@ export const writeSettings = (space, text, expected) => replaceFile(`${stateDir(
 export const MACHINES_TOOL = "pa-full-suite";
 export const MACHINES_TIMEOUT = 150000; // each machine's probe has 60 s
 // Shown text without controls (Cc), format characters (Cf: bidi controls and marks, zero-width characters, the BOM, the
-// soft hyphen) or line and paragraph separators, any of which could hide, reorder or break it.
-export const unformat = (s) => String(s).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "");
-// The first non-blank line, trimmed: lines end at any line break (\r\n, \n, \r, VT, FF, NEL, U+2028, U+2029).
-// tidy(line) (by default unformat) runs before the blank test, so a line that tidy empties is skipped.
-export const firstLine = (text, tidy = unformat) => String(text ?? "").split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/).map((l) => tidy(l).trim()).find(Boolean) ?? "";
+// soft hyphen) or line and paragraph separators, any of which could hide, reorder or break it. ZWJ and ZWNJ between two
+// visible characters stay (they join or part letters and emoji); one with nothing to join on either side goes.
+export const unformat = (s) => String(s).replace(/(?![\u200c\u200d])[\p{Cc}\p{Cf}\u2028\u2029]/gu, "").replace(/(?<![^\s\u200c\u200d])[\u200c\u200d]+|[\u200c\u200d]+(?![^\s\u200c\u200d])/gu, "");
+// The first line that is not blank once cleaned, trimmed: lines end at any line break (\r\n, \n, \r, VT, FF, NEL,
+// U+2028, U+2029); inside a line a tab or C0 separator becomes a space, so the words it parts stay apart.
+export const firstLine = (text) => String(text ?? "").split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/).map((l) => unformat(l.replace(/[\t\x1c-\x1f]/g, " ")).trim()).find(Boolean) ?? "";
 export async function loadMachines(space, cx) {
   const on = space.machine ?? null;
   let r;
