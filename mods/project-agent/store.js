@@ -168,7 +168,9 @@ export const writeSettings = (space, text, expected) => replaceFile(`${stateDir(
 // machines"). Read only: the tool takes no slot and writes nothing.
 export const MACHINES_TOOL = "pa-full-suite";
 export const MACHINES_TIMEOUT = 150000; // each machine's probe has 60 s
-const firstLine = (text) => String(text ?? "").split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+// The first non-blank line, trimmed: lines end at any line break (\r\n, \n, \r, VT, FF, NEL, U+2028, U+2029).
+// tidy(line) runs before the blank test, so a line that tidy empties is skipped.
+export const firstLine = (text, tidy = (l) => l) => String(text ?? "").split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/).map((l) => tidy(l).trim()).find(Boolean) ?? "";
 export async function loadMachines(space, cx) {
   const on = space.machine ?? null;
   let r;

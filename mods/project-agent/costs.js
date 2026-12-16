@@ -36,7 +36,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { setShared } from "herdr";
-import { loadCosts, localId, capped, gaveUp, TIMED_OUT, READ_LIMIT, missingTool } from "./store.js";
+import { loadCosts, localId, capped, gaveUp, TIMED_OUT, READ_LIMIT, missingTool, firstLine } from "./store.js";
 import { run } from "./host.js";
 import { Copier, sel } from "./copy.js";
 import { zoneArgs, oldTool, localDate, daysBefore, summaryZone, offsetIn } from "./zone.js";
@@ -67,7 +67,6 @@ const summaryToday = (s, now) => {
   return new Date(now + (ok ? offsetIn(t, now / 1000) : 0) * 60000).toISOString().slice(0, 10);
 };
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-const firstLine = (s) => str(s).trim().split("\n").find((l) => l.trim()) ?? "";
 const NOT_FOUND = /not found|no such file|ENOENT|cannot (start|find)/i;
 export const notInstalled = (machine) => (machine ? `pa-costs is not installed on ${machine}; run pa-sync --on ${machine}.` : "pa-costs is not installed here; run ./install.sh.");
 

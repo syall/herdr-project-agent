@@ -9,7 +9,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { read, run } from "./host.js";
-import { capped, gaveUp, TIMED_OUT, GRACE, stateDir, paHome, localId, missingTool } from "./store.js";
+import { capped, gaveUp, TIMED_OUT, GRACE, stateDir, paHome, localId, missingTool, firstLine as lineOf } from "./store.js";
 import { at, slotBox, taskLink } from "./queue.js";
 import { stateChip } from "./tasks.js";
 
@@ -150,8 +150,8 @@ export function reviewRows(r, tasks, cr = null) {
 export const reviewsOf = (rows, taskId) => (rows?.byTask?.get(taskId) ?? []).map((key) => ({ key, row: rows.all.get(key) ?? null }));
 
 export const reviewsNotInstalled = (machine) => (machine ? `pa-reviews is not installed on ${machine}; run pa-sync --on ${machine}.` : "pa-reviews is not installed here; run ./install.sh.");
-// The first non-blank line, cleaned: lines end at any line break (\r\n, \n, \r, VT, FF, NEL, U+2028, U+2029; round 5).
-export const firstLine = (s) => clean(String(s ?? "").trim().split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/).find((l) => l.trim()) ?? "", ERROR_MAX);
+// The first line that is not blank once cleaned, trimmed and cut to ERROR_MAX (store.js firstLine splits the lines).
+export const firstLine = (s) => lineOf(s, (l) => clean(l)).slice(0, ERROR_MAX).trimEnd();
 
 // `pa-reviews refresh <state folder>` on the space's machine (the folder given relative to that machine's home),
 // capped with key reviews:<machine>:<space>. { ok } | { error, missing }: every give-up says so (round 3).
@@ -162,7 +162,7 @@ export async function runReviews(space, cx) {
     r = await capped(cx, () => run("sh", ["-c", RUN_SCRIPT, "sh", rel], { on, timeout: REVIEWS_LIMIT - GRACE }), { key: `reviews:${on ?? ""}:${localId(space.id)}`, limit: REVIEWS_LIMIT, what: "pa-reviews refresh" });
   } catch (e) {
     const why = String(e?.message ?? e);
-    return missingTool(why, "pa-reviews") ? { error: reviewsNotInstalled(on), missing: true } : { error: `refresh failed: ${firstLine(why)}` };
+    return missingTool(why, "pa-reviews") ? { error: reviewsNotInstalled(on), missing: true } : { error: `refresh failed: ${firstLine(why) || "no message"}` };
   }
   if (r === TIMED_OUT) return { error: `refresh failed: no answer in ${REVIEWS_LIMIT / 1000} s` };
   if (gaveUp(r)) return { error: r.busy ? "refresh failed: a run started earlier is still going; Refresh again later" : "refresh failed: not started (the panel is at its limit); Refresh again" };

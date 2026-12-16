@@ -561,7 +561,7 @@ export default class ProjectAgent extends View {
       try {
         const r = await runReviews(space, this.host.ctx(cx, { origin: "reviews", background: false }));
         st.error = r.error ?? null;
-      } catch (e) { st.error = `refresh failed: ${firstLine(e?.message ?? e)}`; } // round 4: cleaned like every shown line
+      } catch (e) { st.error = `refresh failed: ${firstLine(e?.message ?? e) || "no message"}`; } // cleaned like every shown line
       finally { st.busy = false; this.reload(cx); cx.notify(); }
     }, { what: "the pa-reviews run", background: false });
     if (!started) { st.busy = false; st.error = "refresh failed: not started (the panel is at its limit); Refresh again"; cx?.notify?.(); } // round 3: said under the header
