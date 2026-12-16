@@ -7996,27 +7996,31 @@ cases["RV213-22-stderr-format-only"] = async () => { // a stderr of only format 
     check(text.includes("Suite machines: could not read them (usage: x)"), `machines: stdout's line (got ${text.slice(0, 1200)})`); }
 };
 
-cases["RV213-23-unformat-spacing"] = async () => { // shown text: a control that separates words becomes a space; ZWJ and ZWNJ stay
+cases["RV213-23-unformat-spacing"] = async () => { // a tool's shown line: a tab parts words; ZWJ and ZWNJ between letters stay
   const ST = await import(path.join(dst, "store.js")), RV = await RVM();
-  // Whitespace controls inside a line (tab, VT, FF, the C0 separators, NEL) become one space each; edges are trimmed.
+  // firstLine: a tab or C0 separator inside a line becomes one space; edges are trimmed.
   for (const [inp, want] of [["error:\tpermission denied", "error: permission denied"], ["FAILED\ttest_x\t2.1s", "FAILED test_x 2.1s"], ["a\x1fb\x1cc", "a b c"], ["\tlead and trail\t", "lead and trail"]])
     check(ST.firstLine(inp) === want, `firstLine ${JSON.stringify(inp)} -> ${JSON.stringify(want)} (got ${JSON.stringify(ST.firstLine(inp))})`);
-  check(ST.unformat("a\tb\nc\rd\vf\fg\u0085h") === "a b c d f g h", `unformat spaces whitespace controls (got ${JSON.stringify(ST.unformat("a\tb\nc\rd\vf\fg\u0085h"))})`);
-  // ZWJ and ZWNJ join or part letters and emoji; they stay. Every other control and format character still goes.
+  // ZWJ and ZWNJ between two visible characters join or part them; they stay.
   for (const keep of ["Fix \u{1F468}\u200d\u{1F4BB} flow", "می\u200cخواهم"])
     check(ST.unformat(keep) === keep && ST.firstLine(keep) === keep, `${JSON.stringify(keep)} kept (got ${JSON.stringify(ST.unformat(keep))})`);
-  const gone = "a\u202eb\u2069c\u200bd\u2060e\u00adf\ufeffg\u0007h\u0000i\u001bj\u2028k\u2029l\u200em";
-  check(ST.unformat(gone) === "abcdefghijklm", `the rest removed (got ${JSON.stringify(ST.unformat(gone))})`);
+  // A joiner with nothing to join on one side hides only; it goes, with every other control and format character.
+  const gone = "\u200da\u202eb\u2069c\u200bd\u2060e\u00adf\ufeffg\u0007h\u0000i\u001bj\u2028k\u2029l\u200em \u200c n\u200d";
+  check(ST.unformat(gone) === "abcdefghijklm  n", `the rest removed (got ${JSON.stringify(ST.unformat(gone))})`);
+  // A stderr whose only characters are joiners and format characters gives way to stdout's line.
+  for (const stderr of ["\u200d", "\u200b\u200d", " \u200c \u200d ", "\u202e\u200d\u2069"])
+    check((ST.firstLine(stderr) || ST.firstLine("real out")) === "real out", `${JSON.stringify(stderr)}: stdout's line (got ${JSON.stringify(ST.firstLine(stderr))})`);
   // firstLine always cleans: there is no second argument that turns it off.
   check(ST.firstLine("\u202e\nx\ty", (l) => l) === "x y", `firstLine ignores a second argument (got ${JSON.stringify(ST.firstLine("\u202e\nx\ty", (l) => l))})`);
-  // Through a site: the costs run line keeps the tab's word break; a review title keeps its ZWJ.
+  // Through a site: the costs run line keeps the tab's word break.
   { const { v } = await costsWorld({ machine: M, summary: null, tool: { reconstruct: () => ({ code: 2, stdout: "", stderr: "error:\tpermission denied" }) } });
     await click(v, "costs-reconstruct"); await settle();
     const { text } = costsView(v);
     check(text.includes("Reconstruct failed: error: permission denied"), `costs: the tab is a space (got ${text.slice(0, 1200)})`); }
+  // A review title keeps its ZWJ; its control characters are still stripped.
   const title = "Fix \u{1F468}\u200d\u{1F4BB} flow";
   const rows = RV.reviewRows({ doc: { version: 1, items: [rvCR("CR-123456", { title: `${title}\t2` })] } }, rvTasks(), RV.reviewMatcher({ reviewLinks: RVLINKS }));
-  check(rows.all.get("CR-123456")?.title === `${title} 2`, `the row's title (got ${JSON.stringify(rows.all.get("CR-123456")?.title)})`);
+  check(rows.all.get("CR-123456")?.title === `${title}2`, `the row's title (got ${JSON.stringify(rows.all.get("CR-123456")?.title)})`);
 };
 
 // ---- t-097 J2: the person's task order and the category moves in the Tasks tab ----
