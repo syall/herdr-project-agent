@@ -815,6 +815,21 @@ class A11Merge(Standing):
         self.assertIn("; findings accepted: ", out)  # orchestrator.md: the findings the person accepted
         self.assertNotIn("Recorded limits:", out)
 
+    def test_a11_8_report_reads_only_the_last_round(self):
+        self.joined("t-A", "fa.txt")
+        self.passed("t-A")
+        write(os.path.join(self.evidence("t-A"), "REVIEW.md"), "# review\nF1 **Recorded limit**: RL-OLD fixed in round 2\n"
+              "Verdict: pass\n\n## Round 2 review\n```\n## Round 9\n```\nF1 **Recorded limit**: RL-NEW kept\nVerdict: pass\n")
+        verify = os.path.join(self.evidence("t-A"), "VERIFY.md")
+        with open(verify, encoding="utf-8") as fh:
+            checked = fh.read()  # the fixture's pass, with its Checked: line, is the last round
+        write(verify, "F1 **Recorded limit**: VL-OLD fixed\n\n## Round 2 (diff)\nNo finding.\n" + checked)
+        self.gate("t-A")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.assertIn("; findings accepted: F1 **Recorded limit**: RL-NEW kept", out)
+        self.assertNotIn("RL-OLD", out)
+        self.assertNotIn("VL-OLD", out)
 
     def test_a11_8_no_findings_accepted_in_the_report(self):
         self.joined("t-A", "fa.txt")
@@ -824,6 +839,7 @@ class A11Merge(Standing):
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
         self.assertIn("; no findings accepted", out)
         self.assertNotIn("Recorded limits", out)
+
 
 class A11StackedOrder(Standing):
     """Fix round 3: on a stacked entry, merge_check's stops come first, then the stacked review that names this pair

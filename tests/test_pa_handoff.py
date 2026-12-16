@@ -649,6 +649,14 @@ class Brief(Base):
         self.assertEqual(vs("## Verification\n```\n# unclosed\n- STILL\n"), ("## Verification", "```\n# unclosed\n- STILL"))
         self.assertIsNone(vs("```\n## Verification\n```\n"))
 
+    def test_backtick_info_string_with_a_backtick_opens_no_fence(self):
+        vs = pa_handoff.verification_section
+        self.assertEqual(vs("## Verification\n- V1\n```foo```\n## Next\nbody"), ("## Verification", "- V1\n```foo```"))
+        self.assertEqual(vs("## Verification\n``` a `b` c\n## Next\n"), ("## Verification", "``` a `b` c"))
+        self.assertEqual(vs("## Verification\n~~~ a `b`\n# inside\n~~~\n- AFTER\n## Next\n")[1],
+                         "~~~ a `b`\n# inside\n~~~\n- AFTER")
+        self.assertEqual(pa_handoff.last_round("```x```\n## Round 2 review\nB\n"), ("## Round 2 review", "B\n"))
+
     def test_last_round_skips_fenced_round_headings(self):
         lr = pa_handoff.last_round
         text = "## Round 2 recheck\nF1 probe output:\n```\n## Round 3 recheck\n```\nF2 NEW\n"
