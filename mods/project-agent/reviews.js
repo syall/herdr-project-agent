@@ -1,0 +1,207 @@
+// The Reviews section (t-213): the change requests and pull requests the space's tasks name, as `pa-reviews refresh`
+// last wrote them to the state folder's reviews.json (pa-reviews is its only writer; the panel only reads it and starts
+// the tool). Drawn first in the Queue view (queue.js renderQueue's o.top) and, per task, as one line on the task card.
+// Pull requests are github.com links; change requests are recognised only by the profile's "reviewLinks"
+// ({ "id": "<regex>", "url": "<regex whose group 1 is the id>" }); without it there are none. Every link drawn is a
+// url that parses again to its row's key, so a hand-edited reviews.json cannot plant another link.
+
+import { div } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { read, run } from "./host.js";
+import { capped, gaveUp, TIMED_OUT, GRACE, stateDir, paHome, localId, missingTool } from "./store.js";
+import { at, slotBox, taskLink } from "./queue.js";
+import { stateChip } from "./tasks.js";
+
+export const REVIEWS_EVERY = 600000; // ms: reviews.json older than this is stale; at most one automatic run per this
+export const REVIEWS_LIMIT = 200000; // ms: one pa-reviews run
+export const ROWS_MAX = 50, CLOSED_SHOWN = 5, TITLE_MAX = 120, ERROR_MAX = 160;
+export const RUN_SCRIPT = 'exec pa-reviews refresh "$HOME/$1"';
+
+const obj = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
+const list = (x) => (Array.isArray(x) ? x : []);
+const clean = (s, n) => String(s).replace(/[\u0000-\u001f\u007f-\u009f]/g, "").slice(0, n);
+const count = (x) => (Number.isInteger(x) && x >= 0 ? x : null);
+const when = (s) => (typeof s === "string" && Number.isFinite(Date.parse(s)) ? s : null);
+
+const PR = /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100})\/pull\/([1-9][0-9]{0,8})\/?$/;
+// Every link: https, a plain host (no user, no port), a path of printable ASCII without ? # % @ \ and no . or .. segment.
+const SAFE_URL = /^https:\/\/[A-Za-z0-9.-]+(\/[\x21-\x7e]*)?$/;
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const safeUrl = (u) => SAFE_URL.test(u) && !/[?#%@\\]/.test(u) && !u.slice(8).split("/").some((p) => p === "." || p === "..");
+
+// The profile's change-request matcher { id, url } (RegExps), or null: none recognised.
+export function reviewMatcher(profile) {
+  const l = obj(profile) && obj(profile.reviewLinks) ? profile.reviewLinks : null;
+  if (!l || typeof l.id !== "string" || typeof l.url !== "string") return null;
+  try { return { id: new RegExp(l.id), url: new RegExp(l.url) }; } catch { return null; }
+}
+
+// One link or id -> { key, kind: "pr" | "cr", url (null for a bare id) }, or null. PR keys are lower case.
+export function parseReview(value, cr = null) {
+  if (typeof value !== "string" || !value) return null;
+  const p = PR.exec(value);
+  if (p) return p[2] === "." || p[2] === ".." ? null : { key: `${p[1].toLowerCase()}/${p[2].toLowerCase()}#${p[3]}`, kind: "pr", url: value };
+  if (!cr) return null;
+  const isId = (k) => typeof k === "string" && SAFE_ID.test(k) && cr.id.test(k);
+  if (safeUrl(value)) { const m = cr.url.exec(value); return m && isId(m[1]) ? { key: m[1], kind: "cr", url: value } : null; }
+  return isId(value) ? { key: value, kind: "cr", url: null } : null;
+}
+
+// A task's review keys, each once: changeRequest.url, changeRequest.id, each links[].url; wrong types read as none.
+export function taskReviewKeys(task, cr = null) {
+  if (!obj(task)) return [];
+  const c = obj(task.changeRequest) ? task.changeRequest : {};
+  const keys = [c.url, c.id, ...list(task.links).map((l) => (obj(l) ? l.url : null))].map((v) => parseReview(v, cr)?.key).filter(Boolean);
+  return [...new Set(keys)];
+}
+
+// reviews.json on the space's machine: one keyed, capped read. TIMED_OUT on a give-up; { missing }, { error } or { doc }.
+export async function loadReviews(space, cx) {
+  const on = space.machine ?? null, path = `${stateDir(space)}/reviews.json`;
+  const text = await capped(cx, () => read(path, { on }), { key: `read:${on ?? ""}:${path}`, what: "the reviews.json read" });
+  if (gaveUp(text)) return TIMED_OUT;
+  if (text === null) return { missing: true };
+  let v;
+  try { v = JSON.parse(text); } catch { return { error: "reviews.json is not valid JSON" }; }
+  if (!obj(v)) return { error: "reviews.json is not a JSON object" };
+  if (v.version !== 1) return { error: `reviews.json is version ${clean(JSON.stringify(v.version ?? null), 20)}; this panel reads version 1` };
+  if (!Array.isArray(v.items)) return { error: 'reviews.json needs an "items" list' };
+  return { doc: v };
+}
+
+const DECISION = { APPROVED: "approved", CHANGES_REQUESTED: "changes requested", REVIEW_REQUIRED: "review required" };
+const STATES = ["draft", "open", "merged", "closed", "unknown"];
+const final = (s) => s === "merged" || s === "closed";
+
+// A row's facts line: approvals (cr) or approved + decision (pr), unresolved, checks, updated; null when none.
+function facts(it, kind) {
+  const out = [], a = obj(it.approvals) ? it.approvals : null, given = count(a?.given), needed = count(a?.needed);
+  if (given !== null) out.push(kind === "cr" ? `approvals ${given}${needed !== null ? `/${needed}` : ""}` : `approved ${given}`);
+  if (kind === "pr" && DECISION[it.decision]) out.push(DECISION[it.decision]);
+  const u = count(it.unresolved);
+  if (u) out.push(`unresolved ${u}`);
+  const c = obj(it.checks) ? it.checks : null;
+  if (c?.state === "passing" || c?.state === "pending") out.push(`checks ${c.state}`);
+  if (c?.state === "failing") {
+    const names = list(c.failed).filter((x) => typeof x === "string" && x).map((x) => clean(x, 80));
+    out.push(names.length ? `checks failing: ${names.slice(0, 3).join(", ")}${names.length > 3 ? ` +${names.length - 3}` : ""}` : "checks failing");
+  }
+  if (when(it.updated)) out.push(`updated ${at(it.updated)}`);
+  return out.length ? out.join(" · ") : null;
+}
+
+// What the section and the task cards draw, from loadReviews' result (null or a give-up: loading), every task of the
+// ledger and the archive, the panel's now (ms) and the profile's matcher. Pure.
+// { state: loading | missing | error | ok, error, stale, open, closed, closedMore, count, more, readLine, fileError,
+//   warning, all (key -> row), byTask (task id -> keys) }
+export function reviewRows(r, tasks, now, cr = null) {
+  const byTask = new Map(), named = new Map(), known = new Set();
+  for (const t of list(tasks)) {
+    if (!obj(t) || typeof t.id !== "string" || !t.id) continue;
+    known.add(t.id);
+    const keys = taskReviewKeys(t, cr);
+    if (keys.length && !byTask.has(t.id)) byTask.set(t.id, keys);
+    for (const k of keys) { const ids = named.get(k) ?? []; if (!ids.includes(t.id)) ids.push(t.id); named.set(k, ids); }
+  }
+  const base = { error: null, stale: true, open: [], closed: [], closedMore: 0, count: null, more: 0, readLine: null, fileError: null, warning: null, all: new Map(), byTask };
+  if (!r || gaveUp(r)) return { ...base, state: "loading", stale: false };
+  if (r.missing) return { ...base, state: "missing" };
+  if (r.error || !obj(r.doc)) return { ...base, state: "error", error: clean(r.error ?? "reviews.json is not readable", 200) };
+  const doc = r.doc, written = when(doc.written) ? Date.parse(doc.written) : null;
+  const machine = typeof doc.machine === "string" && doc.machine ? clean(doc.machine, 80) : null;
+  const all = new Map();
+  for (const it of list(doc.items)) {
+    if (all.size >= ROWS_MAX) break;
+    const p = obj(it) && typeof it.url === "string" ? parseReview(it.url, cr) : null;
+    if (!p || !p.url || p.key !== it.key || all.has(p.key)) continue;
+    const linked = named.get(p.key) ?? [];
+    if (!linked.length) continue; // no task of today names it
+    const plain = [...new Set(list(it.tasks).filter((x) => typeof x === "string" && x && !known.has(x)).map((x) => clean(x, 40)))].slice(0, 10);
+    const fetched = when(it.fetched);
+    all.set(p.key, { key: p.key, kind: p.kind, url: p.url, title: typeof it.title === "string" ? clean(it.title, TITLE_MAX) : null,
+      state: STATES.includes(it.state) ? it.state : "unknown", facts: facts(it, p.kind),
+      error: typeof it.error === "string" && it.error ? clean(it.error, ERROR_MAX) : null, asOf: fetched ? `as of ${at(fetched)}` : "never read",
+      tasks: [...linked.map((id) => ({ id, linked: true })), ...plain.map((id) => ({ id, linked: false }))],
+      updatedMs: when(it.updated) ? Date.parse(it.updated) : null });
+  }
+  const newest = (a, b) => (b.updatedMs ?? -Infinity) - (a.updatedMs ?? -Infinity);
+  const rows = [...all.values()], open = rows.filter((x) => !final(x.state)).sort(newest), closedAll = rows.filter((x) => final(x.state)).sort(newest);
+  return { ...base, state: "ok", stale: written === null || Math.max(0, now - written) > REVIEWS_EVERY,
+    open, closed: closedAll.slice(0, CLOSED_SHOWN), closedMore: Math.max(0, closedAll.length - CLOSED_SHOWN), count: open.length,
+    more: count(doc.more) ?? 0, readLine: `Read by pa-reviews at ${written === null ? "an unknown time" : at(doc.written)}${machine ? ` on ${machine}` : ""}`,
+    fileError: typeof doc.error === "string" && doc.error ? clean(doc.error, ERROR_MAX) : null,
+    warning: typeof doc.warning === "string" && doc.warning ? clean(doc.warning, ERROR_MAX) : null, all };
+}
+
+// The reviews of one task, for its card: [{ key, row }] (row null: not read yet). Pure.
+export const reviewsOf = (rows, taskId) => (rows?.byTask?.get(taskId) ?? []).map((key) => ({ key, row: rows.all.get(key) ?? null }));
+
+export const reviewsNotInstalled = (machine) => (machine ? `pa-reviews is not installed on ${machine}; run pa-sync --on ${machine}.` : "pa-reviews is not installed here; run ./install.sh.");
+const firstLine = (s) => clean(String(s ?? "").trim().split("\n").find((l) => l.trim()) ?? "", ERROR_MAX);
+
+// `pa-reviews refresh <state folder>` on the space's machine (the folder given relative to that machine's home),
+// capped with key reviews:<machine>:<space>. { ok } | { busy } (one of its key is still going) | { error, missing }.
+export async function runReviews(space, cx) {
+  const on = space.machine ?? null, rel = `${paHome("home")}/spaces/${localId(space.id)}`; // paHome of a machine: relative to its home
+  let r;
+  try {
+    r = await capped(cx, () => run("sh", ["-c", RUN_SCRIPT, "sh", rel], { on, timeout: REVIEWS_LIMIT - GRACE }), { key: `reviews:${on ?? ""}:${localId(space.id)}`, limit: REVIEWS_LIMIT, what: "pa-reviews refresh" });
+  } catch (e) {
+    const why = String(e?.message ?? e);
+    return missingTool(why, "pa-reviews") ? { error: reviewsNotInstalled(on), missing: true } : { error: `refresh failed: ${firstLine(why)}` };
+  }
+  if (r === TIMED_OUT) return { error: `refresh failed: no answer in ${REVIEWS_LIMIT / 1000} s` };
+  if (gaveUp(r)) return { busy: true };
+  if (r.code === 127 || /pa-reviews: (command )?not found/.test(String(r.stderr ?? ""))) return { error: reviewsNotInstalled(on), missing: true };
+  if (r.code !== 0) return { error: `refresh failed: ${firstLine(r.stderr || r.stdout) || `exit ${r.code}`}` };
+  return { ok: true };
+}
+
+const TONE = { open: "working", draft: "dim", merged: "done", closed: "dim", unknown: "muted" };
+const chip = (t, state) => stateChip(t, state, t[TONE[state]] ?? t.muted);
+
+// One review's line on a task card: key, state chip, facts (or "not read yet"); its error below.
+export function reviewLine(t, id, key, row) {
+  return v_flex().id(id).flex_none().gap(1)
+    .child(h_flex().gap(6).items_center()
+      .child(div().flex_none().text_size(11.5).font_semibold().text_color(t.foreground).child(key))
+      .when(Boolean(row), (b) => b.child(chip(t, row?.state ?? "unknown")))
+      .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.muted).child(row ? row.facts ?? "" : "not read yet")))
+    .when(Boolean(row?.error), (b) => b.child(div().text_size(11).text_color(t.blocked).child(`${row?.error ?? ""} (${row?.asOf ?? ""})`)));
+}
+
+// Draws the section. o: { run: { busy, error } (this space's last pa-reviews run), onRefresh(cx), onOpen(url, cx),
+// onTask(task, cx), platform }. A click opens a link, a task, or starts a run; nothing else.
+export function renderReviews(t, rows, o = {}) {
+  const line = (text, color) => div().text_size(11.5).text_color(color ?? t.muted).child(text);
+  const button = (id, label, fn) => div().id(id).flex_none().px(8).h(22).flex().items_center().rounded(6).border(1).border_color(t.border)
+    .text_size(11.5).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { cx?.stop_propagation?.(); fn(cx); }).child(label);
+  const busy = Boolean(o.run?.busy);
+  const box = v_flex().id("pa-reviews").flex_none().p(10).gap(4).rounded(7).border(1).border_color(t.border).bg(t.surface)
+    .child(h_flex().gap(8).items_center()
+      .child(div().flex_1().min_w(0).text_size(12.5).font_semibold().child(rows.state === "ok" ? `Reviews · ${rows.count}` : "Reviews"))
+      .child(button("reviews-refresh", busy ? "Refreshing…" : "Refresh", (cx) => o.onRefresh?.(cx))));
+  if (rows.state === "loading") box.child(line("Loading reviews…", t.dim));
+  if (rows.state === "missing") box.child(line("Not read yet.", t.dim));
+  if (rows.state === "error") box.child(line(rows.error, t.blocked));
+  if (rows.state === "ok") {
+    box.child(line(rows.readLine, t.dim));
+    if (rows.fileError) box.child(line(rows.fileError, t.blocked));
+    if (rows.warning) box.child(line(rows.warning));
+  }
+  if (o.run?.error) box.child(line(o.run.error, t.blocked));
+  if (rows.state !== "ok") return box;
+  if (!rows.open.length && !rows.closed.length) return box.child(line("No CRs or PRs recorded on this space's tasks.", t.dim));
+  const row = (r) => slotBox(t, `reviews-row-${r.key}`)
+    .child(h_flex().gap(8).items_center()
+      .child(div().flex_none().text_size(12).font_semibold().child(r.key))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(r.title ?? ""))
+      .child(chip(t, r.state))
+      .when(o.platform !== "windows", (b) => b.child(button(`reviews-open-${r.key}`, "Open ↗", (cx) => o.onOpen?.(r.url, cx)))))
+    .child(h_flex().gap(6).flex_wrap().items_center().children(r.tasks.map((x, k) => taskLink(t, { id: `reviews-task-${r.key}-${k}`, task: x.id, linked: x.linked, onTask: o.onTask }))))
+    .when(Boolean(r.facts), (b) => b.child(line(r.facts ?? "")))
+    .when(Boolean(r.error), (b) => b.child(line(r.error ?? "", t.blocked)).child(line(r.asOf, t.dim)));
+  return box.children(rows.open.map(row)).children(rows.closed.map(row))
+    .when(rows.closedMore > 0, (b) => b.child(line(`and ${rows.closedMore} earlier`, t.dim)))
+    .when(rows.more > 0, (b) => b.child(line(`and ${rows.more} more not read`, t.dim)));
+}

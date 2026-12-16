@@ -20,6 +20,7 @@ import { Host, gaveUp, read as hostRead, run as hostRun, watch, refusalLine, QUI
 import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadSettings, writeSettings, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, oneLine, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
 import { RulesPane, arm, armHolds, fieldState, noticeText as rulesNotice, mergeNotices as mergeRuleNotices } from "./rules.js"; // arm, armHolds: the two-click Delete (ARM_WAIT, 10 s)
 import { queueRows, queueLabel, renderQueue, at as atZone } from "./queue.js"; // t-055: the Queue view (read only)
+import { loadReviews, reviewRows, reviewsOf, reviewMatcher, renderReviews, reviewLine, runReviews, REVIEWS_EVERY } from "./reviews.js"; // t-213: the Reviews section
 import { placesRows, renderPlaces, pinsAfter, orderText, NOTICE as ORDER_NOTICE, SETTINGS_NOTICE, FIELDS as PLACE_FIELDS, settingsText, fieldValues } from "./places.js"; // t-083 J2: places and the start order (Tasks); t-211: the limits in space.json
 import { readTaskOrder, effectiveTasks, hasTaskOrder, moveTask, startNextOrder, pruneOrder, freshOrder, taskOrderText, taskSections, withArchive, foldLine, chipText, afterLine, orderLine as taskOrderLine, doneLine, workerItem, NOTICE as TASK_ORDER_NOTICE } from "./tasks.js"; // t-097 J2: the person's task order (Tasks)
 import { SetupPane } from "./setup.js";
@@ -206,6 +207,7 @@ export default class ProjectAgent extends View {
     this.costsMarked = {}; // space id -> when this copy last stamped "project-agent.costsShown"
     this.open = new Set(); // expanded task ids
     this.folded = new Set(["done", "parked"]); // task sections folded away (finished work starts folded)
+    this.reviewsRun = {}; // t-213: space id -> { busy, asked, error }: its last pa-reviews run
     this.older = false; // answered cards shown
     this.doneArchive = new Set(); // t-145: space ids whose done tasks past the 10 most recent are shown
     this.mergedOpen = new Set(); // t-145: `${space id}\0${repo path}`: a queue's merged entries past the 10 most recent shown
@@ -487,7 +489,7 @@ export default class ProjectAgent extends View {
         }
         if (data.agent && current() && shown()) { // first paint: the header and the tasks
           const same = this.space === space.id;
-          this.data = { ...data, evidence: same ? this.data?.evidence : undefined, stale: same ? this.data?.stale : undefined, code: same ? this.data?.code : undefined, context: same ? this.data?.context : undefined, queue: same ? this.data?.queue : undefined, waiting: same ? this.data?.waiting : undefined, startOrder: same ? this.data?.startOrder : undefined, settings: same ? this.data?.settings : undefined, taskOrder: same ? this.data?.taskOrder : undefined };
+          this.data = { ...data, evidence: same ? this.data?.evidence : undefined, stale: same ? this.data?.stale : undefined, code: same ? this.data?.code : undefined, context: same ? this.data?.context : undefined, queue: same ? this.data?.queue : undefined, reviews: same ? this.data?.reviews : undefined, waiting: same ? this.data?.waiting : undefined, startOrder: same ? this.data?.startOrder : undefined, settings: same ? this.data?.settings : undefined, taskOrder: same ? this.data?.taskOrder : undefined };
           if (this.cardsFor !== space.id) { this.cards = []; this.cardsFor = null; this.rules.data = null; }
           if (!same) this.dataAt = Date.now();
           this.space = space.id;
@@ -497,8 +499,8 @@ export default class ProjectAgent extends View {
           // A read that times out or fails keeps the last known value: the kept load's, else what is shown for the space.
           const cap = (p, fallback) => p.then((v) => (gaveUp(v) ? fallback() : v), () => fallback()); // each read capped in the store
           const known = [...(kept && !kept.cardsUnknown ? kept.cards : []), ...(this.space === space.id && this.cardsFor === space.id ? this.cards : [])];
-          let evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings;
-          [cards, rules, evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings] = await Promise.all([
+          let evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings, reviews;
+          [cards, rules, evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings, reviews] = await Promise.all([
             loadDecisions(space, { cx: rcx, live: current, known, out: cardsOut }),
             cap(loadRules(space, rcx), () => kept?.rules ?? (this.space === space.id && this.cardsFor === space.id ? this.rules.data : null) ?? null), // null: the Rules view says Loading…
             cap(evidenceTasks(space, rcx), () => kept?.data?.evidence ?? shownNow()?.evidence), // undefined: unknown
@@ -510,7 +512,9 @@ export default class ProjectAgent extends View {
             cap(loadContext(space, rcx), () => kept?.data?.context ?? shownNow()?.context ?? null), // t-041 J5: context.json (no costs file: t-009 R11)
             cap(loadTaskOrder(space, rcx), () => kept?.data?.taskOrder ?? shownNow()?.taskOrder ?? null), // t-097 J2: task-order.json's text (the panel writes it)
             cap(loadSettings(space, rcx), () => kept?.data?.settings ?? shownNow()?.settings ?? null), // t-211: space.json's text (the limits; the panel writes it)
+            cap(loadReviews(space, rcx), () => kept?.data?.reviews ?? shownNow()?.reviews ?? null), // t-213: reviews.json (pa-reviews writes it); as loadQueue
           ]);
+          data.reviews = reviews;
           data.evidence = evidence; data.stale = stale; data.code = code; data.queue = queue; data.waiting = waiting; data.startOrder = startOrder; data.context = context; data.taskOrder = taskOrder; data.settings = settings;
         }
       }
@@ -545,6 +549,24 @@ export default class ProjectAgent extends View {
       } catch (e) { m.error = String(e?.message ?? e); }
       finally { cx.notify(); }
     }, { what: "the suite machines read" });
+  }
+
+  // t-213 R6: `pa-reviews refresh` for the space: on Refresh (force), or while the Queue view is drawn on screen and
+  // reviews.json is stale (missing, broken, or written over REVIEWS_EVERY ago), at most one start per REVIEWS_EVERY even
+  // after a failure. One at a time (its own busy mark and the run's host key); the load runs again after it.
+  reviewsWant(space, cx, stale, force = false) {
+    const st = (this.reviewsRun[space.id] ??= { busy: false, asked: 0, error: null }), now = Date.now();
+    if (st.busy) return;
+    if (!force && (!stale || !onScreen() || (st.asked && now - st.asked < REVIEWS_EVERY))) return;
+    st.asked = now; st.busy = true;
+    const started = this.host.spawn(cx, async (cx) => {
+      try {
+        const r = await runReviews(space, this.host.ctx(cx, { origin: "reviews", background: !force }));
+        if (!r.busy) st.error = r.error ?? null;
+      } catch (e) { st.error = `refresh failed: ${String(e?.message ?? e).split("\n")[0].slice(0, 160)}`; }
+      finally { st.busy = false; this.reload(cx); cx.notify(); }
+    }, { what: "the pa-reviews run", background: !force });
+    if (!started) st.busy = false;
   }
 
   // The Costs view chosen: a reread or a billed compare asked for while it was left starts once it is shown (costs.js due()).
@@ -1510,6 +1532,7 @@ export default class ProjectAgent extends View {
         // Its artifacts: one button per change request, issue or other link.
         .when(taskLinks(this.data.profile, task).length > 0, (e) => e.child(h_flex().gap(6).flex_wrap().children(taskLinks(this.data.profile, task).map((l, i) =>
           this.button(t, `link-${task.id}-${i}`, `${l.label} ↗`, (_e, cx) => this.openLink(l.url, cx))))))
+        .children(reviewsOf(this.reviewsShown, task.id).map((x, i) => reviewLine(t, `review-${task.id}-${i}`, x.key, x.row))) // t-213 R8: its reviews
         .when(Boolean(this.data.evidence?.has(task.id)), (e) => e.child(h_flex().gap(6).child(this.button(t, `ev-${task.id}`, "Evidence", () => this.showEvidence(space, task.id)))))
         .children(this.actions(t, task, space))
         // The person's own controls for the task. Copy (t-026) puts the task's text on the clipboard and does nothing else.
@@ -1767,6 +1790,8 @@ export default class ProjectAgent extends View {
     }
     const view = this.view ?? (listed.length || !tasks.length ? "decisions" : "tasks");
     const queue = queueRows(data.queue, { ...data.ledger, tasks: withArchive(data.ledger?.tasks, data.archive) }, this.cardsFor === space.id ? this.cards : []); // t-055: drawn only from what the load read
+    const reviews = this.reviewsShown = reviewRows(data.reviews, withArchive(data.ledger?.tasks, data.archive), Date.now(), reviewMatcher(data.profile)); // t-213 (the task cards read it too)
+    if (view === "queue") this.reviewsWant(space, cx, reviews.stale);
     const places = this.placesOf(space, data); // t-083 J2: the Places section and the task rows' badges
     const onMachine = (address) => (space.machine ? `${space.machine}/${address}` : address); // t-084: a worker's terminal address, as the task rows'
     this.viewShown = view;
@@ -1866,7 +1891,9 @@ export default class ProjectAgent extends View {
             })),
           ];
         }))))
-      .when(view === "queue", (el) => el.child(renderQueue(t, queue, { isLive: (a) => terminals().some((x) => x.address === onMachine(a) && x.state === "live"), onWorker: (a) => this.showAgent(onMachine(a)),
+      .when(view === "queue", (el) => el.child(renderQueue(t, queue, { top: renderReviews(t, reviews, { run: this.reviewsRun[space.id], platform: window()?.platform, // t-213
+          onRefresh: (cx) => { this.reviewsWant(space, cx, true, true); cx.notify(); }, onOpen: (url, cx) => this.openLink(url, cx), onTask: (task, cx) => this.costs.openTask(space, task, cx) }),
+        isLive: (a) => terminals().some((x) => x.address === onMachine(a) && x.state === "live"), onWorker: (a) => this.showAgent(onMachine(a)),
         statusOf: (a) => terminals().find((x) => x.address === onMachine(a) && x.state === "live")?.status ?? null, onTask: (task, cx) => this.costs.openTask(space, task, cx), // t-154: the worker dot; a task link (Costs's "project-agent.show")
         evidence: data.evidence, onFile: (task, file) => this.showEvidence(space, task, file), // t-084: worker and evidence links
         mergedOpen: (path) => this.mergedOpen.has(`${space.id}\0${path}`), onMerged: (path, cx) => { const k = `${space.id}\0${path}`; this.mergedOpen.has(k) ? this.mergedOpen.delete(k) : this.mergedOpen.add(k); cx.notify(); } }))) // t-145
