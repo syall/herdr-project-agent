@@ -6776,9 +6776,10 @@ const QPATH = `:${DIR}/queue.json`;
 const qCard = (id, status, entries, extra = {}) => JSON.stringify({ id, status, kind: "queue", question: "Merge these?", options: [{ label: "Merge all in order" }, { label: "Not now" }],
   created: "2026-11-18T10:00:00Z", queue: { version: 1, repo: QA, entries }, ...extra });
 // A world with queue.json (text, or undefined: none), a ledger, and cards { id: text }; the view opened on Queue.
-async function queueWorld(text, { ledger = null, cards = {}, open = true, opts = {} } = {}) {
+async function queueWorld(text, { ledger = null, cards = {}, open = true, opts = {}, reviews } = {}) {
   world(opts);
   if (text !== undefined) g.__files[QPATH] = text;
+  if (reviews !== undefined) g.__files[`:${DIR}/reviews.json`] = reviews; // t-213
   if (ledger) g.__files[`:${DIR}/ledger.json`] = JSON.stringify(ledger);
   for (const [id, c] of Object.entries(cards)) g.__files[`:${DIR}/decisions/${id}.json`] = c;
   g.__ls[`:${DIR}/decisions`] = Object.keys(cards).map((id) => `${id}.json`);
@@ -6920,8 +6921,8 @@ cases["Q55-9-hung"] = async () => { // R5: a hung read is never "no queue"; afte
   check(/\| t-A \| passed/.test(text) && /Queue · 3/.test(text), `the last known stays (got ${text})`);
 };
 
-cases["Q55-10-read-only"] = async () => { // R4: the view writes nothing and runs nothing
-  const v = await queueWorld(twoRepos(), { open: false });
+cases["Q55-10-read-only"] = async () => { // R4: the view writes nothing and runs nothing (t-213 R6: with a fresh reviews.json, no pa-reviews run either)
+  const v = await queueWorld(twoRepos(), { open: false, reviews: JSON.stringify({ version: 1, written: new Date(T0).toISOString(), items: [] }) });
   const writes = g.__writes.length, execs = g.__execs.length, hcs = g.__hcs.length;
   await click(v, "view-queue");
   for (const id of Object.keys(look(v).clicks).filter((k) => /^queue-/.test(k))) { look(v).clicks[id]?.({}, cx); await flush(); }
@@ -7473,6 +7474,286 @@ cases["P83-11-badges"] = async () => { // R11: badges on task rows; a click unfo
   advance(3500); await fire(1000);
   check(!v.placeMark, "the mark ends after 3 s");
 };
+
+// ---- t-213 C2: the Reviews section above the queues (reviews.json, pa-reviews; R4-R8) ----
+const RVPATH = `:${DIR}/reviews.json`;
+// The profile's change-request links (reviewLinks: the host is the profile's, never this repository's).
+const RVLINKS = { id: "^CR-[0-9]{6,10}$", url: "^https://reviews\\.example\\.test/r/(CR-[0-9]{6,10})(/revisions/[0-9]{1,4})?/?$" };
+const RVM = () => import(path.join(dst, "reviews.js"));
+const rvIso = (msAgo) => new Date(T0 - msAgo).toISOString();
+const rvCR = (id, extra = {}) => ({ key: id, kind: "cr", url: `https://reviews.example.test/r/${id}`, tasks: ["t-1"], title: `Review ${id}`, state: "open",
+  approvals: { given: 1, needed: 2 }, decision: null, unresolved: 3, checks: { state: "failing", failed: ["A", "B"] }, updated: "2027-01-15T07:00:00Z", fetched: "2027-01-15T07:55:00Z", error: null, ...extra });
+const rvPR = (owner, repo, n, extra = {}) => ({ key: `${owner.toLowerCase()}/${repo.toLowerCase()}#${n}`, kind: "pr", url: `https://github.com/${owner}/${repo}/pull/${n}`, tasks: ["t-2"],
+  title: `Pull ${n}`, state: "open", approvals: { given: 1, needed: null }, decision: "CHANGES_REQUESTED", unresolved: 0, checks: { state: "passing", failed: [] },
+  updated: "2027-01-15T06:00:00Z", fetched: "2027-01-15T07:55:00Z", error: null, ...extra });
+const rvDoc = (items, extra = {}) => JSON.stringify({ version: 1, written: rvIso(60000), machine: "mac1", error: null, warning: null, more: 0, items, ...extra });
+const CRU = (id) => `https://reviews.example.test/r/${id}`;
+const rvTasks = () => [
+  { id: "t-1", title: "One", state: "in-progress", updated: "2027-01-15T07:00:00Z", changeRequest: { id: "CR-123456", url: CRU("CR-123456") } },
+  { id: "t-2", title: "Two", state: "review", updated: "2027-01-15T06:00:00Z", links: [{ label: "PR", url: "https://github.com/Owner/Repo/pull/12" }] },
+];
+const rvRuns = () => g.__execs.filter(([c, a]) => c === "sh" && /pa-reviews refresh/.test(String(a?.[1] ?? "")));
+// The fake pa-reviews: answers `reply` (a value or a function of the call; default exit 0), records nothing else.
+const rvTool = (reply = { code: 0, stdout: "", stderr: "" }) => (command, args) =>
+  (command === "sh" && /pa-reviews refresh/.test(String(args?.[1] ?? "")) ? (typeof reply === "function" ? reply(args) : reply) : undefined);
+// A world with reviews.json (text, or undefined: none), the ledger's tasks, ledger-archive.json's tasks, queue.json; the Queue view drawn.
+async function reviewsWorld({ reviews, tasks = rvTasks(), archive, queue = twoRepos(), platform, tool = rvTool(), open = true, machine = null } = {}) {
+  world({ machine });
+  g.__files[`${machine ? `${machine}:.config/herdr-pa` : ":/home/u/.config/herdr-pa"}/profiles/test/profile.json`] = JSON.stringify({ name: "test", reviewLinks: RVLINKS });
+  g.__platform = platform;
+  g.__execFn = tool;
+  const dir = machine ? `${machine}:${RDIR}` : `:${DIR}`;
+  if (reviews !== undefined) g.__files[`${dir}/reviews.json`] = reviews;
+  g.__files[`${dir}/ledger.json`] = JSON.stringify({ tasks });
+  if (archive) g.__files[`${dir}/ledger-archive.json`] = JSON.stringify({ tasks: archive });
+  if (queue !== undefined) g.__files[`${dir}/queue.json`] = queue;
+  const v = await mount(); await settle();
+  if (open) { await click(v, "view-queue"); look(v); await settle(); }
+  return v;
+}
+const textOf = (v) => look(v).text;
+
+cases["RV213-1-parse"] = async () => { // R1 (the panel's copy): accepted links and ids, every hostile input refused
+  const RV = await RVM();
+  const cr = RV.reviewMatcher({ reviewLinks: RVLINKS });
+  const ok = [
+    [CRU("CR-123456"), "CR-123456", "cr"], [`${CRU("CR-123456")}/`, "CR-123456", "cr"], [`${CRU("CR-123456")}/revisions/3`, "CR-123456", "cr"],
+    [`${CRU("CR-123456")}/revisions/3/`, "CR-123456", "cr"], [CRU("CR-1234567890"), "CR-1234567890", "cr"], ["CR-123456", "CR-123456", "cr"],
+    ["https://github.com/Owner/Repo/pull/12", "owner/repo#12", "pr"], ["https://github.com/a/b.c_d-e/pull/1/", "a/b.c_d-e#1", "pr"],
+    ["https://github.com/a/b/pull/123456789", "a/b#123456789", "pr"], ["https://github.com/a/.x/pull/2", "a/.x#2", "pr"],
+  ];
+  for (const [value, key, kind] of ok) {
+    const p = RV.parseReview(value, cr);
+    check(p && p.key === key && p.kind === kind, `${JSON.stringify(value)} -> ${key} (got ${JSON.stringify(p)})`);
+  }
+  const bad = ["http://reviews.example.test/r/CR-123456", "https://reviews.example.test.evil.example/r/CR-123456", "https://user@reviews.example.test/r/CR-123456", "https://user@github.com/a/b/pull/1",
+    "https://github.com:443/a/b/pull/1", "https://gist.github.com/a/b/pull/1", "https://github.example.com/a/b/pull/1", "https://other.example/r/CR-123456",
+    "https://github.com/a/b/pull/1?x=1", "https://github.com/a/b/pull/1#discussion", "https://github.com/a/b/pull/1/files", "https://github.com/a/b/pull/0",
+    "https://github.com/a/b/pull/01", "https://github.com/a/b/pull/1234567890", "CR-１２３４５６", "CR-12345", "CR-12345678901", "cr-123456", "-CR-123456",
+    "--cr=CR-123456", "", " CR-123456", "CR-123456 ", "CR-123456\n", "https://github.com/a/b/pull/1\n", "CR-123\u0000456", "CR-123456\u0007",
+    "https://github.com/a/../pull/1", "https://github.com/a/./pull/1", "https://github.com/-a/b/pull/1", "https://github.com/a/%2e%2e/pull/1",
+    "https://github.com/a/b%20c/pull/1", `${CRU("CR-123456")}/revisions/12345`, `${CRU("CR-123456")}?x=1`, `${CRU("CR-123456")}#c`, "javascript:alert(1)",
+    "HTTPS://github.com/a/b/pull/1", "https://GITHUB.com/a/b/pull/1", 123456, null, undefined, {}, ["CR-123456"], true];
+  for (const value of bad) check(RV.parseReview(value, cr) === null, `${JSON.stringify(value)} refused (got ${JSON.stringify(RV.parseReview(value, cr))})`);
+  // No reviewLinks, or ones that do not compile: no change request is recognised (pull requests still are).
+  for (const profile of [null, {}, { reviewLinks: "x" }, { reviewLinks: { id: "(", url: "^https://x/(CR-1)$" } }, { reviewLinks: { id: 5, url: null } }]) {
+    const m = RV.reviewMatcher(profile);
+    check(RV.parseReview("CR-123456", m) === null && RV.parseReview(CRU("CR-123456"), m) === null && RV.parseReview("https://github.com/a/b/pull/1", m)?.key === "a/b#1",
+      `${JSON.stringify(profile)}: no change requests, pull requests yes`);
+  }
+  check(RV.parseReview("CR-123456") === null && RV.parseReview("https://github.com/a/b/pull/1")?.key === "a/b#1", "no matcher: pull requests only");
+  // A loose profile pattern still gets the fixed guards: https, no query, fragment, escape, user, port, space or dot segment; the key matches the id pattern.
+  const loose = RV.reviewMatcher({ reviewLinks: { id: "^CR-[0-9]{6,10}$", url: "^https?://reviews\\.example\\.test.*/r/([A-Za-z0-9-]+).*$" } });
+  for (const value of [`${CRU("CR-123456")}?x=1`, `${CRU("CR-123456")}#c`, `${CRU("CR-123456")}/%2e%2e`, "http://reviews.example.test/r/CR-123456", "https://reviews.example.test:8443/r/CR-123456",
+    "https://reviews.example.test/r/CR-123456/../x", "https://reviews.example.test/r/CR-123456 x", CRU("XX-123456"), "https://reviews.example.test/r/CR-123456\n"])
+    check(RV.parseReview(value, loose) === null, `loose pattern: ${JSON.stringify(value)} refused (got ${JSON.stringify(RV.parseReview(value, loose))})`);
+  check(RV.parseReview(CRU("CR-123456"), loose)?.key === "CR-123456", "loose pattern: a plain link still parses");
+  // The keys of a task: changeRequest.url, changeRequest.id, each links[].url; wrong types read as none.
+  const keys = (task) => JSON.stringify(RV.taskReviewKeys(task, cr));
+  check(keys({ id: "t", changeRequest: { id: "CR-123456", url: `${CRU("CR-123456")}/revisions/2` }, links: [{ url: "https://github.com/A/B/pull/3" }, { url: "https://github.com/a/b/pull/3" }, "x", null, { url: 5 }] })
+    === JSON.stringify(["CR-123456", "a/b#3"]), `one key each (got ${keys({ id: "t", changeRequest: { id: "CR-123456" }, links: [] })})`);
+  for (const task of [{ changeRequest: "CR-123456" }, { changeRequest: ["CR-123456"] }, { changeRequest: null }, { changeRequest: { url: 7, id: { a: 1 } } },
+    { links: "https://github.com/a/b/pull/1" }, { links: { url: "https://github.com/a/b/pull/1" } }, { links: [["https://github.com/a/b/pull/1"]] }, null, "t-1", []])
+    check(keys(task) === "[]", `${JSON.stringify(task)}: no keys (got ${keys(task)})`);
+};
+
+cases["RV213-2-load-hostile"] = async () => { // R4: a broken file is one line; the queues below draw as today
+  for (const [text, want] of [["", /reviews\.json is not valid JSON/], ["[]", /reviews\.json is not a JSON object/], ['{"version":2,"items":[]}', /reviews\.json is version 2; this panel reads version 1/],
+    ['{"version":1,"items":{}}', /reviews\.json needs an "items" list/], ["{", /reviews\.json is not valid JSON/]]) {
+    const v = await reviewsWorld({ reviews: text });
+    const t = textOf(v);
+    check(want.test(t), `${JSON.stringify(text)}: its line (got ${t.slice(0, 400)})`);
+    check(/As pa-queue last wrote it/.test(t) && /\bt-A\b/.test(t) && /Queue · 3/.test(t), `${JSON.stringify(text)}: the queues draw (got ${t.slice(0, 600)})`);
+    check(!Object.keys(look(v).clicks).some((k) => k.startsWith("reviews-open-")), "no row");
+  }
+  // Items: null, a javascript: url, a url naming another key, a 5 MB title, tasks a string; written not a date, in the future.
+  const big = "x".repeat(5 * 1024 * 1024);
+  const items = [null, 7, "CR-123456", rvCR("CR-222222", { url: "javascript:alert(1)" }), rvCR("CR-333333", { url: CRU("CR-654321") }),
+    rvCR("CR-123456", { title: big, tasks: "t-1" })];
+  const tasks = [{ id: "t-1", state: "in-progress", links: ["CR-222222", "CR-333333", "CR-654321", "CR-123456"].map((id) => ({ url: CRU(id) })) }];
+  let v = await reviewsWorld({ reviews: rvDoc(items, { written: "yesterday" }), tasks });
+  let { text, clicks } = look(v);
+  const opens = Object.keys(clicks).filter((k) => k.startsWith("reviews-open-"));
+  check(JSON.stringify(opens) === '["reviews-open-CR-123456"]', `only the item that re-parses to its key (got ${JSON.stringify(opens)})`);
+  check(!/Review CR-/.test(text) && text.includes("x".repeat(120)) && !text.includes("x".repeat(121)), "the title cut to 120");
+  check(!/javascript/.test(text) && !/CR-222222|CR-333333|CR-654321/.test(text), `no refused row (got ${text.slice(0, 500)})`);
+  check(/\bt-1\b/.test(text), "tasks a string: the ledger's task still drawn");
+  check(/Read by pa-reviews at an unknown time on mac1/.test(text), `written not a date (got ${text.slice(0, 400)})`);
+  check(rvRuns().length === 1, `written not a date counts as stale: one run (got ${rvRuns().length})`);
+  check(/As pa-queue last wrote it/.test(text) && /Queue · 3/.test(text), "the queues draw");
+  v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")], { written: new Date(T0 + 3600000).toISOString() }) });
+  text = textOf(v);
+  check(/Read by pa-reviews at 01-15 09:00 on mac1/.test(text) && rvRuns().length === 0, `written in the future: shown, age 0, not stale (got ${text.slice(0, 300)}, runs ${rvRuns().length})`);
+};
+
+cases["RV213-3-rows"] = async () => { // R5: what a row and the header show
+  const items = [rvCR("CR-123456"), rvPR("Owner", "Repo", 12),
+    rvCR("CR-444444", { tasks: ["t-4"], title: "a\u0007b\nc", checks: { state: "failing", failed: ["A", "B", "C", "D", "E"] }, approvals: { given: 0, needed: 1 }, unresolved: 0,
+      error: "Sign-in needed on mac1: run the sign-in tool", updated: null }),
+    rvCR("CR-555555", { tasks: ["t-4"], checks: { state: "pending", failed: [] }, approvals: "two", unresolved: "3", error: "timed out after 30 s", fetched: null, updated: "soon" }),
+    rvCR("CR-666666", { tasks: ["t-4"], state: "weird", checks: { state: "none", failed: [] }, approvals: null, error: `e${"y".repeat(400)}` })];
+  const tasks = [...rvTasks(), { id: "t-4", state: "queued", links: ["CR-444444", "CR-555555", "CR-666666"].map((id) => ({ url: CRU(id) })) }];
+  const v = await reviewsWorld({ reviews: rvDoc(items, { warning: "ledger-archive.json is not readable; its tasks not read", more: 4 }), tasks });
+  const { text, clicks } = look(v);
+  for (const want of ["Reviews · 5", "Read by pa-reviews at 01-15 07:59 on mac1", "ledger-archive.json is not readable; its tasks not read", "and 4 more not read",
+    "CR-123456", "Review CR-123456", "approvals 1/2 · unresolved 3 · checks failing: A, B · updated 01-15 07:00",
+    "owner/repo#12", "Pull 12", "approved 1 · changes requested · checks passing · updated 01-15 06:00",
+    "abc", "approvals 0/1 · checks failing: A, B, C +2", "Sign-in needed on mac1: run the sign-in tool", "as of 01-15 07:55",
+    "checks pending", "timed out after 30 s", "never read", "unknown"])
+    check(text.includes(want), `shows ${JSON.stringify(want)} (got ${text})`);
+  check(!/approvals two|unresolved 3 · checks pending|updated soon/.test(text), `wrong-typed fields read as absent (got ${text})`);
+  check(text.includes(`e${"y".repeat(159)}`) && !text.includes("y".repeat(160)), "an error cut to 160");
+  check(Boolean(clicks["reviews-refresh"]) && Boolean(clicks["reviews-open-CR-123456"]) && Boolean(clicks["reviews-open-owner/repo#12"]), `Refresh and Open buttons (have ${Object.keys(clicks).filter((k) => k.startsWith("reviews-"))})`);
+  check(/Open ↗/.test(text), "Open ↗");
+  // The file's own error line, and the empty set.
+  let w = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")], { error: "ledger.json is not readable" }) });
+  check(textOf(w).includes("ledger.json is not readable") && textOf(w).includes("Review CR-123456"), "the file's error and its kept rows");
+  w = await reviewsWorld({ reviews: rvDoc([]) });
+  check(textOf(w).includes("No CRs or PRs recorded on this space's tasks.") && /Reviews · 0/.test(textOf(w)), `empty (got ${textOf(w).slice(0, 300)})`);
+  w = await reviewsWorld({ reviews: undefined, tool: rvTool(() => new Promise(() => {})) });
+  check(textOf(w).includes("Not read yet.") && textOf(w).includes("Refreshing…"), `missing: Not read yet, a run going (got ${textOf(w).slice(0, 300)})`);
+};
+
+cases["RV213-4-order"] = async () => { // R4: open and draft first (updated newest, null last), then merged/closed newest 5 and "and n earlier"; at most 50
+  const ids = (n) => `CR-${700000 + n}`;
+  const items = [rvCR(ids(1), { updated: "2027-01-10T00:00:00Z" }), rvCR(ids(2), { updated: null, state: "draft" }), rvCR(ids(3), { updated: "2027-01-12T00:00:00Z" }),
+    ...Array.from({ length: 7 }, (_, i) => rvCR(ids(10 + i), { state: i % 2 ? "closed" : "merged", updated: `2027-01-0${i + 1}T00:00:00Z` }))];
+  const tasks = [{ id: "t-1", state: "in-progress", links: items.map((x) => ({ url: x.url })) }];
+  let v = await reviewsWorld({ reviews: rvDoc(items), tasks });
+  let text = textOf(v);
+  const at = (k) => text.indexOf(`| ${k} |`);
+  check(at(ids(3)) >= 0 && at(ids(3)) < at(ids(1)) && at(ids(1)) < at(ids(2)), `open: newest first, null last (got ${text.slice(0, 600)})`);
+  check(at(ids(16)) > at(ids(2)) && at(ids(16)) < at(ids(15)) && at(ids(12)) > 0 && at(ids(11)) < 0 && at(ids(10)) < 0, `closed: the newest 5 after the open (got ${text})`);
+  check(/and 2 earlier/.test(text) && /Reviews · 3/.test(text), "and 2 earlier; the open count");
+  const many = Array.from({ length: 60 }, (_, i) => rvCR(ids(100 + i)));
+  v = await reviewsWorld({ reviews: rvDoc(many), tasks: [{ id: "t-1", state: "in-progress", links: many.map((x) => ({ url: x.url })) }] });
+  const opens = Object.keys(look(v).clicks).filter((k) => k.startsWith("reviews-open-"));
+  check(opens.length === 50, `at most 50 rows (got ${opens.length})`);
+};
+
+cases["RV213-5-open"] = async () => { // R5: Open ↗ opens the url with the system's opener; none on Windows
+  for (const [platform, opener] of [["macos", "open"], ["linux", "xdg-open"]]) {
+    const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456"), rvPR("Owner", "Repo", 12)]), platform });
+    await click(v, "reviews-open-owner/repo#12"); await settle();
+    const runs = g.__execs.filter(([c]) => c === opener);
+    check(runs.length === 1 && JSON.stringify(runs[0][1]) === JSON.stringify(["https://github.com/Owner/Repo/pull/12"]) && (runs[0][2] ?? null) === null, `${platform}: ${opener} <url> here (got ${JSON.stringify(g.__execs)})`);
+  }
+  const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), platform: "windows" });
+  check(!look(v).clicks["reviews-open-CR-123456"] && textOf(v).includes("Review CR-123456"), "Windows: the row, no Open");
+  g.__platform = undefined;
+};
+
+cases["RV213-6-placement"] = async () => { // R7: the section first, above the queue's own line, in every queue state
+  let v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), queue: undefined });
+  let t = textOf(v);
+  check(t.indexOf("Reviews · 1") >= 0 && t.indexOf("Reviews · 1") < t.indexOf("No merge queue in this space yet."), `queue missing + reviews ok (got ${t.slice(0, 400)})`);
+  v = await reviewsWorld({ reviews: "[]", queue: "{" });
+  t = textOf(v);
+  check(t.indexOf("reviews.json is not a JSON object") >= 0 && t.indexOf("reviews.json is not a JSON object") < t.indexOf("queue.json is not valid JSON"), `queue error + reviews error (got ${t.slice(0, 400)})`);
+  v = await reviewsWorld({ reviews: undefined });
+  t = textOf(v);
+  check(t.indexOf("Not read yet.") >= 0 && t.indexOf("Not read yet.") < t.indexOf("As pa-queue last wrote it") && /Queue · 3/.test(t), `queue ok + reviews missing (got ${t.slice(0, 400)})`);
+  // renderQueue's o.top: drawn first; the queue's own drawing unchanged in each state.
+  const QM = await import(path.join(dst, "queue.js")), { div } = await import(path.join(dst, "gpui-kit.mjs")), th = stubs.theme();
+  const ok = QM.queueRows({ doc: JSON.parse(twoRepos()) }, { tasks: [] });
+  for (const rows of [ok, { state: "loading" }, { state: "missing" }, { state: "error", error: "queue.json is broken" }]) {
+    const plain = stubs.inspect(QM.renderQueue(th, rows, {})).text, top = stubs.inspect(QM.renderQueue(th, rows, { top: div().child("TOPMARK") })).text;
+    check(top === `TOPMARK | ${plain}`, `${rows.state}: top first, the rest unchanged (got ${top.slice(0, 200)} vs ${plain.slice(0, 200)})`);
+  }
+  check(QM.queueLabel(ok) === "Queue · 3", "the tab label as it is");
+};
+
+cases["RV213-7-run"] = async () => { // R6: who starts pa-reviews and when
+  // Stale on show: one run, on the space's machine, its argv; then reviews.json is read again.
+  const reads = () => g.__issued.filter((x) => x.kind === "read" && x.path === `${DIR}/reviews.json`).length;
+  let v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")], { written: rvIso(11 * 60000) }), open: false });
+  check(rvRuns().length === 0, "not while the Queue view is not shown");
+  const before = reads();
+  await click(v, "view-queue"); look(v); await settle();
+  check(rvRuns().length === 1 && JSON.stringify(rvRuns()[0][1]) === JSON.stringify(["-c", 'exec pa-reviews refresh "$HOME/$1"', "sh", `.config/herdr-pa/spaces/${S}`]) && (rvRuns()[0][2] ?? null) === null,
+    `one run here (got ${JSON.stringify(rvRuns())})`);
+  check(reads() > before, `reloaded after the run (got ${reads() - before})`);
+  look(v); await settle(); look(v); await settle();
+  check(rvRuns().length === 1, `not again within 10 minutes (got ${rvRuns().length})`);
+  // Fresh: none on show; Refresh starts one.
+  v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]) });
+  check(rvRuns().length === 0, "fresh: no run on show");
+  await click(v, "reviews-refresh"); await settle();
+  check(rvRuns().length === 1, `Refresh starts one (got ${rvRuns().length})`);
+  // Busy: no second run while one is going, whatever is clicked or drawn.
+  let release; const hang = new Promise((r) => { release = r; });
+  v = await reviewsWorld({ reviews: undefined, tool: rvTool(() => hang.then(() => ({ code: 0, stdout: "already running", stderr: "" }))) });
+  check(rvRuns().length === 1 && textOf(v).includes("Refreshing…"), `one run, Refreshing… (got ${rvRuns().length})`);
+  await click(v, "reviews-refresh"); look(v); await settle(); advance(2 * 60000); look(v); await settle();
+  check(rvRuns().length === 1, `not twice while busy (got ${rvRuns().length})`);
+  release(); await settle(); look(v); await settle();
+  check(!textOf(v).includes("Refreshing…") && !/refresh failed/.test(textOf(v)), `"already running" ends quietly (got ${textOf(v).slice(0, 300)})`);
+  // A failed run: one line, rows kept; not again within 10 minutes; again after.
+  v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")], { written: rvIso(30 * 60000) }), tool: rvTool({ code: 1, stdout: "", stderr: "pa-reviews: boom\u0007\nmore" }) });
+  let t = textOf(v);
+  check(rvRuns().length === 1 && t.includes("refresh failed: pa-reviews: boom") && !t.includes("more") && t.includes("Review CR-123456"), `the failure line, rows kept (got ${t.slice(0, 400)})`);
+  advance(5 * 60000); v.reload(cx); await settle(); look(v); await settle();
+  check(rvRuns().length === 1, `not again 5 minutes after a failure (got ${rvRuns().length})`);
+  advance(6 * 60000); look(v); await settle();
+  check(rvRuns().length === 2, `again after 10 minutes (got ${rvRuns().length})`);
+  // Another view shown: none.
+  v = await reviewsWorld({ reviews: undefined, open: false });
+  look(v); await settle();
+  check(rvRuns().length === 0, "no run while another view is shown");
+};
+
+cases["RV213-8-not-installed"] = async () => { // R6: pa-reviews missing on the space's machine
+  const missing = rvTool({ code: 127, stdout: "", stderr: "sh: pa-reviews: not found" });
+  let v = await reviewsWorld({ reviews: undefined, tool: missing });
+  check(textOf(v).includes("pa-reviews is not installed here; run ./install.sh."), `here (got ${textOf(v).slice(0, 300)})`);
+  v = await reviewsWorld({ reviews: undefined, tool: missing, machine: M });
+  check(textOf(v).includes(`pa-reviews is not installed on ${M}; run pa-sync --on ${M}.`), `remote (got ${textOf(v).slice(0, 300)})`);
+  check(rvRuns().length === 1 && rvRuns()[0][2] === M && rvRuns()[0][1][3] === RDIR, `run on ${M} with its state folder (got ${JSON.stringify(rvRuns())})`);
+  check(g.__issued.some((x) => x.kind === "read" && x.on === M && x.path === `${RDIR}/reviews.json`), "reviews.json read on the space's machine");
+};
+
+cases["RV213-9-tasks"] = async () => { // R8: each review tied to its tasks, both ways
+  const tasks = [...rvTasks(), { id: "t-3", title: "Three", state: "queued", links: [{ label: "CR", url: `${CRU("CR-123456")}/revisions/2` }, { url: CRU("CR-777777") }] },
+    { id: "t-5", title: "Five", state: "queued" }];
+  const archive = [{ id: "t-9", title: "Nine", state: "done", updated: "2027-01-01T00:00:00Z", changeRequest: { id: "CR-999999" } }];
+  const items = [rvCR("CR-123456", { tasks: ["t-1", "t-3", "t-gone"] }), rvCR("CR-888888", { tasks: ["t-5"] }), rvCR("CR-999999", { tasks: ["t-9"], state: "merged" }),
+    rvCR("CR-777777", { tasks: ["t-3"], error: "CR-777777 not found or not visible to you" })];
+  const v = await reviewsWorld({ reviews: rvDoc(items), tasks, archive });
+  let { text, clicks } = look(v);
+  check((text.match(/Review CR-123456/g) ?? []).length === 1, "one row for the CR both tasks name");
+  check(Boolean(clicks["reviews-task-CR-123456-0"]) && Boolean(clicks["reviews-task-CR-123456-1"]) && !clicks["reviews-task-CR-123456-2"] && /t-gone/.test(text),
+    `t-1 and t-3 links, t-gone plain (have ${Object.keys(clicks).filter((k) => k.startsWith("reviews-task"))}; ${text.slice(0, 500)})`);
+  check(!/CR-888888/.test(text), "a review whose task no longer names it is not drawn");
+  check(/Review CR-999999/.test(text) && Boolean(clicks["reviews-task-CR-999999-0"]), "an archived task's review, linked");
+  await click(v, "reviews-task-CR-123456-1"); await settle(); look(v);
+  check(g.__shared["project-agent.show"]?.task === "t-3" && v.view === "tasks" && v.open.has("t-3"), `the row's task link opens t-3 (got ${JSON.stringify(g.__shared["project-agent.show"])}, view ${v.view})`);
+  // The task cards: one line per review of the task; "not read yet" without a row; none for a link removed.
+  for (const id of ["t-1", "t-2", "t-3", "t-5", "t-9"]) v.open.add(id);
+  v.folded.delete("done"); v.view = "tasks";
+  text = textOf(v);
+  check((text.match(/approvals 1\/2 · unresolved 3 · checks failing: A, B/g) ?? []).length >= 3, `t-1, t-3 and t-9 cards show the facts (got ${text})`);
+  check(/owner\/repo#12 \| not read yet/.test(text), `t-2: a link and no row says not read yet (got ${text})`);
+  check(/CR-777777 not found or not visible to you/.test(text), "a review's error on the card");
+  check(!/CR-888888/.test(text), "t-5: no line for a link it no longer has");
+  check(/merged/.test(text), "the archived task's review state");
+  // reviewsOf, pure.
+  const RV = await RVM();
+  const rows = RV.reviewRows({ doc: JSON.parse(rvDoc(items)) }, [...tasks, ...archive], T0, RV.reviewMatcher({ reviewLinks: RVLINKS }));
+  check(JSON.stringify(RV.reviewsOf(rows, "t-3").map((x) => [x.key, Boolean(x.row)])) === JSON.stringify([["CR-123456", true], ["CR-777777", true]]), `reviewsOf t-3 (got ${JSON.stringify(RV.reviewsOf(rows, "t-3").map((x) => x.key))})`);
+  check(JSON.stringify(RV.reviewsOf(rows, "t-2").map((x) => [x.key, x.row])) === JSON.stringify([["owner/repo#12", null]]), "reviewsOf t-2: not read yet");
+  check(RV.reviewsOf(rows, "t-5").length === 0 && RV.reviewsOf(rows, "t-gone").length === 0, "none for t-5 and t-gone");
+};
+
+cases["RV213-10-stale"] = async () => { // R5 times: age against the panel's now; future is age 0; unparsable and missing are stale
+  const RV = await RVM();
+  const st = (r) => RV.reviewRows(r, [], T0).stale;
+  const doc = (written) => ({ doc: { version: 1, written, items: [] } });
+  check(st(doc(rvIso(9 * 60000))) === false && st(doc(rvIso(11 * 60000))) === true, "9 minutes fresh, 11 stale");
+  check(st(doc(new Date(T0 + 86400000).toISOString())) === false, "future: age 0");
+  check(st(doc("nope")) === true && st(doc(null)) === true && st({ missing: true }) === true && st({ error: "x" }) === true, "unparsable, missing, broken: stale");
+  check(st(null) === false && st(TIMED_OUT_STUB) === false, "loading: not stale (nothing known)");
+};
+const TIMED_OUT_STUB = Object.freeze({ timedOut: true });
 
 // ---- t-097 J2: the person's task order and the category moves in the Tasks tab ----
 // The shared cases files, read when a case runs (test_panel_shards copies this file without tests/samples and only lists it).
