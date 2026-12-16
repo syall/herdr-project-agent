@@ -1753,7 +1753,7 @@ def dry_merge(Q, ctx, rec, card, option, now_at):
         if rec["entries"].index(e) != k:
             ahead = rec["entries"][k]["task"] if k < len(rec["entries"]) else "?"
             return merged, {"task": e["task"], "why": "an entry ahead of it ({}) is not on this card; it merges first".format(ahead)}, squashed
-        if merged and squashed and squashed[-1] == merged[-1]["task"]:
+        if squashed:
             return merged, {"task": e["task"], "why": "it sits on the tip of {}, which the merge squashes into one commit: it "
                             "merges on a later run, after pa-queue restack and pa-gate {}".format(merged[-1]["task"], e["task"])}, squashed
         probe = dict(e, approval=Q.approval_for(card.get("id"), dict(card, answered=now_at, answer=option["label"]), e))

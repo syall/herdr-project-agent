@@ -570,12 +570,17 @@ def tool_rebase(ctx, entry, new_tip, onto, data=None, rec=None):
     """Rebase entry's branch onto new_tip from its recorded base: 'done', 'conflict' (aborted: back at the old tip) or
     'stuck' (it could not be undone). The old tip is journalled, and recorded in queue.json when the entry is in it,
     before git runs. A squash that did not merge (unsquashed) is undone first: the branch goes back to the commit it
-    replaced, with the same tree, and those commits are rebased (the merge squashes them again)."""
+    replaced, with the same tree, the entry takes that commit as its tip (saved with the move; resume_squash takes it
+    when a run stopped in between), and those commits are rebased (the merge squashes them again)."""
     tree, tip, base = entry["worktree"], ctx.tip(entry["branch"]), entry["base"]
     old = unsquashed(ctx, entry, tip)[0]
     if old != tip:
-        ctx.journal_now("unsquash", entry, **{"from": tip, "to": old})
-        squash_ref(ctx, entry, old, tip)
+        err = squash_ref(ctx, entry, old, tip, "pa-queue unsquash")
+        ctx.journal_now("unsquash", entry, **{"from": tip, "to": old, "moved": err is None, "why": err})
+        if err is None:
+            entry["tip"] = old
+            if data is not None:
+                save(ctx, data, rec)
         tip = ctx.tip(entry["branch"])
     r = pa_hooks.content_record(ctx.run, ctx.repo, tip, entry.get("onto") or onto, base)
     if not r.get("error") and r["base"] != tip:
@@ -1013,9 +1018,9 @@ def restack(ctx, data, rec, dry=False):
             for later in rec["entries"][rec["entries"].index(e):]:
                 set_state(ctx, later, "invalidated", "restack stopped at {}".format(e["task"]))
             break
-        old = tip
         result = tool_rebase(ctx, e, prev_tip, prev, data, rec)
         last = e["rebases"][-1]
+        old = last["from"]  # where the rebase started: the tip, or the commit an undone squash put the branch back at
         if result == "stuck":
             last.update(result="conflict", to=ctx.tip(e["branch"]))
             leave(ctx, rec, e, "the rebase could not be undone: {} needs a person".format(e["worktree"]))
@@ -2182,11 +2187,11 @@ def squash(ctx, data, rec, e, main_tip):
     return take_squash(ctx, data, rec, e, new, main_tip)
 
 
-def squash_ref(ctx, e, new, tip):
+def squash_ref(ctx, e, new, tip, subject="pa-queue squash"):
     """The one ref move besides rebase and the fast-forward: e's branch from tip to new, refused by git unless the
-    branch is at tip; tip and new have the same tree (a squash, or the undoing of one). None when it moved, else
-    why not."""
-    code, _out, err = ctx.s.git(e["worktree"], ["update-ref", "-m", "pa-queue squash", "refs/heads/" + e["branch"], new, tip])
+    branch is at tip; tip and new have the same tree (a squash, or the undoing of one); subject is the reflog's line.
+    None when it moved, else why not."""
+    code, _out, err = ctx.s.git(e["worktree"], ["update-ref", "-m", subject, "refs/heads/" + e["branch"], new, tip])
     if code or ctx.tip(e["branch"]) != new:
         return pa_hooks.clean(err).strip()[-200:] or "the branch is not at it"
     return None
@@ -2206,9 +2211,17 @@ def take_squash(ctx, data, rec, e, new, main_tip):
 
 def resume_squash(ctx, data, rec, e):
     """A run that stopped after the squash moved the branch but before the entry took it: the branch is at the commit
-    the last squash record made, from the entry's tip, with its tree, on its ontoTip; the entry takes it now."""
+    the last squash record made, from the entry's tip, with its tree, on its ontoTip; the entry takes it now. A run
+    that stopped after the restack undid that squash but before the entry took the undo: the entry is at the squash,
+    the branch at the commit it replaced, with its tree; the entry takes that commit back."""
     last = (e.get("rebases") or [None])[-1]
     tip = ctx.tip(e.get("branch"))
+    if isinstance(last, dict) and last.get("result") == "squash" and tip and tip != e.get("tip") \
+            and (last.get("from"), last.get("to")) == (tip, e.get("tip")) and ctx.tree(tip) == ctx.tree(last["to"]):
+        ctx.journal_now("unsquash-taken", e, **{"from": last["to"], "to": tip})
+        e["tip"] = tip
+        save(ctx, data, rec)
+        return
     if not isinstance(last, dict) or last.get("result") != "squash" or not tip or tip == e.get("tip") \
             or (last.get("from"), last.get("to")) != (e.get("tip"), tip) or ctx.tree(tip) != ctx.tree(last["from"]) \
             or not last.get("ontoTip") or ctx.out("rev-parse", tip + "^") != last["ontoTip"]:
