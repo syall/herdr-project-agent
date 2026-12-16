@@ -1042,7 +1042,8 @@ class R3Round3(Base):
         self.no_ledger()
         self.prev([{"key": "RV-123456", "kind": "cr", "title": "first"}, {"key": "RV-123456", "kind": "cr", "title": "second"}])
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual([(i["key"], i["title"]) for i in self.doc()["items"]], [("RV-123456", "first")])
+        # Round 4 (VERIFY r3 F1): the normal path keeps the last row per key, so this path does too.
+        self.assertEqual([(i["key"], i["title"]) for i in self.doc()["items"]], [("RV-123456", "second")])
 
     def test_r2_deep_profile_reads_as_no_profile(self):
         self.ledger([task("t-1", links=["https://github.com/a/b/pull/1"], cr={"id": "RV-123456"})])
@@ -1086,6 +1087,84 @@ class R3Round3(Base):
         for host in ("x", "a-b\\.c0\\.com", "1\\.2"):
             url = "^https://%s/r/(RV-[0-9]{6,10})$" % host
             self.assertNotEqual(self.tool.review_links({"reviewLinks": {"id": LINKS["id"], "url": url}}), self.tool.NO_LINKS, url)
+
+
+class R2Round4(Base):
+    """Round 4: the ledger-unreadable path keeps what the normal path keeps. VERIFY r3 F1 (a duplicate key keeps the
+    last row, as the normal path's `previous` does), VERIFY r3 F2 (the same MAX_REVIEWS cap and `more` count), REVIEW
+    r3 F1 (a CR row is dropped when the profile has no usable reviewLinks, as the normal path lists no CR then)."""
+
+    def prev(self, items):
+        self.write(os.path.join(self.state, "reviews.json"), {"version": 1, "items": items})
+
+    def no_ledger(self):
+        self.write(os.path.join(self.state, "ledger.json"), "not json")
+
+    def dups(self):
+        final = {"key": "RV-123456", "kind": "cr", "state": "merged", "fetched": "2026-12-01T00:00:00Z"}
+        self.prev([dict(final, title="first"), {"key": "a/b#1", "kind": "pr", "url": "https://github.com/a/b/pull/1", "state": "open"},
+                   dict(final, title="second")])
+
+    def test_r2_duplicate_key_keeps_the_same_row_on_both_paths(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.dups()
+        self.assertEqual(self.run_main(), 0)
+        normal = self.items()["RV-123456"]["title"]
+        self.assertEqual(normal, "second")
+        self.assertEqual(self.log(), [])
+        self.no_ledger()
+        self.dups()
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.items()["RV-123456"]["title"], normal)
+
+    def test_r2_duplicate_key_whose_last_row_does_not_parse_is_dropped(self):
+        # The normal path takes the last row and drops its fields when its kind differs; with no ledger row to
+        # list it from, the kept row is dropped (not replaced by the earlier one).
+        self.no_ledger()
+        self.prev([{"key": "RV-123456", "kind": "cr", "title": "first"}, {"key": "RV-123456", "kind": "pr"}])
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.doc()["items"], [])
+
+    def test_r2_unreadable_ledger_caps_items_and_counts_more(self):
+        self.no_ledger()
+        n = self.tool.MAX_REVIEWS + 5
+        self.prev([{"key": "a/b#%d" % k, "kind": "pr", "url": "https://github.com/a/b/pull/%d" % k, "state": "open"}
+                   for k in range(1, n + 1)]
+                  + [{"key": "bad", "kind": "pr"}])
+        self.assertEqual(self.run_main(), 0)
+        doc = self.doc()
+        self.assertEqual([i["key"] for i in doc["items"]], ["a/b#%d" % k for k in range(1, self.tool.MAX_REVIEWS + 1)])
+        self.assertEqual(doc["more"], 5)
+
+    def test_r2_cap_and_more_match_on_both_paths(self):
+        n = self.tool.MAX_REVIEWS + 3
+        self.ledger([task("t-%d" % k, updated="2026-12-%02dT00:00:00Z" % (k % 28 + 1),
+                          links=["https://github.com/a/b/pull/%d" % k]) for k in range(1, n + 1)])
+        self.assertEqual(self.run_main(), 0)
+        normal = self.doc()
+        self.assertEqual((len(normal["items"]), normal["more"]), (self.tool.MAX_REVIEWS, 3))
+        self.no_ledger()
+        self.assertEqual(self.run_main(), 0)
+        doc = self.doc()
+        self.assertEqual([i["key"] for i in doc["items"]], [i["key"] for i in normal["items"]])
+        self.assertEqual(doc["more"], 0)  # the file held 50 rows: none past the cap
+
+    def test_r2_unreadable_ledger_drops_cr_rows_without_review_links(self):
+        self.no_ledger()
+        self.prev([{"key": "RV-123456", "kind": "cr", "url": "https://reviews.example.com/r/RV-123456", "state": "open"},
+                   {"key": "a/b#1", "kind": "pr", "url": "https://github.com/a/b/pull/1", "state": "open"}])
+        for prof in ({"name": "p1"}, {"name": "p1", "reviewLinks": {"id": "("}}):
+            self.profile(prof)
+            self.assertEqual(self.run_main(), 0)
+            self.assertEqual(sorted(self.items()), ["a/b#1"], prof)
+            self.prev([{"key": "RV-123456", "kind": "cr", "url": "https://reviews.example.com/r/RV-123456"},
+                       {"key": "a/b#1", "kind": "pr", "url": "https://github.com/a/b/pull/1", "state": "open"}])
+
+    def test_r2_normal_path_lists_no_cr_without_review_links(self):
+        self.profile({"name": "p1"})
+        self.ledger([task("t-1", cr={"id": "RV-123456"}, links=["https://github.com/a/b/pull/1"])])
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(sorted(self.items()), ["a/b#1"])
 
 
 if __name__ == "__main__":
