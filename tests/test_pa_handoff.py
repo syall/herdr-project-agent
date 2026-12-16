@@ -637,15 +637,18 @@ class Brief(Base):
         self.assertEqual(lr("## Round 9 recheck\nOLD\n## Round 10 recheck (diff a..b)\nNEW\n"),
                          ("## Round 10 recheck (diff a..b)", "NEW\n"))
         self.assertEqual(lr("## j2 Round 2 (diff a..b)\nX\n")[0], "## j2 Round 2 (diff a..b)")
-        self.assertEqual(lr("### Round 2\nX\n"), ("### Round 2", "X\n"))  # REVIEW r3 F2: any level
-        self.assertEqual(lr("### Round 2\nA\n### Round 3 recheck\nB\n")[0], "### Round 3 recheck")
+        self.assertEqual(lr("# Round 2\nA\n# Round 3 recheck\nB\n"), ("# Round 3 recheck", "B\n"))  # REVIEW r3 F2
+        # A '### ... Round <n>' heading is a subsection (every one in this space's evidence is, e.g. '### Round 1
+        # findings' under a '## J1 round 2'): it neither starts nor cuts a round.
+        self.assertEqual(lr("### Round 2\nX\n")[0], None)
+        self.assertEqual(lr("## J1 round 2\nA\n### Round 1 findings\nB\n")[0], None)
         self.assertEqual(lr("   ## Round 2\nX\n")[0], "   ## Round 2")  # up to 3 spaces (CommonMark)
         self.assertEqual(lr("    ## Round 2\nX\n")[0], None)  # 4 spaces: code, not a heading
         self.assertEqual(lr("#Round 2\nX\n")[0], None)  # no space: not a heading
-        # A Round subsection inside a round (### Round 1 findings) does not cut the round: the last Round heading at
-        # the highest level the file uses for them is the round.
-        self.assertEqual(lr("# Round 1\nOLD\n# Round 2\nNEW\n### Round 1 findings\nCLOSED\n"),
-                         ("# Round 2", "NEW\n### Round 1 findings\nCLOSED\n"))
+        # A '## Round 1 findings' inside a '# Round 2' does not cut it: the last Round heading at the highest level
+        # the file uses for them is the round.
+        self.assertEqual(lr("# Round 1\nOLD\n# Round 2\nNEW\n## Round 1 findings\nCLOSED\n"),
+                         ("# Round 2", "NEW\n## Round 1 findings\nCLOSED\n"))
 
     def test_plan_fence_lines_are_not_headings(self):
         vs = pa_handoff.verification_section
