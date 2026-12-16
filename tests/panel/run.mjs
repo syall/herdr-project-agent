@@ -7751,7 +7751,7 @@ cases["RV213-9-tasks"] = async () => { // R8: each review tied to its tasks, bot
   check(/merged/.test(text), "the archived task's review state");
   // reviewsOf, pure.
   const RV = await RVM();
-  const rows = RV.reviewRows({ doc: JSON.parse(rvDoc(items)) }, [...tasks, ...archive], T0, RV.reviewMatcher({ reviewLinks: RVLINKS }));
+  const rows = RV.reviewRows({ doc: JSON.parse(rvDoc(items)) }, [...tasks, ...archive], RV.reviewMatcher({ reviewLinks: RVLINKS }));
   check(JSON.stringify(RV.reviewsOf(rows, "t-3").map((x) => [x.key, Boolean(x.row)])) === JSON.stringify([["CR-123456", true], ["CR-777777", true]]), `reviewsOf t-3 (got ${JSON.stringify(RV.reviewsOf(rows, "t-3").map((x) => x.key))})`);
   check(JSON.stringify(RV.reviewsOf(rows, "t-2").map((x) => [x.key, x.row])) === JSON.stringify([["owner/repo#12", null]]), "reviewsOf t-2: not read yet");
   check(RV.reviewsOf(rows, "t-5").length === 0 && RV.reviewsOf(rows, "t-gone").length === 0, "none for t-5 and t-gone");
@@ -7765,7 +7765,7 @@ cases["RV213-10-manual"] = async () => { // R6 (round 2, the person: manual only
     look(v); await settle(); advance(11 * 60000); v.reload(cx); await settle(); look(v); await settle(); advance(60 * 60000); look(v); await settle();
     check(rvRuns().length === 0, `${String(reviews).slice(0, 60)}: no automatic run (got ${rvRuns().length})`);
   }
-  check(RV.reviewRows(null, [], T0).state === "loading" && RV.reviewRows(TIMED_OUT, [], T0).state === "loading", "nothing read yet, or a give-up: loading");
+  check(RV.reviewRows(null, []).state === "loading" && RV.reviewRows(TIMED_OUT, []).state === "loading", "nothing read yet, or a give-up: loading");
 };
 
 cases["RV213-11-run-fails"] = async () => { // R6: a refused start and an unexpected exec error (VERIFY limit 3)
