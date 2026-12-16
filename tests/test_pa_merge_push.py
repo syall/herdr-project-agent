@@ -1806,5 +1806,76 @@ class A14PushBatch(Standing):
         self.assertNotIn("t-B", out["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
+    # round 5 (VERIFY-push-gate r4 F1 = REVIEW r4 F2): the pushed (task, job)'s own merges in the batch get the same
+    # ancestor check as any other (task, job)'s earlier merges, against the commit its gate pins (the push commit).
+    # gather never builds such a batch (queue_labels only takes a tip the push commit holds), so the batch is
+    # widened here with a merge of the pushed task at a commit the push does not hold.
+    def test_r5_the_pushed_tasks_own_merge_the_push_does_not_hold_refuses(self):
+        self.joined("t-A", "fa.txt")
+        self.passed("t-A")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        sh(self.proj, "git", "branch", "side", self.m0)
+        sh(self.proj, "git", "checkout", "-q", "side")
+        write(os.path.join(self.proj, "fside.txt"), "side\n")
+        sh(self.proj, "git", "add", "fside.txt")
+        sh(self.proj, "git", "commit", "-q", "-m", "side")
+        side = self.ref("side")
+        sh(self.proj, "git", "checkout", "-q", "main")
+        real = pa_push.queue_labels
+
+        def wider(s, path, remote, commit, merged):
+            labels, batch = real(s, path, remote, commit, merged)
+            return labels, [{"task": "t-A", "job": None, "tip": side, "count": 1}] + batch
+
+        with pa_push.push_lock(self.dir), mock.patch.object(pa_push, "queue_labels", wider):
+            with self.assertRaises(pa_push.Refused) as e:
+                pa_push.plan_card(self.dir, SPACE, "t-A", self.proj)
+        self.assertEqual(e.exception.check, "C8e", e.exception.message)
+        self.assertIn(side, e.exception.message)
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
+    def test_r5_the_pushed_tasks_own_merges_held_by_the_push_go_through(self):  # pin: the queue path, merged twice
+        self.merged_twice()
+        with pa_push.push_lock(self.dir):
+            card, _replaced = pa_push.plan_card(self.dir, SPACE, "t-A", self.proj)
+        self.assertEqual([i["task"] for i in card["push"].get("batch") or []], ["t-A", "t-A"], card["push"])
+        report = self.check(card["id"])
+        self.assertTrue(report["ok"], report)
+
+    # round 5 (REVIEW-push-gate r4 F1 = VERIFY r4 F2): "oldest first" is by each (task, job)'s first merge: a batch
+    # A1, B1, A2, C with A and B both failing names A
+    def merge_next(self, tid, f, text=None):
+        if text is None:
+            self.joined(tid, f)
+        else:  # the next round starts from main, which holds t-B now (as a worker's rebase would)
+            sh(self.trees[tid], "git", "reset", "-q", "--hard", self.ref("main"))
+            self.change(tid, f, text)
+            self.checked(tid)
+            self.assertEqual(self.gate(tid)[0], 0)
+            self.add(tid)
+        self.passed(tid)
+        code, out, err = self.smerge()
+        if self.standing_merged()[-1:] != [tid] and (self.entry(tid).get("needs") or {}):
+            self.independence(tid)
+            code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged()[-1:], [tid], out + err)
+
+    def test_r5_oldest_first_is_by_the_first_merge(self):
+        self.merge_next("t-A", "fa.txt")
+        self.merge_next("t-B", "fb.txt")
+        self.merge_next("t-A", "fa2.txt", "round 2\n")
+        self.merge_next("t-C", "fc.txt")
+        self.assertEqual(self.standing_merged(), ["t-A", "t-B", "t-A", "t-C"])
+        self.change("t-A", "fa.txt", "later\n")
+        self.change("t-B", "fb.txt", "later\n")
+        code, out = self.spush()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["refusal"]["check"], "C8a", out)
+        self.assertIn("for t-A job main", out["refusal"]["message"])
+        self.assertNotIn("t-B", out["refusal"]["message"])
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
+
 if __name__ == "__main__":
     unittest.main()
