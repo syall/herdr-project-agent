@@ -116,6 +116,12 @@ def quoted(text):
     return re.sub("[\ud800-\udfff]", lambda m: "\\u{:04x}".format(ord(m.group())), json.dumps(text, ensure_ascii=False))
 
 
+def blank(text):
+    """Only JSON's own white space (RFC 8259: space, tab, LF, CR): what "empty" means here and in places.js and tasks.js
+    (str.strip and String.trim each strip more, and not the same more). t-211 rules round 2."""
+    return not text.strip(" \t\n\r")
+
+
 def no_constant(name):
     raise ValueError("{} is not JSON".format(name))
 
@@ -125,7 +131,7 @@ def read_space(text):
     Infinity included, as JSON.parse), empty, or not a version 1 object: the defaults and one note."""
     if text is None:
         return defaults()
-    if not text.strip():
+    if blank(text):
         return defaults("space.json is empty; the default limits are used")
     try:
         doc = json.loads(text, parse_constant=no_constant)
@@ -146,7 +152,7 @@ def read_order(text):
         return None, "unreadable", ORDER_WHY["unreadable"]
     if text is None:
         return None, "missing", ORDER_WHY["missing"]
-    if not text.strip():
+    if blank(text):
         return None, "empty", ORDER_WHY["empty"]
     try:
         doc = json.loads(text)
@@ -221,7 +227,7 @@ def read_task_order(text):
         return None, "unreadable", TASK_ORDER_WHY["unreadable"]
     if text is None:
         return None, "missing", None
-    if not text.strip():
+    if blank(text):
         return None, "empty", TASK_ORDER_WHY["empty"]
     try:
         doc = json.loads(text)

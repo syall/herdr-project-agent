@@ -26,7 +26,7 @@ const stamp = () => new Date(Date.now()).toISOString().replace(/\.\d+Z$/, "Z");
 export function readTaskOrder(text) {
   const bad = (error) => ({ error, line: error === "missing" ? "order: the Project Agent's" : `task order unreadable: ${WHY[error]}; the Project Agent's order is used`, order: [], last: [], updated: null, doc: null });
   if (text === null || text === undefined) return bad("missing");
-  if (!String(text).trim()) return bad("empty");
+  if (/^[ \t\n\r]*$/.test(String(text))) return bad("empty"); // JSON white space only, as pa_places.py (t-211 rules round 2)
   let doc;
   try { doc = JSON.parse(text); } catch { return bad("not-json"); }
   if (!obj(doc)) return bad("not-object");

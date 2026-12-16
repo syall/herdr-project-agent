@@ -616,8 +616,10 @@ def rules_places(doc):
 
 def migrate_places(directory):
     """Write space.json from the places of rules.json, once: only when there is no space.json (a link or a folder
-    counts as one) and rules.json is a file (not a link) of a rules list that names places. Never replaces a file.
-    Returns the journal line it appended, or None."""
+    counts as one) and rules.json is a file (not a link) of a rules list that names places. Never replaces a file, and
+    never ends the launch: a write the file system refuses leaves no space.json (the defaults, the next launch tries
+    again); a journal it cannot append to keeps the move (t-211 rules round 2). Returns the journal line it appended
+    (or meant to), or None."""
     target, source = os.path.join(directory, SETTINGS_FILE), os.path.join(directory, "rules.json")
     if os.path.lexists(target) or os.path.islink(source):
         return None
@@ -631,22 +633,54 @@ def migrate_places(directory):
     places, ids = rules_places(doc)
     if not places:
         return None
-    fd, tmp = tempfile.mkstemp(prefix="." + SETTINGS_FILE + ".", dir=directory)
+    text = json.dumps({"version": 1, "places": places}, indent=2) + "\n"
+    if not settings_create(directory, target, text):
+        return None
+    line = {"at": now(), "by": "launcher", "migrated": "places", "places": places, "from": ids}
     try:
+        with open(os.path.join(directory, "journal.jsonl"), "a") as journal:
+            journal.write(json.dumps(line) + "\n")
+    except OSError:
+        pass
+    return line
+
+
+def settings_create(directory, target, text):
+    """Create target with text, never replacing anything there (True: written). A whole temp file linked into place;
+    where the file system has no hard links (or no room for the temp file), the file made with O_EXCL and written."""
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(target) + ".", dir=directory)
         with os.fdopen(fd, "w") as out:
-            out.write(json.dumps({"version": 1, "places": places}, indent=2) + "\n")
+            out.write(text)
             out.flush()
             os.fsync(out.fileno())
-        try:
-            os.link(tmp, target)  # fails when a space.json appeared meanwhile: it is kept
-        except FileExistsError:
-            return None
+        os.link(tmp, target)  # fails when one appeared meanwhile: it is kept
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        pass
     finally:
-        os.unlink(tmp)
-    line = {"at": now(), "by": "launcher", "migrated": "places", "places": places, "from": ids}
-    with open(os.path.join(directory, "journal.jsonl"), "a") as journal:
-        journal.write(json.dumps(line) + "\n")
-    return line
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    except OSError:  # FileExistsError included: one appeared meanwhile, it is kept
+        return False
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(text)
+        return True
+    except OSError:
+        try:
+            os.unlink(target)  # the file this call made, half written
+        except OSError:
+            pass
+        return False
 
 
 def places_notes(directory):

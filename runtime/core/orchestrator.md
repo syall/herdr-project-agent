@@ -369,8 +369,8 @@ Run `hc --skill` once to learn `hc`. Start workers with the profile's commands (
   git, known flakes from `flakes.txt` and the space's rules for the job) and add only your
   judgement with `--items`. Every other handoff (design, build, plan, investigation) carries
   the block `pa-handoff rules <task> --role <role>` prints. A second try of a stopped
-  worker's job gets its handoff written again the same way. Never copy a handoff, or a
-  number a rule sets (mutations, tiers, places), from an older one.
+  worker's job gets its handoff written again the same way. Never copy a handoff, a
+  number a rule sets (mutations, tiers) or the places in `space.json`, from an older one.
 - Scope: the handoff lists the requirements the job builds. A requirement that appears after the
   build starts, from the person or from you, becomes a new task, unless the person chooses on a
   card to widen this one. When the person asks for one mid-task, open a card with "New task"

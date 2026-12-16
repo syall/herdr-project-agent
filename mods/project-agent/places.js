@@ -61,10 +61,16 @@ export function limitsFrom(doc) {
   return out;
 }
 
+// JSON's own white space (RFC 8259): what "empty" means here and in pa_places.py (str.strip and String.trim each strip
+// more, and not the same more: \x1c-\x1f, \x85, U+FEFF). t-211 rules round 2.
+export const blank = (text) => /^[ \t\n\r]*$/.test(String(text));
+
 // The text with every number token that has a fraction or an exponent (outside strings) made a string, so JSON.parse
-// keeps 8.0 and 1e3 apart from 8 and 1000, as Python's json reads them (floats).
-function floatsAsText(text) {
-  const num = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+// keeps 8.0 and 1e3 apart from 8 and 1000, as Python's json reads them (floats). Tokens follow JSON's number grammar
+// (no leading zero: 08.5 stays invalid), and one in a key's place (before a colon) is left as it is, so JSON.parse
+// still refuses the file, as Python does (t-211 rules round 2). mark: put before each quoted token (settingsText's).
+function floatsAsText(text, mark = "") {
+  const num = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y, key = /[ \t\n\r]*:/y;
   let out = "", i = 0;
   while (i < text.length) {
     const c = text[i];
@@ -72,7 +78,11 @@ function floatsAsText(text) {
     if (c === "-" || (c >= "0" && c <= "9")) {
       num.lastIndex = i;
       const m = num.exec(text);
-      if (m) { out += /[.eE]/.test(m[0]) ? JSON.stringify(m[0]) : m[0]; i += m[0].length; continue; }
+      if (m) {
+        key.lastIndex = i + m[0].length;
+        out += /[.eE]/.test(m[0]) && !key.test(text) ? JSON.stringify(mark + m[0]) : m[0];
+        i += m[0].length; continue;
+      }
     }
     out += c; i++;
   }
@@ -83,7 +93,7 @@ function floatsAsText(text) {
 // Not JSON, empty, or not a version 1 object: the defaults and one note.
 export function readSpace(text) {
   if (text === null || text === undefined) return defaults();
-  if (!String(text).trim()) return defaults(`space.json is empty${USED}`);
+  if (blank(text)) return defaults(`space.json is empty${USED}`);
   let doc;
   try { doc = JSON.parse(floatsAsText(String(text))); } catch { return defaults(`space.json is not valid JSON${USED}`); }
   return limitsFrom(doc);
@@ -92,8 +102,9 @@ export function readSpace(text) {
 // The three limit fields of the Places section (label, placeholder: the default).
 export const FIELDS = [["working", "Working", "4 (default)"], ["no-test", "No-test extra", "0 (default)"], ["suite", "Suite step", "none (default)"]];
 // { text, error }: space.json's new text from the fields ({ working, "no-test", suite }: what was typed; empty: the
-// default, not written) over the text read (old; null: no file). A version 1 object keeps its other keys; any other
-// file is replaced whole. A field that is not a whole number: { text: null, error }.
+// default, not written) over the text read (old; null: no file). A file readSpace reads as a version 1 object keeps its
+// other keys, their numbers as written (8.0 stays 8.0); any other file is replaced whole. A field that is not a whole
+// number: { text: null, error }.
 export function settingsText(old, fields) {
   const places = {};
   for (const [k, label] of FIELDS) {
@@ -102,10 +113,24 @@ export function settingsText(old, fields) {
     if (!/^\d+$/.test(v) || !Number.isSafeInteger(Number(v))) return { text: null, error: `${label}: a whole number 0 or more, or empty for the default` };
     places[k] = Number(v);
   }
-  let doc = null;
-  try { doc = old === null || old === undefined ? null : JSON.parse(old); } catch { doc = null; }
+  const { doc, mark } = old === null || old === undefined || blank(old) ? { doc: null, mark: "" } : markedFloats(String(old));
   const base = obj(doc) && doc.version === 1 ? doc : {};
-  return { text: `${JSON.stringify({ ...base, version: 1, places }, null, 2)}\n`, error: null };
+  const text = JSON.stringify({ ...base, version: 1, places }, null, 2);
+  // Each marked string back to its number token (no string or key of the file holds the mark, so only those match).
+  const marked = new RegExp(`"${JSON.stringify(mark).slice(1, -1).replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}(-?[0-9][0-9.eE+-]*)"`, "g");
+  return { text: `${mark ? text.replace(marked, "$1") : text}\n`, error: null };
+}
+// { doc, mark }: the text parsed as readSpace parses it, each fraction or exponent token a string of mark + the token
+// (mark: \u0000f:, made longer until no string or key of the file holds it); doc null when it is not JSON.
+function markedFloats(text) {
+  let plain;
+  try { plain = JSON.parse(floatsAsText(text)); } catch { return { doc: null, mark: "" }; }
+  const strs = [];
+  const walk = (v) => { if (typeof v === "string") strs.push(v); else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { strs.push(k); walk(x); } };
+  walk(plain);
+  let mark = "\u0000f:";
+  while (strs.some((x) => x.includes(mark))) mark = `\u0000${mark}`;
+  return { doc: JSON.parse(floatsAsText(text, mark)), mark };
 }
 // What the three fields start with: the file's number for a kind it sets, else empty (the default).
 export function fieldValues(settingsLoad) {
@@ -119,7 +144,7 @@ export function fieldValues(settingsLoad) {
 export function readOrder(text) {
   const bad = (error) => ({ start: null, error, line: error === "missing" ? "no start order yet; the Project Agent's order is used" : `start order unreadable: ${ORDER_WHY[error]}; the Project Agent's order is used`, doc: null });
   if (text === null || text === undefined) return bad("missing");
-  if (!String(text).trim()) return bad("empty");
+  if (blank(text)) return bad("empty");
   let doc;
   try { doc = JSON.parse(text); } catch { return bad("not-json"); }
   if (!obj(doc)) return bad("not-object");
