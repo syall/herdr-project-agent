@@ -469,10 +469,9 @@ def read_cr(run, reader, key):
     if code == "too long":
         return None, "CR answer not understood", False
     if code != 0:
-        text = err + "\n" + out
-        if reader["signIn"] and reader["signIn"][0].search(text):
+        if reader["signIn"] and reader["signIn"][0].search(err):
             return None, clean(reader["signIn"][1].replace("{machine}", run.machine)), True
-        if reader["notFound"] and reader["notFound"].search(text):
+        if reader["notFound"] and reader["notFound"].search(err):
             return None, "%s not found or not visible to you" % key, True
         return None, clean(err) or clean(out) or "%s failed (exit %s)" % (clean(os.path.basename(reader["argv"][0]), 60), code), True
     answer = json_object(out)
