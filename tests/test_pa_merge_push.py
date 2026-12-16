@@ -1323,6 +1323,34 @@ class LimitForms(unittest.TestCase):
                 "## Round 3 (diff b..c)\n- F1 **Recorded limit**: NEW\n")
         self.assertEqual(self.limits(text), "F1 **Recorded limit**: NEW")
 
+    # REVIEW r5 F1, VERIFY r5 F1: lines the free-form reader over-lists; under the one form they are prose.
+    OVER = ["Recorded limits from round 1 (F2, F3): carried", "- F1 — Must fix. Recorded limit downgraded",
+            "**Verdict: pass. Recorded limits: none**", "**Verdict. Recorded limits are carried.**",
+            "- R1 Recorded limits must be listed in the report", "### V3 Recorded limits",
+            "*Recorded limits are accepted per r-finish-tasks.*", "- round 4 Recorded limits stand",
+            "- F4 **Recorded limit**: an old-form line", "- REVIEW F5 [Recorded limit] not the form",
+            "  - F6 [Recorded limit] indented", "- F7 [recorded limit] lower case", "- F8 [Recorded limit]",
+            "- F9 [Recorded limit]: a colon is not the form"]
+
+    def test_fixed_form_lists_only_its_recorded_limit_lines(self):
+        body = "\n".join(self.OVER) + "\n- F1 [Must fix] a\n- F2 [Recorded limit] KEEP\n- F3 [Nit] n\n```\n" \
+            "- F10 [Recorded limit] FENCED\n```\n"
+        self.assertEqual(self.limits("## Round 6 review\n" + body), "F2 [Recorded limit] KEEP")
+        self.assertEqual(self.limits("# t-x review\n" + body), "F2 [Recorded limit] KEEP")  # no heading: the lines
+        self.assertEqual(self.limits("## Round 5 review (diff a..b)\n- F1 **Recorded limit**: OLD\n## Round 6 check\n"
+                                     "- F1 [Recorded limit] NEW\n- F12 [Recorded limit] TWO\n"),
+                         "F1 [Recorded limit] NEW\nF12 [Recorded limit] TWO")
+
+    def test_a_file_with_the_form_lists_none_from_a_round_without_findings(self):
+        self.assertEqual(self.limits("## Round 5 check\n- F1 [Recorded limit] OLD\n## Round 6 verify\n" +
+                                     "\n".join(self.OVER) + "\n"), "")
+
+    def test_a_file_before_the_form_is_read_as_before(self):  # old evidence of tasks in flight
+        self.assertEqual(self.limits("## Round 5 review (diff a..b)\n- F1 **Recorded limit**: OLD\n"),
+                         "F1 **Recorded limit**: OLD")
+        self.assertEqual(self.limits("## Round 2 review\n- F1 **Recorded limit**: EXACT-HEADING\n"),
+                         "F1 **Recorded limit**: EXACT-HEADING")  # t-168's heading, findings not in the form
+
 
 if __name__ == "__main__":
     unittest.main()

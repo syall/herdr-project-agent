@@ -411,15 +411,16 @@ class Worker(unittest.TestCase):
 
     # t-017 J1 (R1, R9)
     def test_t017_r1_finding_labels(self):  # AC1.1, AC1.2
-        self.assertIn("- Verifiers, reviewers and check workers number each finding (`F1`, `F2` ... per file "
-                      "section) and label it **Must fix** (it breaks a requirement, the plan, a verification point, "
-                      "safety or security; say why it blocks the merge), **Recorded limit** (real, not Must fix; the "
-                      "next fix round fixes it) or **Nit**; a recheck marks a repeat `Again: <id>` (`Again: REVIEW r2 "
-                      "F3`). What the spec does not ask is **Out of scope**, not a finding.", self.text)
-        self.assertIn("Save each probe you run in the evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a "
-                      "finding names its `file:line`, probe and failing command with its output tail. Then end the "
-                      "file with `Checked: <full id of the commit you checked>` and, on the next line, `Verdict: pass` "
-                      "or `Verdict: must fix (<n>)`.", self.text)
+        self.assertIn("- Verifiers, reviewers and check workers append a section per check, headed exactly "
+                      "`## Round <n> <review|verify|check>` (subsections `###`); write each finding as one line: "
+                      "`- F<n> [Must fix|Recorded limit|Nit] <text>`. Must fix breaks a requirement, the plan, a "
+                      "verification point, safety or security (say why); a Recorded limit is real, not Must fix. A "
+                      "repeat is marked `Again: <id>`; what the spec does not ask is **Out of scope**.", self.text)
+        self.assertIn("Save each probe in the evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a finding "
+                      "names its `file:line`, probe and failing command. Then end the file with `Checked: <full id of "
+                      "the commit you checked>` and, on the next line, `Verdict: pass` or `Verdict: must fix (<n>)`.",
+                      self.text)
+        self.assertNotIn("number each finding", self.text)  # VERIFY r5 F2: one fixed form, not free-form labels
         self.assertIn("compliance with `spec.md` and `plan.md`, and write `REVIEW.md`. On a diff recheck, review "
                       "the diff from the base commit the handoff names.", self.text)
         self.assertNotIn("Important or Nit", self.text)

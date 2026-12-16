@@ -257,6 +257,29 @@ class Golden(Base):
         self.assertEqual(seen, [(self.space, os.path.realpath(self.wt), "t-1", None)])
 
 
+class FixedForm(Base):
+    """VERIFY r5 F2: each check handoff names the one section heading and finding line form the readers read."""
+    FORM = ("No other heading starts a round (subsections use '###'); each finding is one line "
+            "'- F<n> [Must fix|Recorded limit|Nit] <text>'.")
+
+    def test_each_check_handoff_names_the_form(self):
+        _p, text, _ = self.ok("check", "t-1")
+        self.assertIn("Append a section headed exactly '## Round 1 check' to VERIFY.md and REVIEW.md (REVIEW.md has ", text)
+        self.assertIn(self.FORM, text)
+        _p, text, _ = self.ok("verify", "t-2")
+        self.assertIn("Append a section headed exactly '## Round 1 verify' to VERIFY.md;", text)
+        self.assertIn(self.FORM, text)
+        _p, text, _ = self.ok("review", "t-2")
+        self.assertIn("Append a section headed exactly '## Round 1 review' to REVIEW.md with ", text)
+        self.assertIn(self.FORM, text)
+        self.round2()
+        _p, text, _ = self.ok("recheck", "t-1", "--round", "2")
+        self.assertIn("Append a section headed exactly '## Round 2 check' to VERIFY.md and REVIEW.md (REVIEW.md's has ", text)
+        self.assertIn(self.FORM, text)
+        _p, text, _ = self.ok("verify", "t-2", "--diff", "--round", "3", "--base", self.c["C2"])
+        self.assertIn("'## Round 3 verify'", text)
+
+
 class Numbers(Base):
     """t-198: no mutations by default; an active r-few-mutations is ignored with a note (d-306 Q1 b); --no-mutations
     and --logic still accepted (Q3 a)."""
@@ -320,7 +343,7 @@ class Numbers(Base):
         _p, text, _ = self.ok("verify", "t-2", "--diff", "--round", "2", "--logic")
         self.assertIn("Diff: {}..{}.".format(self.c["C2"], self.c["C4"]), text)
         self.assertIn("\n" + DEFAULT_LINE + "\n", text)
-        self.assertIn("Append '## Round 2 (diff {}..{})' to VERIFY.md".format(self.c["C2"], self.c["C4"]), text)
+        self.assertIn("Append a section headed exactly '## Round 2 verify' to VERIFY.md;", text)
         self.assertTrue(_p.endswith("handoff-verify-r2.md"), _p)
 
     def test_n8_flakes(self):
@@ -655,6 +678,22 @@ class Brief(Base):
                          ("## Round 3", "NEW\n"))
         self.assertEqual(lr("# Round 2\nA\n## Round 2 items\nB\n")[0], "# Round 2")
 
+    def test_last_round_fixed_form(self):  # REVIEW r5 F2, VERIFY r5 F2: the one heading a check writes
+        lr = pa_handoff.last_round
+        # A file with a '## Round <n> <review|verify|check>' heading is read by those alone: a later '## Round 3 plan'
+        # (REVIEW r5 F2), a '# Round 7' title or a '### Round 3 check' subsection does not cut the round.
+        self.assertEqual(lr("## Round 1 review\nA\n## Round 2 review\nB\n## Round 3 plan\nC\n"),
+                         ("## Round 2 review", "B\n## Round 3 plan\nC\n"))
+        self.assertEqual(lr("# Round 7\nX\n## Round 2 verify\nY\n### Round 3 check\nZ\n"),
+                         ("## Round 2 verify", "Y\n### Round 3 check\nZ\n"))
+        self.assertEqual(lr("## Round 5 review (diff a..b)\nOLD\n## Round 6 check\nNEW\n## Round 7 review (diff)\nX\n")[0],
+                         "## Round 6 check")
+        self.assertEqual(lr("## Round 1 check\nA\n```\n## Round 2 check\n```\n")[0], "## Round 1 check")  # fenced
+        for near in ("## Round 2 Review", "### Round 2 review", " ## Round 2 review", "## Round 2 recheck",
+                     "## Round 2 review (diff a..b)", "## Round two review"):
+            with self.subTest(near=near):  # not the form: in a file with the form, not a round
+                self.assertEqual(lr("## Round 1 verify\nA\n" + near + "\nB\n")[0], "## Round 1 verify")
+
     def test_plan_fence_lines_are_not_headings(self):
         vs = pa_handoff.verification_section
         plan = "## Verification points\n- V1 run:\n```sh\n# the affected tests\npython3 -m unittest tests.x\n```\n- V2 grep empty\n## Risks\n"
@@ -868,10 +907,10 @@ class T192JobFiles(Base):
 
     def test_r2_4_verify_review_and_check_name_the_jobs_files(self):
         _p, text, _e = self.ok("verify", "t-2", "--job", "j3")
-        self.assertIn("Write VERIFY-j3.md, ending ", text)
+        self.assertIn("Append a section headed exactly '## Round 1 verify' to VERIFY-j3.md; end each file with ", text)
         self.assertNotIn("VERIFY.md", text)
         _p, text, _e = self.ok("review", "t-2", "--job", "j3")
-        self.assertIn("Write REVIEW-j3.md with ", text)
+        self.assertIn("Append a section headed exactly '## Round 1 review' to REVIEW-j3.md with ", text)
         self.assertNotIn("REVIEW.md", text)
         _p, text, _e = self.ok("verify", "t-2", "--job", "j2", "--force")  # j2 is on the task's worktree: the main files
         self.assertIn("VERIFY.md", text)

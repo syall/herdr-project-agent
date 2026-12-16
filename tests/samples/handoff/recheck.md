@@ -8,7 +8,7 @@ You report; you never fix.
 3. No mutations: this handoff names none (the default). A test gap you find is a Recorded limit, never a Must fix, unless the spec or plan names it.
 4. Review: each finding (Must fix, Recorded limit or Nit) is closed and nothing else changed; flag needless complexity and task context in new comments (worker.md reviewer role). M1: the lock is read first.
 Must-fix bar: breaks a Must fix's fix, a verification point, safety or security. Else Recorded limit or Nit: the next fix round fixes every finding.
-Append '## Round 2 recheck (diff <C2>..<C4>)' to VERIFY.md and REVIEW.md, each ending 'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'; REVIEW.md's section has 'Reviewer:' your own address (echo $HC_TERMINAL_ID).
+Append a section headed exactly '## Round 2 check' to VERIFY.md and REVIEW.md (REVIEW.md's has 'Reviewer:' your own address (echo $HC_TERMINAL_ID)); end each file with 'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'. No other heading starts a round (subsections use '###'); each finding is one line '- F<n> [Must fix|Recorded limit|Nit] <text>'.
 Evidence folder: <EV>.
 
 ## Diff stat
