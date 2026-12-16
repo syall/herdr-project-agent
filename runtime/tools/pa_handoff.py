@@ -56,7 +56,7 @@ BLOCK_MAX = 6000  # characters of the rules block
 BRIEF_KINDS = ("check", "recheck", "verify", "review")  # handoffs that carry the diff and the plan's verification points
 DIFF_MAX = 100000  # characters of diff text copied into a handoff; over it, the stat only
 FINDINGS_MAX = 20000  # characters copied from each previous check file
-ROUND_HEADING = re.compile(r"^## .*\bRound \d+\b")
+fenced_rows, last_round = pa_hooks.fenced_rows, pa_hooks.last_round  # shared with pa_queue
 PROBE_NAME = r"probe-r{}-[A-Za-z0-9][A-Za-z0-9._-]*\.(sh|py)"  # a check's saved probe, by the check's round
 FILE_OPTIONS = ("job", "base", "round", "diff", "logic", "no_mutations", "mutation", "public", "items", "items_file",
                 "repo", "force")
@@ -435,23 +435,6 @@ def diff_lines(f):
     return lines + [""]
 
 
-def fenced_rows(lines):
-    """The indexes of the lines that open, close or sit inside a fenced code block (``` or ~~~, an unclosed one runs to
-    the end), so a '#' line there is not read as a heading."""
-    rows, fence = set(), None
-    for i, line in enumerate(lines):
-        m = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if fence is None and m:
-            fence = m.group(1)
-        elif fence is not None:
-            if re.match(r"^ {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}\s*$", line):
-                fence = None
-        else:
-            continue
-        rows.add(i)
-    return rows
-
-
 def verification_section(text):
     """The body of the first heading whose title contains 'verification' (any case), up to the next heading of the
     same or a higher level; None when there is no such heading. Lines in fenced code blocks are not headings."""
@@ -481,17 +464,6 @@ def plan_lines(f):
         return lines + ["plan.md has no verification section; read plan.md.", ""]
     heading, body = found
     return lines + ["From {}, '{}':".format(path, heading)] + fenced(body) + [""]
-
-
-def last_round(text):
-    """(heading, text after it) for the last '## ... Round <n>' heading outside fenced code blocks, else (None, the
-    whole text)."""
-    lines = text.split("\n")
-    code = fenced_rows(lines)
-    marks = [i for i, line in enumerate(lines) if i not in code and ROUND_HEADING.match(line)]
-    if not marks:
-        return None, text
-    return lines[marks[-1]], "\n".join(lines[marks[-1] + 1:])
 
 
 def findings_lines(f, title):

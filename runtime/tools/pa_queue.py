@@ -2422,11 +2422,13 @@ LIMIT_LINE = re.compile(r"recorded limit", re.I)
 
 
 def recorded_limits(directory, tid, names=None):
-    """The Recorded limit lines of the task's REVIEW.md and VERIFY.md (Q3: the one-line report lists them); names (t-192
-    R2): a job's (verify, review, ...) file names (entry_files)."""
+    """The Recorded limit lines of the last round of the task's REVIEW.md and VERIFY.md (Q3: the one-line report lists
+    them; an earlier round's were fixed since); names (t-192 R2): a job's (verify, review, ...) file names
+    (entry_files)."""
     out = []
     for name in ((names[1], names[0]) if names else ("REVIEW.md", "VERIFY.md")):
-        for line in (pa.read_text(os.path.join(directory, "evidence", tid, name)) or "").splitlines():
+        text = pa_hooks.last_round(pa.read_text(os.path.join(directory, "evidence", tid, name)) or "")[1]
+        for line in text.splitlines():
             line = pa_hooks.clean(line).strip(" -*#")
             if LIMIT_LINE.search(line) and line.lower() not in ("recorded limit", "recorded limits") and line not in out:
                 out.append(pa_hooks.cut(line, 200))

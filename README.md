@@ -298,13 +298,13 @@ push it yourself with one click in the panel.
   <rule id> | --unbind`, `remove --path P --space S`, `on` and `off` (you only: it refuses agent
   shells).
 - **The push card.** Once a task for a listed repository has passed its gate, you have approved
-  the card that asks to publish or merge it (the one that lists the findings you accepted), and nothing
-  was committed after the gate, the Project Agent may open a push card with `pa-push-main plan
-  <task-id> --repo <main checkout>`. The panel shows facts the tool works out when the card is shown
-  (`pa-push-main check`): the repository, the URL from your allowlist, the remote and local heads,
-  every commit that would go out (marked when not from this task), the gated commit and the exact
-  commands. **Push** then **Submit** runs `pa-push-main run`; **Not now** pushes nothing.
-  `pa-decide` cannot answer a push card.
+  the card that asks to publish or merge it (the one that lists the findings you accepted), and
+  nothing was committed after the gate, the Project Agent may open a push card with `pa-push-main
+  plan <task-id> --repo <main checkout>`. The panel shows facts the tool works out when the card
+  is shown (`pa-push-main check`): the repository, the URL from your allowlist, the remote and
+  local heads, every commit that would go out (marked when not from this task), the gated commit
+  and the exact commands. **Push** then **Submit** runs `pa-push-main run`; **Not now** pushes
+  nothing. `pa-decide` cannot answer a push card.
 - **What `pa-push-main run` checks and runs.** It refuses any agent process (agent variables or an
   agent among its parent processes, or a Herdr terminal: only the panel runs it). Under a lock it
   checks the allowlist again (and that it did not change since the card), the gate and its commit

@@ -2284,6 +2284,37 @@ DESCRIBE_DEADLINE = 60  # seconds for describing a whole worktree; repositories 
 CONTROL = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
 
 
+ROUND_HEADING = re.compile(r"^## .*\bRound \d+\b")
+
+
+def fenced_rows(lines):
+    """The indexes of the lines that open, close or sit inside a fenced code block (``` or ~~~, an unclosed one runs to
+    the end), so a '#' line there is not read as a heading. A ``` line whose info string holds a backtick opens none."""
+    rows, fence = set(), None
+    for i, line in enumerate(lines):
+        m = re.match(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})", line)
+        if fence is None and m:
+            fence = m.group(1)
+        elif fence is not None:
+            if re.match(r"^ {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}\s*$", line):
+                fence = None
+        else:
+            continue
+        rows.add(i)
+    return rows
+
+
+def last_round(text):
+    """(heading, text after it) for the last '## ... Round <n>' heading outside fenced code blocks, else (None, the
+    whole text)."""
+    lines = text.split("\n")
+    code = fenced_rows(lines)
+    marks = [i for i, line in enumerate(lines) if i not in code and ROUND_HEADING.match(line)]
+    if not marks:
+        return None, text
+    return lines[marks[-1]], "\n".join(lines[marks[-1] + 1:])
+
+
 def clean(text):
     """Repository and ledger text as one visible line: control characters (a newline in a file name, a
     terminal escape) become escapes, so they cannot add lines or styling to a card or WORKTREE.md."""
