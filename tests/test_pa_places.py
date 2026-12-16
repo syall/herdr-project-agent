@@ -1249,7 +1249,7 @@ class T211Migration(Base):
         from unittest import mock
         self.rules(PLACES_8)
         with mock.patch.object(pa.tempfile, "mkstemp", side_effect=OSError(errno.ENOSPC, "No space left on device")):
-            self.launch()
+            pa.migrate_places(self.dir)  # direct: init_state's own writes use mkstemp too (they fail first, as before)
         self.assertEqual(json.loads(read(self.path("space.json")))["places"], {"working": 8, "no-test": 1, "suite": 3})
         self.assertEqual(len(self.migrated()), 1)
 
@@ -1263,7 +1263,13 @@ class T211Migration(Base):
             self.assertIsNone(pa.migrate_places(self.dir))
         self.assertFalse(os.path.lexists(self.path("space.json")))
         self.assertEqual(self.migrated(), [])
+        real_mkstemp, real_open = tempfile.mkstemp, os.open
+
+        def temp_then_no_open(*a, **k):  # the temp file is made; then os.link and the O_EXCL open are refused
+            with mock.patch.object(pa.os, "open", real_open):
+                return real_mkstemp(*a, **k)
         with mock.patch.object(pa.os, "link", side_effect=OSError(errno.EPERM, "Operation not permitted")), \
+                mock.patch.object(pa.tempfile, "mkstemp", side_effect=temp_then_no_open), \
                 mock.patch.object(pa.os, "open", side_effect=refused):
             self.assertIsNone(pa.migrate_places(self.dir))
         self.assertFalse(os.path.lexists(self.path("space.json")))
