@@ -1594,6 +1594,28 @@ class A14PushJob(Standing):
         self.assertEqual(report["refusal"]["check"], "C8a", report)
 
 
+    # round 4 (REVIEW-push-gate r3 L2, the plan command's half): with no job named, the default job's gate ahead of
+    # local main wins even when it no longer passes (implied_job does not run the gate): the person's plan of the task
+    # refuses C8a naming the main job, fail-closed, while the Project Agent's path, which names the job, pushes j2
+
+    def test_r4_plan_with_the_main_gate_ahead_but_failing_refuses_and_the_standing_push_gates_j2(self):
+        wt = self.merged_job("j2", "fj2.txt")
+        sh(self.trees["t-J"], "git", "rebase", "-q", "main")
+        self.checked("t-J")
+        code, out, _err = self.gate("t-J")
+        self.assertEqual(code, 0, out)
+        self.main_job_mid_fix()
+        with pa_push.push_lock(self.dir):
+            with self.assertRaises(pa_push.Refused) as e:
+                pa_push.plan_card(self.dir, SPACE, "t-J", self.proj)
+        self.assertEqual(e.exception.check, "C8a", e.exception.message)
+        self.assertIn("the full gate for t-J does not pass now", e.exception.message)
+        self.assertEqual(self.push_cards(), [])
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote(), "refs/heads/main " + sh(wt, "git", "rev-parse", "HEAD"))
+
+
 class A14PushBatch(Standing):
     """t-211 push-gate round 2 (Recorded limit D5): every task the queue merged into the push is re-gated."""
 
@@ -1712,6 +1734,76 @@ class A14PushBatch(Standing):
         self.assertFalse(report["ok"], report)
         self.assertIn(report["refusal"]["check"], ("C8a", "C8b"), report)
         self.assertIn("t-A", report["refusal"]["message"])
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
+    # round 4 (REVIEW-push-gate r3 L1, D13): a hand-merged task whose worktree moved on after the hand merge refuses a
+    # push card for another task, naming the task (fail-closed, the same rule as a queue merge that moved: r2 L1)
+    def test_r4_a_hand_merged_task_moved_after_its_merge_refuses(self):
+        self.hand_merged_then_rule()
+        with pa_push.push_lock(self.dir):
+            card, _replaced = pa_push.plan_card(self.dir, SPACE, "t-B", self.proj)
+        self.change("t-A", "fa.txt", "later\n")
+        report = self.check(card["id"])
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["refusal"]["check"], "C8a", report)
+        self.assertIn("for t-A job main", report["refusal"]["message"])
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
+    # round 4 (VERIFY-push-gate r3 Recorded limit 1): a task merged twice is gated at its last merge; that gate covers
+    # the earlier merge only when the later tip holds it. The queue path always does (the later entry is rebased onto
+    # main, which holds the earlier merge): pinned here. A later merge that does not hold the earlier one (a branch
+    # rewritten and merged by hand with a merge commit) refuses C8e, naming both tips.
+    def test_r4_queue_merged_twice_the_later_tip_holds_the_earlier(self):
+        self.merged_twice()
+        first, second = [m["tip"] for m in self.qrepo()["merged"] if m["task"] == "t-A"]
+        self.assertEqual(sh(self.proj, "git", "merge-base", "--is-ancestor", first, second), "")
+
+    def test_r4_an_earlier_merge_the_later_one_does_not_hold_refuses(self):
+        self.joined("t-A", "fa.txt")
+        self.passed("t-A")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.change("t-A", "fa2.txt", "round 2\n")
+        self.checked("t-A")
+        self.assertEqual(self.gate("t-A")[0], 0)
+        self.add("t-A")  # pa-queue rebases the entry onto main, which holds the first merge: rewrite it after
+        sh(self.trees["t-A"], "git", "reset", "-q", "--hard", self.m0)
+        self.change("t-A", "fa2.txt", "rewritten\n")
+        self.checked("t-A")
+        self.assertEqual(self.gate("t-A")[0], 0)
+        sh(self.proj, "git", "merge", "-q", "--no-ff", "-m", "hand merge", "t-A-x")
+        code, out, err = self.refresh("--no-merge")
+        self.assertEqual(code, 0, out + err)
+        merged = self.qrepo()["merged"]
+        self.assertEqual([(m["task"], m.get("by")) for m in merged], [("t-A", "queue"), ("t-A", "hand")], merged)
+        first, second = merged[0]["tip"], merged[1]["tip"]
+        self.assertNotEqual(sh(self.proj, "git", "merge-base", first, second), first)
+        self.joined("t-B", "fb.txt")
+        self.passed("t-B")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A", "t-B"], out + err)
+        with pa_push.push_lock(self.dir):
+            with self.assertRaises(pa_push.Refused) as e:
+                pa_push.plan_card(self.dir, SPACE, "t-B", self.proj)
+        self.assertEqual(e.exception.check, "C8e", e.exception.message)
+        self.assertIn("t-A", e.exception.message)
+        self.assertIn(first[:12], e.exception.message)
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+
+    # round 4 (REVIEW-push-gate r3 N1): with several failing batch items the refusal names the oldest merge first
+    def test_r4_two_failing_earlier_tasks_name_the_oldest(self):
+        self.merged_two()
+        self.joined("t-C", "fc.txt")
+        self.passed("t-C")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A", "t-B", "t-C"], out + err)
+        self.change("t-A", "fa.txt", "later\n")
+        self.change("t-B", "fb.txt", "later\n")
+        code, out = self.spush()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["refusal"]["check"], "C8a", out)
+        self.assertIn("for t-A job main", out["refusal"]["message"])
+        self.assertNotIn("t-B", out["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
 if __name__ == "__main__":
