@@ -17,6 +17,9 @@ const WHY = {
   version: "task-order.json is not version 1", order: "task-order.json's order is not a list of task ids", last: "task-order.json's last is not a list of task ids",
 };
 
+// JSON's own white space (RFC 8259): what "empty" means here, in places.js (which imports this one) and in
+// pa_places.py (str.strip and String.trim each strip more, and not the same more: \x1c-\x1f, \x85, U+FEFF). t-211 rules.
+export const blank = (text) => /^[ \t\n\r]*$/.test(String(text));
 const obj = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
 const strings = (v) => Array.isArray(v) && v.every((i) => typeof i === "string");
 const stamp = () => new Date(Date.now()).toISOString().replace(/\.\d+Z$/, "Z");
@@ -26,7 +29,7 @@ const stamp = () => new Date(Date.now()).toISOString().replace(/\.\d+Z$/, "Z");
 export function readTaskOrder(text) {
   const bad = (error) => ({ error, line: error === "missing" ? "order: the Project Agent's" : `task order unreadable: ${WHY[error]}; the Project Agent's order is used`, order: [], last: [], updated: null, doc: null });
   if (text === null || text === undefined) return bad("missing");
-  if (/^[ \t\n\r]*$/.test(String(text))) return bad("empty"); // JSON white space only, as pa_places.py (t-211 rules round 2)
+  if (blank(text)) return bad("empty");
   let doc;
   try { doc = JSON.parse(text); } catch { return bad("not-json"); }
   if (!obj(doc)) return bad("not-object");

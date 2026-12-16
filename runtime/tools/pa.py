@@ -646,8 +646,10 @@ def migrate_places(directory):
 
 
 def settings_create(directory, target, text):
-    """Create target with text, never replacing anything there (True: written). A whole temp file linked into place;
-    where the file system has no hard links (or no room for the temp file), the file made with O_EXCL and written."""
+    """Create target with text, never replacing anything there (True: written). Always a whole temp file: linked into
+    place; where the file system has no hard links, renamed into place unless a target is there just before (Python
+    has no no-replace rename, so a file made in that instant would be replaced: t-211 rules round 3). Never written in
+    place, so a kill leaves space.json whole or absent; no temp file (no room): nothing written, the next launch tries."""
     tmp = None
     try:
         fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(target) + ".", dir=directory)
@@ -655,32 +657,25 @@ def settings_create(directory, target, text):
             out.write(text)
             out.flush()
             os.fsync(out.fileno())
-        os.link(tmp, target)  # fails when one appeared meanwhile: it is kept
-        return True
-    except FileExistsError:
-        return False
+        try:
+            os.link(tmp, target)  # fails when one appeared meanwhile: it is kept
+            return True
+        except FileExistsError:
+            return False
+        except OSError:  # no hard links here
+            if os.path.lexists(target):
+                return False
+            os.rename(tmp, target)
+            tmp = None
+            return True
     except OSError:
-        pass
+        return False
     finally:
         if tmp is not None:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
-    try:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
-    except OSError:  # FileExistsError included: one appeared meanwhile, it is kept
-        return False
-    try:
-        with os.fdopen(fd, "w") as out:
-            out.write(text)
-        return True
-    except OSError:
-        try:
-            os.unlink(target)  # the file this call made, half written
-        except OSError:
-            pass
-        return False
 
 
 def places_notes(directory):

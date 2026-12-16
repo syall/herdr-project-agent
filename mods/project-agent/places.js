@@ -12,7 +12,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, Input } from "gpui-base";
 import { gaveUp } from "./host.js";
 import { at, slotBox, taskLink } from "./queue.js"; // t-156: the Waiting list's jobs in the Queue's slots
-import { workerItem } from "./tasks.js"; // t-142: a worker line is the task card's worker item
+import { workerItem, blank } from "./tasks.js"; // t-142: a worker line is the task card's worker item
 
 export const KINDS = ["working", "no-test", "suite"];
 export const DEFAULTS = { working: 4, "no-test": 0, suite: null }; // suite null: no cap beyond working
@@ -61,9 +61,8 @@ export function limitsFrom(doc) {
   return out;
 }
 
-// JSON's own white space (RFC 8259): what "empty" means here and in pa_places.py (str.strip and String.trim each strip
-// more, and not the same more: \x1c-\x1f, \x85, U+FEFF). t-211 rules round 2.
-export const blank = (text) => /^[ \t\n\r]*$/.test(String(text));
+// blank: JSON's own white space only, what "empty" means (tasks.js's, shared: t-211 rules round 3).
+export { blank };
 
 // The text with every number token that has a fraction or an exponent (outside strings) made a string, so JSON.parse
 // keeps 8.0 and 1e3 apart from 8 and 1000, as Python's json reads them (floats). Tokens follow JSON's number grammar
@@ -80,7 +79,9 @@ function floatsAsText(text, mark = "") {
       const m = num.exec(text);
       if (m) {
         key.lastIndex = i + m[0].length;
-        out += /[.eE]/.test(m[0]) && !key.test(text) ? JSON.stringify(mark + m[0]) : m[0];
+        // With a mark (settingsText), a whole number JS would write otherwise (past 2^53, 1e21 and up, -0) too.
+        const keep = /[.eE]/.test(m[0]) || (mark !== "" && String(Number(m[0])) !== m[0]);
+        out += keep && !key.test(text) ? JSON.stringify(mark + m[0]) : m[0];
         i += m[0].length; continue;
       }
     }
@@ -103,8 +104,8 @@ export function readSpace(text) {
 export const FIELDS = [["working", "Working", "4 (default)"], ["no-test", "No-test extra", "0 (default)"], ["suite", "Suite step", "none (default)"]];
 // { text, error }: space.json's new text from the fields ({ working, "no-test", suite }: what was typed; empty: the
 // default, not written) over the text read (old; null: no file). A file readSpace reads as a version 1 object keeps its
-// other keys, their numbers as written (8.0 stays 8.0); any other file is replaced whole. A field that is not a whole
-// number: { text: null, error }.
+// other keys, their numbers as written (8.0 stays 8.0, -0 stays -0); any other file is replaced whole. A field that is
+// not a whole number: { text: null, error }.
 export function settingsText(old, fields) {
   const places = {};
   for (const [k, label] of FIELDS) {
@@ -120,8 +121,9 @@ export function settingsText(old, fields) {
   const marked = new RegExp(`"${JSON.stringify(mark).slice(1, -1).replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}(-?[0-9][0-9.eE+-]*)"`, "g");
   return { text: `${mark ? text.replace(marked, "$1") : text}\n`, error: null };
 }
-// { doc, mark }: the text parsed as readSpace parses it, each fraction or exponent token a string of mark + the token
-// (mark: \u0000f:, made longer until no string or key of the file holds it); doc null when it is not JSON.
+// { doc, mark }: the text parsed as readSpace parses it, each fraction or exponent token (and each whole number JS would
+// write otherwise) a string of mark + the token (mark: \u0000f:, made longer until no string or key of the file holds
+// it); doc null when it is not JSON.
 function markedFloats(text) {
   let plain;
   try { plain = JSON.parse(floatsAsText(text)); } catch { return { doc: null, mark: "" }; }
