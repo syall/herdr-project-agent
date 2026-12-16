@@ -229,7 +229,11 @@ def collect(tasks, links):
             row["url"] = row["url"] or url
             if t["id"] not in row["tasks"]:
                 row["tasks"].append(t["id"])
-    rows = list(rows.values())
+    return capped(list(rows.values()))
+
+
+def capped(rows):
+    """(the first MAX_REVIEWS rows, how many more): one cap for both paths of refresh."""
     return rows[:MAX_REVIEWS], max(0, len(rows) - MAX_REVIEWS)
 
 
@@ -630,18 +634,15 @@ def refresh(folder):
     machine = clean(socket.gethostname(), 80) or "this machine"
     prev_doc = read_json(os.path.join(folder, OUT_FILE))
     prev_items = prev_doc.get("items") if isinstance(prev_doc, dict) and isinstance(prev_doc.get("items"), list) else []
-    prev_items = [i for i in prev_items if isinstance(i, dict) and isinstance(i.get("key"), str)]
+    # One row per key, the last one, for both paths (the ledger-unreadable path keeps what the normal path would).
+    previous = {i["key"]: i for i in prev_items if isinstance(i, dict) and isinstance(i.get("key"), str)}
     doc = {"version": VERSION, "written": None, "machine": machine, "error": None, "warning": None, "more": 0, "items": []}
     ledger = read_json(os.path.join(folder, "ledger.json"))
     if not isinstance(ledger, dict) or not isinstance(ledger.get("tasks"), list):
         doc["error"] = "ledger.json is not readable"
         links = review_links(space_profile(folder))
-        rows = {}
-        for i in prev_items:
-            row = kept_item(i, links) if i["key"] not in rows else None
-            if row:
-                rows[row["key"]] = row
-        doc["items"] = list(rows.values())
+        rows = [kept_item(i, links) for i in previous.values()]
+        doc["items"], doc["more"] = capped([r for r in rows if r])
     else:
         tasks = list(ledger["tasks"])
         archive_path = os.path.join(folder, "ledger-archive.json")
@@ -655,7 +656,6 @@ def refresh(folder):
                 doc["warning"] = "ledger-archive.json is not readable; its tasks were not read"
         profile = space_profile(folder)
         found, doc["more"] = collect(tasks, review_links(profile))
-        previous = {i["key"]: i for i in prev_items}
         doc["items"] = build_items(found, previous, Run(machine), reader_of(profile))
     doc["written"] = now()
     write_doc(folder, doc)
