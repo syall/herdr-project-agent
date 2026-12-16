@@ -7851,8 +7851,8 @@ cases["RV213-12-round3"] = async () => { // round 3: shown text has no bidi or f
   const t = textOf(v);
   for (const want of ["Review", "bad news", "t-x", "checks failing: Check", "on mac1", "warning", "file error", "refresh failed: ssh"])
     check(t.includes(want), `shows ${JSON.stringify(want)} (got ${t.slice(0, 600)})`);
-  // Round 5 (REVIEW r4 F1): the refresh line is its first line, and U+2028 in BIDI ends it (the space before it is the message's own).
-  check(v.reviewsRun[S]?.error === "refresh failed: ssh ", `the refresh line ends at U+2028 (got ${JSON.stringify(v.reviewsRun[S]?.error)})`);
+  // The refresh line is its first line, trimmed: U+2028 in BIDI ends it and the space before it goes.
+  check(v.reviewsRun[S]?.error === "refresh failed: ssh", `the refresh line ends at U+2028 (got ${JSON.stringify(v.reviewsRun[S]?.error)})`);
   check(![...BIDI].some((c) => t.includes(c)), `no bidi or format character drawn (got ${JSON.stringify([...BIDI].filter((c) => t.includes(c)))})`);
   const rows = RV.reviewRows({ doc: { version: 1, items: [rvCR("CR-123456", { title: `a\u202eb\u2069c` })] } }, rvTasks(), RV.reviewMatcher({ reviewLinks: RVLINKS }));
   check(rows.all.get("CR-123456")?.title === "abc", `the row's title (got ${JSON.stringify(rows.all.get("CR-123456")?.title)})`);
@@ -7901,6 +7901,46 @@ cases["RV213-15-firstline-breaks"] = async () => { // round 5 (REVIEW r4 F1, VER
     await click(v, "reviews-refresh"); await settle(); look(v); await settle();
     const e = String(v.reviewsRun[S]?.error);
     check(e === "refresh failed: bad thing", `${JSON.stringify(br)}: the refresh line (got ${JSON.stringify(e)})`);
+  }
+};
+
+cases["RV213-16-firstline-shared"] = async () => { // the shown first line: trimmed, and the next line when one is blank after cleaning
+  const RV = await RVM();
+  check(RV.firstLine("ssh \u2028down") === "ssh" && RV.firstLine("  a b \nc") === "a b", `trimmed (got ${JSON.stringify(RV.firstLine("ssh \u2028down"))})`);
+  check(RV.firstLine("\u202e\u2066\u200f\nreal error") === "real error", `a line blank after cleaning is skipped (got ${JSON.stringify(RV.firstLine("\u202e\u2066\u200f\nreal error"))})`);
+  check(RV.firstLine(" \u202e\u2069 ") === "", `nothing but format characters: empty (got ${JSON.stringify(RV.firstLine(" \u202e\u2069 "))})`);
+  check(RV.firstLine(`${" ".repeat(5)}${"x".repeat(200)}`) === "x".repeat(160), "the cap counts the trimmed line");
+};
+
+cases["RV213-17-refresh-blank-line"] = async () => { // the refresh line when the first line is blank after cleaning
+  // Through runReviews: a non-zero exit, a thrown call and a throw past runReviews' catch, each with a first line blank after cleaning.
+  let v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), tool: rvTool({ code: 1, stdout: "", stderr: "\u202e\u2069\nbad thing\nmore" }) });
+  await click(v, "reviews-refresh"); await settle(); look(v); await settle();
+  check(v.reviewsRun[S]?.error === "refresh failed: bad thing", `exit: the next line (got ${JSON.stringify(v.reviewsRun[S]?.error)})`);
+  for (const [name, tool] of [["thrown", rvTool(() => { throw new Error("\u202e\u2066"); })],
+    ["past the catch", rvTool(() => ({ code: 1, get stderr() { throw new Error("\u202e\u2066"); } }))]]) {
+    v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), tool });
+    await click(v, "reviews-refresh"); await settle(); look(v); await settle();
+    check(v.reviewsRun[S]?.error === "refresh failed: no message", `${name}: a fixed word, never "refresh failed: " alone (got ${JSON.stringify(v.reviewsRun[S]?.error)})`);
+  }
+};
+
+cases["RV213-18-costs-firstline"] = async () => { // costs.js shows a tool's first line the same way
+  // costs.js: the collector's failure line ends at every line break.
+  for (const br of ["\u2028", "\r", "\u0085"]) {
+    const { v: cv } = await costsWorld({ summary: costsSummary() });
+    g.__shared["project-agent.costs"] = { [S]: { at: isoAt(T0), ok: false, code: 2, error: `pa-costs: the lock is busy${br}second line` } };
+    const { text } = costsView(cv);
+    check(/Collector: last run .* failed: pa-costs: the lock is busy/.test(text) && !text.includes("second line"), `costs ${JSON.stringify(br)}: the collector line (got ${text.slice(0, 1200)})`);
+  }
+};
+
+cases["RV213-19-machines-firstline"] = async () => { // store.js shows a tool's first line the same way
+  // store.js: the suite machines' error line ends at every line break.
+  for (const br of ["\u2028", "\r", "\u0085"]) {
+    const { v: pv } = await placesWorld({ exec: suiteExec({ code: 2, stdout: "", stderr: `usage: x${br}second line\n` }) });
+    const { text } = look(pv);
+    check(text.includes("Suite machines: could not read them (usage: x)") && !text.includes("second line"), `machines ${JSON.stringify(br)}: the error line (got ${text.slice(0, 1200)})`);
   }
 };
 
