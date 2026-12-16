@@ -8,14 +8,15 @@ repository under the temp folder. No real space, queue.json, push card or push.
 import json
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from queue_fixtures import *  # noqa: F401,F403
 from queue_fixtures import setUpModule, tearDownModule  # noqa: F401
-from test_pa_queue_merge import MBase, ALL  # noqa: E402
-from test_pa_merge_push import Standing, RULE  # noqa: E402
+from test_pa_queue_merge import MBase, ALL, review_file  # noqa: E402
+from test_pa_merge_push import Base, Standing, RULE  # noqa: E402
 
 MESSAGE = "t-A: two files in one change\n\nWhat changed and why. Task t-A. Checks: verify pass, review pass.\n"
 
@@ -315,6 +316,203 @@ class S8Standing(Standing):
         code, out = self.spush()
         self.assertEqual(code, 0, out)
         self.assertEqual(self.remote(), "refs/heads/main " + main)
+
+
+class Stop(Exception):
+    """A merge run killed at a chosen point of the squash."""
+
+
+def held(task):
+    """pa_queue.ff_merge refusing task's fast-forward once its squash is made: the run stops after the squash."""
+    real = pa_queue.ff_merge
+
+    def ff(ctx, rec, e, tip):
+        return "held for the test" if e["task"] == task else real(ctx, rec, e, tip)
+    return mock.patch.object(pa_queue, "ff_merge", ff)
+
+
+class S9Carry(SBase):
+    """A suite pass carried over a clean disjoint rebase (r-disjoint-carry) holds for the squash of that tip."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.joined("t-A", "fa.txt")
+        self.suite("t-A", 0)
+        self.task("t-B", [("fb.txt", "b\n"), ("fb2.txt", "b2\n")])
+        self.suite("t-B", 0)  # its pass on the checked tree, before the queue rebases it onto t-A
+        self.commit_message("t-B", MESSAGE.replace("t-A", "t-B"))
+        self.add("t-B")
+        self.assertEqual(self.gate("t-B")[0], 0)
+        self.assertEqual(self.entry("t-B")["rebases"][-1]["result"], "clean")
+        need = self.entry("t-B")["needs"]["independence"]
+        self.add_worker("t-B", "t-Bi", "reviewer")
+        write(os.path.join(self.evidence("t-B"), need["file"]), review_file(self.tip("t-B"), "t-Bi", "pass", "yes"))
+        code, out, err = self.refresh("--no-merge")
+        self.assertEqual(self.entry("t-B")["state"], "passed", out + err)
+        self.b = self.tip("t-B")
+        self.approve()
+
+    def merged_as_one(self):
+        main = self.ref("main")
+        self.assertEqual(self.own(self.a, main), [main])
+        self.assertEqual(self.tree(main), self.tree(self.b))
+
+    def test_s9a_the_carried_pass_merges_the_squash_in_the_same_run(self):
+        code, out, err = self.merge()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.merged(), ["t-A", "t-B"], out + err)
+        self.merged_as_one()
+
+    def test_s9b_a_squash_that_did_not_merge_keeps_its_carried_pass(self):
+        with held("t-B"):
+            code, out, err = self.merge()
+        self.assertEqual(self.merged(), ["t-A"], out + err)
+        self.assertIn("held for the test", out)
+        squashed = self.ref("t-B-x")
+        self.assertNotEqual(squashed, self.b)
+        self.assertEqual(self.tree(squashed), self.tree(self.b))
+        code, out, err = self.refresh("--no-merge")
+        self.assertEqual(self.entry("t-B")["state"], "passed", out + err)
+        code, out, err = self.merge()
+        self.assertEqual(self.merged(), ["t-A", "t-B"], out + err)
+        self.merged_as_one()
+
+
+class S10Resume(SBase):
+    """A merge run killed inside the squash, before or after the branch moved, is resumed by the next run."""
+
+    def killed(self, moved):
+        real = pa_queue.save
+
+        def save(ctx, data, rec):
+            e = next((x for x in rec["entries"] if x["task"] == "t-A"), None)
+            last = ((e or {}).get("rebases") or [{}])[-1]
+            at = ctx.tip(e["branch"]) if e else None
+            if last.get("result") == "squash" and moved and at == last.get("to"):
+                raise Stop("killed after the ref move, before its save")
+            real(ctx, data, rec)
+            if last.get("result") == "squash" and not moved and at == last.get("from"):
+                raise Stop("killed after the squash was recorded, before the ref move")
+        return mock.patch.object(pa_queue, "save", save)
+
+    def resumed(self, moved):
+        tip = self.two_commits()
+        self.passed("t-A")
+        self.approve()
+        with self.killed(moved), self.assertRaises(Stop):
+            self.merge()
+        self.assertEqual(self.ref("main"), self.m0)
+        self.assertEqual(self.ref("t-A-x") != tip, moved)
+        self.assertEqual(self.entry("t-A")["tip"], tip)
+        time.sleep(1.1)  # a second squash of the same commit is another commit (its own timestamp)
+        code, out, err = self.merge()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.merged(), ["t-A"], out + err)
+        main = self.ref("main")
+        self.assertEqual(self.own(self.m0, main), [main])
+        self.assertEqual(self.tree(main), self.tree(tip))
+        self.assertEqual(self.body(main), MESSAGE.strip())
+        self.assertEqual([c["commit"] for c in self.gate_file("t-A")["commits"]], [main])
+
+    def test_s10a_killed_before_the_ref_move(self):
+        self.resumed(False)
+
+    def test_s10b_killed_after_the_ref_move(self):
+        self.resumed(True)
+
+
+class S11Restack(SBase):
+    """A squash that did not merge, restacked onto a main that moved: its own commits are rebased, then squashed."""
+
+    def test_s11_a_restacked_squash_merges(self):
+        tip = self.two_commits()
+        self.passed("t-A")
+        self.approve()
+        with held("t-A"):
+            self.merge()
+        self.assertNotEqual(self.ref("t-A-x"), tip)
+        self.on_main("b.txt", "b2\n")
+        moved = self.ref("main")
+        code, out, err = self.queue("restack", "--repo", self.proj)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.own(moved, self.ref("t-A-x")).__len__(), 2, out + err)
+        self.assertEqual(self.entry("t-A")["rebases"][-1]["result"], "clean", out + err)
+        self.assertEqual(self.gate("t-A")[0], 0)
+        self.passed("t-A")
+        code, out, err = self.merge()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.merged(), ["t-A"], out + err)
+        main = self.ref("main")
+        self.assertEqual(self.own(moved, main), [main])
+        self.assertEqual(self.body(main), MESSAGE.strip())
+
+
+class S12StandingStacked(Standing):
+    """Under the standing rule, a stacked entry's independence review of its checked tip holds for its squash."""
+
+    def test_s12_a_squash_that_did_not_merge_keeps_its_stacked_review(self):
+        self.joined("t-A", "fa.txt")
+        self.task("t-B", [("fb.txt", "b\n"), ("fb2.txt", "b2\n")])
+        self.add("t-B")
+        self.assertEqual(self.gate("t-B")[0], 0)
+        self.passed("t-A", "t-B")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.independence("t-B")
+        b = self.tip("t-B")
+        with held("t-B"):
+            code, out, err = self.smerge()
+        self.assertIn("held for the test", out)
+        self.assertNotEqual(self.ref("t-B-x"), b)
+        code, out, err = self.smerge()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.standing_merged(), ["t-A", "t-B"], out + err)
+        self.assertEqual(self.tree(self.ref("main")), self.tree(b))
+
+    def tree(self, sha):
+        return sh(self.proj, "git", "rev-parse", sha + "^{tree}")
+
+
+class S13Card(SBase, Base):
+    """The queue card's dry run merges what the run will: an entry above a squash waits for its restack, and an
+    entry with no commit message waits."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_up_push()
+
+    def option(self):
+        self.assertEqual(self.make_card()[0], 0)
+        return self.check()["options"][0]
+
+    def test_s13a_an_entry_above_a_squash_waits_for_its_restack(self):
+        self.two_commits()
+        self.joined("t-B", "fb.txt")
+        self.passed("t-A", "t-B")
+        opt = self.option()
+        self.assertEqual(opt["mergeNow"], ["t-A"])
+        self.assertEqual(opt["squash"], ["t-A"])
+        self.assertEqual(opt["waits"]["task"], "t-B")
+        self.assertIn("pa-queue restack", opt["waits"]["why"])
+        self.assertIn("squash", opt["waits"]["why"])
+
+    def test_s13b_one_commit_entries_with_their_message_merge_together(self):
+        self.joined("t-A", "fa.txt")
+        self.joined("t-B", "fb.txt")
+        self.passed("t-A", "t-B")
+        opt = self.option()
+        self.assertEqual(opt["mergeNow"], ["t-A", "t-B"])
+        self.assertEqual(opt["squash"], [])
+        self.assertIsNone(opt["waits"])
+
+    def test_s13c_an_entry_with_no_commit_message_waits(self):
+        self.two_commits()
+        os.remove(os.path.join(self.evidence("t-A"), "COMMIT.md"))
+        self.passed("t-A")
+        opt = self.option()
+        self.assertEqual(opt["mergeNow"], [])
+        self.assertEqual(opt["waits"]["task"], "t-A")
+        self.assertIn("no commit message", opt["waits"]["why"])
 
 
 if __name__ == "__main__":

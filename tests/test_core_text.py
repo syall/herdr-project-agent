@@ -1675,7 +1675,7 @@ FLAKE = ("A full-suite failure that is only in tests listed in the space's `flak
          "limit, not a Must fix: the verifier records the three re-runs in VERIFY.md and the round passes. Any other "
          "failure, or a flake test the change touched, stays Must fix.")
 SHELL = "Run commands directly or from an array; never from a string variable (zsh does not split $VAR)."
-RUNS = "Runs go through pa-run without --local; use --local only when a test needs this Mac, and say why."
+RUNS = "Runs go through pa-run without --local; use `pa-run --local` only when a test needs this Mac, and say why."
 COMMITS = ("keep separate commits while you work (failing tests first, then the fix): the checks prove failing-first "
            "with them. A change request or PR is prepared as one commit per package or repository, with the checked "
            "tree, whose message carries the full description: what changed and why, the task, the checks and their "
@@ -1691,7 +1691,8 @@ PUBLISH = ("Workers keep separate commits while they work; a task's change reque
            "entry merges, as one commit per package or repository, whose message carries the full description (what "
            "changed and why, the task, the checks and their result, accepted findings and limits); one change request "
            "may span several related packages of one task. Before `pa-queue add`, write that message to `COMMIT.md` "
-           "(`COMMIT-<job>.md` for a job) in the task's evidence folder: `pa-queue merge` squashes the entry into one "
+           "(`COMMIT-<job>.md` for a job) in the task's evidence folder yourself, last, after the checks; no worker "
+           "writes it: `pa-queue merge` squashes the entry into one "
            "commit with the checked tree and that message, runs the gate again and fast-forwards; with no message it "
            "merges nothing.")
 CONSOLIDATE = ("When open or parked tasks overlap, you may consolidate them: one carries all requirements, the others "
