@@ -2418,11 +2418,29 @@ def open_card_of(directory, tid):
     return None
 
 
-# A finding line labelled Recorded limit (worker.md: "- F1 **Recorded limit**: ...", "**Recorded limit** RL-1: ...",
-# "1. F3 **Recorded limit:** ..."): a list marker, a finding id, then the bold label. Prose that only names the label
-# is not a finding.
-LIMIT_LINE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:(?:[A-Za-z]+ )?[A-Z]+-?\d+[.:)]?\s+(?:[-\u2013\u2014:]\s+)?)?"
-                        r"(\*\*|__)Recorded limits?:?\1", re.I)
+# A finding line labelled Recorded limit, in every form this space's checkers write (REVIEW r4 F1): an optional
+# heading or list marker, bold or italics, finding ids ("F1", "RL-J2-1 / RL-J2-2", "VERIFY r3 F1", "RL3 (round 1 RL2)",
+# "R3-1:", "N-1 Nit /") and a short kind ("F6 — Refuses ordinary work."), then the label: "- F1 **Recorded limit**: x",
+# "- **Recorded limit L1** (accepted): x", "### L2 Recorded limit: x", "1. **Recorded limit (accepted): x**",
+# "**F1 Recorded limit**: x", "Judged **Recorded limit**, accepted". Prose that only names the label is not a finding:
+# the label must come first, after a list marker, emphasis or an id; a kind needs emphasis or an id; a heading with
+# no id before the label is a title.
+LIMIT_ID = (r"(?:[A-Z]{2,}|[A-Z]+(?=-)|[A-Za-z]*\d\w*|round)(?:-\w+)*[.:)]?"
+            r"(?:\s*\([^()]{1,40}\))?")
+LIMIT_LINE = re.compile(r"^\s*(?P<head>#{1,6}\s+)?(?P<list>(?:[-*+]|\d+[.)])\s+)?(?P<b1>\*\*|__|\*(?!\s)|_(?!\s))?"
+                        r"(?P<id>" + LIMIT_ID + r"(?:(?:\s*[/,]\s*|\s+)" + LIMIT_ID + r"){0,9}(?:\s+Nit\s*/)?\s*)?"
+                        r"(?:[-\u2013\u2014:(]\s*)?(?P<kind>[^.*_\u2014]{1,60}?(?:\.|\s[-\u2013\u2014])\s+)?"
+                        r"(?:Judged\s+)?(?P<b2>\*\*|__)?(?i:recorded limits?)(?![A-Za-z])")
+
+
+def limit_line(line):
+    """Whether line is a Recorded limit finding line (LIMIT_LINE, with a marker; a heading needs an id)."""
+    m = LIMIT_LINE.match(line)
+    if not m or not (m.group("list") or m.group("b1") or m.group("b2") or m.group("id")):
+        return False
+    if m.group("kind") and not (m.group("b1") or m.group("id")):
+        return False
+    return not (m.group("head") and not m.group("id") and not m.group("list"))
 
 
 def recorded_limits(directory, tid, names=None):
@@ -2434,7 +2452,7 @@ def recorded_limits(directory, tid, names=None):
         text = pa_hooks.last_round(pa.read_text(os.path.join(directory, "evidence", tid, name)) or "")[1]
         for line in text.splitlines():
             shown = pa_hooks.clean(line).strip(" -*#_:")
-            if LIMIT_LINE.match(pa_hooks.clean(line)) and shown.lower() not in ("recorded limit", "recorded limits") \
+            if limit_line(pa_hooks.clean(line)) and shown.lower() not in ("recorded limit", "recorded limits") \
                     and shown not in out:
                 out.append(pa_hooks.cut(shown, 200))
     return out[:5]
