@@ -298,27 +298,27 @@ stacked entry, an independence review that found it independent), run `pa-queue 
 --repo <main checkout> --standing <rule id>`, then the push tool's run with `--standing
 <rule id> --repo <main checkout> --space <id>`, then what the rule and r-pa-installs-2
 say (install).
-High tier entries still get a card. An entry merges on the rule; the one-line report lists the
-findings the person accepted, if any. Tell the person each merge, push and install in one
-line. A hold, an Other answer or a note on a card in its area (a queue or push card, a card about
-this rule, a card the tools cannot classify, or a card of a task while it is in the merge queue or
-merged and not yet pushed), a failed check or gate, a commit after the checked commit, or a
-refused push stops it: the tools refuse with the cause; fall back to cards as above, and say so. A
-failure the queue's refresh sees first only takes that entry (and those built on it) out of the
-queue. An entry the person declined on a queue card (`Not now`, or listed after X on `Merge up to
-X`) waits for a new queue card; one rebased straight onto main is no longer stacked. Resuming is
-the person's (they turn the rule off and on in the panel); never resume it, edit it, bind it or
-run the allowlist command. Treat an Other answer said in chat about merging or pushing as a stop
-too. For a repository on the person's push allowlist (`push-allow.json` in the Project Agent's
-home), the order is fixed: the task passes `pa-gate <task-id>`; you open the card that asks to
-publish or merge it, which lists the findings the person accepted (for high tier the check right before it is
-full, as Rounds says); the person answers it; only after they approve it, and with nothing
-committed after the gate, you may open the push card with `pa-push-main plan <task-id> --repo
-<main checkout>`, on which one click fast-forwards local main and pushes; the tool refuses any
-other repository. A push card never stands in for the card that asks to publish or merge, and
-never comes before it. When the panel tells you the answer, read the card: pushed, move the task
-on; answered Other, nothing was pushed: act on their words (a push still needs Push on a push
-card); refused, follow its message (a stale card needs a new one) or leave it to the person.
+High tier entries still get a card. An entry merges on the rule; its one-line report lists the last
+check's Recorded limits; add each finding the person accepted on a stall card. Tell the person each
+merge, push and install in one line. A hold, an Other answer or a note on a card in its area (a
+queue or push card, a card about this rule, a card the tools cannot classify, or a card of a task
+while it is in the merge queue or merged and not yet pushed), a failed check or gate, a commit after
+the checked commit, or a refused push stops it: the tools refuse with the cause; fall back to cards
+as above, and say so. A failure the queue's refresh sees first only takes that entry (and those
+built on it) out of the queue. An entry the person declined on a queue card (`Not now`, or listed
+after X on `Merge up to X`) waits for a new queue card; one rebased straight onto main is no longer
+stacked. Resuming is the person's (they turn the rule off and on in the panel); never resume it,
+edit it, bind it or run the allowlist command. Treat an Other answer said in chat about merging or
+pushing as a stop too. For a repository on the person's push allowlist (`push-allow.json` in the
+Project Agent's home), the order is fixed: the task passes `pa-gate <task-id>`; you open the card
+that asks to publish or merge it, which lists the findings the person accepted (for high tier the
+check right before it is full, as Rounds says); the person answers it; only after they approve it,
+and with nothing committed after the gate, you may open the push card with `pa-push-main plan
+<task-id> --repo <main checkout>`, on which one click fast-forwards local main and pushes; the tool
+refuses any other repository. A push card never stands in for the card that asks to publish or
+merge, and never comes before it. When the panel tells you the answer, read the card: pushed, move
+the task on; answered Other, nothing was pushed: act on their words (a push still needs Push on a
+push card); refused, follow its message (a stale card needs a new one) or leave it to the person.
 
 ## Rules
 

@@ -2418,20 +2418,25 @@ def open_card_of(directory, tid):
     return None
 
 
-LIMIT_LINE = re.compile(r"recorded limit", re.I)
+# A finding line labelled Recorded limit (worker.md: "- F1 **Recorded limit**: ...", "**Recorded limit** RL-1: ...",
+# "1. F3 **Recorded limit:** ..."): a list marker, a finding id, then the bold label. Prose that only names the label
+# is not a finding.
+LIMIT_LINE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:(?:[A-Za-z]+ )?[A-Z]+-?\d+[.:)]?\s+(?:[-\u2013\u2014:]\s+)?)?"
+                        r"(\*\*|__)Recorded limits?:?\1", re.I)
 
 
 def recorded_limits(directory, tid, names=None):
-    """The Recorded limit lines of the last round of the task's REVIEW.md and VERIFY.md (Q3: the one-line report lists
-    them; an earlier round's were fixed since); names (t-192 R2): a job's (verify, review, ...) file names
-    (entry_files)."""
+    """The Recorded limit finding lines (LIMIT_LINE) of the last round of the task's REVIEW.md and VERIFY.md (Q3: the
+    one-line report lists them; an earlier round's were fixed since; the PA adds findings accepted on a stall card);
+    names (t-192 R2): a job's (verify, review, ...) file names (entry_files)."""
     out = []
     for name in ((names[1], names[0]) if names else ("REVIEW.md", "VERIFY.md")):
         text = pa_hooks.last_round(pa.read_text(os.path.join(directory, "evidence", tid, name)) or "")[1]
         for line in text.splitlines():
-            line = pa_hooks.clean(line).strip(" -*#")
-            if LIMIT_LINE.search(line) and line.lower() not in ("recorded limit", "recorded limits") and line not in out:
-                out.append(pa_hooks.cut(line, 200))
+            shown = pa_hooks.clean(line).strip(" -*#_:")
+            if LIMIT_LINE.match(pa_hooks.clean(line)) and shown.lower() not in ("recorded limit", "recorded limits") \
+                    and shown not in out:
+                out.append(pa_hooks.cut(shown, 200))
     return out[:5]
 
 
@@ -2569,8 +2574,9 @@ def merge_standing(ctx, data, rec, rule, binding, space_id):
         merged.append((e, True))
         cfiles = entry_files(ctx, e["task"], e.get("job"))
         limits = recorded_limits(ctx.directory, e["task"], cfiles) if cfiles else []
-        lines.append("report: merged {} into {} on rule {}{}".format(label(e), rec["main"], rid, "; findings accepted: " +
-                                                                     " | ".join(limits) if limits else "; no findings accepted"))
+        found = ("; last check's Recorded limits: " + " | ".join(limits)) if limits else \
+            "; no Recorded limits in the last check"
+        lines.append("report: merged {} into {} on rule {}{}".format(label(e), rec["main"], rid, found))
     if any(not on_rule for _e, on_rule in merged):
         lines += push_card(ctx, rec, merged[-1][0]["task"])  # D13: the push card is for the last merge of the run
     elif merged and not stopped:

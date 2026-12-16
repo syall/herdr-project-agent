@@ -2284,7 +2284,9 @@ DESCRIBE_DEADLINE = 60  # seconds for describing a whole worktree; repositories 
 CONTROL = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
 
 
-ROUND_HEADING = re.compile(r"^## .*\bRound \d+\b")
+# A round: a '#' or '##' heading naming 'Round <n>'. A '###' one is a subsection (every one in this space's evidence
+# is, e.g. '### Round 1 findings' under '## J1 round 2'), so it neither starts nor cuts a round.
+ROUND_HEADING = re.compile(r"^ {0,3}(#{1,2}) .*\bRound \d+\b")
 
 
 def fenced_rows(lines):
@@ -2305,11 +2307,14 @@ def fenced_rows(lines):
 
 
 def last_round(text):
-    """(heading, text after it) for the last '## ... Round <n>' heading outside fenced code blocks, else (None, the
-    whole text)."""
+    """(heading, text after it) for the last ROUND_HEADING outside fenced code blocks at the highest level the file
+    uses for them, so a '## Round 1 findings' inside a '# Round 2' does not cut it; else (None, the whole text)."""
     lines = text.split("\n")
     code = fenced_rows(lines)
-    marks = [i for i, line in enumerate(lines) if i not in code and ROUND_HEADING.match(line)]
+    found = [(i, ROUND_HEADING.match(line)) for i, line in enumerate(lines) if i not in code]
+    found = [(i, len(m.group(1))) for i, m in found if m]
+    top = min((level for _i, level in found), default=0)
+    marks = [i for i, level in found if level == top]
     if not marks:
         return None, text
     return lines[marks[-1]], "\n".join(lines[marks[-1] + 1:])
