@@ -1242,5 +1242,73 @@ class A14Push(Standing):
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
 
+class LimitForms(unittest.TestCase):
+    """REVIEW r4 F1, VERIFY r4 F2: every spelling of a Recorded limit finding line in this space's evidence is listed;
+    prose and section titles that only name the label are not."""
+
+    KEPT = ["- **Recorded limit L1** (accepted, no follow-up): K01",
+            "1. **Recorded limit (accepted, no follow-up): K02**",
+            "- **Recorded limit (accepted)**: K03",
+            "- **RL1 Recorded limit:** K04",
+            "**Recorded limit 1 (D5): K05**",
+            "### F2 — Recorded limit (accepted): K06",
+            "### L2 Recorded limit: K07",
+            "- **L1 Recorded limit (complicates J2/J3).** K08",
+            "### RL-1 (Recorded limit): K09",
+            "1. **Recorded limit** — K10",
+            "**F2 Recorded limit: K11.**",
+            "### 2. Recorded limit — K12",
+            "- **RL-J2-1 / RL-J2-2 Recorded limits** (builder's): K13",
+            "- **REVIEW round 4 RL2 Recorded limit:** K14",
+            "R1. **Recorded limit**: K15",
+            "- Recorded limit: K16",
+            "**R3-1: Recorded limit, a test gap.** K17",
+            "- VERIFY r3 F1 **Recorded limit**: K18",
+            "**F1 Recorded limit**: K19",
+            "### RL4: Recorded limit. K20",
+            "- **L-r2-3 Recorded limit.** K21",
+            "- **RL-a Recorded limit: K22**",
+            "- F1 **Recorded limit**: K23",
+            "1. F3 **Recorded limit:** K24"]
+    SKIPPED = ["- REVIEW F4: recheck step 4 says \"each finding (Must fix, Recorded limit or Nit)\". S01",
+               "Labels: a VERIFY.md that contains \"recorded limit\" S02",
+               "Matching only `**Recorded limit**` in place of the bare phrase. S03",
+               "- F5 **Nit**: not a Recorded limit S04",
+               "No Must fix. Recorded limits from rounds 1 and 2 are not re-raised S05",
+               "### Recorded limit (new) S06",
+               "### Recorded limits to fix: each one is closed S07",
+               "Recorded limits (carried, unchanged by this round): S08",
+               "  Recorded limit with C2's follow-up. S09",
+               "A Recorded limit is a finding that does not block S10",
+               "Round 1's Recorded limit (an Other answered twice) S11",
+               "No Must fix, no Recorded limit. S12",
+               "- The Recorded limits of rounds 1 to 4 stand S13"]
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        os.makedirs(os.path.join(self.tmp, "evidence", "t-A"))
+
+    def limits(self, text):
+        with open(os.path.join(self.tmp, "evidence", "t-A", "REVIEW.md"), "w") as f:
+            f.write(text)
+        return "\n".join(pa_queue.recorded_limits(self.tmp, "t-A"))
+
+    def test_each_finding_form_is_listed(self):
+        for line in self.KEPT:
+            with self.subTest(line=line):
+                self.assertIn(line.split()[-1].strip("*."), self.limits("## Round 1\n" + line + "\n"))
+
+    def test_prose_and_titles_are_not_listed(self):
+        for line in self.SKIPPED:
+            with self.subTest(line=line):
+                self.assertEqual(self.limits("## Round 1\n" + line + "\n"), "")
+
+    def test_a_round_1_title_does_not_hide_later_rounds(self):  # VERIFY r4 F1, REVIEW r4 F2
+        text = ("# t-x VERIFY Round 1\n- F1 **Recorded limit**: OLD\n## Round 2 (diff a..b)\n- F1 **Recorded limit**: MID\n"
+                "## Round 3 (diff b..c)\n- F1 **Recorded limit**: NEW\n")
+        self.assertEqual(self.limits(text), "F1 **Recorded limit**: NEW")
+
+
 if __name__ == "__main__":
     unittest.main()

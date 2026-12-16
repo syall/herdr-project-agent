@@ -649,6 +649,11 @@ class Brief(Base):
         # the file uses for them is the round.
         self.assertEqual(lr("# Round 1\nOLD\n# Round 2\nNEW\n## Round 1 findings\nCLOSED\n"),
                          ("# Round 2", "NEW\n## Round 1 findings\nCLOSED\n"))
+        # VERIFY r4 F1: a '# ... Round 1' title with later rounds appended as '## Round n' (n above the title's): the
+        # last '##' one is the round.
+        self.assertEqual(lr("# t-x VERIFY Round 1\nOLD\n## Round 2 (diff a..b)\nMID\n## Round 3\nNEW\n"),
+                         ("## Round 3", "NEW\n"))
+        self.assertEqual(lr("# Round 2\nA\n## Round 2 items\nB\n")[0], "# Round 2")
 
     def test_plan_fence_lines_are_not_headings(self):
         vs = pa_handoff.verification_section
