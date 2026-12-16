@@ -20,7 +20,7 @@ import { Host, gaveUp, read as hostRead, run as hostRun, watch, refusalLine, QUI
 import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadSettings, writeSettings, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, oneLine, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
 import { RulesPane, arm, armHolds, fieldState, noticeText as rulesNotice, mergeNotices as mergeRuleNotices } from "./rules.js"; // arm, armHolds: the two-click Delete (ARM_WAIT, 10 s)
 import { queueRows, queueLabel, renderQueue, at as atZone } from "./queue.js"; // t-055: the Queue view (read only)
-import { loadReviews, reviewRows, reviewsOf, reviewMatcher, renderReviews, reviewLine, runReviews } from "./reviews.js"; // t-213: the Reviews section
+import { loadReviews, reviewRows, reviewsOf, reviewMatcher, renderReviews, reviewLine, runReviews, firstLine } from "./reviews.js"; // t-213: the Reviews section
 import { placesRows, renderPlaces, pinsAfter, orderText, NOTICE as ORDER_NOTICE, SETTINGS_NOTICE, FIELDS as PLACE_FIELDS, settingsText, fieldValues } from "./places.js"; // t-083 J2: places and the start order (Tasks); t-211: the limits in space.json
 import { readTaskOrder, effectiveTasks, hasTaskOrder, moveTask, startNextOrder, pruneOrder, freshOrder, taskOrderText, taskSections, withArchive, foldLine, chipText, afterLine, orderLine as taskOrderLine, doneLine, workerItem, NOTICE as TASK_ORDER_NOTICE } from "./tasks.js"; // t-097 J2: the person's task order (Tasks)
 import { SetupPane } from "./setup.js";
@@ -561,7 +561,7 @@ export default class ProjectAgent extends View {
       try {
         const r = await runReviews(space, this.host.ctx(cx, { origin: "reviews", background: false }));
         st.error = r.error ?? null;
-      } catch (e) { st.error = `refresh failed: ${String(e?.message ?? e).split("\n")[0].slice(0, 160)}`; }
+      } catch (e) { st.error = `refresh failed: ${firstLine(e?.message ?? e)}`; } // round 4: cleaned like every shown line
       finally { st.busy = false; this.reload(cx); cx.notify(); }
     }, { what: "the pa-reviews run", background: false });
     if (!started) { st.busy = false; st.error = "refresh failed: not started (the panel is at its limit); Refresh again"; cx?.notify?.(); } // round 3: said under the header

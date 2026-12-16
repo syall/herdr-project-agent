@@ -148,7 +148,7 @@ export function reviewRows(r, tasks, cr = null) {
 export const reviewsOf = (rows, taskId) => (rows?.byTask?.get(taskId) ?? []).map((key) => ({ key, row: rows.all.get(key) ?? null }));
 
 export const reviewsNotInstalled = (machine) => (machine ? `pa-reviews is not installed on ${machine}; run pa-sync --on ${machine}.` : "pa-reviews is not installed here; run ./install.sh.");
-const firstLine = (s) => clean(String(s ?? "").trim().split("\n").find((l) => l.trim()) ?? "", ERROR_MAX);
+export const firstLine = (s) => clean(String(s ?? "").trim().split("\n").find((l) => l.trim()) ?? "", ERROR_MAX);
 
 // `pa-reviews refresh <state folder>` on the space's machine (the folder given relative to that machine's home),
 // capped with key reviews:<machine>:<space>. { ok } | { error, missing }: every give-up says so (round 3).
