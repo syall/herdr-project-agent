@@ -87,7 +87,7 @@ async function call(hcx, machine, args, timeout) {
     return missingTool(why, "pa-costs") ? { error: notInstalled(machine), missing: true } : { error: why }; // not an unreachable machine (t-028)
   }
 }
-const said = (r) => firstLine(r?.stderr || r?.stdout).slice(0, 300) || `pa-costs exited with ${r?.code}`;
+const said = (r) => (firstLine(r?.stderr) || firstLine(r?.stdout)).slice(0, 300) || `pa-costs exited with ${r?.code}`; // stdout's line when stderr has none
 const printed = (r) => { try { const v = JSON.parse(str(r?.stdout)); return v && typeof v === "object" && !Array.isArray(v) ? v : null; } catch { return null; } };
 
 // Money in the summary's currency: Intl when it can, else "12.34 CUR"; null (nothing priced) is "—", never 0.

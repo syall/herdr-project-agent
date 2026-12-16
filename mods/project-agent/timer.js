@@ -17,7 +17,7 @@
 // so the other spaces' passes still go out.
 
 import { terminals, shared, setShared, notify, spaces } from "herdr";
-import { paHome, replaceFile, localId, keeperJudging, missingTool, capped, gaveUp, SEND_LIMIT, GRACE } from "./store.js";
+import { paHome, replaceFile, localId, keeperJudging, missingTool, capped, gaveUp, SEND_LIMIT, GRACE, firstLine } from "./store.js";
 import { read, run as hostRun, send as hcSend } from "./host.js";
 import { zoneArgs, oldTool } from "./zone.js";
 
@@ -158,7 +158,7 @@ const COLLECT_TIMEOUT = 30000, FETCH_TIMEOUT = 180000, LOG_EVERY = 3600000;
 const logged = {}; // what -> when a failure was last written to the console
 const logOnce = (what, text, now) => { if (now - (logged[what] ?? 0) < LOG_EVERY) return; logged[what] = now; console.log(`project-agent timer: ${text}`); };
 const outcome = (r) => (r.code === 0 ? { ok: true } : r.code === 127 ? { ok: false, code: 127, missing: true }
-  : { ok: false, code: r.code, error: String(r.stderr || r.stdout || "").trim().split("\n")[0].slice(0, 200) });
+  : { ok: false, code: r.code, error: (firstLine(r.stderr) || firstLine(r.stdout)).slice(0, 200) }); // stdout's line when stderr has none
 const failure = (e) => { const why = String(e?.message ?? e).slice(0, 200); return missingTool(why, "pa-costs") ? { ok: false, missing: true, error: why } : { ok: false, error: why }; };
 
 // The space's collect, when due (shared "project-agent.costsRun": { [space]: { at, busy } }, kept across a takeover).

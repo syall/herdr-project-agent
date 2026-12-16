@@ -167,7 +167,7 @@ export async function runReviews(space, cx) {
   if (r === TIMED_OUT) return { error: `refresh failed: no answer in ${REVIEWS_LIMIT / 1000} s` };
   if (gaveUp(r)) return { error: r.busy ? "refresh failed: a run started earlier is still going; Refresh again later" : "refresh failed: not started (the panel is at its limit); Refresh again" };
   if (r.code === 127 || /pa-reviews: (command )?not found/.test(String(r.stderr ?? ""))) return { error: reviewsNotInstalled(on), missing: true };
-  if (r.code !== 0) return { error: `refresh failed: ${firstLine(r.stderr || r.stdout) || `exit ${r.code}`}` };
+  if (r.code !== 0) return { error: `refresh failed: ${firstLine(r.stderr) || firstLine(r.stdout) || `exit ${r.code}`}` };
   return { ok: true };
 }
 
