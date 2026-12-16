@@ -7496,7 +7496,7 @@ const rvRuns = () => g.__execs.filter(([c, a]) => c === "sh" && /pa-reviews refr
 // The fake pa-reviews: answers `reply` (a value or a function of the call; default exit 0), records nothing else.
 const rvTool = (reply = { code: 0, stdout: "", stderr: "" }) => (command, args) =>
   (command === "sh" && /pa-reviews refresh/.test(String(args?.[1] ?? "")) ? (typeof reply === "function" ? reply(args) : reply) : undefined);
-// A world with reviews.json (text, or undefined: none), the ledger's tasks, ledger-archive.json's tasks, queue.json; the Queue view drawn.
+// A world with reviews.json (text, or undefined: none), the ledger's tasks, ledger-archive.json's tasks, queue.json (null: none); the Queue view drawn.
 async function reviewsWorld({ reviews, tasks = rvTasks(), archive, queue = twoRepos(), platform, tool = rvTool(), open = true, machine = null } = {}) {
   world({ machine });
   g.__files[`${machine ? `${machine}:.config/herdr-pa` : ":/home/u/.config/herdr-pa"}/profiles/test/profile.json`] = JSON.stringify({ name: "test", reviewLinks: RVLINKS });
@@ -7506,7 +7506,7 @@ async function reviewsWorld({ reviews, tasks = rvTasks(), archive, queue = twoRe
   if (reviews !== undefined) g.__files[`${dir}/reviews.json`] = reviews;
   g.__files[`${dir}/ledger.json`] = JSON.stringify({ tasks });
   if (archive) g.__files[`${dir}/ledger-archive.json`] = JSON.stringify({ tasks: archive });
-  if (queue !== undefined) g.__files[`${dir}/queue.json`] = queue;
+  if (queue !== null) g.__files[`${dir}/queue.json`] = queue; // null: no queue.json
   const v = await mount(); await settle();
   if (open) { await click(v, "view-queue"); look(v); await settle(); }
   return v;
@@ -7644,7 +7644,7 @@ cases["RV213-5-open"] = async () => { // R5: Open ↗ opens the url with the sys
 };
 
 cases["RV213-6-placement"] = async () => { // R7: the section first, above the queue's own line, in every queue state
-  let v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), queue: undefined });
+  let v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), queue: null });
   let t = textOf(v);
   check(t.indexOf("Reviews · 1") >= 0 && t.indexOf("Reviews · 1") < t.indexOf("No merge queue in this space yet."), `queue missing + reviews ok (got ${t.slice(0, 400)})`);
   v = await reviewsWorld({ reviews: "[]", queue: "{" });
