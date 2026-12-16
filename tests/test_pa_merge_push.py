@@ -1269,7 +1269,15 @@ class LimitForms(unittest.TestCase):
             "- **L-r2-3 Recorded limit.** K21",
             "- **RL-a Recorded limit: K22**",
             "- F1 **Recorded limit**: K23",
-            "1. F3 **Recorded limit:** K24"]
+            "1. F3 **Recorded limit:** K24",
+            # found by the round 5 probe over this space's evidence (t-007, t-020, t-070, t-130)
+            "### F6 — Refuses ordinary work. Recorded limit K25",
+            "**M1 — allows more than the spec — recorded limit: K26.**",
+            "*Test gap. Recorded limit (the code is right).* K27",
+            "- **N-1 Nit / Recorded limit (very narrow race)**: K28",
+            "- Judged **Recorded limit (RL6)**, not Must fix. K29",
+            "- **REVIEW RL3 (round 1 RL2) Recorded limit:** K30",
+            "- **REVIEW RL1 / round 3 RL4 / round 4 RL4 Recorded limit:** K31"]
     SKIPPED = ["- REVIEW F4: recheck step 4 says \"each finding (Must fix, Recorded limit or Nit)\". S01",
                "Labels: a VERIFY.md that contains \"recorded limit\" S02",
                "Matching only `**Recorded limit**` in place of the bare phrase. S03",
@@ -1282,7 +1290,13 @@ class LimitForms(unittest.TestCase):
                "A Recorded limit is a finding that does not block S10",
                "Round 1's Recorded limit (an Other answered twice) S11",
                "No Must fix, no Recorded limit. S12",
-               "- The Recorded limits of rounds 1 to 4 stand S13"]
+               "- The Recorded limits of rounds 1 to 4 stand S13",
+               "### Nit / recorded limits S14",
+               "- Must fix: none. Recorded limits: RL-1, RL-2 S15",
+               "**Narrowing (d-067). Pass, with one Recorded limit (F2).** S16",
+               "- **RL2 (left open)**: a fair Recorded limit. S17",
+               "- **MF-1 The queue card can drop Recorded limits silently S18",
+               "- F4 to F7 are recorded limits for spec S19"]
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
