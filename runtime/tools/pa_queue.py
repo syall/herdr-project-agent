@@ -628,7 +628,11 @@ def gate_pin(ctx, rec, tid, tip, content_failed=False, job=None):
     cfiles = entry_files(ctx, tid, job)
     if not cfiles:
         return False
-    g = pa.read_json_safe(os.path.join(ctx.directory, "evidence", tid, cfiles[2]))
+    return pins(pa.read_json_safe(os.path.join(ctx.directory, "evidence", tid, cfiles[2])), rec, tip, content_failed)
+
+
+def pins(g, rec, tip, content_failed=False):
+    """The gate verdict g (as GATE.json holds it) passed at tip; content_failed: or failed only on the content check."""
     ok = isinstance(g, dict) and (g.get("passed") is True or (content_failed and content_only(g.get("checks") or [])))
     return ok and g.get("phase") == "review" and \
         any(isinstance(c, dict) and c.get("common") == rec["common"] and c.get("commit") == tip for c in g.get("commits") or [])
@@ -2029,11 +2033,13 @@ def main_checkout(ctx, rec, expected):
     return "the main checkout: " + why if why else None
 
 
-def merge_check(ctx, rec, e, main_tip, suites, reviews, onto=None, expected=None):
+def merge_check(ctx, rec, e, main_tip, suites, reviews, onto=None, expected=None, gate_due=False):
     """R9 (1)-(6) for the entry at the front, read from git and the files now: (why it may not merge or None, whether
     the approval is void for it, the suite run that passed). onto and expected (t-140 R2, the push tool's dry run of a
     queue card): the entry is read as if the entries ahead of it had merged: main_tip is the tip of the entry ahead,
-    onto its branch (the one the entry sits on now), and expected where local main really is (R9 (6))."""
+    onto its branch (the one the entry sits on now), and expected where local main really is (R9 (6)). gate_due (the
+    dry run of a squash the run takes first, which writes GATE.json at its tip): the gate read now stands for
+    GATE.json."""
     onto = onto or rec["main"]
     a = e.get("approval")
     if not isinstance(a, dict):
@@ -2087,7 +2093,7 @@ def merge_check(ctx, rec, e, main_tip, suites, reviews, onto=None, expected=None
         return "its worktree has uncommitted tracked changes ({})".format(pin["uncommitted"]), False, None
     if not gate["passed"]:
         return "the gate fails now: " + "; ".join("{} ({})".format(x["check"], x.get("why")) for x in gate["checks"] if not x["ok"]), False, None
-    if not gate_pin(ctx, rec, e["task"], tip, job=e.get("job")):
+    if not (pins(gate, rec, tip) if gate_due else gate_pin(ctx, rec, e["task"], tip, job=e.get("job"))):
         cfiles = entry_files(ctx, e["task"], e.get("job")) or pa_hooks.check_files(e.get("job"))
         return "{} does not pin its tip {}: pa-gate {}{} again".format(cfiles[2], short(tip), e["task"], " --job " + e["job"]
                                                                        if cfiles[2] != "GATE.json" else ""), False, None
@@ -2209,25 +2215,36 @@ def take_squash(ctx, data, rec, e, new, main_tip):
     return None, True
 
 
-def resume_squash(ctx, data, rec, e):
-    """A run that stopped after the squash moved the branch but before the entry took it: the branch is at the commit
-    the last squash record made, from the entry's tip, with its tree, on its ontoTip; the entry takes it now. A run
-    that stopped after the restack undid that squash but before the entry took the undo: the entry is at the squash,
-    the branch at the commit it replaced, with its tree; the entry takes that commit back."""
+def squash_resume(ctx, e):
+    """What the next run takes for e before its checks, read now; writes nothing. A run that stopped after the squash
+    moved the branch but before the entry took it: the branch is at the commit the last squash record made, from the
+    entry's tip, with its tree, on its ontoTip: ("squash-taken", that commit, the ontoTip). A run that stopped after
+    the restack undid that squash but before the entry took the undo: the entry is at the squash, the branch at the
+    commit it replaced, with its tree: ("unsquash-taken", that commit, None). Else None."""
     last = (e.get("rebases") or [None])[-1]
     tip = ctx.tip(e.get("branch"))
-    if isinstance(last, dict) and last.get("result") == "squash" and tip and tip != e.get("tip") \
-            and (last.get("from"), last.get("to")) == (tip, e.get("tip")) and ctx.tree(tip) == ctx.tree(last["to"]):
-        ctx.journal_now("unsquash-taken", e, **{"from": last["to"], "to": tip})
+    if not isinstance(last, dict) or last.get("result") != "squash" or not tip or tip == e.get("tip"):
+        return None
+    if (last.get("from"), last.get("to")) == (tip, e.get("tip")) and ctx.tree(tip) == ctx.tree(last["to"]):
+        return "unsquash-taken", tip, None
+    if (last.get("from"), last.get("to")) == (e.get("tip"), tip) and ctx.tree(tip) == ctx.tree(last["from"]) \
+            and last.get("ontoTip") and ctx.out("rev-parse", tip + "^") == last["ontoTip"]:
+        return "squash-taken", tip, last["ontoTip"]
+    return None
+
+
+def resume_squash(ctx, data, rec, e):
+    """The entry takes what squash_resume finds, saved: the undo's commit as its tip, or the squash (take_squash)."""
+    found = squash_resume(ctx, e)
+    if not found:
+        return
+    event, tip, onto_tip = found
+    ctx.journal_now(event, e, **{"from": e["tip"], "to": tip})
+    if onto_tip is None:
         e["tip"] = tip
         save(ctx, data, rec)
         return
-    if not isinstance(last, dict) or last.get("result") != "squash" or not tip or tip == e.get("tip") \
-            or (last.get("from"), last.get("to")) != (e.get("tip"), tip) or ctx.tree(tip) != ctx.tree(last["from"]) \
-            or not last.get("ontoTip") or ctx.out("rev-parse", tip + "^") != last["ontoTip"]:
-        return
-    ctx.journal_now("squash-taken", e, **{"from": last["from"], "to": tip})
-    take_squash(ctx, data, rec, e, tip, last["ontoTip"])
+    take_squash(ctx, data, rec, e, tip, onto_tip)
 
 
 def unsquashed(ctx, e, tip):

@@ -1740,8 +1740,8 @@ def dry_merge(Q, ctx, rec, card, option, now_at):
     had merged (merge_check with the tip and branch of the entry ahead, then the squash's own refusals), and the first
     that would not, with why; and the entries the merge squashes into one commit. An entry above one the merge
     squashes does not sit on that squash: the run stops at it (pa-queue restack, then pa-gate, then a later run).
-    Writes nothing: each entry is probed on a copy with the approval the answer would record. (merged, waits,
-    squashed)."""
+    Writes nothing: each entry is probed on a copy with the approval the answer would record and the tip the run's
+    resume of a killed squash or undo gives it first (squash_resume). (merged, waits, squashed)."""
     suites, reviews = pa_hooks.suite_runs(ctx.directory), pa_hooks.review_runs(ctx.directory)
     real = ctx.tip(rec["main"])
     prev_tip, prev_branch, merged, squashed = real, None, [], []
@@ -1757,16 +1757,23 @@ def dry_merge(Q, ctx, rec, card, option, now_at):
             return merged, {"task": e["task"], "why": "it sits on the tip of {}, which the merge squashes into one commit: it "
                             "merges on a later run, after pa-queue restack and pa-gate {}".format(merged[-1]["task"], e["task"])}, squashed
         probe = dict(e, approval=Q.approval_for(card.get("id"), dict(card, answered=now_at, answer=option["label"]), e))
-        why, _void, _suite = Q.merge_check(ctx, rec, probe, prev_tip, suites, reviews, onto=prev_branch, expected=real)
+        resumed = Q.squash_resume(ctx, e)
+        taken = bool(resumed and resumed[2])  # a squash the run takes, writing the gate at it, before its checks
+        if resumed:
+            probe["tip"] = resumed[1]
+        if taken:
+            probe["base"] = resumed[2]
+        why, _void, _suite = Q.merge_check(ctx, rec, probe, prev_tip, suites, reviews, onto=prev_branch, expected=real,
+                                           gate_due=taken)
         rewrite = False
         if not why:
-            why, _message, _own, rewrite = Q.squash_plan(ctx, e, prev_tip)
+            why, _message, _own, rewrite = Q.squash_plan(ctx, probe, prev_tip)
         if why:
             return merged, {"task": e["task"], "why": why}, squashed
         merged.append(e)
-        if rewrite:
+        if rewrite or taken:
             squashed.append(e["task"])
-        prev_tip, prev_branch = e["tip"], e["branch"]
+        prev_tip, prev_branch = probe["tip"], e["branch"]
     return merged, None, squashed
 
 
