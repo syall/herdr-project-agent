@@ -6228,13 +6228,14 @@ def queued_task_ids(directory):
 
 def work_over(task, queued, cards):
     """True for a done task with a valid id whose every worker finished, every worktree removed (a `worktrees` entry
-    marked removed counts even when `worktree` still names its path), with no queue entry and no open card."""
+    marked removed counts even when `worktree` still names its path, unless it is kept), with no queue entry and no open
+    card."""
     workers, entries = task.get("workers"), task.get("worktrees")
     removed = {os.path.realpath(os.path.expanduser(e["path"])) for e in entries or [] if isinstance(e, dict)
                and e.get("removed") and isinstance(e.get("path"), str) and e["path"].strip()} if isinstance(entries, list) else set()
     return (task_id_ok(task.get("id")) and task.get("state") == "done"
             and (workers is None or isinstance(workers, list) and all(isinstance(w, dict) and w.get("finished") for w in workers))
-            and (entries is None or isinstance(entries, list)) and not [w for w in task_worktrees(task) if w["path"] not in removed]
+            and (entries is None or isinstance(entries, list)) and not [w for w in task_worktrees(task) if w["keep"] or w["path"] not in removed]
             and task["id"] not in queued and task["id"] not in cards)
 
 
