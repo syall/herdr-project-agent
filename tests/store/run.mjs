@@ -1194,6 +1194,25 @@ cases["S211-settings-text-as-read"] = async () => { // round 2 (VERIFY N1): "ver
   check(same(JSON.parse(bad.text ?? "null"), { version: 1, places: { working: 2 } }), `a fraction key: not JSON, replaced whole (got ${JSON.stringify(bad)})`);
 };
 
+cases["S211-settings-text-integers"] = async () => { // round 3 (VERIFY-rules r2 N3): other keys' whole numbers kept as written too
+  check(typeof placesMod?.settingsText === "function", "places.js exports settingsText");
+  const two = { working: "2", "no-test": "", suite: "" };
+  const old = '{"version": 1, "places": {"working": 8}, "big": 9007199254740993, "z": -0, "deep": {"x": [-0, 100000000000000000000000, 12345678901234567890, 7, -3]}, "e": 1000000000000000000000}';
+  const r = placesMod.settingsText(old, two);
+  const text = r.text ?? "";
+  check(r.error === null && /"big": 9007199254740993,/.test(text) && /"z": -0,/.test(text) && /"e": 1000000000000000000000\n/.test(text), `big integers and -0 kept as written (got ${text})`);
+  check(/\[\s*-0,\s*100000000000000000000000,\s*12345678901234567890,\s*7,\s*-3\s*\]/.test(text), `in arrays too, small ones as they were (got ${text})`);
+  check(/"version": 1,/.test(text) && same(placesMod.readSpace(text).limits, { working: 2, "no-test": 0, suite: null }) && placesMod.readSpace(text).notes.length === 0, `still version 1 with the typed places (got ${text})`);
+  for (const v of ["-0", "9007199254740993"]) { // readSpace: not version 1, as before
+    const w = placesMod.settingsText(`{"version": ${v}, "keep": 1}`, two);
+    check(same(JSON.parse(w.text ?? "null"), { version: 1, places: { working: 2 } }), `version ${v}: replaced whole (got ${JSON.stringify(w)})`);
+  }
+};
+
+cases["S211-blank-shared"] = async () => { // round 3 (REVIEW-rules r2 nit 2): one "empty" helper for places.js and tasks.js
+  check(typeof tasksMod?.blank === "function" && tasksMod.blank === placesMod?.blank, "tasks.js exports blank and places.js uses the same one");
+};
+
 // ---- t-097 J2: the person's task order (tasks.js, store.js) and the start order's version 2 pins (places.js) ----
 const tasksMod = await import(path.join(dst, "tasks.js")).catch(() => null);
 const TSHARED = JSON.parse(fs.readFileSync(path.join(here, "..", "samples", "task-order-cases.json"), "utf8"));

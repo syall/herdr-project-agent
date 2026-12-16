@@ -1244,14 +1244,65 @@ class T211Migration(Base):
                 self.assertEqual(len(self.migrated()), 1)
                 self.assertEqual(self.temps(), [])
 
-    def test_no_temp_file_still_moved(self):  # round 2 (VERIFY N2): mkstemp refused (e.g. no space for a second file)
+    def test_no_temp_file_writes_nothing_and_the_next_launch_moves(self):  # round 3 (REVIEW-rules r2 limit 1): no
+        # temp file (e.g. no space for a second file): nothing is written in place, so no half space.json can be left
         import errno
         from unittest import mock
         self.rules(PLACES_8)
         with mock.patch.object(pa.tempfile, "mkstemp", side_effect=OSError(errno.ENOSPC, "No space left on device")):
-            pa.migrate_places(self.dir)  # direct: init_state's own writes use mkstemp too (they fail first, as before)
+            self.assertIsNone(pa.migrate_places(self.dir))  # direct: init_state's own writes use mkstemp too
+        self.assertFalse(os.path.lexists(self.path("space.json")))
+        self.assertEqual(self.migrated(), [])
+        pa.migrate_places(self.dir)  # the next launch, with room
         self.assertEqual(json.loads(read(self.path("space.json")))["places"], {"working": 8, "no-test": 1, "suite": 3})
         self.assertEqual(len(self.migrated()), 1)
+
+    def test_no_hard_links_a_kill_mid_write_leaves_no_half_file(self):  # round 3 (REVIEW-rules r2 limit 1): the
+        # launcher killed while it writes, after os.link is refused: space.json is whole or absent, never half
+        import errno
+        from unittest import mock
+
+        class Killed(BaseException):
+            pass
+        armed, real_fdopen = [], os.fdopen
+
+        def no_link(src, dst):
+            armed.append(dst)
+            raise OSError(errno.EPERM, "Operation not permitted")
+
+        class HalfThenKilled:
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+                return False
+
+            def write(self, text):
+                if armed:  # only a write made after the link was refused
+                    self.f.write(text[:len(text) // 2])
+                    self.f.flush()
+                    raise Killed()
+                return self.f.write(text)
+
+            def __getattr__(self, name):
+                return getattr(self.f, name)
+        self.rules(PLACES_8)
+        with mock.patch.object(pa.os, "link", side_effect=no_link), \
+                mock.patch.object(pa.os, "fdopen", side_effect=lambda *a, **k: HalfThenKilled(real_fdopen(*a, **k))):
+            try:
+                pa.migrate_places(self.dir)
+            except Killed:
+                pass
+        target = self.path("space.json")
+        if os.path.lexists(target):  # written whole, or not at all
+            self.assertEqual(json.loads(read(target)), {"version": 1, "places": {"working": 8, "no-test": 1, "suite": 3}})
+        else:
+            pa.migrate_places(self.dir)  # the next launch moves it
+            self.assertEqual(json.loads(read(target))["places"], {"working": 8, "no-test": 1, "suite": 3})
 
     def test_nothing_writable_ends_nothing(self):  # round 2 (VERIFY N2): every write refused: None, no exception
         import errno
@@ -1265,11 +1316,12 @@ class T211Migration(Base):
         self.assertEqual(self.migrated(), [])
         real_mkstemp, real_open = tempfile.mkstemp, os.open
 
-        def temp_then_no_open(*a, **k):  # the temp file is made; then os.link and the O_EXCL open are refused
-            with mock.patch.object(pa.os, "open", real_open):
+        def temp_then_no_open(*a, **k):  # the temp file is made; then os.link, the rename and the O_EXCL open (the
+            with mock.patch.object(pa.os, "open", real_open):  # round 2 fallback) are refused (round 3)
                 return real_mkstemp(*a, **k)
         with mock.patch.object(pa.os, "link", side_effect=OSError(errno.EPERM, "Operation not permitted")), \
                 mock.patch.object(pa.tempfile, "mkstemp", side_effect=temp_then_no_open), \
+                mock.patch.object(pa.os, "rename", side_effect=refused), \
                 mock.patch.object(pa.os, "open", side_effect=refused):
             self.assertIsNone(pa.migrate_places(self.dir))
         self.assertFalse(os.path.lexists(self.path("space.json")))
@@ -1290,6 +1342,16 @@ class T211Migration(Base):
         self.assertEqual(self.migrated(), [])
         self.assertEqual(self.temps(), [])
         self.assertIs(os.link, real_link)
+        os.unlink(self.path("space.json"))
+
+        def dangling(src, dst):  # round 3: a link to nothing appears meanwhile: kept, not followed, not replaced
+            os.symlink(os.path.join(TMP, "no-such-file.json"), dst)
+            raise OSError(errno.EPERM, "Operation not permitted")
+        with mock.patch.object(pa.os, "link", side_effect=dangling):
+            self.assertIsNone(pa.migrate_places(self.dir))
+        self.assertTrue(os.path.islink(self.path("space.json")))
+        self.assertFalse(os.path.exists(os.path.join(TMP, "no-such-file.json")))
+        self.assertEqual(self.temps(), [])
 
     def test_journal_not_writable_keeps_the_move(self):  # round 2 (VERIFY N2): the journal append fails
         self.rules(PLACES_8)
