@@ -17,7 +17,8 @@ A CR is read by running reviewReader.argv with the CR's id as one more argument.
 JSON object: {"state": "draft|open|merged|closed|unknown", "title", "approvals": {"given", "needed"},
 "unresolved", "checks": {"state": "passing|failing|pending|none", "failed": [names]}, "updated": "<UTC>"}; any field but
 state may be null or absent. Else it exits non-zero with its reason on stderr. Without reviewLinks (id and url) no CR
-is listed; the url regex must start with a literal ^https://<host>/ (HOST_ANCHOR), else no CR is listed either; without
+is listed; the url regex must start with a literal ^https://<host>/ (HOST_ANCHOR, host of dot-separated labels
+that start and end with a letter or digit), else no CR is listed either; without
 a usable reviewReader the CRs are listed and not read. A CR url is https on that host with a path of printable ASCII
 without ? # % @ \\ or a . or .. segment, and every CR key matches CR_KEY and the id regex (the panel's reviews.js
 parseReview reads links the same way; tests/samples/review-refs.json is their shared table). A row's url is the link for
@@ -30,7 +31,8 @@ A PR is read with one `gh api graphql` of PR_QUERY (a query; nothing here writes
 after the parse below. The environment passes through unchanged. A review read merged or closed is not read again.
 
 reviews.json (version 1) is written by temp file and os.replace, under reviews.lock (one run per space; a lock older
-than LOCK_STALE seconds or whose pid is gone is taken over). Exit 0 written, 1 not written, 64 usage.
+than LOCK_STALE seconds or whose pid is gone is taken over; two runs taking over the same stale lock at once may
+both run, and the later write wins). Exit 0 written, 1 not written, 64 usage.
 """
 import datetime
 import json
@@ -69,6 +71,7 @@ USAGE = "usage: pa-reviews refresh <absolute state folder of a space>"
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,8})/?")
 CR_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 HOST_ANCHOR = re.compile(r"\^https://((?:[A-Za-z0-9-]|\\\.)+)(?:/|\\/)")  # the panel's HOST_ANCHOR
+HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*")
 NO_LINKS = (None, None, None, None)
 SAFE_URL = re.compile(r"https://[A-Za-z0-9.-]+(?:/[!-~]*)?")
 UTC_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z")
@@ -139,7 +142,8 @@ def review_links(profile):
     if not isinstance(spec, dict) or not isinstance(spec.get("id"), str) or not isinstance(spec.get("url"), str):
         return NO_LINKS
     anchor = HOST_ANCHOR.match(spec["url"])
-    if not anchor:
+    host = anchor.group(1).replace("\\.", ".") if anchor else None
+    if not host or not HOST.fullmatch(host):
         return NO_LINKS
     try:
         id_rx, url_rx = re.compile(spec["id"]), re.compile(spec["url"])
@@ -147,7 +151,7 @@ def review_links(profile):
         return NO_LINKS
     link = spec.get("link")
     link = link if isinstance(link, str) and link.startswith("https://") and "{0}" in link else None
-    return (id_rx, url_rx, link, anchor.group(1).replace("\\.", "."))
+    return (id_rx, url_rx, link, host)
 
 
 def safe_url(value):
@@ -320,7 +324,7 @@ def space_profile(folder):
     try:
         with open(os.path.join(pa_home(), "profiles", name, "profile.json")) as f:
             p = json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return p if isinstance(p, dict) else {}
 
@@ -532,14 +536,13 @@ def read_pr(run, key, url):
         return None, run.timeout_line(), True
     if code == "too long":
         return None, "GitHub answer not understood", True
-    text = err + "\n" + out
     if code != 0:
         if RATE.search(err):
             run.gh_stopped = "GitHub rate limit; the next refresh tries again"
             return None, run.gh_stopped, True
-        if GH_SIGN_IN.search(text):
+        if GH_SIGN_IN.search(err):
             return None, "GitHub sign-in needed on %s: run gh auth login" % run.machine, True
-        if GH_NOT_FOUND.search(text):
+        if GH_NOT_FOUND.search(err):
             return None, "%s not found or not visible to you" % key, True
         return None, clean(err) or clean(out) or "gh failed (exit %s)" % code, True
     answer = json_object(out)
@@ -558,6 +561,22 @@ def kept(old):
     row["decision"] = old.get("decision") if old.get("decision") in DECISIONS else None
     fetched = old.get("fetched")
     row["fetched"] = fetched if isinstance(fetched, str) and UTC_TIME.fullmatch(fetched) else None
+    return row
+
+
+def kept_item(old, links):
+    """A previous row kept as it stands (ledger.json not readable): its key, kind and url parsed again, its tasks
+    non-empty str ids and its fields checked by kept(); None when the key, kind and url do not parse back."""
+    key, kind = old.get("key"), old.get("kind")
+    got = parse(old.get("url"), links)
+    if kind == "cr" and (not got or got[:2] != (key, kind)):
+        got = parse(key, links)
+    if not got or got[:2] != (key, kind):
+        return None
+    tasks = old.get("tasks") if isinstance(old.get("tasks"), list) else []
+    row = {"key": key, "kind": kind, "url": got[2], "tasks": [t for t in tasks if isinstance(t, str) and t]}
+    row.update(kept(old))
+    row["error"] = clean(old.get("error")) or None
     return row
 
 
@@ -617,7 +636,13 @@ def refresh(folder):
     ledger = read_json(os.path.join(folder, "ledger.json"))
     if not isinstance(ledger, dict) or not isinstance(ledger.get("tasks"), list):
         doc["error"] = "ledger.json is not readable"
-        doc["items"] = prev_items
+        links = review_links(space_profile(folder))
+        rows = {}
+        for i in prev_items:
+            row = kept_item(i, links) if i["key"] not in rows else None
+            if row:
+                rows[row["key"]] = row
+        doc["items"] = list(rows.values())
     else:
         tasks = list(ledger["tasks"])
         archive_path = os.path.join(folder, "ledger-archive.json")
