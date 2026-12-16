@@ -19,7 +19,8 @@ export const RUN_SCRIPT = 'exec pa-reviews refresh "$HOME/$1"';
 
 const obj = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
 const list = (x) => (Array.isArray(x) ? x : []);
-const clean = (s, n) => String(s).replace(/[\u0000-\u001f\u007f-\u009f]/g, "").slice(0, n);
+// Shown text: no C0/C1 controls, and (round 3) no bidi controls, marks or line separators that would reorder or break it.
+const clean = (s, n) => String(s).replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, "").slice(0, n);
 const count = (x) => (Number.isInteger(x) && x >= 0 ? x : null);
 const when = (s) => (typeof s === "string" && Number.isFinite(Date.parse(s)) ? s : null);
 
@@ -150,7 +151,7 @@ export const reviewsNotInstalled = (machine) => (machine ? `pa-reviews is not in
 const firstLine = (s) => clean(String(s ?? "").trim().split("\n").find((l) => l.trim()) ?? "", ERROR_MAX);
 
 // `pa-reviews refresh <state folder>` on the space's machine (the folder given relative to that machine's home),
-// capped with key reviews:<machine>:<space>. { ok } | { busy } (one of its key is still going) | { error, missing }.
+// capped with key reviews:<machine>:<space>. { ok } | { error, missing }: every give-up says so (round 3).
 export async function runReviews(space, cx) {
   const on = space.machine ?? null, rel = `${paHome("home")}/spaces/${localId(space.id)}`; // paHome of a machine: relative to its home
   let r;
@@ -161,7 +162,7 @@ export async function runReviews(space, cx) {
     return missingTool(why, "pa-reviews") ? { error: reviewsNotInstalled(on), missing: true } : { error: `refresh failed: ${firstLine(why)}` };
   }
   if (r === TIMED_OUT) return { error: `refresh failed: no answer in ${REVIEWS_LIMIT / 1000} s` };
-  if (gaveUp(r)) return { busy: true };
+  if (gaveUp(r)) return { error: r.busy ? "refresh failed: a run started earlier is still going; Refresh again later" : "refresh failed: not started (the panel is at its limit); Refresh again" };
   if (r.code === 127 || /pa-reviews: (command )?not found/.test(String(r.stderr ?? ""))) return { error: reviewsNotInstalled(on), missing: true };
   if (r.code !== 0) return { error: `refresh failed: ${firstLine(r.stderr || r.stdout) || `exit ${r.code}`}` };
   return { ok: true };

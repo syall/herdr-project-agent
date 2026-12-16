@@ -560,11 +560,11 @@ export default class ProjectAgent extends View {
     const started = this.host.spawn(cx, async (cx) => {
       try {
         const r = await runReviews(space, this.host.ctx(cx, { origin: "reviews", background: false }));
-        if (!r.busy) st.error = r.error ?? null;
+        st.error = r.error ?? null;
       } catch (e) { st.error = `refresh failed: ${String(e?.message ?? e).split("\n")[0].slice(0, 160)}`; }
       finally { st.busy = false; this.reload(cx); cx.notify(); }
     }, { what: "the pa-reviews run", background: false });
-    if (!started) st.busy = false;
+    if (!started) { st.busy = false; st.error = "refresh failed: not started (the panel is at its limit); Refresh again"; cx?.notify?.(); } // round 3: said under the header
   }
 
   // The Costs view chosen: a reread or a billed compare asked for while it was left starts once it is shown (costs.js due()).
