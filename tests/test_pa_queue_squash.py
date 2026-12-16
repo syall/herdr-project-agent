@@ -612,5 +612,80 @@ class S14Unsquash(SBase):
                          [(s, tip, False, "refused for the test")], out + err)
 
 
+class S15CardResume(SBase, Base):
+    """The queue card's dry run reads the next run's resume of a squash: for a run killed between a ref move and its
+    save, the card states what its own run will do, and the dry run writes nothing."""
+
+    def squashed_on_a_card(self):
+        """t-A squashed by a held merge (entry and branch at its squash S), its first approval then void, and a pushing
+        queue card listing it: (T, S, the card id)."""
+        tip = self.two_commits()
+        self.passed("t-A")
+        self.approve()
+        self.gate_at_tip = read(os.path.join(self.evidence("t-A"), "GATE.json"))
+        with held("t-A"):
+            self.merge()
+        s = self.ref("t-A-x")
+        self.assertNotEqual(s, tip)
+        self.assertEqual(self.entry("t-A")["tip"], s)
+
+        def void(r):
+            r["entries"][0]["approval"]["void"] = "withdrawn for the test"
+        self.set_entries(void)
+        self.set_up_push()
+        code, out, err = self.make_card()
+        self.assertEqual(code, 0, out + err)
+        return tip, s, "d-queue-2"
+
+    def unchanged(self, entry_tip, branch_tip):
+        self.assertEqual(self.entry("t-A")["tip"], entry_tip)
+        self.assertEqual(self.ref("t-A-x"), branch_tip)
+        self.assertEqual(self.journal("squash-taken") + self.journal("unsquash-taken"), [])
+
+    def test_s15a_the_branch_at_a_squash_the_entry_has_not_taken(self):
+        # the state a run killed after the squash's ref move leaves: the entry at T, its branch at the squash S,
+        # GATE.json still the one written for T
+        tip, s, cid = self.squashed_on_a_card()
+
+        def untaken(r):
+            r["entries"][0]["tip"] = tip
+        self.set_entries(untaken)
+        write(os.path.join(self.evidence("t-A"), "GATE.json"), self.gate_at_tip)
+        facts = self.check(cid)
+        opt = facts["options"][0]
+        self.assertEqual((opt["mergeNow"], opt["squash"], opt["waits"]), (["t-A"], ["t-A"], None), opt)
+        self.unchanged(tip, s)
+        self.run_card(opt["label"], cid, seen=facts["seen"])
+        self.assertEqual(self.merged(), ["t-A"])
+        self.assertEqual(self.tree(self.ref("main")), self.tree(tip))
+
+    def test_s15b_killed_after_the_restack_undid_the_squash(self):
+        tip, s, cid = self.squashed_on_a_card()
+        self.on_main("b.txt", "b2\n")
+        real = pa_queue.save
+
+        def save(ctx, data, rec):
+            e = next((x for x in rec["entries"] if x["task"] == "t-A"), None)
+            last = ((e or {}).get("rebases") or [{}])[-1]
+            if e and last.get("result") == "squash" and ctx.tip(e["branch"]) == last.get("from"):
+                raise Stop("killed after the undo's ref move, before its save")
+            real(ctx, data, rec)
+        with mock.patch.object(pa_queue, "save", save), self.assertRaises(Stop):
+            self.queue("restack", "--repo", self.proj)
+        self.assertEqual(self.ref("t-A-x"), tip)
+        facts = self.check(cid)
+        opt = facts["options"][0]
+        self.assertEqual(opt["mergeNow"], [], opt)
+        self.assertEqual(opt["waits"]["task"], "t-A")
+        self.assertIn("does not sit on main", opt["waits"]["why"])
+        self.assertIn("pa-queue restack", opt["waits"]["why"])
+        self.unchanged(s, tip)
+        main0 = self.ref("main")
+        self.run_card(opt["label"], cid, seen=facts["seen"])
+        self.assertEqual(self.merged(), [])
+        self.assertEqual(self.ref("main"), main0)
+        self.assertEqual(self.entry("t-A")["tip"], tip)
+        self.assertIsNone(self.entry("t-A")["approval"].get("void"))
+
 if __name__ == "__main__":
     unittest.main()
