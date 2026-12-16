@@ -7865,6 +7865,41 @@ cases["RV213-13-catch-clean"] = async () => { // round 4 (r3 nit F1): a throw pa
   check(![...BAD].some((c) => t.includes(c) || String(v.reviewsRun[S]?.error).includes(c)), `no control or bidi character (got ${JSON.stringify(v.reviewsRun[S]?.error)})`);
 };
 
+cases["RV213-14-host-shape"] = async () => { // round 5: the host in ^https://<host>/ has pa-reviews' shape (t-213-crs 2127fbd)
+  const RV = await RVM(), ID = "^CR-[0-9]{6,10}$";
+  // pa-reviews' own cases (test_r1_host_anchor_needs_a_well_formed_host), then more of the same class: dot-separated labels
+  // of letters, digits and -, each starting and ending with a letter or digit.
+  const refused = ["\\.x", "x\\.", "-x\\.com", "x-\\.com", "a\\.\\.b", "a\\.-b\\.com", "a-\\.b\\.com",
+    "-", "\\.", "-\\.-", "a\\.\\.", "x-", "-x", "a\\.b-", "a\\.b\\.", "\\.\\.", "a\\.b\\.-c"];
+  const accepted = ["x", "a-b\\.c0\\.com", "1\\.2", "a--b\\.c", "X\\.Example\\.TEST", "0", "a\\.b\\.c\\.d"];
+  for (const h of refused) for (const sep of ["/", "\\/"]) {
+    const url = `^https://${h}${sep}r/(CR-[0-9]{6,10})$`;
+    check(RV.reviewMatcher({ reviewLinks: { id: ID, url } }) === null, `${JSON.stringify(url)}: host refused, no matcher`);
+  }
+  for (const h of accepted) for (const sep of ["/", "\\/"]) {
+    const url = `^https://${h}${sep}r/(CR-[0-9]{6,10})$`, m = RV.reviewMatcher({ reviewLinks: { id: ID, url } }), host = h.replace(/\\\./g, ".");
+    check(m !== null && m.host === host, `${JSON.stringify(url)}: host ${host} accepted (got ${m ? m.host : m})`);
+    check(RV.parseReview(`https://${host}/r/CR-123456`, m)?.key === "CR-123456", `${host}: its own link parses`);
+  }
+};
+
+cases["RV213-15-firstline-breaks"] = async () => { // round 5 (REVIEW r4 F1, VERIFY r4 F1): every line break ends the first line
+  const RV = await RVM();
+  for (const br of ["\n", "\r\n", "\r", "\u2028", "\u2029", "\u0085", "\u000b", "\u000c"]) {
+    const name = JSON.stringify(br), a = RV.firstLine(`one${br}two`), b = RV.firstLine(`${br}${br} ${br}one${br}two`);
+    check(a === "one", `${name}: the first line (got ${JSON.stringify(a)})`);
+    check(b === "one", `${name}: blank lines first are skipped (got ${JSON.stringify(b)})`);
+  }
+  check(RV.firstLine("a\r\n\r\nb") === "a" && RV.firstLine("solo") === "solo" && RV.firstLine("") === "" && RV.firstLine(null) === "", "plain cases");
+  // Through runReviews: a pa-reviews error whose lines end in \r\n, U+2028 or \r shows its first line only.
+  for (const br of ["\r\n", "\u2028", "\r"]) {
+    const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), tool: rvTool({ code: 1, stdout: "", stderr: `bad thing${br}second line` }) });
+    await click(v, "reviews-refresh"); await settle(); look(v); await settle();
+    const e = String(v.reviewsRun[S]?.error);
+    check(e === "refresh failed: bad thing", `${JSON.stringify(br)}: the refresh line (got ${JSON.stringify(e)})`);
+  }
+};
+
 // ---- t-097 J2: the person's task order and the category moves in the Tasks tab ----
 // The shared cases files, read when a case runs (test_panel_shards copies this file without tests/samples and only lists it).
 const sample = (name) => JSON.parse(fs.readFileSync(path.join(here, "..", "samples", name), "utf8"));
