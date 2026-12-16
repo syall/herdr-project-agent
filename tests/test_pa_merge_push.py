@@ -1341,6 +1341,17 @@ class LimitForms(unittest.TestCase):
                                      "- F1 [Recorded limit] NEW\n- F12 [Recorded limit] TWO\n"),
                          "F1 [Recorded limit] NEW\nF12 [Recorded limit] TWO")
 
+    def test_form_lines_under_the_old_headings(self):  # VERIFY r6 F1, REVIEW r6 F1-F2, VERIFY r6 F4
+        self.assertEqual(self.limits("## Round 5 (diff a..b)\n- F1 [Recorded limit] R5\n## Round 6 (diff b..c)\n"
+                                     "- F1 [Recorded limit] R6\n"), "F1 [Recorded limit] R6")
+        # a form round, then a later round in the old heading and old lines: the later round, by the old reader
+        self.assertEqual(self.limits("## Round 6 verify\n- F1 [Recorded limit] R6\n## Round 7 (diff c..d)\n"
+                                     "- F1 **Recorded limit**: R7\n"), "F1 **Recorded limit**: R7")
+        self.assertEqual(self.limits("## Round 6 review\n- F1 [Recorded limit] R6\n## Round 7 recheck (diff a..b)\n"
+                                     "- F1 [Recorded limit] R7\n" + "\n".join(self.OVER) + "\n"), "F1 [Recorded limit] R7")
+        self.assertEqual(self.limits("## Round 2 check\n- F1 [Recorded limit] MAIN\n## Round 3 check j2\n"
+                                     "- F1 [Recorded limit] J2\n"), "F1 [Recorded limit] J2")  # the job word
+
     def test_a_file_with_the_form_lists_none_from_a_round_without_findings(self):
         self.assertEqual(self.limits("## Round 5 check\n- F1 [Recorded limit] OLD\n## Round 6 verify\n" +
                                      "\n".join(self.OVER) + "\n"), "")

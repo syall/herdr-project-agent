@@ -8,7 +8,7 @@ You report; you never fix.
 3. No mutations: this handoff names none (the default). A test gap you find is a Recorded limit, never a Must fix, unless the spec or plan names it.
 4. Each verification point in plan.md: met or not, with the proof.
 Must-fix bar: breaks a requirement, the plan, a verification point, safety or security. Else Recorded limit or Nit: the next fix round fixes every finding.
-Append a section headed exactly '## Round 1 verify' to VERIFY.md; end each file with 'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'. No other heading starts a round (subsections use '###'); each finding is one line '- F<n> [Must fix|Recorded limit|Nit] <text>'.
+Append a section headed exactly '## Round 1 verify j2' to VERIFY.md; end each file with 'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'. No other heading starts a round (subsections use '###'); each finding is one line '- F<n> [Must fix|Recorded limit|Nit] <text>'.
 Evidence folder: <EV>.
 
 ## Diff stat

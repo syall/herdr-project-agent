@@ -691,8 +691,20 @@ class Brief(Base):
                          "## Round 6 check")
         self.assertEqual(lr("## Round 1 check\n" + f + "```\n## Round 2 check\n```\n")[0], "## Round 1 check")  # fenced
         self.assertEqual(lr("# t-x\n" + f), (None, "# t-x\n" + f))  # in the form, no heading: the whole file
+        # REVIEW r6 F2: in the form with no form heading, the old reader's rounds (not the whole file)
+        self.assertEqual(lr("# t-x REVIEW Round 1\nOLD\n" + f), ("# t-x REVIEW Round 1", "OLD\n" + f))
+        # VERIFY r6 F1, REVIEW r6 F1, VERIFY r6 F4: the headings the old pa-handoff wrote ('(diff a..b)' or '(full,
+        # a..b)', an optional job word and kind) start rounds in a file in the form too, before or after a form one
+        for old in ("## Round 6 (diff b..c)", "## Round 7 recheck (diff a..b)", "## Round 6 review (diff a..b)",
+                    "## j2 Round 2 (full, a..b)", "## push-gate Round 3 (diff a1..b2)"):
+            with self.subTest(old=old):
+                self.assertEqual(lr("## Round 5 (diff a..b)\nA\n" + old + "\n" + f), (old, f))
+                self.assertEqual(lr("## Round 6 review\n" + f + old + "\nR7\n"), (old, "R7\n"))
+        # VERIFY r6 F2: a shared file's heading may name the job (pa.job_slug's word)
+        self.assertEqual(lr("## Round 2 check\n" + f + "## Round 1 review j2\nJ\n"), ("## Round 1 review j2", "J\n"))
         for near in ("## Round 2 Review", "### Round 2 review", " ## Round 2 review", "## Round 2 recheck",
-                     "## Round 2 review (diff a..b)", "## Round two review"):
+                     "## Round two review", "## Round 2 review (diff)", "## Round 2 review j2 x", "## Round 2 review J2",
+                     "## Round 2 review (diff a..b) x", "## Round 3 plan (diff a..b)"):
             with self.subTest(near=near):  # not the form: in a file in the form, not a round
                 self.assertEqual(lr("## Round 1 verify\n" + f + near + "\nB\n")[0], "## Round 1 verify")
         # A file not in the form (no FINDING line, or only fenced ones) is read as before: an exact heading earlier
@@ -921,6 +933,10 @@ class T192JobFiles(Base):
         _p, text, _e = self.ok("verify", "t-2", "--job", "j2", "--force")  # j2 is on the task's worktree: the main files
         self.assertIn("VERIFY.md", text)
         self.assertNotIn("VERIFY-j2.md", text)
+        # VERIFY r6 F2: in a shared file the heading names the job; a job with its own files needs no name
+        self.assertIn("'## Round 1 verify j2' to VERIFY.md;", text)
+        _p, text, _e = self.ok("review", "t-2", "--job", "j2", "--force")
+        self.assertIn("'## Round 1 review j2' to REVIEW.md with ", text)
 
     def test_r2_4_fix_and_recheck_read_the_base_from_the_jobs_files(self):
         head = git(self.wt2, "rev-parse", "HEAD")
