@@ -1038,6 +1038,12 @@ class R3Round3(Base):
                          ("https://github.com/A/B/pull/1", "PR", "merged", "2026-12-01T00:00:00Z", ["t-2", "t-3"]))
         self.assertEqual(self.log(), [])
 
+    def test_r2_unreadable_ledger_keeps_one_item_per_key(self):
+        self.no_ledger()
+        self.prev([{"key": "RV-123456", "kind": "cr", "title": "first"}, {"key": "RV-123456", "kind": "cr", "title": "second"}])
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual([(i["key"], i["title"]) for i in self.doc()["items"]], [("RV-123456", "first")])
+
     def test_r2_deep_profile_reads_as_no_profile(self):
         self.ledger([task("t-1", links=["https://github.com/a/b/pull/1"], cr={"id": "RV-123456"})])
         self.profile("[" * 100000 + "]" * 100000)
