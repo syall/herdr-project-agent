@@ -6776,10 +6776,9 @@ const QPATH = `:${DIR}/queue.json`;
 const qCard = (id, status, entries, extra = {}) => JSON.stringify({ id, status, kind: "queue", question: "Merge these?", options: [{ label: "Merge all in order" }, { label: "Not now" }],
   created: "2026-11-18T10:00:00Z", queue: { version: 1, repo: QA, entries }, ...extra });
 // A world with queue.json (text, or undefined: none), a ledger, and cards { id: text }; the view opened on Queue.
-async function queueWorld(text, { ledger = null, cards = {}, open = true, opts = {}, reviews } = {}) {
+async function queueWorld(text, { ledger = null, cards = {}, open = true, opts = {} } = {}) {
   world(opts);
   if (text !== undefined) g.__files[QPATH] = text;
-  if (reviews !== undefined) g.__files[`:${DIR}/reviews.json`] = reviews; // the Reviews section's file
   if (ledger) g.__files[`:${DIR}/ledger.json`] = JSON.stringify(ledger);
   for (const [id, c] of Object.entries(cards)) g.__files[`:${DIR}/decisions/${id}.json`] = c;
   g.__ls[`:${DIR}/decisions`] = Object.keys(cards).map((id) => `${id}.json`);
