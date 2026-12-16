@@ -762,17 +762,17 @@ def implied_job(s, real, directory, task, common, local):
 
 
 def batch_gates(s, real, directory, tasks, task, job, common, batch, commit):
-    """The gate of each other task and job that the queue merged into the push (the batch items other than task's
-    job): its worktree's settings, its gate now, and its GATE file (phase review, passed, pinning the merged tip with
-    nothing uncommitted). tasks: the ledger's tasks. Raises Refused at the first that fails, in the order of each task
-    and job's first merge (round 5). A task and job merged more than once is checked at its last merge (round 3), the
-    tip its GATE file pins now; an earlier merge of it is covered by that gate only when the last merged tip holds it
-    (round 4: else C8e). The pushed task's job is gated by gather at the push commit; each of its merges here gets
-    the same check against that commit, the tip its gate pins (round 5: else C8e)."""
+    """The gate of each task and job that the queue merged into the push (task's own job: only that the push commit holds
+    each of its merges, see the end): its worktree's settings, its gate now, and its GATE file (phase review, passed,
+    pinning the merged tip with nothing uncommitted). tasks: the ledger's tasks. Raises Refused at the first that fails,
+    in the order of each task and job's first merge (round 5). A task and job merged more than once is checked at its
+    last merge (round 3), the tip its GATE file pins now; an earlier merge of it is covered by that gate only when the
+    last merged tip holds it (round 4: else C8e). The pushed task's job is gated by gather at the push commit; each of
+    its merges here gets the same check against that commit, the tip its gate pins (round 5: else C8e)."""
     mine = (task["id"], job)
 
-    def held(tip, by):  # a tip that is not a commit id is not held (fail-closed, never a git argument)
-        return isinstance(tip, str) and bool(HEX.match(tip)) and s.is_ancestor(real, tip, by)
+    def held(tip, by):  # a tip or holder that is not a commit id: not held (fail-closed, never a git argument)
+        return all(isinstance(x, str) and HEX.match(x) for x in (tip, by)) and s.is_ancestor(real, tip, by)
 
     earlier, first, todo = {}, {}, []
     for n, item in reversed(list(enumerate(batch))):
