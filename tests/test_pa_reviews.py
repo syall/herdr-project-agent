@@ -1065,6 +1065,20 @@ class R3Round3(Base):
         self.assertEqual(rows["a/b#1"]["error"], "gh: Something went wrong")
         self.assertEqual(rows["a/b#2"]["error"], "gh: Something else")
 
+    def test_r3_reader_sign_in_and_not_found_words_in_stdout_are_not_matched(self):
+        # PA follow-up (r-fix-the-class, same class as REVIEW r2 F3): a reader writes its reason on stderr.
+        self.ledger([task("t-1", cr={"id": "RV-123456"}), task("t-2", cr={"id": "RV-654321"})])
+        sc = default_scenario()
+        sc["rv-read"]["RV-123456"] = {"code": 1, "stderr": "rv: lookup failed\n",
+                                      "stdout": '{"title": "Fix: run rv-login when the sign-in expired"}'}
+        sc["rv-read"]["RV-654321"] = {"code": 1, "stderr": "rv: other failure\n",
+                                      "stdout": '{"title": "Page not found handling"}'}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        rows = self.items()
+        self.assertEqual(rows["RV-123456"]["error"], "rv: lookup failed")
+        self.assertEqual(rows["RV-654321"]["error"], "rv: other failure")
+
     def test_r1_host_anchor_needs_a_well_formed_host(self):
         for host in ("\\.x", "x\\.", "-x\\.com", "x-\\.com", "a\\.\\.b", "a\\.-b\\.com", "a-\\.b\\.com"):
             url = "^https://%s/r/(RV-[0-9]{6,10})$" % host
