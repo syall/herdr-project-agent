@@ -812,8 +812,8 @@ class A11Merge(Standing):
         code, out, err = self.smerge()
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
         self.assertIn("RL-1: slow on big repos; follow-up t-200", out)
-        self.assertIn("; findings accepted: ", out)  # orchestrator.md: the findings the person accepted
-        self.assertNotIn("Recorded limits:", out)
+        self.assertIn("; last check's Recorded limits: ", out)  # orchestrator.md (REVIEW r3 F1)
+        self.assertNotIn("findings accepted", out)
 
     def test_a11_8_report_reads_only_the_last_round(self):
         self.joined("t-A", "fa.txt")
@@ -827,7 +827,7 @@ class A11Merge(Standing):
         self.gate("t-A")
         code, out, err = self.smerge()
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
-        self.assertIn("; findings accepted: F1 **Recorded limit**: RL-NEW kept", out)
+        self.assertIn("; last check's Recorded limits: F1 **Recorded limit**: RL-NEW kept", out)
         self.assertNotIn("RL-OLD", out)
         self.assertNotIn("VL-OLD", out)
 
@@ -837,8 +837,43 @@ class A11Merge(Standing):
         self.gate("t-A")
         code, out, err = self.smerge()
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
-        self.assertIn("; no findings accepted", out)
-        self.assertNotIn("Recorded limits", out)
+        self.assertIn("; no Recorded limits in the last check", out)
+        self.assertNotIn("findings accepted", out)
+
+    def test_a11_8_report_lists_finding_lines_only(self):  # VERIFY r3 F1
+        self.joined("t-A", "fa.txt")
+        self.passed("t-A")
+        write(os.path.join(self.evidence("t-A"), "REVIEW.md"), "## Round 2 review\n"
+              "- REVIEW F4: recheck step 4 says \"each finding (Must fix, Recorded limit or Nit)\". PROSE-1\n"
+              "Labels: a VERIFY.md that contains \"recorded limit\" PROSE-2\n"
+              "Matching only `**Recorded limit**` in place of the bare phrase. PROSE-3\n"
+              "## Recorded limits\n"
+              "- F1 **Recorded limit**: A-DASH\n"
+              "F2 **Recorded limit**: B-BARE\n"
+              "- **Recorded limit** C-LABEL-FIRST\n"
+              "1. F3 **Recorded limit:** D-NUMBERED\n"
+              "- F4 __Recorded limit__: E-UNDERSCORE\n"
+              "- F5 **Nit**: not a Recorded limit F-NIT\n")
+        self.gate("t-A")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        for kept in ("A-DASH", "B-BARE", "C-LABEL-FIRST", "D-NUMBERED", "E-UNDERSCORE"):
+            self.assertIn(kept, out)
+        for prose in ("PROSE-1", "PROSE-2", "PROSE-3", "F-NIT"):
+            self.assertNotIn(prose, out)
+
+    def test_a11_8_round_heading_at_any_level(self):  # REVIEW r3 F2
+        self.joined("t-A", "fa.txt")
+        self.passed("t-A")
+        write(os.path.join(self.evidence("t-A"), "REVIEW.md"), "# review\nF1 **Recorded limit**: RL-R1\n"
+              "# Round 2 review\nF1 **Recorded limit**: RL-R2\n"
+              "# Round 3 review\nF1 **Recorded limit**: RL-R3\n### Round 2 findings\n- closed\n")
+        self.gate("t-A")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.assertIn("RL-R3", out)
+        self.assertNotIn("RL-R1", out)
+        self.assertNotIn("RL-R2", out)
 
 
 class A11StackedOrder(Standing):
