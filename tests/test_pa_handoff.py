@@ -639,6 +639,44 @@ class Brief(Base):
         self.assertEqual(lr("## j2 Round 2 (diff a..b)\nX\n")[0], "## j2 Round 2 (diff a..b)")
         self.assertEqual(lr("### Round 2\nX\n")[0], None)
 
+    def test_plan_fence_lines_are_not_headings(self):
+        vs = pa_handoff.verification_section
+        plan = "## Verification points\n- V1 run:\n```sh\n# the affected tests\npython3 -m unittest tests.x\n```\n- V2 grep empty\n## Risks\n"
+        self.assertEqual(vs(plan), ("## Verification points", "- V1 run:\n```sh\n# the affected tests\npython3 -m unittest "
+                                    "tests.x\n```\n- V2 grep empty"))
+        self.assertEqual(vs("~~~\n# Verification inside\n~~~\n## Verification\n- REAL\n")[1], "- REAL")
+        self.assertEqual(vs("## Verification\n````\n```\n# x\n````\n- AFTER\n## Next\n")[1], "````\n```\n# x\n````\n- AFTER")
+        self.assertEqual(vs("## Verification\n```\n# unclosed\n- STILL\n"), ("## Verification", "```\n# unclosed\n- STILL"))
+        self.assertIsNone(vs("```\n## Verification\n```\n"))
+
+    def test_last_round_skips_fenced_round_headings(self):
+        lr = pa_handoff.last_round
+        text = "## Round 2 recheck\nF1 probe output:\n```\n## Round 3 recheck\n```\nF2 NEW\n"
+        self.assertEqual(lr(text), ("## Round 2 recheck", "F1 probe output:\n```\n## Round 3 recheck\n```\nF2 NEW\n"))
+        self.assertEqual(lr("~~~~\n## Round 4\n~~~~\nALL\n"), (None, "~~~~\n## Round 4\n~~~~\nALL\n"))
+
+    def test_findings_symlink_outside_not_followed(self):
+        outside = os.path.join(self.tmp, "elsewhere-review.md")
+        write(outside, "SECRET-FINDING\n")
+        ev = self.ev("t-1")
+        full = git(self.wt, "rev-parse", "HEAD")
+        write(os.path.join(ev, "VERIFY.md"), "V-OK\nChecked: {}\nVerdict: must fix (1)\n".format(full))
+        path = os.path.join(ev, "REVIEW.md")
+        if os.path.lexists(path):
+            os.remove(path)
+        os.symlink(outside, path)
+        commit(self.wt, "widget.py", "y = 3\n", "fix")
+        _p, text, _ = self.ok("recheck", "t-1", "--round", "2")
+        self.assertNotIn("SECRET-FINDING", text)
+        self.assertIn("{} links outside the evidence folder: not read.".format(path), text)
+        self.assertIn("V-OK", text)
+
+    def test_recheck_after_must_fix_asks_every_finding_closed(self):
+        self.recheck_files("# Review\nF1 x\n")
+        _p, text, _ = self.ok("recheck", "t-1", "--round", "2")
+        self.assertIn("4. Review: each finding (Must fix, Recorded limit or Nit) is closed and nothing else changed;", text)
+        self.assertNotIn("each Must fix is closed", text)
+
     def recheck_files(self, review):
         full = git(self.wt, "rev-parse", "HEAD")
         write(os.path.join(self.ev("t-1"), "REVIEW.md"), review + "\nChecked: {}\nVerdict: must fix (1)\n".format(full))

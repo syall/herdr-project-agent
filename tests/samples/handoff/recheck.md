@@ -6,7 +6,7 @@ You report; you never fix.
 1. pa-full-suite once at HEAD (never under a timeout), output to full-suite-check-r2.out. Known flakes: test_a test_x1; test_b test_y (a race). If only those fail, rerun each failing one alone and say so.
 2. Failing-first: the tests of <C3> fail at <C2> and pass at HEAD (pa-run, --local only where a test needs this Mac; say where each ran) -> check-failing-first-r2.out.
 3. No mutations: this handoff names none (the default). A test gap you find is a Recorded limit, never a Must fix, unless the spec or plan names it.
-4. Review: each Must fix is closed and nothing else changed; flag needless complexity and task context in new comments (worker.md reviewer role). M1: the lock is read first.
+4. Review: each finding (Must fix, Recorded limit or Nit) is closed and nothing else changed; flag needless complexity and task context in new comments (worker.md reviewer role). M1: the lock is read first.
 Must-fix bar: breaks a Must fix's fix, a verification point, safety or security. Else Recorded limit or Nit: the next fix round fixes every finding.
 Append '## Round 2 recheck (diff <C2>..<C4>)' to VERIFY.md and REVIEW.md, each ending 'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'; REVIEW.md's section has 'Reviewer:' your own address (echo $HC_TERMINAL_ID).
 Evidence folder: <EV>.

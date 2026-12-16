@@ -812,7 +812,18 @@ class A11Merge(Standing):
         code, out, err = self.smerge()
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
         self.assertIn("RL-1: slow on big repos; follow-up t-200", out)
+        self.assertIn("; findings accepted: ", out)  # orchestrator.md: the findings the person accepted
+        self.assertNotIn("Recorded limits:", out)
 
+
+    def test_a11_8_no_findings_accepted_in_the_report(self):
+        self.joined("t-A", "fa.txt")
+        self.passed("t-A")
+        self.gate("t-A")
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.assertIn("; no findings accepted", out)
+        self.assertNotIn("Recorded limits", out)
 
 class A11StackedOrder(Standing):
     """Fix round 3: on a stacked entry, merge_check's stops come first, then the stacked review that names this pair

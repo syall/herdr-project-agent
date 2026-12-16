@@ -234,8 +234,10 @@ class Orchestrator(unittest.TestCase):
     def test_stall_guard(self):
         self.assertIn("Stall guard: a finding the recheck marks `Again:` (`worker.md`), or that you judge the same as "
                       "one of the previous check of the job (by journal round; file:line and class, also reworded), "
-                      "opens one card: `Accept it` (accepted in the merge report; the loop goes on) or `One more "
+                      "opens one card: `Accept it` (in the merge report; it no longer counts toward a clean check "
+                      "or `Again:`, and the next check's handoff names it as accepted; the loop goes on) or `One more "
                       "round` (your approach); the task is `needs-decision` until answered.", self.rounds())
+        self.assertIn("Another task's card does not stop this loop.", self.rounds())
 
     def test_stall_hostile_cases(self):
         for case in ("A new finding is one more round; one the fix worker cannot fix comes back: a stall.",
@@ -373,7 +375,7 @@ class Orchestrator(unittest.TestCase):
         self.assertNotIn("needs a full review that found no Must fix", self.rounds())
         self.assertNotIn("if every full review so far found Must fix", self.rounds())
 
-    def test_t017_j8_round_cap_reads_per_job(self):  # RL-F
+    def test_t017_j8_each_job_counts_its_own_rounds(self):  # RL-F
         self.assertIn("each job counts its rounds from 1 (journal `round`) and has its own tier.", self.rounds())
 
     def test_safety_unchanged(self):
@@ -465,7 +467,8 @@ class Worker(unittest.TestCase):
         rules = flat(self.raw[self.raw.index("## Rules of the job"):self.raw.index("## Roles")])
         self.assertIn('- Report with `hc send <address from the handoff> "..."`, in one line, when done or stuck: a '
                       "check `<task> <role> r<n>: Verdict <v>; Must fix <m>, limits <l>, nits <k>; <file>`, a build "
-                      "or fix `<task> <job> r<n>: done, commits <ids>; <FINDINGS.md>`, else the blocker.", rules)
+                      "or fix `<task> <job> r<n>: done, commits <ids>; <FINDINGS.md>`, else the blocker. Long "
+                      "answers go in a file; send its path.", rules)
 
     def test_reviewer_flags_complexity_and_task_context(self):
         roles = flat(self.raw[self.raw.index("## Roles"):self.raw.index("## Verification")])
@@ -711,11 +714,11 @@ PUSH_PARAGRAPH = ("Push cards. " + PUSH_FIRST + " " + PUSH_RULES + " " + PUSH_EV
                   "needs Push on a push card); refused, follow its message (a stale card needs a new one) or leave "
                   "it to the person.")  # t-046 T4
 README_PUSH_CARD = ("**The push card.** Once a task for a listed repository has passed its gate, you have approved the "
-                    "card that asks to publish or merge it (the one that lists every Recorded limit), and nothing was "
+                    "card that asks to publish or merge it (the one that lists the findings you accepted), and nothing was "
                     "committed after the gate, the Project Agent may open a push card with `pa-push-main plan "
                     "<task-id> --repo <main checkout>`.")
 RECIPE_PUSH_CARD = ("**The push card.** After a task for a listed repository passed its gate and you approved the card "
-                    "that asks to publish or merge it (the one that lists every Recorded limit), the agent may open a "
+                    "that asks to publish or merge it (the one that lists the findings you accepted), the agent may open a "
                     "push card (`pa-push-main plan <task-id> --repo <main checkout>`), options **Push** and **Not now**.")
 WORKER_PUSH_BULLET = ("- Never run `pa-push-main` or `pa-push-allow`, and never write `push-allow.json`; the guard "
                       "refuses them. When work is ready to release, say so in your report.")
