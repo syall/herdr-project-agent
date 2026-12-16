@@ -24,8 +24,9 @@ from git, never from a worker's report. The tool rebases only branches of queue 
 with no open worker, with the old tip journalled first; on a conflict it aborts. It never pushes, fetches or touches
 a remote. The one command that moves main is `merge` (J3b): it squashes an approved, passed entry's branch into one
 commit on main with the checked tree and the task's COMMIT.md message (the gate then runs again), then `git merge
---ff-only` of that tip in the main checkout (hooks off, no GIT_*), under the queue lock and the push lock, each of R9's tests read from git
-and the files at that moment; after a merge it opens (or replaces) the push card through pa-push-main's plan.
+--ff-only` of that tip in the main checkout (hooks off, no GIT_*), under the queue lock and the push lock, each of
+R9's tests read from git and the files at that moment; after a merge it opens (or replaces) the push card through
+pa-push-main's plan.
 
 d-166 (t-052 J3c): a rebase conflict a rebase worker resolved by keeping both sides unchanged is `union` (the tool
 proves it with git merge-file --union on the blobs) and needs a doc-only short review (only docstrings or comments?),
@@ -568,8 +569,14 @@ def handoff_lines(entry, need):
 def tool_rebase(ctx, entry, new_tip, onto, data=None, rec=None):
     """Rebase entry's branch onto new_tip from its recorded base: 'done', 'conflict' (aborted: back at the old tip) or
     'stuck' (it could not be undone). The old tip is journalled, and recorded in queue.json when the entry is in it,
-    before git runs."""
+    before git runs. A squash that did not merge (unsquashed) is undone first: the branch goes back to the commit it
+    replaced, with the same tree, and those commits are rebased (the merge squashes them again)."""
     tree, tip, base = entry["worktree"], ctx.tip(entry["branch"]), entry["base"]
+    old = unsquashed(ctx, entry, tip)[0]
+    if old != tip:
+        ctx.journal_now("unsquash", entry, **{"from": tip, "to": old})
+        squash_ref(ctx, entry, old, tip)
+        tip = ctx.tip(entry["branch"])
     r = pa_hooks.content_record(ctx.run, ctx.repo, tip, entry.get("onto") or onto, base)
     if not r.get("error") and r["base"] != tip:
         pa_hooks.store_records(ctx.directory, entry["task"], [dict(r, source="queue", by="pa-queue")])
@@ -849,13 +856,13 @@ def derive(ctx, rec):
                 s = latest(suites, lambda r: r.get("tree") == tree and tree and r.get("uncommitted") == 0 and r.get("reusable")
                            and full_run(r))
                 s = n["suite"] = with_flake(ctx, s, [((e.get("checked") or {}).get("base"), n["tip"])])  # t-203 R2, R6
-                r = None
+                r, at = None, unsquashed(ctx, e, n["tip"])[0]  # the reviews of the tip a squash replaced hold
                 if d["result"] in ("moved", "union"):
                     # RL-J2-V1, Nit-J2-1 (t-052 J3a): the keys short_review_passed checks, so show matches the gate;
                     # a union counts only a doc-only review (t-052 J3c)
                     r = latest(reviews, lambda x: x.get("task") == e["task"] and (x.get("job") or None) == (e.get("job") or None)
-                               and x.get("common") == rec["common"] and x.get("tip") == n["tip"] and tree and x.get("tree") == tree
-                               and (d["result"] != "union" or x.get("about") == "doc-only"))
+                               and x.get("common") == rec["common"] and x.get("tip") in (n["tip"], at) and tree
+                               and x.get("tree") == tree and (d["result"] != "union" or x.get("about") == "doc-only"))
                     n["review"] = r
                 task = ctx.task(e["task"])
                 if not s and d["result"] == "clean" and task is not None:
@@ -875,7 +882,7 @@ def derive(ctx, rec):
                         n.update(state="failed", why=failed_why(s))
                     elif r and r.get("verdict") != "pass":
                         n.update(state="failed", why="short review: {}".format(r.get("verdict")))
-                    elif (n["carry"] or {}).get("eligible") and ((e.get("needs") or {}).get("independence") or {}).get("tip") == n["tip"]:
+                    elif (n["carry"] or {}).get("eligible") and ((e.get("needs") or {}).get("independence") or {}).get("tip") in (n["tip"], at):
                         n["why"] = "waiting for its independence review (r-disjoint-carry), or its suite"
                     else:
                         n["why"] = "waiting for its suite"
@@ -1516,13 +1523,16 @@ def upstream(ctx, rec, tip, onto_tip):
 
 # ---- r-disjoint-carry (d-202): a clean disjoint rebase keeps the suite pass ---------------------------------
 
-def earlier_pass(ctx, e, tip, suites):
+def earlier_pass(ctx, e, tip, suites, rebases=None):
     """(run, sha, base): the newest passing reusable suite run on the tree of an earlier tip of the entry with the
     checked content: the checked commit (on the checked base), or a tip an earlier clean rebase made (on that rebase's
-    onto tip). The latest reusable run on a tree decides for it (a later failure there is no pass). None if none."""
+    onto tip), of rebases (default: the entry's rebase records). The latest reusable run on a tree decides for it (a
+    later failure there is no pass). None if none."""
     c = e.get("checked") or {}
-    tips = [(c.get("commit"), c.get("base"))] + [(r.get("to"), r.get("ontoTip")) for r in (e.get("rebases") or [])[:-1]
-                                                 if isinstance(r, dict) and r.get("result") == "clean"]
+    if rebases is None:
+        rebases = [r for r in e.get("rebases") or [] if isinstance(r, dict)]
+    tips = [(c.get("commit"), c.get("base"))] + [(r.get("to"), r.get("ontoTip")) for r in rebases[:-1]
+                                                 if r.get("result") == "clean"]
     for sha, base in reversed(tips):
         if not sha or sha == tip or not base:
             continue
@@ -1540,18 +1550,19 @@ def carry(ctx, rec, e, tip, tree, task, d, suites, reviews):
     rebase was clean (every +/- line identical: the same change and sequence digests) and made this tip; the task is
     not high tier; an earlier passing suite of the same content exists; no file the change touches differs between
     its checked base (and that suite's base) and its base now; and a short review recorded for this tip and tree says
-    'Independent: yes' with Verdict pass. {ok, eligible (all but the review hold), why, suite, from, fromBase,
-    review}."""
+    'Independent: yes' with Verdict pass. A squash that kept the tip's content is read through (unsquashed): its
+    rebase, suite and review are those of the tip it replaced. {ok, eligible (all but the review hold), why, suite,
+    from, fromBase, review}."""
     def no(why):
         return {"ok": False, "eligible": False, "why": why, "suite": None, "review": None}
     if str((task or {}).get("tier") or "normal").lower() == "high":
         return no("a high-tier change always gets the suite")
     if d.get("result") != "clean":
         return no("its rebase was not clean")
-    rebases = [r for r in e.get("rebases") or [] if isinstance(r, dict)]
-    if not rebases or rebases[-1].get("to") != tip or rebases[-1].get("result") != "clean":
+    was, rebases = unsquashed(ctx, e, tip)
+    if not rebases or rebases[-1].get("to") != was or rebases[-1].get("result") != "clean":
         return no("no clean rebase made its tip")
-    found = earlier_pass(ctx, e, tip, suites)
+    found = earlier_pass(ctx, e, was, suites, rebases)
     if not found:
         return no("no earlier passing suite of the same content")
     run, at, at_base = found
@@ -1564,7 +1575,7 @@ def carry(ctx, rec, e, tip, tree, task, d, suites, reviews):
     if shared:
         return no("a file of the change changed under it since its check: " + ", ".join(shared[:5]))
     r = latest(reviews, lambda x: x.get("task") == e["task"] and (x.get("job") or None) == (e.get("job") or None)
-               and x.get("common") == rec["common"] and x.get("tip") == tip and tree and x.get("tree") == tree
+               and x.get("common") == rec["common"] and x.get("tip") in (tip, was) and tree and x.get("tree") == tree
                and x.get("about") == "independent" and not x.get("standing"))
     out = {"ok": False, "eligible": True, "suite": run, "from": at, "fromBase": at_base, "review": r}
     if not r:
@@ -2113,11 +2124,9 @@ def commit_file(ctx, e):
     return "COMMIT" + gate[len("GATE"):-len(".json")] + ".md"
 
 
-def squash(ctx, data, rec, e, main_tip):
-    """Before the fast-forward of e (R9 held at its tip T, on main_tip): its branch becomes one commit on main_tip with
-    T's tree and the task's commit message, unless it already is one commit on main_tip with that message. T's content
-    record is stored (source squash, naming the new commit) and the squash recorded like a rebase before the branch
-    moves (update-ref from T only); then the gate runs again. (why it did not, whether e's tip changed)."""
+def squash_plan(ctx, e, main_tip):
+    """What squash does to e on main_tip, read now: (why it refuses or None, the message, e's own commits, whether the
+    branch is rewritten). One commit on main_tip whose message is the task's already is kept as it is."""
     tip, name = e["tip"], commit_file(ctx, e)
     try:
         with open(os.path.join(ctx.directory, "evidence", e["task"], name), encoding="utf-8") as f:
@@ -2125,13 +2134,25 @@ def squash(ctx, data, rec, e, main_tip):
     except (OSError, ValueError):
         message = ""
     if not message:
-        return "no commit message: {} is missing or empty in the evidence of {}".format(name, e["task"]), False
+        return "no commit message: {} is missing or empty in the evidence of {}".format(name, e["task"]), "", [], False
     own = (ctx.out("rev-list", "--reverse", main_tip + ".." + tip) or "").split()
     if not own:
-        return "{} has no commit of its own on {}".format(e["branch"], short(main_tip)), False
-    if len(own) == 1 and ctx.out("rev-parse", tip + "^") == main_tip and \
-            (ctx.out("log", "-1", "--format=%B", tip) or "").strip() == message:
-        return None, False
+        return "{} has no commit of its own on {}".format(e["branch"], short(main_tip)), message, [], False
+    keep = len(own) == 1 and ctx.out("rev-parse", tip + "^") == main_tip and \
+        (ctx.out("log", "-1", "--format=%B", tip) or "").strip() == message
+    return None, message, own, not keep
+
+
+def squash(ctx, data, rec, e, main_tip):
+    """Before the fast-forward of e (R9 held at its tip T, on main_tip): its branch becomes one commit on main_tip with
+    T's tree and the task's commit message (squash_plan). T's content record is stored (source squash, naming the new
+    commit) and the squash recorded like a rebase (in place of an earlier squash of T that never moved the branch)
+    before the branch moves (update-ref from T only); then the entry takes the new tip and the gate runs again. (why
+    it did not, whether e's tip changed)."""
+    why, message, own, rewrite = squash_plan(ctx, e, main_tip)
+    if why or not rewrite:
+        return why, False
+    tip = e["tip"]
     tree = ctx.tree(tip)
     who = (ctx.out("log", "-1", "--format=%an%x00%ae", own[0]) or "").split("\x00")
     if not tree or len(who) != 2 or not all(who):
@@ -2147,21 +2168,65 @@ def squash(ctx, data, rec, e, main_tip):
     if record.get("error"):
         return "the content of {}: {}".format(short(tip), record["error"]), False
     pa_hooks.store_records(ctx.directory, e["task"], [dict(record, source=pa_hooks.SQUASH_SOURCE, squash=new, by="pa-queue")])
-    e.setdefault("rebases", []).append({"at": now(), "from": tip, "to": new, "onto": rec["main"], "ontoTip": main_tip,
-                                        "result": "squash", "files": []})
+    step = {"at": now(), "from": tip, "to": new, "onto": rec["main"], "ontoTip": main_tip, "result": "squash", "files": []}
+    rebases = e.setdefault("rebases", [])
+    if rebases and isinstance(rebases[-1], dict) and rebases[-1].get("result") == "squash" and rebases[-1].get("from") == tip:
+        rebases[-1] = step
+    else:
+        rebases.append(step)
     save(ctx, data, rec)
-    ctx.journal_now("squash", e, **{"from": tip, "to": new, "commits": len(own), "message": name})
+    ctx.journal_now("squash", e, **{"from": tip, "to": new, "commits": len(own), "message": commit_file(ctx, e)})
+    err = squash_ref(ctx, e, new, tip)
+    if err is not None:
+        return "{} was not moved to its squash {} ({})".format(e["branch"], short(new), err), False
+    return take_squash(ctx, data, rec, e, new, main_tip)
+
+
+def squash_ref(ctx, e, new, tip):
+    """The one ref move besides rebase and the fast-forward: e's branch from tip to new, refused by git unless the
+    branch is at tip; tip and new have the same tree (a squash, or the undoing of one). None when it moved, else
+    why not."""
     code, _out, err = ctx.s.git(e["worktree"], ["update-ref", "-m", "pa-queue squash", "refs/heads/" + e["branch"], new, tip])
     if code or ctx.tip(e["branch"]) != new:
-        return "{} was not moved to its squash {} ({})".format(e["branch"], short(new), pa_hooks.clean(err).strip()[-200:]), False
+        return pa_hooks.clean(err).strip()[-200:] or "the branch is not at it"
+    return None
+
+
+def take_squash(ctx, data, rec, e, new, main_tip):
+    """The entry's tip and base become its squash new on main_tip, saved; the gate runs again. (why, True)."""
     e["tip"], e["base"] = new, main_tip
     save(ctx, data, rec)
-    task = ctx.task(e["task"])
     try:
-        pa_hooks.write_gate(ctx.directory, task, "review", job=e.get("job"), runner=ctx.s.gate_git, cache=ctx.s.cache)
+        pa_hooks.write_gate(ctx.directory, ctx.task(e["task"]), "review", job=e.get("job"), runner=ctx.s.gate_git,
+                            cache=ctx.s.cache)
     except pa.Problem as err:
         return "the gate after the squash: " + str(err), True
     return None, True
+
+
+def resume_squash(ctx, data, rec, e):
+    """A run that stopped after the squash moved the branch but before the entry took it: the branch is at the commit
+    the last squash record made, from the entry's tip, with its tree, on its ontoTip; the entry takes it now."""
+    last = (e.get("rebases") or [None])[-1]
+    tip = ctx.tip(e.get("branch"))
+    if not isinstance(last, dict) or last.get("result") != "squash" or not tip or tip == e.get("tip") \
+            or (last.get("from"), last.get("to")) != (e.get("tip"), tip) or ctx.tree(tip) != ctx.tree(last["from"]) \
+            or not last.get("ontoTip") or ctx.out("rev-parse", tip + "^") != last["ontoTip"]:
+        return
+    ctx.journal_now("squash-taken", e, **{"from": last["from"], "to": tip})
+    take_squash(ctx, data, rec, e, tip, last["ontoTip"])
+
+
+def unsquashed(ctx, e, tip):
+    """(T, the rebase records before the squash) when e's last rebase record is the queue's squash of T into tip with
+    T's tree, else (tip, every rebase record). The squash keeps T's content on the same base, so the rebases, suite
+    passes and reviews recorded for T stand for tip."""
+    rebases = [r for r in e.get("rebases") or [] if isinstance(r, dict)]
+    last = rebases[-1] if rebases else {}
+    old = last.get("from")
+    if last.get("result") == "squash" and tip and last.get("to") == tip and old and ctx.tree(old) == ctx.tree(tip):
+        return old, rebases[:-1]
+    return tip, rebases
 
 
 def squash_and_check(ctx, data, rec, e, main_tip, suites, reviews, expected):
@@ -2227,6 +2292,7 @@ def merge_front(ctx, data, rec, only=None):
             if merged or valid_approval(e):
                 lines.append("stopped at {}: not an entry of this answer".format(label(e)))
             break
+        resume_squash(ctx, data, rec, e)
         main_tip = ctx.tip(rec["main"])
         if main_tip != expected:
             why, void = "local {} moved during the run (at {}, expected {})".format(rec["main"], short(main_tip), short(expected)), False
@@ -2328,9 +2394,9 @@ def independence_passed(ctx, rec, e, tip, reviews, below):
     """The rule's stacked review of e at tip (R12): a line recorded for needs.stacked, for this tip and tree, that
     compared it with below (stacked_on's pair). A carry review (r-disjoint-carry) answers another question and pair:
     it never counts here (fix round 3, REVIEW-r2-1 MF-1)."""
-    tree = ctx.tree(tip)
+    tree, at = ctx.tree(tip), unsquashed(ctx, e, tip)[0]  # a review of the tip a squash replaced holds
     r = latest(reviews, lambda x: x.get("task") == e["task"] and (x.get("job") or None) == (e.get("job") or None)
-               and x.get("common") == rec["common"] and x.get("tip") == tip and tree and x.get("tree") == tree
+               and x.get("common") == rec["common"] and x.get("tip") in (tip, at) and tree and x.get("tree") == tree
                and x.get("about") == "independent" and below is not None and review_mark(x) == (True,) + tuple(below))
     return r, tree
 
@@ -2424,7 +2490,7 @@ def pair_stacked(ctx, rec):
             continue
         needs = e.get("needs") or {}
         need = needs.get("stacked")
-        if isinstance(need, dict) and need.get("standing") and need.get("tip") == tip and \
+        if isinstance(need, dict) and need.get("standing") and need.get("tip") in (tip, unsquashed(ctx, e, tip)[0]) and \
                 (need.get("oldBase"), need.get("newBase")) == tuple(below):
             continue
         rid = rid or rule_in_force(ctx)
@@ -2613,6 +2679,7 @@ def merge_standing(ctx, data, rec, rule, binding, space_id):
     rid, sha = rule["id"], binding["standing"]["textSha"]
     while rec["entries"]:
         e = rec["entries"][0]
+        resume_squash(ctx, data, rec, e)
         main_tip = ctx.tip(rec["main"])
         if card_approval(e):
             why, void, suite = merge_check(ctx, rec, e, main_tip, suites, reviews)

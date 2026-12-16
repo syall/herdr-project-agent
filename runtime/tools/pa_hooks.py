@@ -2087,7 +2087,8 @@ def content_lock(directory):
 
 
 def store_records(directory, task_id, records):
-    """Append the gate's content records to content/<task-id>.json, one per (common, commit, base, source)."""
+    """Append the gate's content records to content/<task-id>.json, one per (common, commit, base, source, squash):
+    each squash of a commit has its own record, naming the commit it made."""
     if not records:
         return
     path = os.path.join(content_dir(directory), "{}.json".format(task_id))
@@ -2095,9 +2096,10 @@ def store_records(directory, task_id, records):
         data = pa.read_json_safe(path)
         if not isinstance(data, dict) or not isinstance(data.get("records"), list):
             data = {"version": 1, "records": []}
-        seen = {(r.get("common"), r.get("commit"), r.get("base"), r.get("source")) for r in data["records"] if isinstance(r, dict)}
+        key_of = lambda r: (r.get("common"), r.get("commit"), r.get("base"), r.get("source"), r.get("squash"))
+        seen = {key_of(r) for r in data["records"] if isinstance(r, dict)}
         for r in records:
-            key = (r.get("common"), r.get("commit"), r.get("base"), r.get("source"))
+            key = key_of(r)
             if key not in seen:
                 seen.add(key)
                 data["records"].append(r)

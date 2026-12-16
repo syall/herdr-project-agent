@@ -1412,10 +1412,14 @@ def cmd_check(args):
         print("{}: {}".format(args.card, "ready" if report["ok"] else "refused ({}): {}".format(report["refusal"]["check"], report["refusal"]["message"])))
         for o in report["options"]:
             p = o["push"]
-            print("  {}: merges now {}{}; {}".format(o["label"], ", ".join(o["mergeNow"]) or "nothing",
-                                                    " (waits: {}: {})".format(o["waits"]["task"], o["waits"]["why"]) if o["waits"] else "",
-                                                    "pushes {} commit(s) to {}".format(p["count"], short(p["commit"])) if p["ok"]
-                                                    else "not pushed now: " + (p["refusal"] or {}).get("message", "")))
+            print("  {}: merges now {}{}{}; {}".format(o["label"], ", ".join(o["mergeNow"]) or "nothing",
+                                                      " (each squashed into one described commit: {})".format(", ".join(o["squash"]))
+                                                      if o.get("squash") else "",
+                                                      " (waits: {}: {})".format(o["waits"]["task"], o["waits"]["why"]) if o["waits"] else "",
+                                                      "pushes the commits it merges (the squash makes their ids)"
+                                                      if p["ok"] and o.get("squash") else
+                                                      "pushes {} commit(s) to {}".format(p["count"], short(p["commit"])) if p["ok"]
+                                                      else "not pushed now: " + (p["refusal"] or {}).get("message", "")))
         print("caller: {}".format("this caller may answer" if report["caller"]["ok"] else "refused: " + report["caller"]["why"]))
         if report["seen"]:
             print("seen: " + report["seen"])
@@ -1733,26 +1737,37 @@ def merge_options(card):
 
 def dry_merge(Q, ctx, rec, card, option, now_at):
     """R2: the longest front prefix of the option's entries that would merge now, each read as if the ones ahead of it
-    had merged (merge_check with the tip and branch of the entry ahead), and the first that would not, with why.
-    Writes nothing: each entry is probed on a copy with the approval the answer would record."""
+    had merged (merge_check with the tip and branch of the entry ahead, then the squash's own refusals), and the first
+    that would not, with why; and the entries the merge squashes into one commit. An entry above one the merge
+    squashes does not sit on that squash: the run stops at it (pa-queue restack, then pa-gate, then a later run).
+    Writes nothing: each entry is probed on a copy with the approval the answer would record. (merged, waits,
+    squashed)."""
     suites, reviews = pa_hooks.suite_runs(ctx.directory), pa_hooks.review_runs(ctx.directory)
     real = ctx.tip(rec["main"])
-    prev_tip, prev_branch, merged = real, None, []
+    prev_tip, prev_branch, merged, squashed = real, None, [], []
     listed = [x for x in card["queue"]["entries"] if isinstance(x, dict)][:option["count"]]
     for k, x in enumerate(listed):
         e, why = Q.listed_entry(rec, x)
         if e is None:
-            return merged, {"task": x.get("task"), "why": why}
+            return merged, {"task": x.get("task"), "why": why}, squashed
         if rec["entries"].index(e) != k:
             ahead = rec["entries"][k]["task"] if k < len(rec["entries"]) else "?"
-            return merged, {"task": e["task"], "why": "an entry ahead of it ({}) is not on this card; it merges first".format(ahead)}
+            return merged, {"task": e["task"], "why": "an entry ahead of it ({}) is not on this card; it merges first".format(ahead)}, squashed
+        if merged and squashed and squashed[-1] == merged[-1]["task"]:
+            return merged, {"task": e["task"], "why": "it sits on the tip of {}, which the merge squashes into one commit: it "
+                            "merges on a later run, after pa-queue restack and pa-gate {}".format(merged[-1]["task"], e["task"])}, squashed
         probe = dict(e, approval=Q.approval_for(card.get("id"), dict(card, answered=now_at, answer=option["label"]), e))
         why, _void, _suite = Q.merge_check(ctx, rec, probe, prev_tip, suites, reviews, onto=prev_branch, expected=real)
+        rewrite = False
+        if not why:
+            why, _message, _own, rewrite = Q.squash_plan(ctx, e, prev_tip)
         if why:
-            return merged, {"task": e["task"], "why": why}
+            return merged, {"task": e["task"], "why": why}, squashed
         merged.append(e)
+        if rewrite:
+            squashed.append(e["task"])
         prev_tip, prev_branch = e["tip"], e["branch"]
-    return merged, None
+    return merged, None, squashed
 
 
 def queue_facts(s, Q, ctx, data, rec, directory, space, card):
@@ -1776,11 +1791,11 @@ def queue_facts(s, Q, ctx, data, rec, directory, space, card):
         extra = out.split() if not code else []
     options = []
     for o in merge_options(card):
-        merged, waits = dry_merge(Q, ctx, rec, card, o, now_at)
+        merged, waits, squashed = dry_merge(Q, ctx, rec, card, o, now_at)
         listed = [x for x in q["entries"] if isinstance(x, dict)][:o["count"]]
         item = {"label": o["label"], "count": o["count"], "entries": [{"task": x.get("task"), "job": x.get("job"), "instance": x.get("instance"),
                                                                         "tip": x.get("tip")} for x in listed],
-                "mergeNow": [e["task"] for e in merged], "waits": waits, "extra": extra,
+                "mergeNow": [e["task"] for e in merged], "squash": squashed, "waits": waits, "extra": extra,
                 "push": {"ok": False, "refusal": None, "commit": None, "commits": [], "count": 0}}
         if merged:
             push = {"version": 1, "space": space, "task": merged[-1]["task"], "path": repo, "job": merged[-1].get("job") or "main"}

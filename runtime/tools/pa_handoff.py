@@ -15,9 +15,8 @@ only its judgement lines (--items). What it reads:
     verify or review and a fix: the last `Checked:` commit in REVIEW.md, else VERIFY.md) and the test commits in
     base..HEAD (a commit whose files are all under tests/; its subject is not read);
   - rules.json: an active r-few-mutations is not read (a note asks to retire it): no mutations unless --mutation
-    names one; --mutation
-    (check, recheck and verify, up to 3) lists the ones the spec or plan names (t-198); nothing is copied from an
-    earlier handoff;
+    names one; --mutation (check, recheck and verify, up to 3) lists the ones the spec or plan names (t-198);
+    nothing is copied from an earlier handoff;
   - <space>/flakes.txt: the known flakes, one per line (blank lines and lines starting with # skipped);
   - agent.json: the Project Agent's address (`terminal`) and profile (the --public line);
   - check, recheck, verify and review also carry the brief, before the rules block: `git diff --stat` and `git diff`

@@ -139,8 +139,8 @@ folder and the address to report to.
   would catch) is a Recorded limit, never a Must fix, unless the spec or plan names it.
 - Run other test commands as `pa-run -- <command>` (failing-first: `pa-run --commit <base>
   --overlay <test file> -- <command>`); it runs your worktree's tree, changes included, on
-  such a machine. Runs go through pa-run without --local; use --local only when a test needs
-  this Mac, and say why.
+  such a machine. Runs go through pa-run without --local; use `pa-run --local` only when a
+  test needs this Mac, and say why.
 - For a bug fix, commit a failing test first. Do not edit test files while fixing.
 - Paste real tool output into `build.log`; never summarize a build you did not run.
 - A hook that exits with code 2 means fix it and try again. Do not work around a hook.
