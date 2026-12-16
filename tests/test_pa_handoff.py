@@ -680,19 +680,25 @@ class Brief(Base):
 
     def test_last_round_fixed_form(self):  # REVIEW r5 F2, VERIFY r5 F2: the one heading a check writes
         lr = pa_handoff.last_round
-        # A file with a '## Round <n> <review|verify|check>' heading is read by those alone: a later '## Round 3 plan'
-        # (REVIEW r5 F2), a '# Round 7' title or a '### Round 3 check' subsection does not cut the round.
-        self.assertEqual(lr("## Round 1 review\nA\n## Round 2 review\nB\n## Round 3 plan\nC\n"),
-                         ("## Round 2 review", "B\n## Round 3 plan\nC\n"))
-        self.assertEqual(lr("# Round 7\nX\n## Round 2 verify\nY\n### Round 3 check\nZ\n"),
-                         ("## Round 2 verify", "Y\n### Round 3 check\nZ\n"))
-        self.assertEqual(lr("## Round 5 review (diff a..b)\nOLD\n## Round 6 check\nNEW\n## Round 7 review (diff)\nX\n")[0],
+        f = "- F1 [Nit] n\n"  # a FINDING line outside fenced code puts the file in the form
+        # In a file in the form only '## Round <n> <review|verify|check>' headings start rounds: a later '## Round 3
+        # plan' (REVIEW r5 F2), a '# Round 7' title or a '### Round 3 check' subsection does not cut the round.
+        self.assertEqual(lr("## Round 1 review\nA\n## Round 2 review\n" + f + "## Round 3 plan\nC\n"),
+                         ("## Round 2 review", f + "## Round 3 plan\nC\n"))
+        self.assertEqual(lr("# Round 7\nX\n## Round 2 verify\n" + f + "### Round 3 check\nZ\n"),
+                         ("## Round 2 verify", f + "### Round 3 check\nZ\n"))
+        self.assertEqual(lr("## Round 5 review (diff a..b)\nOLD\n## Round 6 check\n" + f + "## Round 7 review (diff)\nX\n")[0],
                          "## Round 6 check")
-        self.assertEqual(lr("## Round 1 check\nA\n```\n## Round 2 check\n```\n")[0], "## Round 1 check")  # fenced
+        self.assertEqual(lr("## Round 1 check\n" + f + "```\n## Round 2 check\n```\n")[0], "## Round 1 check")  # fenced
+        self.assertEqual(lr("# t-x\n" + f), (None, "# t-x\n" + f))  # in the form, no heading: the whole file
         for near in ("## Round 2 Review", "### Round 2 review", " ## Round 2 review", "## Round 2 recheck",
                      "## Round 2 review (diff a..b)", "## Round two review"):
-            with self.subTest(near=near):  # not the form: in a file with the form, not a round
-                self.assertEqual(lr("## Round 1 verify\nA\n" + near + "\nB\n")[0], "## Round 1 verify")
+            with self.subTest(near=near):  # not the form: in a file in the form, not a round
+                self.assertEqual(lr("## Round 1 verify\n" + f + near + "\nB\n")[0], "## Round 1 verify")
+        # A file not in the form (no FINDING line, or only fenced ones) is read as before: an exact heading earlier
+        # (t-168's '## Round 2 review') does not hide a later '## Round 6 review (diff a..b)'.
+        self.assertEqual(lr("## Round 2 review\nA\n## Round 6 review (diff a..b)\nB\n")[0], "## Round 6 review (diff a..b)")
+        self.assertEqual(lr("## Round 2 review\n```\n" + f + "```\n## Round 3 (diff)\nB\n")[0], "## Round 3 (diff)")
 
     def test_plan_fence_lines_are_not_headings(self):
         vs = pa_handoff.verification_section
