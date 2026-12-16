@@ -1,7 +1,8 @@
 """pa-places: worker places, the Project Agent's waiting list and the person's start order (t-083 J1).
 
 No hc calls and no real homes: HOME, HERDR_PA_HOME, CLAUDE_CONFIG_DIR and HERDR_APP_HOME point at a temp folder made
-with mkdtemp; a fake space sp1 holds rules.json, ledger.json, journal.jsonl, waiting.json and start-order.json.
+with mkdtemp; a fake space sp1 holds space.json, rules.json (whose places are never read: t-211 rules R1), ledger.json,
+journal.jsonl, waiting.json and start-order.json.
 pa.live_terminals is replaced per test (the live terminals of the fake machine). The shared cases in
 tests/samples/places-cases.json are the same ones the store harness checks places.js against (AC8.3).
 """
@@ -105,8 +106,10 @@ def job(j):
     return out
 
 
+# t-211 rules R1: the limits are space.json's. rules.json keeps a places rule with other numbers: no test sees them.
+SPACE_DOC = {"version": 1, "places": {"working": 4, "no-test": 1, "suite": 2}}
 RULES = {"version": 1, "rules": [{"id": "r-places", "title": "Worker places", "text": "places", "status": "active",
-                                  "order": 50, "places": {"working": 4, "no-test": 1, "suite": 2}}]}
+                                  "order": 50, "places": {"working": 9, "no-test": 9, "suite": 9}}]}
 
 
 class Base(unittest.TestCase):
@@ -119,6 +122,7 @@ class Base(unittest.TestCase):
         os.makedirs(self.dir)
         dump({"space": SPACE, "profile": None}, os.path.join(self.dir, "agent.json"))
         dump(RULES, os.path.join(self.dir, "rules.json"))
+        dump(SPACE_DOC, os.path.join(self.dir, "space.json"))
         dump({"version": 1, "tasks": []}, os.path.join(self.dir, "ledger.json"))
         write(os.path.join(self.dir, "journal.jsonl"), "")
         self.live = {}
@@ -139,6 +143,10 @@ class Base(unittest.TestCase):
     # ---- the space ----
     def path(self, name):
         return os.path.join(self.dir, name)
+
+    def places(self, places):
+        """space.json with these places (t-211 rules R1)."""
+        dump({"version": 1, "places": places}, self.path("space.json"))
 
     def waiting(self):
         return json.loads(read(self.path("waiting.json")))
@@ -196,7 +204,7 @@ class Base(unittest.TestCase):
 class SharedCases(Base):
     def test_cases_file_is_shared(self):  # AC8.3: one file, read by both suites
         self.assertEqual(SHARED["version"], 1)
-        self.assertTrue(SHARED["orderCases"] and SHARED["limitCases"] and SHARED["allocCases"])
+        self.assertTrue(SHARED["orderCases"] and SHARED["spaceCases"] and SHARED["allocCases"])  # t-211: spaceCases
 
     def test_order_cases(self):  # AC8.1, AC8.2
         for case in SHARED["orderCases"]:
@@ -224,13 +232,23 @@ class SharedCases(Base):
                 got = pa_places.effective_order(jobs, start, case["rank"])
                 self.assertEqual([j["id"] for j in got], case["effective"])
 
-    def test_limit_cases(self):  # AC2.1-2.4
-        for case in SHARED["limitCases"]:
+    def test_space_cases(self):  # t-211 rules R1: space.json's text, every hostile spelling (places.js reads the same)
+        self.assertTrue(SHARED["spaceCases"])
+        self.assertNotIn("limitCases", SHARED)
+        for case in SHARED["spaceCases"]:
             with self.subTest(case=case["name"]):
-                limits, sources, notes = pa_places.limits_from(case["rules"])
+                limits, sources, notes = pa_places.read_space(case["text"])
                 self.assertEqual(limits, case["limits"])
                 self.assertEqual(sources, case["sources"])
                 self.assertEqual(notes, case["notes"])
+
+    def test_limits_from_a_document(self):  # rules R1: limits_from(space_doc), the parsed file
+        self.assertEqual(pa_places.limits_from({"version": 1, "places": {"working": 8, "no-test": 1, "suite": 3}}),
+                         ({"working": 8, "no-test": 1, "suite": 3},
+                          {"working": "space.json", "no-test": "space.json", "suite": "space.json"}, []))
+        self.assertEqual(pa_places.limits_from({"version": 1, "rules": [{"id": "r", "status": "active",
+                                                                         "places": {"working": 8}}]})[0],
+                         {"working": 4, "no-test": 0, "suite": None})  # a rules document gives nothing
 
     def test_alloc_cases(self):  # AC7.1-7.4
         for case in SHARED["allocCases"]:
@@ -460,8 +478,7 @@ class NextWithoutTaskOrder(Base):  # MF-2, R27: until a task order exists, the w
         self.assertIn("no start order yet; the Project Agent's order is used", self.ok("next"))
 
     def test_the_first_free_place_goes_to_the_first_added(self):
-        dump({"rules": [{"id": "r-w", "text": "x", "status": "active", "order": 10, "places": {"working": 1}}]},
-             self.path("rules.json"))
+        self.places({"working": 1})
         start = [j["id"] for j in json.loads(self.ok("next", "--json"))["jobs"] if j["action"] == "start"]
         self.assertEqual(start, ["t-3/hotfix"])
 
@@ -490,38 +507,53 @@ class NextWithoutTaskOrder(Base):  # MF-2, R27: until a task order exists, the w
 # ---- limits through the tool (AC2.1, AC2.4, AC2.5) ---------------------------------------------------------------
 
 class Limits(Base):
-    def test_limits_name_their_rule(self):  # AC2.1
-        dump({"rules": [{"id": "r-a", "text": "x", "status": "active", "order": 30, "places": {"working": 3}},
-                        {"id": "r-b", "text": "x", "status": "active", "order": 20, "places": {"working": 5}}]},
-             self.path("rules.json"))
+    def test_limits_name_their_file(self):  # AC2.1, rules R1: sources are "space.json" or "default"
+        self.places({"working": 3})
         out = self.ok("limits")
-        self.assertIn("working 3 from r-a", out)
+        self.assertIn("working 3 from space.json", out)
         self.assertIn("no-test 0 (default)", out)
         self.assertIn("suite none (default)", out)
+        data = json.loads(self.ok("limits", "--json"))
+        self.assertEqual(data["sources"], {"working": "space.json", "no-test": "default", "suite": "default"})
 
-    def test_bad_values_named_never_an_error(self):  # AC2.3
-        dump({"rules": [{"id": "r-x", "text": "x", "status": "active", "order": 30, "places": {"gpu": 1}}]},
-             self.path("rules.json"))
-        out = self.ok("limits")
-        self.assertEqual(out.count("r-x: places.gpu is not a known kind; ignored"), 1)
-        self.assertIn("working 4 (default)", out)
+    def test_rules_places_are_ignored(self):  # rules R1: rules.json is no longer read
+        os.unlink(self.path("space.json"))
+        dump({"version": 1, "rules": [{"id": "r-places-8", "text": "x", "status": "active", "order": 99,
+                                       "places": {"working": 8, "no-test": 1, "suite": 3}}]}, self.path("rules.json"))
+        data = json.loads(self.ok("limits", "--json"))
+        self.assertEqual((data["limits"], data["notes"]), ({"working": 4, "no-test": 0, "suite": None}, []))
+        self.assertNotIn("r-places-8", self.ok("show") + self.ok("next") + self.ok("limits"))
+        self.assertNotIn("rules.json", read(os.path.join(TOOLS, "pa_places.py")))
 
-    def test_rules_missing_or_broken_defaults(self):
-        for text in (None, "{not json", '{"rules": 3}'):
+    def test_bad_values_named_never_an_error(self):  # AC2.3, rules R1: named once, in every command
+        self.places({"gpu": 1, "working": "8"})
+        for cmd in ("limits", "next", "show"):
+            with self.subTest(cmd=cmd):
+                out = self.ok(cmd)
+                self.assertEqual(out.count('space.json: places has an unknown kind "gpu"; ignored'), 1, out)
+                self.assertEqual(out.count("space.json: places.working is not a whole number >= 0; ignored"), 1, out)
+        self.assertIn("working 4 (default)", self.ok("limits"))
+
+    def test_space_missing_or_broken_defaults(self):  # rules R1: the file falls back, said once (none when missing)
+        for text, notes in ((None, 0), ("{not json", 1), ('{"places": 3}', 1), ("", 1), ("[]", 1),
+                            ('{"version": 2, "places": {"working": 8}}', 1)):
             with self.subTest(text=text):
                 if text is None:
-                    os.unlink(self.path("rules.json")) if os.path.exists(self.path("rules.json")) else None
+                    os.unlink(self.path("space.json")) if os.path.exists(self.path("space.json")) else None
                 else:
-                    write(self.path("rules.json"), text)
+                    write(self.path("space.json"), text)
                 code, out, err = self.run_main("limits", "--json")
                 self.assertEqual(code, 0, out + err)
                 data = json.loads(out)
                 self.assertEqual(data["limits"], {"working": 4, "no-test": 0, "suite": None})
-                self.assertEqual(len(data["notes"]), 1)
+                self.assertEqual(len(data["notes"]), notes, data["notes"])
 
-    def test_next_uses_the_rules_file(self):  # AC2.5: the panel reads the same rules.json
-        dump({"rules": [{"id": "r-one", "text": "x", "status": "active", "order": 1, "places": {"working": 1}}]},
-             self.path("rules.json"))
+    def test_duplicate_keys_last_wins(self):  # rules R1: as places.js (JSON.parse)
+        write(self.path("space.json"), '{"version": 1, "places": {"working": 2, "working": 8}}')
+        self.assertIn("working 8 from space.json", self.ok("limits"))
+
+    def test_next_uses_the_space_file(self):  # AC2.5: the panel reads the same space.json
+        self.places({"working": 1})
         self.live = {"t51"}
         self.workers(("t51", "t-1", "working", False))
         self.add("t-2", "build")
@@ -608,8 +640,7 @@ class Commands(Base):
         self.assertIn("record place: no-test", self.ok("start", "t-1/review", "--worker", "t60"))
 
     def test_start_does_not_count_its_own_worker_twice(self):  # the PA may record the worker first
-        dump({"rules": [{"id": "r-one", "text": "x", "status": "active", "order": 1, "places": {"working": 1}}]},
-             self.path("rules.json"))
+        self.places({"working": 1})
         self.live = {"t60"}
         self.workers(("t60", "t-1", None, False))
         self.add("t-1", "build")
@@ -622,8 +653,7 @@ class Commands(Base):
         self.assertIn("blocked: waits for d-1", err)
         self.assertEqual(self.ids(), ["t-1/build"])
         self.ok("unblock", "t-1/build")
-        dump({"rules": [{"id": "r-one", "text": "x", "status": "active", "order": 1, "places": {"working": 1}}]},
-             self.path("rules.json"))
+        self.places({"working": 1})
         self.live = {"t51"}
         self.workers(("t51", "t-0", "working", False))
         code, out, err = self.run_main("start", "t-1/build", "--worker", "t60")
@@ -637,8 +667,7 @@ class Commands(Base):
         self.assertEqual(self.journal("start"), [])
 
     def test_start_refused_when_the_pool_is_full(self):  # D3, D4: a no-test holder in a working place counts
-        dump({"rules": [{"id": "r-four", "text": "x", "status": "active", "order": 1, "places": {"working": 4}}]},
-             self.path("rules.json"))
+        self.places({"working": 4})
         self.live = {"a", "b", "c", "d"}
         self.workers(("a", "t-a", "working", False), ("b", "t-b", "working", False), ("c", "t-c", "working", False),
                      ("d", "t-d", "no-test", False))
@@ -705,11 +734,12 @@ class Commands(Base):
                 self.assertEqual(code, 1, out + err)
                 self.assertIn("not a valid waiting list", err)
 
-    def test_never_writes_the_order_or_the_rules(self):  # AC5.4, AC3.1
+    def test_never_writes_the_order_or_the_rules(self):  # AC5.4, AC3.1; rules R1: nor space.json
         order = '{"version": 1, "order": ["t-2/build"]}\n'
         write(self.path("start-order.json"), order)
         rules = read(self.path("rules.json"))
-        stamps = {n: os.stat(self.path(n)).st_mtime_ns for n in ("start-order.json", "rules.json")}
+        settings = read(self.path("space.json"))
+        stamps = {n: os.stat(self.path(n)).st_mtime_ns for n in ("start-order.json", "rules.json", "space.json")}
         self.add("t-1", "build")
         self.add("t-2", "build")
         self.ok("block", "t-1/build", "--why", "w")
@@ -721,6 +751,7 @@ class Commands(Base):
         self.ok("drop", "t-1/build", "--why", "w")
         self.assertEqual(read(self.path("start-order.json")), order)
         self.assertEqual(read(self.path("rules.json")), rules)
+        self.assertEqual(read(self.path("space.json")), settings)
         self.assertEqual({n: os.stat(self.path(n)).st_mtime_ns for n in stamps}, stamps)
         source = read(os.path.join(TOOLS, "pa_places.py"))
         self.assertNotIn("write_json(order_path", source)
@@ -830,16 +861,14 @@ class Next(Base):
         self.assertEqual([j["action"] for j in json.loads(self.ok("next", "--json"))["jobs"]], ["hold"])
 
     def test_dead_or_finished_workers_hold_nothing(self):
-        dump({"rules": [{"id": "r-one", "text": "x", "status": "active", "order": 1, "places": {"working": 1}}]},
-             self.path("rules.json"))
+        self.places({"working": 1})
         self.live = {"t40"}
         self.workers(("t40", "t-0", "working", True), ("t41", "t-0", "working", False))
         self.add("t-1", "build")
         self.assertEqual(json.loads(self.ok("next", "--json"))["jobs"][0]["action"], "start")
 
     def test_machine_prefixed_address_counts(self):
-        dump({"rules": [{"id": "r-one", "text": "x", "status": "active", "order": 1, "places": {"working": 1}}]},
-             self.path("rules.json"))
+        self.places({"working": 1})
         self.live = {"t40"}
         self.workers(("m1/t40", "t-0", "working", False))
         self.add("t-1", "build")
@@ -890,8 +919,7 @@ class Next(Base):
         self.assertIn("kind not recorded", self.ok("show"))
 
     def test_show_over_limit(self):  # AC1.4 on the tool's side: shown, nothing stopped
-        dump({"rules": [{"id": "r-one", "text": "x", "status": "active", "order": 1, "places": {"working": 1}}]},
-             self.path("rules.json"))
+        self.places({"working": 1})
         self.live = {"a", "b"}
         self.workers(("a", "t-a", "working", False), ("b", "t-b", "working", False))
         self.assertIn("Working · 2 of 1", self.ok("show"))
@@ -944,14 +972,14 @@ class T133Places(Base):
         self.assertEqual(code, 1, out + err)
         self.assertIn("hold unknown", err)
 
-    def test_rl2_unreadable_rules_defaults_and_a_note(self):
+    def test_rl2_unreadable_space_defaults_and_a_note(self):  # rules R1: space.json, as rules.json was
         for how in ("bytes", "dir"):
             with self.subTest(how=how):
-                self.unreadable("rules.json", how)
+                self.unreadable("space.json", how)
                 code, out, err = self.run_main("limits")
                 self.assertEqual(code, 0, out + err)
                 self.assertIn("working 4 (default)", out)
-                self.assertIn("rules.json cannot be read", out)
+                self.assertEqual(out.count("space.json cannot be read"), 1, out)
                 self.assertIn("the default limits are used", out)
                 self.assertEqual(self.run_main("next")[0], 0)
 
@@ -1087,6 +1115,141 @@ class T120Reasons(Base):  # t-120 (t-097 J3 round 2 RL-2): a second block keeps 
         self.ok("unblock", "t-1/build")
         self.assertIsNone(self.job()["blockedBy"])
         self.assertNotIn("blockedAlso", self.job())
+
+
+# ---- t-211 rules R2: the launcher moves the places of rules.json into space.json, once --------------------------
+
+PLACES_8 = {"id": "r-places-8", "title": "Worker places", "text": "8 working", "status": "active", "order": 200,
+            "places": {"working": 8, "no-test": 1, "suite": 3}}
+
+
+class T211Migration(Base):
+    def setUp(self):
+        super().setUp()
+        os.unlink(self.path("space.json"))
+
+    def launch(self):
+        pa.init_state(SPACE, os.path.join(TMP, "proj"), {"name": "test", "_folder": os.path.join(TMP, "profile")},
+                      adopt=False)
+
+    def rules(self, *rules):
+        dump({"version": 1, "rules": list(rules)}, self.path("rules.json"))
+
+    def migrated(self):
+        lines = [json.loads(l) for l in read(self.path("journal.jsonl")).splitlines() if l.strip()]
+        return [l for l in lines if "migrated" in l]
+
+    def test_this_space_once(self):  # rules R2: r-places-8 gives 8/1/3; a second launch writes nothing
+        self.rules(PLACES_8,
+                   {"id": "r-places-limits", "text": "x", "status": "off", "order": 300, "places": {"working": 2}},
+                   {"id": "r-p", "text": "x", "status": "proposed", "order": 400, "places": {"suite": 9}},
+                   {"id": "r-d", "text": "x", "status": "declined", "order": 500, "places": {"no-test": 9}},
+                   {"id": "r-other", "text": "x", "status": "active", "order": 100})
+        self.launch()
+        self.assertEqual(json.loads(read(self.path("space.json"))),
+                         {"version": 1, "places": {"working": 8, "no-test": 1, "suite": 3}})
+        lines = self.migrated()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertEqual({k: v for k, v in lines[0].items() if k != "at"},
+                         {"by": "launcher", "migrated": "places", "places": {"working": 8, "no-test": 1, "suite": 3},
+                          "from": ["r-places-8"]})
+        self.assertRegex(lines[0]["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIn("working 8 from space.json", self.ok("limits"))
+        before = (read(self.path("space.json")), os.stat(self.path("space.json")).st_mtime_ns, read(self.path("journal.jsonl")))
+        self.launch()
+        self.assertEqual((read(self.path("space.json")), os.stat(self.path("space.json")).st_mtime_ns,
+                          read(self.path("journal.jsonl"))), before)
+
+    def test_per_kind_by_order(self):  # rules R2 (cloud sp07d962): what today's reader picks, kinds from two rules
+        self.rules({"id": "r-worker-places", "text": "x", "status": "active", "order": 30,
+                    "places": {"working": 4, "no-test": 1, "suite": 2}},
+                   {"id": "r-suite-builds-4", "text": "x", "status": "active", "order": 40, "places": {"suite": 4}})
+        self.launch()
+        self.assertEqual(json.loads(read(self.path("space.json")))["places"], {"working": 4, "no-test": 1, "suite": 4})
+        self.assertEqual(self.migrated()[0]["from"], ["r-worker-places", "r-suite-builds-4"])
+
+    def test_only_named_kinds(self):  # rules R2: non-default kinds only; a bad value is not moved
+        self.rules({"id": "r-s", "text": "x", "status": "active", "order": 30, "places": {"suite": 3, "working": "8"}})
+        self.launch()
+        self.assertEqual(json.loads(read(self.path("space.json"))), {"version": 1, "places": {"suite": 3}})
+
+    def test_nothing_to_move(self):  # rules R2 hostile: no file, not JSON, no list, no active places rule
+        for text in (None, "{nope", '{"rules": 3}', "[]", "", json.dumps({"rules": [PLACES_8]})[:-3],
+                     json.dumps({"rules": [dict(PLACES_8, status="off")]}),
+                     json.dumps({"rules": [dict(PLACES_8, status="Active")]}),
+                     json.dumps({"rules": [dict(PLACES_8, places={"working": "8", "suite": -1})]}),
+                     json.dumps({"rules": [{"id": "r-x", "text": "x", "status": "active"}]})):
+            with self.subTest(text=text):
+                for name in ("space.json", "rules.json"):
+                    if os.path.lexists(self.path(name)):
+                        os.unlink(self.path(name))
+                if text is not None:
+                    write(self.path("rules.json"), text)
+                journal = read(self.path("journal.jsonl"))
+                self.launch()
+                self.assertFalse(os.path.lexists(self.path("space.json")))
+                self.assertEqual(self.migrated(), [])
+                if text is not None and text != "":  # the seed fills in a missing rules.json only
+                    self.assertEqual(read(self.path("rules.json")), text)
+                self.assertEqual(read(self.path("journal.jsonl")), journal)
+
+    def test_space_present_never_overwritten(self):  # rules R2 hostile: {} too, garbage, a link, a folder
+        self.rules(PLACES_8)
+        target = os.path.join(TMP, "elsewhere.json")
+        for kind in ("{}", "garbage", "empty", "link", "dangling", "dir"):
+            with self.subTest(kind=kind):
+                path = self.path("space.json")
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                elif os.path.lexists(path):
+                    os.unlink(path)
+                if kind == "{}":
+                    write(path, "{}")
+                elif kind == "garbage":
+                    write(path, "not json")
+                elif kind == "empty":
+                    write(path, "")
+                elif kind == "link":
+                    write(target, '{"version": 1, "places": {"working": 2}}')
+                    os.symlink(target, path)
+                elif kind == "dangling":
+                    os.symlink(os.path.join(TMP, "no-such-file.json"), path)
+                else:
+                    os.makedirs(path)
+                before = os.lstat(path).st_mtime_ns
+                self.launch()
+                self.assertEqual(os.lstat(path).st_mtime_ns, before)
+                self.assertEqual(self.migrated(), [])
+                if kind == "link":
+                    self.assertEqual(read(target), '{"version": 1, "places": {"working": 2}}')
+                if kind == "dangling":
+                    self.assertFalse(os.path.exists(os.path.join(TMP, "no-such-file.json")))
+
+    def test_symlinked_rules_not_moved_and_noted(self):  # rules R2 hostile: a symlink; pa-doctor names it
+        real = os.path.join(TMP, "real-rules.json")
+        dump({"version": 1, "rules": [PLACES_8]}, real)
+        os.unlink(self.path("rules.json"))
+        os.symlink(real, self.path("rules.json"))
+        self.launch()
+        self.assertFalse(os.path.lexists(self.path("space.json")))
+        self.assertEqual(self.migrated(), [])
+        import argparse
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                pa.cmd_doctor(argparse.Namespace(space=SPACE))
+            except SystemExit:
+                pass
+        self.assertEqual(out.getvalue().count("rules.json is a symlink: its places were not moved to space.json"), 1,
+                         out.getvalue())
+        write(self.path("space.json"), "{}")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                pa.cmd_doctor(argparse.Namespace(space=SPACE))
+            except SystemExit:
+                pass
+        self.assertNotIn("rules.json is a symlink", out.getvalue())  # space.json there: nothing to move
 
 
 # ---- wiring: install, parse check, guard (AC5.3, AC5.4) ----------------------------------------------------------

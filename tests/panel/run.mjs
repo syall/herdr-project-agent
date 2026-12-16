@@ -7248,7 +7248,8 @@ cases["P-costs-j3-reads"] = async () => { // the view reads and runs nothing new
 
 // ---- t-083 J2: worker places and the start order in the Tasks tab ----
 const P83 = {
-  rules: JSON.stringify({ version: 1, rules: [{ id: "r-places", title: "Worker places", text: "x", status: "active", order: 50, places: { working: 4, "no-test": 1, suite: 2 } }] }),
+  settings: JSON.stringify({ version: 1, places: { working: 4, "no-test": 1, suite: 2 } }), // t-211 rules R1: space.json
+  rules: JSON.stringify({ version: 1, rules: [{ id: "r-places", title: "Worker places", text: "x", status: "active", order: 50, places: { working: 9, "no-test": 9, suite: 9 } }] }), // never read for the limits
   worker: (address, name, role, extra = {}) => ({ address, name, role, round: 1, started: "2026-11-19T10:02:00Z", ...extra }),
   job: (id, kind, extra = {}) => { const [task, job] = id.split("/"); return { id, task, job, kind, role: kind === "no-test" ? "design" : "verifier", source: "pa", added: "2026-11-19T10:00:00Z", blockedBy: null, ...extra }; },
 };
@@ -7262,12 +7263,13 @@ const plLedger = () => ({ tasks: [
   { id: "t-090", title: "Nothing here", state: "in-progress" },
 ] });
 // A world with the places files (null: no such file; waiting text or doc) and the Tasks view open.
-async function placesWorld({ waiting = { version: 1, jobs: plJobs() }, order, ledger = plLedger(), rules = P83.rules, machine = null, terms = ["t51", "t53", "t54", "t59x"], exec = null } = {}) {
+async function placesWorld({ waiting = { version: 1, jobs: plJobs() }, order, ledger = plLedger(), rules = P83.rules, settings = P83.settings, machine = null, terms = ["t51", "t53", "t54", "t59x"], exec = null } = {}) {
   world({ machine, extraTerms: terms.map((a) => plTerm(machine ? `${machine}/${a}` : a)) });
   if (exec) g.__execFn = exec; // t-119: a case's answer for pa-full-suite --places --json
   const dir = machine ? `${machine}:${RDIR}` : `:${DIR}`;
   g.__files[`${dir}/ledger.json`] = JSON.stringify(ledger);
   if (rules !== undefined) g.__files[`${dir}/rules.json`] = rules;
+  if (settings !== null) g.__files[`${dir}/space.json`] = settings;
   if (waiting !== null) g.__files[`${dir}/waiting.json`] = typeof waiting === "string" ? waiting : JSON.stringify(waiting);
   if (order !== undefined) g.__files[`${dir}/start-order.json`] = order;
   const v = await mount(); await settle();
@@ -7281,7 +7283,7 @@ cases["P83-1-places"] = async () => { // AC1.1, AC1.2: the kinds, their limits a
   check(/Places · 3 of 4 working · 3 waiting/.test(text), `the section head (got ${text.slice(0, 600)})`);
   check(text.includes("Working · 3 of 4") && text.includes("No-test extra · 0 of 1") && text.includes("Suite step · 1 of 2  (held within Working)"), `AC1.1 the three kinds (got ${text.slice(0, 900)})`);
   check(text.includes("t53 · t-020 verify · verifier · suite step · since 11-19 10:02") && text.includes("t54 · t-041 review · reviewer · since 11-19 10:02"), `AC1.1 holder lines (got ${text.slice(0, 900)})`);
-  check(text.includes("limits: | r-places"), "the limits' rule"); // t-156: its id a link
+  check(text.includes("limits: space.json") && !text.includes("r-places"), `the limits' file (t-211; got ${text.slice(0, 600)})`);
   check(!/t59 ·/.test(text), "AC1.2: a finished worker is not drawn");
   check(text.indexOf("Places ·") < text.indexOf("| in progress |"), "the section comes before the task sections");
 };
@@ -7369,12 +7371,79 @@ cases["P83-9-unreadable"] = async () => { // AC8.2: an unreadable order: said, t
 
 cases["P83-10-limits"] = async () => { // AC2.3, AC2.4, AC1.3, AC1.4: defaults, a bad value named, unrecorded and over the limit
   const ledger = { tasks: [{ id: "t-1", title: "One", state: "in-progress", workers: ["a1", "a2", "a3", "a4", "a5"].map((x) => P83.worker(x, `t-1-${x}`, "build", x === "a5" ? {} : { place: "working" })) }] };
-  let { v } = await placesWorld({ ledger, terms: ["a1", "a2", "a3", "a4", "a5"], rules: JSON.stringify({ version: 1, rules: [{ id: "r-x", text: "x", status: "active", order: 9, places: { gpu: 2 } }] }) });
+  let { v } = await placesWorld({ ledger, terms: ["a1", "a2", "a3", "a4", "a5"], settings: JSON.stringify({ version: 1, places: { gpu: 2 } }) });
   const { text } = look(v);
   check(text.includes("Working · 5 of 4 (default)") && !text.includes("No-test extra") && !text.includes("Suite step"), `AC2.4, AC1.4 (got ${text.slice(0, 900)})`);
-  check(text.includes("r-x: places.gpu is not a known kind; ignored"), "AC2.3 the note");
+  check(text.includes('space.json: places has an unknown kind "gpu"; ignored'), "AC2.3 the note");
   check(text.includes("a5 · t-1 a5 · build · kind not recorded · since"), `AC1.3 (got ${text.slice(0, 900)})`);
   check(text.includes("One"), "the tab is still drawn");
+};
+
+// ---- t-211 rules R1: the Places section's three fields write space.json (compare-and-write) ----
+const SJ = (dir) => `${dir}/space.json`;
+const settingsNotices = (v) => v.unsent.filter((u) => u.message === "settings changed: places");
+async function editPlaces(v, values) {
+  await click(v, "places-edit"); await settle();
+  for (const [k, x] of Object.entries(values)) v.placesEdit.inputs[k].set(x);
+  await click(v, "places-save"); await settle();
+}
+
+cases["P211-1-edit-save"] = async () => { // R1 writers: the panel's fields, compare-and-write, one notice per space while unsent
+  const { v, dir } = await placesWorld();
+  await click(v, "places-edit"); await settle();
+  const e = v.placesEdit;
+  check(e && e.space === S && ["working", "no-test", "suite"].every((k) => typeof e.inputs[k]?.value === "function"), `three fields (got ${JSON.stringify(e && Object.keys(e.inputs ?? {}))})`);
+  check(e.inputs.working.value() === "4" && e.inputs["no-test"].value() === "1" && e.inputs.suite.value() === "2", "the fields hold the file's numbers");
+  check(Boolean(look(v).clicks["places-save"]) && Boolean(look(v).clicks["places-cancel"]), "Save and Cancel");
+  e.inputs.working.set("8"); e.inputs.suite.set("3");
+  await click(v, "places-save"); await settle();
+  check(JSON.stringify(JSON.parse(g.__files[SJ(dir)])) === JSON.stringify({ version: 1, places: { working: 8, "no-test": 1, suite: 3 } }), `written (got ${g.__files[SJ(dir)]})`);
+  check(!v.placesEdit && /Working · 3 of 8/.test(look(v).text), `closed, drawn with the new limit (got ${look(v).text.slice(0, 600)})`);
+  check(settingsNotices(v).length === 1, `one notice (got ${JSON.stringify(v.unsent)})`);
+  await editPlaces(v, { working: "6" });
+  check(JSON.parse(g.__files[SJ(dir)]).places.working === 6 && settingsNotices(v).length === 1, `a second save: still one notice while unsent (got ${JSON.stringify(v.unsent)})`);
+};
+
+cases["P211-2-stale"] = async () => { // R1: the file changed since it was loaded: refused, nothing written, no notice
+  const { v, dir } = await placesWorld();
+  await click(v, "places-edit"); await settle();
+  const other = JSON.stringify({ version: 1, places: { working: 2 } });
+  g.__files[SJ(dir)] = other;
+  v.placesEdit.inputs.working.set("8");
+  await click(v, "places-save"); await settle();
+  check(g.__files[SJ(dir)] === other, `nothing written (got ${g.__files[SJ(dir)]})`);
+  check(/changed on disk.*reloaded, try again/.test(look(v).text), `the refusal is said (got ${look(v).text.slice(0, 900)})`);
+  check(settingsNotices(v).length === 0, "no notice for a refused write");
+};
+
+cases["P211-3-bad-field"] = async () => { // R1: a field that is not a whole number: said, nothing written, the fields stay
+  const { v, dir } = await placesWorld();
+  const before = g.__files[SJ(dir)];
+  for (const bad of ["x", "-1", "8.0", "1e3"]) {
+    await editPlaces(v, { working: bad });
+    check(g.__files[SJ(dir)] === before && !g.__writes.some((w) => w.endsWith("/space.json")), `${bad}: nothing written`);
+    check(look(v).text.includes("Working: a whole number 0 or more, or empty for the default") && Boolean(v.placesEdit), `${bad}: said, still open (got ${look(v).text.slice(0, 900)})`);
+    await click(v, "places-cancel"); await settle();
+  }
+  check(!v.placesEdit && settingsNotices(v).length === 0, "Cancel closes; no notice");
+};
+
+cases["P211-4-new-file"] = async () => { // R1: no space.json yet: empty fields (the defaults); a save makes the file
+  const { v, dir } = await placesWorld({ settings: null });
+  await click(v, "places-edit"); await settle();
+  check(["working", "no-test", "suite"].every((k) => v.placesEdit.inputs[k].value() === ""), "empty fields");
+  v.placesEdit.inputs.working.set("8");
+  await click(v, "places-save"); await settle();
+  check(JSON.stringify(JSON.parse(g.__files[SJ(dir)])) === JSON.stringify({ version: 1, places: { working: 8 } }), `the new file (got ${g.__files[SJ(dir)]})`);
+  check(settingsNotices(v).length === 1, "the notice");
+};
+
+cases["P211-5-remote"] = async () => { // R1: a space on another machine: read and written there
+  const { v } = await placesWorld({ machine: M });
+  check(g.__issued.some((x) => x.on === M && x.kind === "read" && x.path === `${RDIR}/space.json`), "read on the space's machine");
+  await editPlaces(v, { working: "7" });
+  const k = `${M}:${RDIR}/space.json`;
+  check(g.__writes.includes(k) && JSON.parse(g.__files[k]).places.working === 7, `written on the machine (got ${JSON.stringify(g.__writes)})`);
 };
 
 cases["P133-places-hung"] = async () => { // t-083 J2 RL2: both places reads hang on the second load: the last known Waiting view stays
@@ -8017,7 +8086,7 @@ cases["P119-5-error"] = async () => { // R2, R4: an error line; a later failure 
 
 cases["P119-6-checking"] = async () => { // R4: before the first answer
   world({ extraTerms: ["t51", "t53", "t54"].map(plTerm) });
-  g.__files[`:${DIR}/ledger.json`] = JSON.stringify(plLedger()); g.__files[`:${DIR}/rules.json`] = P83.rules;
+  g.__files[`:${DIR}/ledger.json`] = JSON.stringify(plLedger()); g.__files[`:${DIR}/space.json`] = P83.settings;
   g.__execHang = [`:${FSUITE}`];
   const v = await mount(); await settle();
   await click(v, "view-tasks"); await settle();
@@ -8628,24 +8697,17 @@ cases["P156-3-task-link"] = async () => { // R2: the task id links to the task, 
   check(v.view === "tasks" && v.open.has("t-083"), `the Tasks tab with t-083 open (view ${v.view}, open ${[...v.open]})`);
 };
 
-cases["P156-4-rule-links"] = async () => { // Added (d-272): each rule id in "limits: ..." links to its rule
+cases["P156-4-rule-links"] = async () => { // t-211 rules R1 (was d-272's rule links): the limits come from space.json, no rule link
   const rules = JSON.stringify({ version: 1, rules: [
     { id: "r-places-6", title: "Six places", text: "x", status: "active", order: 50, places: { working: 6 } },
-    { id: "r-places-suite-4", title: "Suite four", text: "y", status: "active", order: 40, places: { suite: 4 } },
-    { id: "r-other", title: "Other", text: "z", status: "active", order: 30 }] });
+    { id: "r-places-suite-4", title: "Suite four", text: "y", status: "active", order: 40, places: { suite: 4 } }] });
   const { v } = await placesWorld({ rules });
   const { clicks, text } = look(v);
-  check(/limits: \| r-places-6 \| , \| r-places-suite-4/.test(text), `the line (got ${text.slice(0, 400)})`);
-  check(Boolean(clicks["places-rule-r-places-6"]) && Boolean(clicks["places-rule-r-places-suite-4"]) && !clicks["places-rule-r-other"], `a link per rule id (have ${Object.keys(clicks).filter((k) => k.startsWith("places-rule"))})`);
-  let stopped = false;
-  clicks["places-rule-r-places-suite-4"]({}, { ...cx, stop_propagation() { stopped = true; } }); await flush(); await settle();
-  check(stopped && !v.placesFolded, "the head does not fold");
-  check(v.view === "rules" && v.rules.open.has("r-places-suite-4") && !v.rules.open.has("r-places-6"), `the Rules view, that rule open (view ${v.view}, open ${[...v.rules.open]})`);
-  const after = look(v).text;
-  check(after.includes("Suite four") && after.includes("y"), `the rule's text shown (got ${after.slice(0, 600)})`);
-  const d = await placesWorld({ rules: JSON.stringify({ version: 1, rules: [] }) });
+  check(text.includes("limits: space.json") && text.includes("Working · 3 of 4") && !text.includes("r-places-6"), `the line (got ${text.slice(0, 400)})`);
+  check(!Object.keys(clicks).some((k) => k.startsWith("places-rule")), `no rule link (have ${Object.keys(clicks).filter((k) => k.startsWith("places-rule"))})`);
+  const d = await placesWorld({ rules, settings: null });
   const dl = look(d.v);
-  check(dl.text.includes("limits: default") && !Object.keys(dl.clicks).some((k) => k.startsWith("places-rule")), "the defaults: no link");
+  check(dl.text.includes("limits: default") && dl.text.includes("Working · 3 of 4 (default)"), `no space.json: the defaults, the rules ignored (got ${dl.text.slice(0, 400)})`);
 };
 
 const moveIds = (clicks, id) => Object.keys(clicks).filter((k) => k.endsWith(`-${id}`) && /^(tmove-|next-)/.test(k)).sort();
@@ -8906,25 +8968,6 @@ cases["P160-2-show-one-copy"] = async () => { // R2: a task link in one copy mov
   g.__shared["project-agent.show"] = { space: S, task: "t-1", at: Date.now() + 5 };
   look(other);
   check(other.view === "tasks" && other.open.has("t-1"), `a request from another mod still opens (view ${other.view})`);
-};
-
-cases["P160-3-rule-scroll"] = async () => { // R3: the rule link brings its rule into view in the Rules list, once
-  const filler = Array.from({ length: 10 }, (_, i) => ({ id: `r-fill-${i}`, title: `Filler ${i}`, text: "f", status: "active", order: 100 - i }));
-  const rules = JSON.stringify({ version: 1, rules: [...filler,
-    { id: "r-places-6", title: "Six places", text: "x", status: "active", order: 50, places: { working: 6 } },
-    { id: "r-places-suite-4", title: "Suite four", text: "y", status: "active", order: 40, places: { suite: 4 } }] });
-  const { v } = await placesWorld({ rules });
-  const { clicks } = look(v);
-  check(Boolean(clicks["places-rule-r-places-suite-4"]), `the link (have ${Object.keys(clicks).filter((k) => k.startsWith("places-rule"))})`);
-  clicks["places-rule-r-places-suite-4"]({}, cx); await flush(); await settle();
-  const list = () => { let el = null; const walk = (x) => { if (el || !x || typeof x !== "object") return; if (x.key === "pa-rules") { el = x; return; } for (const k of x.kids ?? []) walk(k); }; walk(v.render(cx)); return el; };
-  const el = list(), handle = el?.style?.track_scroll?.[0];
-  check(v.view === "rules" && Boolean(el), `the Rules view (view ${v.view})`);
-  check(Boolean(handle) && Array.isArray(handle.calls), `the list tracks a scroll handle (style ${JSON.stringify(Object.keys(el?.style ?? {}))})`);
-  const at = handle.calls[0];
-  check(handle.calls.length === 1 && el.kids[at]?.key === "rule-r-places-suite-4", `scrolled once to the rule's row (calls ${JSON.stringify(handle.calls)}, child ${el.kids[at]?.key})`);
-  list(); list();
-  check(handle.calls.length === 1, `later renders do not scroll again (calls ${JSON.stringify(handle.calls)})`);
 };
 
 cases["P160-4-show-before-mount"] = async () => { // R2: a request with no copy (another mod) made before a copy mounts is not taken by it

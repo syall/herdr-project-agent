@@ -943,18 +943,21 @@ const WK = (space) => keyOf(space, "/waiting.json"), OK = (space) => keyOf(space
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 cases["S83-shared-cases"] = async () => { // AC8.3: the JS side agrees with pa_places.py on every shared case
-  check(typeof placesMod?.readOrder === "function" && typeof placesMod?.effectiveOrder === "function" && typeof placesMod?.limitsFrom === "function" && typeof placesMod?.allocate === "function", "places.js exports readOrder, effectiveOrder, limitsFrom, allocate");
-  check(SHARED.version === 1 && SHARED.orderCases.length && SHARED.limitCases.length && SHARED.allocCases.length, "the shared file has its three lists");
+  check(typeof placesMod?.readOrder === "function" && typeof placesMod?.effectiveOrder === "function" && typeof placesMod?.limitsFrom === "function" && typeof placesMod?.readSpace === "function" && typeof placesMod?.allocate === "function", "places.js exports readOrder, effectiveOrder, limitsFrom, readSpace, allocate");
+  check(SHARED.version === 1 && SHARED.orderCases.length && SHARED.spaceCases.length && SHARED.allocCases.length && !("limitCases" in SHARED), "the shared file has its three lists (t-211: spaceCases)");
   for (const c of SHARED.orderCases) {
     const r = placesMod.readOrder(c.orderText);
     check(r.error === c.error, `${c.name}: error ${JSON.stringify(c.error)} (got ${JSON.stringify(r.error)})`);
     const ids = placesMod.effectiveOrder(c.jobs.map(sJob), r.start).map((j) => j.id); // t-097: readOrder's start (v1 or v2), no rank
     check(same(ids, c.effective), `${c.name}: ${JSON.stringify(c.effective)} (got ${JSON.stringify(ids)})`);
   }
-  for (const c of SHARED.limitCases) {
-    const r = placesMod.limitsFrom(c.rules);
+  for (const c of SHARED.spaceCases) { // t-211 rules R1: space.json's text, every hostile spelling, duplicate keys
+    const r = placesMod.readSpace(c.text);
     check(same(r.limits, c.limits) && same(r.sources, c.sources) && same(r.notes, c.notes), `${c.name} (got ${JSON.stringify(r)})`);
   }
+  const fromDoc = placesMod.limitsFrom({ version: 1, places: { working: 8, "no-test": 1, suite: 3 } });
+  check(same(fromDoc.limits, { working: 8, "no-test": 1, suite: 3 }) && fromDoc.sources.suite === "space.json", `limitsFrom(space doc) (got ${JSON.stringify(fromDoc)})`);
+  check(same(placesMod.limitsFrom({ version: 1, rules: [{ id: "r", status: "active", places: { working: 8 } }] }).limits, { working: 4, "no-test": 0, suite: null }), "a rules document gives nothing");
   for (const c of SHARED.allocCases) {
     const got = placesMod.allocate(c.jobs.map(sJob), c.limits, c.holders, c.hold).map((r) => ({ id: r.id, action: r.action, place: r.place, full: r.full }));
     check(same(got, c.expect), `${c.name}: ${JSON.stringify(c.expect)} (got ${JSON.stringify(got)})`);
@@ -1053,7 +1056,7 @@ cases["S83-rows"] = async () => { // R1 AC1.1-1.4, R9, R11 without rendering: pl
   check(typeof placesMod?.placesRows === "function", "places.js exports placesRows");
   const zoneMod = await import(path.join(dst, "zone.js"));
   zoneMod.zone.offsetAt = () => 0;
-  const rules = { rules: [], error: null, doc: { rules: [{ id: "r-places", text: "x", status: "active", order: 50, places: { working: 4, "no-test": 1, suite: 2 } }] } };
+  const settings = { text: JSON.stringify({ version: 1, places: { working: 4, "no-test": 1, suite: 2 } }), missing: false }; // t-211: space.json
   const w = (address, name, role, extra = {}) => ({ address, name, role, started: "2026-11-19T10:02:00Z", ...extra });
   const ledger = { tasks: [
     { id: "t-020", workers: [w("t51", "t-020-build", "build", { place: "working" }), w("t53", "t-020-verify", "verifier", { place: "suite" }), w("t60", "t-020-old", "build", { place: "working", finished: "x" })] },
@@ -1061,7 +1064,7 @@ cases["S83-rows"] = async () => { // R1 AC1.1-1.4, R9, R11 without rendering: pl
   ] };
   const live = new Set(["t51", "t53", "t54", "t60"]);
   const waiting = { doc: { version: 1, jobs: [sJob({ id: "t-020/verify-2", kind: "suite" }), { ...sJob({ id: "t-060/merge-check", kind: "suite", source: "queue" }), role: "verifier" }, sJob({ id: "t-083/design", kind: "no-test" })] }, error: null, missing: false };
-  const rows = placesMod.placesRows({ waiting, startOrder: { text: null, missing: true }, rules, ledger, isLive: (a) => live.has(a) });
+  const rows = placesMod.placesRows({ waiting, startOrder: { text: null, missing: true }, settings, ledger, isLive: (a) => live.has(a) });
   check(rows.shown && rows.state === "ok", `shown (got ${JSON.stringify({ shown: rows.shown, state: rows.state })})`);
   const heads = rows.kinds.map((k) => k.head);
   check(same(heads, ["Working · 3 of 4", "No-test extra · 0 of 1", "Suite step · 1 of 2  (held within Working)"]), `AC1.1 heads (got ${JSON.stringify(heads)})`);
@@ -1069,11 +1072,11 @@ cases["S83-rows"] = async () => { // R1 AC1.1-1.4, R9, R11 without rendering: pl
   check(lines.includes("t53 · t-020 verify · verifier · suite step · since 11-19 10:02"), `AC1.1 holder line (got ${JSON.stringify(lines)})`);
   check(!lines.some((l) => /t60|t61/.test(l)), "AC1.2 finished and not live hold nothing");
   check(rows.head === "Places · 3 of 4 working · 3 waiting", `head (got ${rows.head})`);
-  check(rows.limitsLine === "limits: r-places", `limits line (got ${rows.limitsLine})`);
+  check(rows.limitsLine === "limits: space.json", `limits line (got ${rows.limitsLine})`);
   const jl = rows.jobs.map((j) => [j.task, j.job, j.meta, j.linked, j.reason, j.up, j.down, j.top, j.fixed]);
   // t-156: no number; the slot's head parts (the task linked when the ledger has it)
   check(!("label" in rows.jobs[0]) && same(jl[0].slice(0, 4), ["t-020", "verify-2", "build · suite step", true]) && same(jl[2].slice(0, 4), ["t-083", "design", "build · no-test", false]), `heads (got ${JSON.stringify(jl)})`);
-  check(same(rows.limitRules, ["r-places"]), `t-156: the limits' rule ids to link (got ${JSON.stringify(rows.limitRules)})`);
+  check(!("limitRules" in rows), `t-211: no rule ids to link (got ${JSON.stringify(rows.limitRules)})`);
   check(rows.jobs[0].reason === "next to start" && rows.jobs[2].reason === "next to start: the no-test extra place is free", `reasons (got ${JSON.stringify(jl)})`);
   check(rows.jobs[1].fixed && rows.jobs[1].note === "merge queue order (Queue tab)" && rows.jobs[1].reason === "waits for a suite place (2 of 2)" && !rows.jobs[1].up && !rows.jobs[1].down && !rows.jobs[1].top, `the queue job: fixed, no buttons (got ${JSON.stringify(jl[1])})`);
   check(!rows.jobs[0].up && !rows.jobs[0].top && rows.jobs[0].down && rows.jobs[2].up && rows.jobs[2].top && !rows.jobs[2].down, `AC9.1 (got ${JSON.stringify(jl)})`);
@@ -1081,22 +1084,22 @@ cases["S83-rows"] = async () => { // R1 AC1.1-1.4, R9, R11 without rendering: pl
   check(!rows.badges["t-999"], "AC11.1 no badge");
   // AC1.3 no place recorded; AC1.4 over the limit
   const over = { tasks: [{ id: "t-1", workers: ["a", "b", "c", "d", "e"].map((x) => w(x, `t-1-${x}`, "build", x === "e" ? {} : { place: "working" })) }] };
-  const r2 = placesMod.placesRows({ waiting: { doc: null, error: null, missing: true }, startOrder: null, rules, ledger: over, isLive: () => true });
+  const r2 = placesMod.placesRows({ waiting: { doc: null, error: null, missing: true }, startOrder: null, settings, ledger: over, isLive: () => true });
   check(r2.kinds[0].head === "Working · 5 of 4" && r2.kinds[0].over === true, `AC1.4 (got ${JSON.stringify(r2.kinds[0])})`);
   check(r2.kinds[0].holders.some((h) => /^e · t-1 e · build · kind not recorded · since/.test(h.text)), `AC1.3 (got ${JSON.stringify(r2.kinds[0].holders.map((h) => h.text))})`);
   check(r2.waitingLine === "No waiting list yet: the Project Agent writes it with pa-places.", `AC9.2 (got ${r2.waitingLine})`);
   // AC2.4 defaults; D3: nothing waiting, no holder: not shown
-  const r3 = placesMod.placesRows({ waiting: { doc: { version: 1, jobs: [] }, error: null, missing: false }, startOrder: null, rules: { rules: [], error: null, doc: { rules: [] } }, ledger: { tasks: [] }, isLive: () => true });
-  check(same(r3.kinds.map((k) => k.head), ["Working · 0 of 4 (default)"]), `AC2.4 (got ${JSON.stringify(r3.kinds.map((k) => k.head))})`);
-  check(placesMod.placesRows({ waiting: { doc: null, error: null, missing: true }, startOrder: null, rules: null, ledger: { tasks: [] }, isLive: () => true }).shown === false, "D3: no list, no holder: not shown");
+  const r3 = placesMod.placesRows({ waiting: { doc: { version: 1, jobs: [] }, error: null, missing: false }, startOrder: null, settings: { text: null, missing: true }, ledger: { tasks: [] }, isLive: () => true });
+  check(same(r3.kinds.map((k) => k.head), ["Working · 0 of 4 (default)"]) && r3.limitsLine === "limits: default" && same(r3.notes, []), `AC2.4 (got ${JSON.stringify(r3.kinds.map((k) => k.head))})`);
+  check(placesMod.placesRows({ waiting: { doc: null, error: null, missing: true }, startOrder: null, settings: null, ledger: { tasks: [] }, isLive: () => true }).shown === false, "D3: no list, no holder: not shown");
 };
 
 cases["S133-rows-over"] = async () => { // t-083 J2 verify RL1: `over` at the limit is false; a suite kind over its cap is true
   const zoneMod = await import(path.join(dst, "zone.js"));
   zoneMod.zone.offsetAt = () => 0;
-  const rules = { rules: [], error: null, doc: { rules: [{ id: "r-places", text: "x", status: "active", order: 50, places: { working: 4, "no-test": 1, suite: 2 } }] } };
+  const settings = { text: JSON.stringify({ version: 1, places: { working: 4, "no-test": 1, suite: 2 } }), missing: false };
   const w = (address, place) => ({ address, name: `t-1-${address}`, role: "build", started: "2026-11-19T10:02:00Z", place });
-  const rows = (places) => placesMod.placesRows({ waiting: { doc: null, error: null, missing: true }, startOrder: null, rules,
+  const rows = (places) => placesMod.placesRows({ waiting: { doc: null, error: null, missing: true }, startOrder: null, settings,
     ledger: { tasks: [{ id: "t-1", workers: places.map((p, i) => w(`a${i}`, p)) }] }, isLive: () => true });
   const at = rows(["working", "working", "working", "working"]);
   check(at.kinds[0].head === "Working · 4 of 4" && at.kinds[0].over === false, `Working 4 of 4: over false (got ${JSON.stringify(at.kinds[0])})`);
@@ -1108,22 +1111,65 @@ cases["S133-rows-over"] = async () => { // t-083 J2 verify RL1: `over` at the li
   check(extra.head === "No-test extra · 2 of 1" && extra.over === true, `no-test extra 2 of 1: over true (got ${JSON.stringify(extra)})`);
 };
 
-cases["S133-limits-raw-rules"] = async () => { // t-083 J2 RL1: a rule-check error still gives pa-places' limits, not the defaults
+cases["S211-limits-from-space"] = async () => { // t-211 rules R1: the panel's limits are space.json's; rules.json is not read for them
   world();
-  const doc = { version: 1, rules: [{ id: "r-places", status: "active", order: 50, places: { working: 2 } }, { id: "r-two", text: "y", status: "active", order: 1 }] }; // r-places has no text
-  g.__files[keyOf(local, "/rules.json")] = JSON.stringify(doc);
-  const r = await store.loadRules(local, cx);
-  check(/^rules\.json: r-places has no text/.test(r.error ?? "") && same(r.doc, doc), `the rule checks fail, the parsed file is kept (got ${JSON.stringify(r)})`);
-  const rows = placesMod.placesRows({ waiting: { doc: null, error: null, missing: true }, startOrder: null, rules: r, ledger: { tasks: [] }, isLive: () => true });
-  check(rows.kinds[0].head === "Working · 0 of 2", `pa-places' limit, from r-places (got ${JSON.stringify(rows.kinds.map((k) => k.head))})`);
-  check(rows.notes.some((n) => n === "rules.json: r-places has no text; the limits are read as pa-places reads them"), `the note (got ${JSON.stringify(rows.notes)})`);
-  check(rows.limitsLine === "limits: r-places", `limits line (got ${rows.limitsLine})`);
-  for (const body of ["{x", "[]"]) { // not JSON, or no rules list: the defaults, as pa-places
-    g.__files[keyOf(local, "/rules.json")] = body;
-    const bad = await store.loadRules(local, cx);
-    const r2 = placesMod.placesRows({ waiting: { doc: null, error: null, missing: true }, startOrder: null, rules: bad, ledger: { tasks: [] }, isLive: () => true });
-    check(r2.kinds[0].head === "Working · 0 of 4 (default)" && r2.notes.some((n) => n.endsWith("; the default limits are used")), `${body}: defaults (got ${JSON.stringify([r2.kinds[0].head, r2.notes])})`);
+  g.__files[keyOf(local, "/rules.json")] = JSON.stringify({ version: 1, rules: [{ id: "r-places", text: "x", status: "active", order: 50, places: { working: 2 } }] });
+  const none = placesMod.placesRows({ waiting: { doc: null, error: null, missing: true }, startOrder: null, settings: await store.loadSettings(local, cx), ledger: { tasks: [] }, isLive: () => true });
+  check(none.kinds[0].head === "Working · 0 of 4 (default)" && none.limitsLine === "limits: default" && same(none.notes, []), `no space.json: the defaults, a places rule ignored (got ${JSON.stringify([none.kinds[0].head, none.notes])})`);
+  g.__files[keyOf(local, "/space.json")] = '{"version": 1, "places": {"working": 8, "working": 2, "suite": 8.0}}';
+  const got = placesMod.placesRows({ waiting: { doc: null, error: null, missing: true }, startOrder: null, settings: await store.loadSettings(local, cx), ledger: { tasks: [] }, isLive: () => true });
+  check(got.kinds[0].head === "Working · 0 of 2" && got.limitsLine === "limits: space.json" && same(got.notes, ["space.json: places.suite is not a whole number >= 0; ignored"]), `the last duplicate wins, 8.0 is named (got ${JSON.stringify([got.kinds.map((k) => k.head), got.notes])})`);
+  for (const body of ["{x", "[]", "", '{"version": 2}']) { // the whole file falls back, said once
+    g.__files[keyOf(local, "/space.json")] = body;
+    const r = placesMod.placesRows({ waiting: { doc: null, error: null, missing: true }, startOrder: null, settings: await store.loadSettings(local, cx), ledger: { tasks: [] }, isLive: () => true });
+    check(r.kinds[0].head === "Working · 0 of 4 (default)" && r.notes.length === 1 && r.notes[0].endsWith("; the default limits are used"), `${JSON.stringify(body)}: defaults (got ${JSON.stringify([r.kinds[0].head, r.notes])})`);
   }
+};
+
+cases["S211-load-write-settings"] = async () => { // rules R1: space.json's raw text; compare-and-write, locally and on the machine
+  check(typeof store.loadSettings === "function" && typeof store.writeSettings === "function", "store.loadSettings and store.writeSettings exist");
+  world();
+  const SK = (space) => keyOf(space, "/space.json");
+  let r = await store.loadSettings(remote, cx);
+  check(r.missing === true && r.text === null, `missing (got ${JSON.stringify(r)})`);
+  check(g.__issued.some((x) => x.on === M && x.kind === "read" && x.path === `${rdir}/space.json`), "read on the space's machine");
+  g.__files[SK(local)] = "{not json";
+  r = await store.loadSettings(local, cx);
+  check(r.missing === false && r.text === "{not json", `an unreadable file keeps its text (got ${JSON.stringify(r)})`);
+  g.__hang = [SK(remote)];
+  const { done, value } = await within(store.loadSettings(remote, cx), 12000, 12);
+  check(done && store.gaveUp(value) && !value.missing, `a hung read gives up, never missing (got ${JSON.stringify(value)})`);
+  g.__hang = [];
+  await store.writeSettings(local, "A\n", "{not json");
+  check(g.__files[SK(local)] === "A\n", "written over the text read");
+  let err = null;
+  try { await store.writeSettings(local, "B\n", "old\n"); } catch (e) { err = String(e.message ?? e); }
+  check(/changed on disk.*reloaded, try again/.test(err ?? "") && g.__files[SK(local)] === "A\n", `a changed file is refused (got ${err})`);
+  await store.writeSettings(remote, "R\n", null);
+  check(g.__files[SK(remote)] === "R\n" && g.__writes.includes(SK(remote)), "a new remote file through the python write");
+};
+
+cases["S211-settings-text"] = async () => { // rules R1: the panel's three fields to space.json (whole numbers; empty: the default)
+  check(typeof placesMod?.settingsText === "function", "places.js exports settingsText");
+  const t = (old, fields) => placesMod.settingsText(old, fields);
+  let r = t(null, { working: "8", "no-test": "1", suite: "3" });
+  check(r.error === null && same(JSON.parse(r.text), { version: 1, places: { working: 8, "no-test": 1, suite: 3 } }) && r.text.endsWith("\n"), `new file (got ${JSON.stringify(r)})`);
+  r = t(null, { working: " 6 ", "no-test": "", suite: "" });
+  check(r.error === null && same(JSON.parse(r.text), { version: 1, places: { working: 6 } }), `empty fields: the defaults, not written (got ${JSON.stringify(r)})`);
+  r = t('{"version": 1, "places": {"suite": 3}, "other": true}', { working: "2", "no-test": "", suite: "3" });
+  check(r.error === null && same(JSON.parse(r.text), { version: 1, places: { working: 2, suite: 3 }, other: true }), `a version 1 file keeps its other keys (got ${JSON.stringify(r)})`);
+  r = t("{x", { working: "2", "no-test": "", suite: "" });
+  check(r.error === null && same(JSON.parse(r.text), { version: 1, places: { working: 2 } }), `an unreadable file is replaced whole (got ${JSON.stringify(r)})`);
+  r = t('{"version": 2, "x": 1}', { working: "2", "no-test": "", suite: "" });
+  check(r.error === null && same(JSON.parse(r.text), { version: 1, places: { working: 2 } }), `another version is replaced whole (got ${JSON.stringify(r)})`);
+  for (const bad of ["-1", "8.0", "1e3", "x", "8 9", "+3", "0x8", "Infinity", "99999999999999999999"]) {
+    r = t(null, { working: bad, "no-test": "", suite: "" });
+    check(r.text === null && r.error === "Working: a whole number 0 or more, or empty for the default", `${bad}: refused (got ${JSON.stringify(r)})`);
+  }
+  r = t(null, { working: "", "no-test": "x", suite: "" });
+  check(r.text === null && /^No-test extra: /.test(r.error ?? ""), `the field named (got ${JSON.stringify(r)})`);
+  r = t(null, { working: "4", "no-test": "0", suite: "0" });
+  check(same(placesMod.readSpace(r.text).limits, { working: 4, "no-test": 0, suite: 0 }), "what it writes reads back (0 kept)");
 };
 
 // ---- t-097 J2: the person's task order (tasks.js, store.js) and the start order's version 2 pins (places.js) ----

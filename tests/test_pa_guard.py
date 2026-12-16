@@ -727,6 +727,11 @@ class AC6EditorRule(GuardTest):
         path = os.path.join(self.state, "task-order.json")
         self.assertEqual(self.edit(path), EDIT.format(path))
 
+    def test_t211_space_settings_are_state(self):  # t-211 rules R1: space.json, the panel's and the PA's; never a worker's
+        self.assertIn("space.json", guard.STATE_FILES)
+        path = os.path.join(self.state, "space.json")
+        self.assertEqual(self.edit(path), EDIT.format(path))
+
     def test_ledger_archive_is_state(self):  # written only by pa-ledger archive and pa-task
         self.assertIn("ledger-archive.json", guard.STATE_FILES)
         path = os.path.join(self.state, "ledger-archive.json")

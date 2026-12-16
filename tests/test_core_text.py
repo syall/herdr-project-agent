@@ -1291,16 +1291,24 @@ class T083Places(unittest.TestCase):
         # the pinned hold sentence is unchanged and the pointer follows the pinned run
         self.assertLess(self.restart.index("it is not a hold."), self.restart.index("Give each hold or resume line"))
 
-    def test_rules_carry_the_limits(self):  # R2, R3 text side
-        self.assertIn('A rule may carry the space\'s worker places: `"places": {"working": 4, "no-test": 1, '
-                      '"suite": 2}`.', self.rules)
-        self.assertIn("To change a limit, propose a rule; nothing else raises or lowers one.", self.rules)
+    def test_settings_carry_the_limits(self):  # t-211 rules R1 (was R2, R3: the rules carried them)
+        settings = part(self.raw, "## Settings", "## After a restart or a compaction")
+        self.assertIn("`space.json` holds the worker places. Change it only at the person's word, never to start more "
+                      "work yourself.", settings)
+        self.assertIn('`{"version": 1, "places": {"working": 8, "no-test": 1, "suite": 3}}`', settings)
+        self.assertIn('`{"settings": "places", "words": "<their words>"}`', settings)
+        self.assertIn("A `settings changed: places` message comes from the panel: journal it with "
+                      '`"trigger": "settings"`; no card.', settings)
+        self.assertNotIn("places", self.rules)
+        self.assertNotIn("To change a limit, propose a rule", self.text)
+        self.assertIn("Their limits are `space.json`'s `places` (see Settings).", self.workers)
+        self.assertNotIn("the rules' `places`", self.text)
 
     def test_sdlc_practice(self):
         sdlc = flat(read("runtime", "core", "sdlc.md"))
         self.assertIn("- Add workers only while review keeps up.", sdlc)
-        self.assertIn("- Worker places and their limits are the rules' (`places`); the person's start order only says "
-                      "which ready job starts first.", sdlc)
+        self.assertIn("- Worker places and their limits are the space's settings (`space.json`); the person's start "
+                      "order only says which ready job starts first.", sdlc)
 
     def test_readme_places_paragraph(self):
         readme = read("README.md")
