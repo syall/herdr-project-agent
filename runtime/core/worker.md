@@ -29,7 +29,8 @@ folder and the address to report to.
   guard refuses them. When work is ready to release, say so in your report.
 - Report with `hc send <address from the handoff> "..."`, in one line, when done or stuck: a
   check `<task> <role> r<n>: Verdict <v>; Must fix <m>, limits <l>, nits <k>; <file>`, a build
-  or fix `<task> <job> r<n>: done, commits <ids>; <FINDINGS.md>`, else the blocker.
+  or fix `<task> <job> r<n>: done, commits <ids>; <FINDINGS.md>`, else the blocker. Long
+  answers go in a file; send its path.
 - You are started for one job. After your report the orchestrator reads your evidence and
   closes your session, so anything that matters must be in your evidence files or committed in
   your worktree, not only on your screen. Do not report "done" with uncommitted changes you

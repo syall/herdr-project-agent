@@ -298,7 +298,7 @@ push it yourself with one click in the panel.
   <rule id> | --unbind`, `remove --path P --space S`, `on` and `off` (you only: it refuses agent
   shells).
 - **The push card.** Once a task for a listed repository has passed its gate, you have approved
-  the card that asks to publish or merge it (the one that lists every Recorded limit), and nothing
+  the card that asks to publish or merge it (the one that lists the findings you accepted), and nothing
   was committed after the gate, the Project Agent may open a push card with `pa-push-main plan
   <task-id> --repo <main checkout>`. The panel shows facts the tool works out when the card is shown
   (`pa-push-main check`): the repository, the URL from your allowlist, the remote and local heads,

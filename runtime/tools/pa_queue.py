@@ -2567,8 +2567,8 @@ def merge_standing(ctx, data, rec, rule, binding, space_id):
         merged.append((e, True))
         cfiles = entry_files(ctx, e["task"], e.get("job"))
         limits = recorded_limits(ctx.directory, e["task"], cfiles) if cfiles else []
-        lines.append("report: merged {} into {} on rule {}{}".format(label(e), rec["main"], rid, "; Recorded limits: " +
-                                                                     " | ".join(limits) if limits else "; no Recorded limits"))
+        lines.append("report: merged {} into {} on rule {}{}".format(label(e), rec["main"], rid, "; findings accepted: " +
+                                                                     " | ".join(limits) if limits else "; no findings accepted"))
     if any(not on_rule for _e, on_rule in merged):
         lines += push_card(ctx, rec, merged[-1][0]["task"])  # D13: the push card is for the last merge of the run
     elif merged and not stopped:

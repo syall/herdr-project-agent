@@ -435,19 +435,37 @@ def diff_lines(f):
     return lines + [""]
 
 
+def fenced_rows(lines):
+    """The indexes of the lines that open, close or sit inside a fenced code block (``` or ~~~, an unclosed one runs to
+    the end), so a '#' line there is not read as a heading."""
+    rows, fence = set(), None
+    for i, line in enumerate(lines):
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if fence is None and m:
+            fence = m.group(1)
+        elif fence is not None:
+            if re.match(r"^ {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}\s*$", line):
+                fence = None
+        else:
+            continue
+        rows.add(i)
+    return rows
+
+
 def verification_section(text):
     """The body of the first heading whose title contains 'verification' (any case), up to the next heading of the
-    same or a higher level; None when there is no such heading."""
+    same or a higher level; None when there is no such heading. Lines in fenced code blocks are not headings."""
     lines = text.split("\n")
+    code = fenced_rows(lines)
     for i, line in enumerate(lines):
-        m = re.match(r"^(#{1,6})\s+(.*)$", line)
+        m = None if i in code else re.match(r"^(#{1,6})\s+(.*)$", line)
         if m and "verification" in m.group(2).casefold():
             level, body = len(m.group(1)), []
-            for nxt in lines[i + 1:]:
-                h = re.match(r"^(#{1,6})\s", nxt)
+            for j in range(i + 1, len(lines)):
+                h = None if j in code else re.match(r"^(#{1,6})\s", lines[j])
                 if h and len(h.group(1)) <= level:
                     break
-                body.append(nxt)
+                body.append(lines[j])
             return line, "\n".join(body).strip("\n")
     return None
 
@@ -466,9 +484,11 @@ def plan_lines(f):
 
 
 def last_round(text):
-    """(heading, text after it) for the last '## ... Round <n>' heading, else (None, the whole text)."""
+    """(heading, text after it) for the last '## ... Round <n>' heading outside fenced code blocks, else (None, the
+    whole text)."""
     lines = text.split("\n")
-    marks = [i for i, line in enumerate(lines) if ROUND_HEADING.match(line)]
+    code = fenced_rows(lines)
+    marks = [i for i, line in enumerate(lines) if i not in code and ROUND_HEADING.match(line)]
     if not marks:
         return None, text
     return lines[marks[-1]], "\n".join(lines[marks[-1] + 1:])
@@ -481,6 +501,9 @@ def findings_lines(f, title):
     lines = [title]
     for name in names:
         path = os.path.join(f.ev, name)
+        if os.path.islink(path) and not pa_hooks.inside(path, f.ev):
+            lines += ["{} links outside the evidence folder: not read.".format(path), ""]
+            continue
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
                 text = fh.read()
@@ -642,7 +665,7 @@ def text_recheck(f):
         each, bar = "each finding to fix", "a fix"
     else:
         found, closed = "found " + must_count(f.verdict), "fixed it"
-        each, bar = "each Must fix", "a Must fix's fix"
+        each, bar = "each finding (Must fix, Recorded limit or Nit)", "a Must fix's fix"
     return [
         "# {} recheck (check role, {} tier, round {}, check: diff)".format(f.label, f.tier, f.round), "",
         "Fresh context; you are not an author of {0}. Task {0}: {1}. The round {2} check at {3} {4}; round {5} {6}: "

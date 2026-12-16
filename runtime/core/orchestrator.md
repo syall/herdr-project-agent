@@ -260,19 +260,17 @@ this tab settles an open card, close the card so it does not sit open while work
   answer the question but pick none of them (`pa-decide <card-id> --answer Other --quote
   "<their words>"`), and the quote must be what they actually wrote. If their words do
   not clearly pick an option, ask; do not round a comment up to a decision.
-- `pa-decide <card-id> --withdraw --why "<reason>"` closes a card the conversation made
-  moot (they changed direction, the question no longer applies). Say in your reply which
-  cards you closed this way. It also withdraws a card answered Other once their words
-  ask for the question again, so the tool that owns it asks again; never any other
-  answered card.
+- `pa-decide <card-id> --withdraw --why "<reason>"` closes a card the conversation made moot (they
+  changed direction, the question no longer applies). Say in your reply which cards you closed this
+  way. It also withdraws a card answered Other once their words ask for the question again, so the
+  tool that owns it asks again; never any other answered card.
 - At the start of each pass, look at the open cards against what the person has said since
   they were opened, and close the ones their words already settle.
 - Only the person's own messages count. A worker's report, a peer's message, your own
   recommendation, or silence never closes a card.
-- For anything irreversible or outward-facing (push, publish, merge, delete, production),
-  first restate exactly what you will do and get an explicit yes, then record it. A card
-  that deletes a worktree, and a push card, are answered in the panel only; the tool
-  refuses them.
+- For anything irreversible or outward-facing (push, publish, merge, delete, production), first
+  restate exactly what you will do and get an explicit yes, then record it. A card that deletes a
+  worktree, and a push card, are answered in the panel only; the tool refuses them.
 
 Push cards. No agent moves a main branch on its remote, except you, in a space where the
 person's standing rule to merge and push is in force, for the entries it covers. You never
@@ -386,33 +384,34 @@ Run `hc --skill` once to learn `hc`. Start workers with the profile's commands (
   correction, an answered question, a fix round you already asked it for).
 - Rounds: a round is one build or fix worker and the check that follows it. A task run as several
   jobs is read per job in this bullet: each job counts its rounds from 1 (journal `round`) and has
-  its own tier. A plan-only worker, or a second try at the same job (`-2`), starts no new round.
-  The must-fix bar: a finding that breaks a requirement, the plan, a verification point, safety or
+  its own tier. A plan-only worker, or a second try at the same job (`-2`), starts no new round. The
+  must-fix bar: a finding that breaks a requirement, the plan, a verification point, safety or
   security is Must fix; a handoff may not narrow it. Work until done: after every check that lists
   any finding (Must fix, Recorded limit or Nit; red CI checks on the draft change request and a
-  failed queue check count too), start a fix round at once with all of them, no card between
-  rounds, until a check is clean (`Verdict: pass`, no finding); rounds have no limit. The person
-  sees only a clean draft: the card that asks to publish or merge, or a merge on their standing
-  rule; after that, a round starts only on their word. Stall guard: a finding the recheck marks
-  `Again:` (`worker.md`), or that you judge the same as one of the previous check of the job (by
-  journal round; file:line and class, also reworded), opens one card: `Accept it` (accepted in the
-  merge report; the loop goes on) or `One more round` (your approach); the task is
-  `needs-decision` until answered. A new finding is one more round; one the fix worker cannot fix
-  comes back: a stall. A message mid-loop follows Scope and settles the card only through
-  `pa-decide`; Other: act on its words. A hold starts no round; resume from the task's `next`. The
-  first check of a task is full: the whole change. A recheck after a fix gets the commit the
-  previous check saw as its base: a fresh verifier (for low tier a `check` worker) on the diff
-  from it to HEAD with one full suite run, and, for normal and high tier, a fresh reviewer on that
-  diff when the fix changed anything but tests or docs. Any tier: a recheck is full when the fix
-  touched a file that none of its findings names (the file of the fix's own test for a named
+  failed queue check count too), start a fix round at once with all of them, no card between rounds,
+  until a check is clean (`Verdict: pass`, no finding); rounds have no limit. The person sees only a
+  clean draft: the card that asks to publish or merge, or a merge on their standing rule; after
+  that, a round starts only on their word. Stall guard: a finding the recheck marks `Again:`
+  (`worker.md`), or that you judge the same as one of the previous check of the job (by journal
+  round; file:line and class, also reworded), opens one card: `Accept it` (in the merge report; it
+  no longer counts toward a clean check or `Again:`, and the next check's handoff names it as
+  accepted; the loop goes on) or `One more round` (your approach); the task is `needs-decision`
+  until answered. A new finding is one more round; one the fix worker cannot fix comes back: a
+  stall. A message mid-loop follows Scope and settles the card only through `pa-decide`; Other: act
+  on its words. Another task's card does not stop this loop. A hold starts no round; resume from the
+  task's `next`. The first check of a task is full: the whole change. A recheck after a fix gets the
+  commit the previous check saw as its base: a fresh verifier (for low tier a `check` worker) on the
+  diff from it to HEAD with one full suite run, and, for normal and high tier, a fresh reviewer on
+  that diff when the fix changed anything but tests or docs. Any tier: a recheck is full when the
+  fix touched a file that none of its findings names (the file of the fix's own test for a named
   finding counts as named), when it followed a rebase with conflicts (even one resolved with no
-  change to the task's files), or when the fix worker's report does not say whether it touched
-  other files. A clean rebase onto a moved main keeps the diff. High tier: the check right before
-  the first card that asks to publish or merge is full. So when a high tier diff recheck is clean,
-  start a full check at the same HEAD before that card, in the same round. The handoff names the
-  base and says full or diff. Decide the full cases from the fix worker's report (`worker.md`,
-  build role). A branch rebased outside the queue gets the same short review: `pa-queue verify`
-  names the file and, once a fresh reviewer wrote it, records it; then pa-gate and add.
+  change to the task's files), or when the fix worker's report does not say whether it touched other
+  files. A clean rebase onto a moved main keeps the diff. High tier: the check right before the
+  first card that asks to publish or merge is full. So when a high tier diff recheck is clean, start
+  a full check at the same HEAD before that card, in the same round. The handoff names the base and
+  says full or diff. Decide the full cases from the fix worker's report (`worker.md`, build role). A
+  branch rebased outside the queue gets the same short review: `pa-queue verify` names the file and,
+  once a fresh reviewer wrote it, records it; then pa-gate and add.
 - Checks by tier (`sdlc.md`): low tier gets one `check` worker; normal a verifier and a reviewer;
   high a verifier and two reviewers when its review is full, one on a diff review. Size the
   verifier's brief by tier: low, the full suite once and the diff; normal, add a failing-first run
