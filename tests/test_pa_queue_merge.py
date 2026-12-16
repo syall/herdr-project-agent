@@ -651,9 +651,11 @@ class M10Safety(MBase):
         for word in ('"push"', '"fetch"', '"reset"', '"branch", "-f"', '"pull"', '"--force"'):
             self.assertNotIn(word, text, word)
         self.assertIn('"merge", "--ff-only"', text)
-        # one update-ref: the squash moves the entry's branch, only from the tip it read (old value given)
+        # one update-ref: the squash (and its undo) moves the entry's branch, only from the tip it read (old value
+        # given), with the reflog subject its caller names
         self.assertEqual(text.count('"update-ref"'), 1)
-        self.assertIn('"update-ref", "-m", "pa-queue squash", "refs/heads/" + e["branch"], new, tip]', text)
+        self.assertIn('"update-ref", "-m", subject, "refs/heads/" + e["branch"], new, tip]', text)
+        self.assertIn('def squash_ref(ctx, e, new, tip, subject="pa-queue squash"):', text)
 
 
 # ---- M11, M12: brief, and no rerun (Wanted 2, the standing words) -----------------------------------

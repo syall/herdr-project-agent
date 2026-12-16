@@ -515,5 +515,102 @@ class S13Card(SBase, Base):
         self.assertIn("no commit message", opt["waits"]["why"])
 
 
+class S14Unsquash(SBase):
+    """The restack's undo of a squash that did not merge: the entry records the branch back at the tip it checked
+    with the ref move, a run killed between the two takes it on the next merge, a conflict names where the branch
+    is, and the journal and the reflog say what the undo did."""
+
+    def squashed_not_merged(self):
+        tip = self.two_commits()
+        self.passed("t-A")
+        self.approve()
+        with held("t-A"):
+            self.merge()
+        s = self.ref("t-A-x")
+        self.assertNotEqual(s, tip)
+        self.assertEqual(self.entry("t-A")["tip"], s)
+        return tip, s
+
+    def merges_after_restack(self, tip):
+        code, out, err = self.merge()
+        self.assertEqual(self.journal("void"), [], out + err)
+        self.assertNotIn("approval is void", out + err)
+        self.assertEqual(self.merged(), [], out + err)
+        moved = self.ref("main")
+        code, out, err = self.queue("restack", "--repo", self.proj)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.entry("t-A")["rebases"][-1]["result"], "clean", out + err)
+        self.assertEqual(self.gate("t-A")[0], 0)
+        self.passed("t-A")
+        code, out, err = self.merge()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.merged(), ["t-A"], out + err)
+        main = self.ref("main")
+        self.assertEqual(self.own(moved, main), [main])
+        self.assertEqual(self.body(main), MESSAGE.strip())
+
+    def test_s14a_killed_after_the_undo_is_saved(self):
+        tip, s = self.squashed_not_merged()
+        self.on_main("b.txt", "b2\n")
+
+        def killed(*a, **k):
+            raise Stop("killed after the undo, before the rebase record")
+        with mock.patch.object(pa_hooks, "content_record", killed), self.assertRaises(Stop):
+            self.queue("restack", "--repo", self.proj)
+        self.assertEqual(self.ref("t-A-x"), tip)
+        self.assertEqual(self.entry("t-A")["tip"], tip)
+        self.merges_after_restack(tip)
+
+    def test_s14b_killed_between_the_undo_and_its_save(self):
+        tip, s = self.squashed_not_merged()
+        self.on_main("b.txt", "b2\n")
+        real = pa_queue.save
+
+        def save(ctx, data, rec):
+            e = next((x for x in rec["entries"] if x["task"] == "t-A"), None)
+            last = ((e or {}).get("rebases") or [{}])[-1]
+            if e and last.get("result") == "squash" and ctx.tip(e["branch"]) == last.get("from"):
+                raise Stop("killed after the undo's ref move, before its save")
+            real(ctx, data, rec)
+        with mock.patch.object(pa_queue, "save", save), self.assertRaises(Stop):
+            self.queue("restack", "--repo", self.proj)
+        self.assertEqual(self.ref("t-A-x"), tip)
+        self.assertEqual(self.entry("t-A")["tip"], s)
+        self.merges_after_restack(tip)
+        self.assertEqual([(j["from"], j["to"]) for j in self.journal("unsquash-taken")], [(s, tip)])
+
+    def test_s14c_a_conflict_after_the_undo_names_where_the_branch_is(self):
+        tip, s = self.squashed_not_merged()
+        self.on_main("fa.txt", "main fa\n")
+        code, out, err = self.queue("restack", "--repo", self.proj)
+        self.assertEqual(self.ref("t-A-x"), tip)
+        self.assertIn("back at {}".format(tip[:7]), out, out + err)
+        self.assertNotIn(s[:7], out)
+        left = self.qrepo()["left"][-1]
+        self.assertEqual((left["task"], left["why"], left["tip"]), ("t-A", "conflict", tip))
+
+    def test_s14d_the_journal_and_the_reflog_say_what_the_undo_did(self):
+        tip, s = self.squashed_not_merged()
+        self.on_main("b.txt", "b2\n")
+        self.queue("restack", "--repo", self.proj)
+        self.assertEqual([(j["from"], j["to"], j["moved"]) for j in self.journal("unsquash")], [(s, tip, True)])
+        subjects = sh(self.proj, "git", "reflog", "show", "--format=%gs", "t-A-x").splitlines()
+        self.assertIn("pa-queue unsquash", subjects)
+        self.assertIn("pa-queue squash", subjects)
+
+    def test_s14e_a_refused_undo_is_journalled_as_not_moved(self):
+        tip, s = self.squashed_not_merged()
+        self.on_main("b.txt", "b2\n")
+        real = pa_queue.squash_ref
+
+        def refuse(ctx, e, new, old, subject="pa-queue squash"):
+            return "refused for the test" if new == tip else real(ctx, e, new, old, subject)
+        with mock.patch.object(pa_queue, "squash_ref", refuse):
+            code, out, err = self.queue("restack", "--repo", self.proj)
+        lines = self.journal("unsquash")
+        self.assertEqual([(j["from"], j["to"], j["moved"], j["why"]) for j in lines],
+                         [(s, tip, False, "refused for the test")], out + err)
+
+
 if __name__ == "__main__":
     unittest.main()
