@@ -172,7 +172,7 @@ export function taskLink(t, { id, task, linked, onTask, size = 12 }) {
 // task -> files, or undefined: not known), onFile(task, file) }; a click only opens a view. t-145: mergedOpen(path) (the
 // repository's merged entries past MERGED_SHOWN are shown), onMerged(path, cx) (its Archived (n) row clicked). t-154:
 // statusOf(address) (a live terminal's status, for the worker dot), onTask(task, cx) (a task link clicked: the Tasks tab).
-// t-213: top (an element drawn first in the scrolling box).
+// o.top: an element drawn first in the scrolling box.
 export function renderQueue(t, rows, o = {}) {
   const note = (text, color) => div().px(4).py(4).text_size(12).text_color(color ?? t.dim).child(text);
   const line = (text, color) => div().text_size(11.5).text_color(color ?? t.muted).child(text);
@@ -202,7 +202,7 @@ export function renderQueue(t, rows, o = {}) {
       : div().flex_none().text_size(11.5).text_color(t.dim).child(known ? `${f} (not yet)` : f);
   };
   const box = v_flex().id("pa-queue").flex_1().min_h(0).p(8).gap(6).overflow_y_scrollbar();
-  if (o.top) box.child(o.top); // t-213: an element drawn first (the Reviews section), in every state
+  if (o.top) box.child(o.top); // drawn first (the Reviews section), in every state
   if (rows.state === "loading") return box.child(note("Loading queue…"));
   if (rows.state === "missing") return box.child(note(MISSING_LINE));
   if (rows.state === "error") return box.child(v_flex().p(10).gap(4).rounded(7).border(1).border_color(t.blocked).bg(t.surface)

@@ -1,4 +1,4 @@
-// The Reviews section (t-213): the change requests and pull requests the space's tasks name, as `pa-reviews refresh`
+// The Reviews section: the change requests and pull requests the space's tasks name, as `pa-reviews refresh`
 // last wrote them to the state folder's reviews.json (pa-reviews is its only writer; the panel only reads it and starts
 // the tool). Drawn first in the Queue view (queue.js renderQueue's o.top) and, per task, as one line on the task card.
 // Pull requests are github.com links; change requests are recognised only by the profile's "reviewLinks"
@@ -9,7 +9,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { read, run } from "./host.js";
-import { capped, gaveUp, TIMED_OUT, GRACE, stateDir, paHome, localId, missingTool, firstLine as lineOf } from "./store.js";
+import { capped, gaveUp, TIMED_OUT, GRACE, stateDir, paHome, localId, missingTool, firstLine as lineOf, unformat } from "./store.js";
 import { at, slotBox, taskLink } from "./queue.js";
 import { stateChip } from "./tasks.js";
 
@@ -19,8 +19,8 @@ export const RUN_SCRIPT = 'exec pa-reviews refresh "$HOME/$1"';
 
 const obj = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
 const list = (x) => (Array.isArray(x) ? x : []);
-// Shown text: no C0/C1 controls, and (round 3) no bidi controls, marks or line separators that would reorder or break it.
-const clean = (s, n) => String(s).replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, "").slice(0, n);
+// Shown text: store.js unformat, cut to n.
+const clean = (s, n) => unformat(s).slice(0, n);
 const count = (x) => (Number.isInteger(x) && x >= 0 ? x : null);
 const when = (s) => (typeof s === "string" && Number.isFinite(Date.parse(s)) ? s : null);
 
@@ -31,7 +31,7 @@ const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const safeUrl = (u) => SAFE_URL.test(u) && !/[?#%@\\]/.test(u) && !u.slice(8).split("/").some((p) => p === "." || p === "..");
 
 // The url pattern's host: it must start with ^https://<host>/ (letters, digits, - and \. only), so a loose or
-// alternated pattern cannot accept another host; a link is a change request only on that host. Round 5: the host is
+// alternated pattern cannot accept another host; a link is a change request only on that host. The host is
 // dot-separated labels that start and end with a letter or digit (HOST), as pa-reviews' HOST_ANCHOR and HOST.
 const HOST_ANCHOR = /^\^https:\/\/((?:[A-Za-z0-9-]|\\\.)+)(?:\/|\\\/)/;
 const HOST = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
@@ -150,11 +150,11 @@ export function reviewRows(r, tasks, cr = null) {
 export const reviewsOf = (rows, taskId) => (rows?.byTask?.get(taskId) ?? []).map((key) => ({ key, row: rows.all.get(key) ?? null }));
 
 export const reviewsNotInstalled = (machine) => (machine ? `pa-reviews is not installed on ${machine}; run pa-sync --on ${machine}.` : "pa-reviews is not installed here; run ./install.sh.");
-// The first line that is not blank once cleaned, trimmed and cut to ERROR_MAX (store.js firstLine splits the lines).
-export const firstLine = (s) => lineOf(s, (l) => clean(l)).slice(0, ERROR_MAX).trimEnd();
+// The first line that is not blank once cleaned, trimmed and cut to ERROR_MAX (store.js firstLine splits and cleans the lines).
+export const firstLine = (s) => lineOf(s).slice(0, ERROR_MAX).trimEnd();
 
 // `pa-reviews refresh <state folder>` on the space's machine (the folder given relative to that machine's home),
-// capped with key reviews:<machine>:<space>. { ok } | { error, missing }: every give-up says so (round 3).
+// capped with key reviews:<machine>:<space>. { ok } | { error, missing }: every give-up says so.
 export async function runReviews(space, cx) {
   const on = space.machine ?? null, rel = `${paHome("home")}/spaces/${localId(space.id)}`; // paHome of a machine: relative to its home
   let r;
