@@ -1,0 +1,252 @@
+{
+ "note": "pa-reviews R1 parse table, shared by tests/test_pa_reviews.py and the panel tests; reviewLinks is a sample profile value (profile.json reviewLinks)",
+ "reviewLinks": {
+  "id": "^RV-[0-9]{6,10}$",
+  "url": "^https://reviews\\.example\\.com/r/(RV-[0-9]{6,10})(/rev/[0-9]{1,4})?/?$",
+  "link": "https://reviews.example.com/r/{0}"
+ },
+ "cases": [
+  {
+   "in": "https://reviews.example.com/r/RV-123456",
+   "key": "RV-123456",
+   "url": "https://reviews.example.com/r/RV-123456"
+  },
+  {
+   "in": "https://reviews.example.com/r/RV-123456/",
+   "key": "RV-123456",
+   "url": "https://reviews.example.com/r/RV-123456"
+  },
+  {
+   "in": "https://reviews.example.com/r/RV-1234567890",
+   "key": "RV-1234567890",
+   "url": "https://reviews.example.com/r/RV-1234567890"
+  },
+  {
+   "in": "https://reviews.example.com/r/RV-345678/rev/2",
+   "key": "RV-345678",
+   "url": "https://reviews.example.com/r/RV-345678"
+  },
+  {
+   "in": "https://reviews.example.com/r/RV-345678/rev/2/",
+   "key": "RV-345678",
+   "url": "https://reviews.example.com/r/RV-345678"
+  },
+  {
+   "in": "RV-123456",
+   "key": "RV-123456",
+   "url": "https://reviews.example.com/r/RV-123456"
+  },
+  {
+   "in": "https://github.com/owner1/proj/pull/12",
+   "key": "owner1/proj#12",
+   "url": "https://github.com/owner1/proj/pull/12"
+  },
+  {
+   "in": "https://github.com/Owner1/Proj/pull/12/",
+   "key": "owner1/proj#12",
+   "url": "https://github.com/Owner1/Proj/pull/12"
+  },
+  {
+   "in": "https://github.com/a-b/c.d_e-f/pull/123456789",
+   "key": "a-b/c.d_e-f#123456789",
+   "url": "https://github.com/a-b/c.d_e-f/pull/123456789"
+  },
+  {
+   "in": "https://github.com/a/.github/pull/1",
+   "key": "a/.github#1",
+   "url": "https://github.com/a/.github/pull/1"
+  },
+  {
+   "in": "http://reviews.example.com/r/RV-123456",
+   "key": null
+  },
+  {
+   "in": "http://github.com/a/b/pull/1",
+   "key": null
+  },
+  {
+   "in": "https://reviews.example.com.evil.example/r/RV-123456",
+   "key": null
+  },
+  {
+   "in": "https://user@github.com/a/b/pull/1",
+   "key": null
+  },
+  {
+   "in": "https://github.com:443/a/b/pull/1",
+   "key": null
+  },
+  {
+   "in": "https://gist.github.com/a/b/pull/1",
+   "key": null
+  },
+  {
+   "in": "https://github.example.com/a/b/pull/1",
+   "key": null
+  },
+  {
+   "in": "https://other.example.com/r/RV-123456",
+   "key": null
+  },
+  {
+   "in": "https://evil.example/https://github.com/a/b/pull/1",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b/pull/1?x=1",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b/pull/1#discussion",
+   "key": null
+  },
+  {
+   "in": "https://reviews.example.com/r/RV-123456?tab=1",
+   "key": null
+  },
+  {
+   "in": "https://reviews.example.com/r/RV-123456#x",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b/pull/1/files",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b/pull/0",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b/pull/01",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b/pull/1234567890",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b/pull/\uff11",
+   "key": null
+  },
+  {
+   "in": "RV-\uff11\uff12\uff13\uff14\uff15\uff16",
+   "key": null
+  },
+  {
+   "in": "RV-12345",
+   "key": null
+  },
+  {
+   "in": "RV-12345678901",
+   "key": null
+  },
+  {
+   "in": "rv-123456",
+   "key": null
+  },
+  {
+   "in": "-RV-123456",
+   "key": null
+  },
+  {
+   "in": "--cr=RV-123456",
+   "key": null
+  },
+  {
+   "in": "",
+   "key": null
+  },
+  {
+   "in": " RV-123456",
+   "key": null
+  },
+  {
+   "in": "RV-123456 ",
+   "key": null
+  },
+  {
+   "in": "RV-123456\n",
+   "key": null
+  },
+  {
+   "in": "https://reviews.example.com/r/RV-123456\n",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b/pull/1\n",
+   "key": null
+  },
+  {
+   "in": "RV-123\u0007456",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b/pull/1\u0000",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/../pull/1",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/./pull/1",
+   "key": null
+  },
+  {
+   "in": "https://github.com/-a/b/pull/1",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/%2e%2e/pull/1",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b%41/pull/1",
+   "key": null
+  },
+  {
+   "in": "https://reviews.example.com/r/RV-123456%2F",
+   "key": null
+  },
+  {
+   "in": "https://reviews.example.com/r/RV-123456/rev/12345",
+   "key": null
+  },
+  {
+   "in": "https://reviews.example.com/r/RV-123456/rev/",
+   "key": null
+  },
+  {
+   "in": "https://reviews.example.com/r/RV-123456/files",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b/pulls/1",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/b/issues/1",
+   "key": null
+  },
+  {
+   "in": "https://github.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/b/pull/1",
+   "key": null
+  },
+  {
+   "in": "https://github.com/a/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/pull/1",
+   "key": null
+  },
+  {
+   "in": "HTTPS://github.com/a/b/pull/1",
+   "key": null
+  },
+  {
+   "in": "https://GITHUB.COM/a/b/pull/1",
+   "key": null
+  },
+  {
+   "in": "javascript:alert(1)",
+   "key": null
+  }
+ ]
+}

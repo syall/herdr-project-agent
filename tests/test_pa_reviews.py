@@ -1,0 +1,784 @@
+"""Unit tests for pa-reviews (t-213 C1): which change requests (CRs) and PRs belong to a space (R1), the refresh
+command (R2) and reviews.json (R3).
+
+Run: python3 -m unittest -v tests/test_pa_reviews.py
+Every case runs in a mkdtemp folder: HOME and HERDR_PA_HOME point there, PATH holds only a folder of fake tools (one
+script, FAKE below): `gh`, and `rv-read`, the CR reader a profile names (profile.json "reviewReader"). Each fake appends
+one line per call to log.jsonl beside the folder (its argv and its environment) and answers from scenario.json. The
+space's profile is profiles/p1/profile.json with the sample reviewLinks of tests/samples/review-refs.json. The tool runs
+in this process (main(argv), timeouts shortened) or as a subprocess for exit codes and the usage line.
+"""
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.realpath(os.path.join(HERE, ".."))
+TOOL = os.path.join(REPO, "runtime", "tools", "pa_reviews.py")
+REFS = os.path.join(HERE, "samples", "review-refs.json")
+MACHINE = socket.gethostname()
+with open(REFS) as _f:
+    LINKS = json.load(_f)["reviewLinks"]
+READER = {"argv": ["rv-read", "--json"], "signIn": {"match": "(?i)sign-?in expired|run rv-login",
+                                                     "line": "Review sign-in needed on {machine}: run rv-login"},
+          "notFound": "(?i)not ?found|access denied"}
+
+FAKE = r'''#!PYTHON
+import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+root = os.path.dirname(here)
+tool = os.path.basename(sys.argv[0])
+scen = json.load(open(os.path.join(root, "scenario.json")))
+with open(os.path.join(root, "log.jsonl"), "a") as f:
+    f.write(json.dumps({"tool": tool, "argv": sys.argv[1:], "env": dict(os.environ)}) + "\n")
+if tool == "gh":
+    vals = {}
+    for i, w in enumerate(sys.argv):
+        if w in ("-f", "-F") and i + 1 < len(sys.argv) and "=" in sys.argv[i + 1]:
+            k, v = sys.argv[i + 1].split("=", 1)
+            vals[k] = v
+    key = "%s/%s#%s" % (vals.get("owner", "").lower(), vals.get("name", "").lower(), vals.get("number"))
+else:
+    key = sys.argv[-1]
+a = scen.get(tool, {}).get(key) or scen.get(tool, {}).get("*") or {"code": 1, "stderr": "no scenario"}
+if a.get("sleep"):
+    time.sleep(a["sleep"])
+out = a.get("stdout", "")
+sys.stdout.write(out if isinstance(out, str) else json.dumps(out))
+sys.stderr.write(a.get("stderr", ""))
+sys.exit(a.get("code", 0))
+'''
+
+CR_ROW = {"title": "Add the reviews tool", "state": "open", "approvals": {"given": 1, "needed": 2}, "unresolved": 3,
+          "checks": {"state": "failing", "failed": ["Analyzer X"]}, "updated": "2026-12-12T14:40:00Z"}
+
+
+def reader(**kw):
+    row = dict(CR_ROW)
+    row.update(kw)
+    return {"code": 0, "stdout": row}
+
+
+def pr_answer(**kw):
+    pr = {"title": "Fix it", "state": "OPEN", "isDraft": False, "merged": False, "updatedAt": "2026-12-15T10:00:00Z",
+          "reviewDecision": "CHANGES_REQUESTED",
+          "latestReviews": {"nodes": [{"state": "APPROVED"}, {"state": "CHANGES_REQUESTED"}, {"state": "APPROVED"}]},
+          "reviewThreads": {"nodes": [{"isResolved": False}, {"isResolved": True}, {"isResolved": False}]},
+          "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE", "contexts": {"nodes": [
+              {"__typename": "CheckRun", "name": "unit", "status": "COMPLETED", "conclusion": "FAILURE"},
+              {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+              {"__typename": "StatusContext", "context": "ci/legacy", "state": "ERROR"}]}}}}]}}
+    pr.update(kw)
+    return {"code": 0, "stdout": {"data": {"repository": {"pullRequest": pr}}}}
+
+
+def default_scenario():
+    return {"rv-read": {"*": reader()}, "gh": {"*": pr_answer()}}
+
+
+def load_tool():
+    spec = importlib.util.spec_from_file_location("pa_reviews", TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="t213-reviews-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, "home")
+        self.pa_home = os.path.join(self.tmp, "pa")
+        self.state = os.path.join(self.pa_home, "spaces", "sp1")
+        self.fakes = os.path.join(self.tmp, "fakes")
+        self.bin = os.path.join(self.fakes, "bin")
+        for d in (self.home, self.state, self.bin, os.path.join(self.pa_home, "profiles", "p1")):
+            os.makedirs(d)
+        self.write(os.path.join(self.state, "agent.json"), {"space": "sp1", "profile": "p1"})
+        self.profile({"name": "p1", "reviewLinks": LINKS, "reviewReader": READER})
+        text = FAKE.replace("PYTHON", sys.executable)
+        for name in ("gh", "rv-read"):
+            p = os.path.join(self.bin, name)
+            with open(p, "w") as f:
+                f.write(text)
+            os.chmod(p, 0o755)
+        self.scenario(default_scenario())
+        self.env = {"HOME": self.home, "HERDR_PA_HOME": self.pa_home, "PATH": self.bin, "LANG": "C",
+                    "T213_MARKER": "kept"}
+        saved = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(self.env)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
+        self.tool = load_tool()
+        self.tool.CALL_TIMEOUT = 3
+        self.tool.RUN_TIMEOUT = 20
+
+    def write(self, path, value):
+        with open(path, "w") as f:
+            f.write(value if isinstance(value, str) else json.dumps(value))
+
+    def profile(self, value):
+        self.write(os.path.join(self.pa_home, "profiles", "p1", "profile.json"), value)
+
+    def scenario(self, value):
+        self.write(os.path.join(self.fakes, "scenario.json"), value)
+
+    def ledger(self, tasks, archive=None):
+        self.write(os.path.join(self.state, "ledger.json"), {"version": 1, "tasks": tasks})
+        if archive is not None:
+            self.write(os.path.join(self.state, "ledger-archive.json"), {"version": 1, "tasks": archive})
+
+    def log(self):
+        try:
+            with open(os.path.join(self.fakes, "log.jsonl")) as f:
+                return [json.loads(line) for line in f]
+        except FileNotFoundError:
+            return []
+
+    def clear_log(self):
+        p = os.path.join(self.fakes, "log.jsonl")
+        if os.path.exists(p):
+            os.remove(p)
+
+    def run_main(self, *argv):
+        return self.tool.main(list(argv) or ["refresh", self.state])
+
+    def doc(self):
+        with open(os.path.join(self.state, "reviews.json")) as f:
+            return json.load(f)
+
+    def items(self):
+        return {i["key"]: i for i in self.doc()["items"]}
+
+    def drop_reviews(self):
+        p = os.path.join(self.state, "reviews.json")
+        if os.path.exists(p):
+            os.remove(p)
+
+    def sub(self, *argv, env=None):
+        p = subprocess.run([sys.executable, TOOL] + list(argv), env=env or self.env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        return p.returncode, p.stdout, p.stderr
+
+
+def task(tid, updated="2026-12-15T00:00:00Z", cr=None, links=()):
+    t = {"id": tid, "updated": updated, "links": [{"label": "x", "url": u} for u in links]}
+    if cr is not None:
+        t["changeRequest"] = cr
+    return t
+
+
+class R1Parse(Base):
+    def test_r1_table_shared_with_the_panel(self):
+        with open(REFS) as f:
+            cases = json.load(f)["cases"]
+        self.assertGreater(len(cases), 40)
+        links = self.tool.review_links({"reviewLinks": LINKS})
+        for case in cases:
+            got = self.tool.parse(case["in"], links)
+            if case["key"] is None:
+                self.assertIsNone(got, repr(case["in"]))
+            else:
+                self.assertIsNotNone(got, repr(case["in"]))
+                key, kind, url = got
+                self.assertEqual(key, case["key"], repr(case["in"]))
+                self.assertEqual(url, case["url"], repr(case["in"]))
+                self.assertEqual(kind, "pr" if "#" in key else "cr")
+
+    def test_r1_parse_refuses_non_strings(self):
+        links = self.tool.review_links({"reviewLinks": LINKS})
+        for v in (None, 123456, ["RV-123456"], {"url": "RV-123456"}, b"RV-123456", True):
+            self.assertIsNone(self.tool.parse(v, links), repr(v))
+
+    def test_r1_no_profile_field_means_prs_only(self):
+        for prof in ({}, {"reviewLinks": None}, {"reviewLinks": "x"}, {"reviewLinks": {"id": 5}},
+                     {"reviewLinks": {"id": "(", "url": "(", "link": "x"}}, None, []):
+            links = self.tool.review_links(prof)
+            self.assertIsNone(self.tool.parse("RV-123456", links), prof)
+            self.assertIsNone(self.tool.parse("https://reviews.example.com/r/RV-123456", links), prof)
+            self.assertEqual(self.tool.parse("https://github.com/a/b/pull/1", links)[0], "a/b#1")
+
+    def test_r1_profile_pattern_cannot_yield_an_option_or_unsafe_key(self):
+        loose = {"reviewLinks": {"id": "^.*$", "url": "^https://h\\.example/(.*)$", "link": "https://h.example/{0}"}}
+        links = self.tool.review_links(loose)
+        for bad in ("-x", "--publish", "a b", "a/b", "../x", "x\n", "%41", "", "a" * 65):
+            self.assertIsNone(self.tool.parse(bad, links), repr(bad))
+            self.assertIsNone(self.tool.parse("https://h.example/" + bad, links), repr(bad))
+        self.assertEqual(self.tool.parse("Ab-1.2_3", links)[0], "Ab-1.2_3")
+
+    def test_r1_id_without_a_link_template_is_skipped(self):
+        links = self.tool.review_links({"reviewLinks": {"id": LINKS["id"], "url": LINKS["url"]}})
+        self.assertIsNone(self.tool.parse("RV-123456", links))
+        self.assertEqual(self.tool.parse("https://reviews.example.com/r/RV-123456/rev/3", links),
+                         ("RV-123456", "cr", "https://reviews.example.com/r/RV-123456/rev/3"))
+
+    def test_r1_collect_reads_change_request_and_links_and_merges_keys(self):
+        tasks = [
+            task("t-1", "2026-12-01T00:00:00Z", cr={"id": "RV-123456", "url": "https://reviews.example.com/r/RV-123456"}),
+            task("t-2", "2026-12-02T00:00:00Z", links=["https://reviews.example.com/r/RV-123456/rev/3",
+                                                       "https://github.com/Owner1/Proj/pull/7",
+                                                       "https://example.com/wiki"]),
+            task("t-3", "2026-12-03T00:00:00Z", links=["https://github.com/owner1/proj/pull/7/"]),
+        ]
+        rows, more = self.tool.collect(tasks, self.tool.review_links({"reviewLinks": LINKS}))
+        self.assertEqual(more, 0)
+        by = {r["key"]: r for r in rows}
+        self.assertEqual(set(by), {"RV-123456", "owner1/proj#7"})
+        self.assertEqual(by["RV-123456"]["tasks"], ["t-2", "t-1"])
+        self.assertEqual(by["owner1/proj#7"]["tasks"], ["t-3", "t-2"])
+        self.assertEqual(by["RV-123456"]["kind"], "cr")
+        self.assertEqual(by["RV-123456"]["url"], "https://reviews.example.com/r/RV-123456")
+
+    def test_r1_collect_wrong_types_are_skipped(self):
+        links = self.tool.review_links({"reviewLinks": LINKS})
+        bad = [
+            "not a task", None, 7, ["t"],
+            {"id": "t-a", "changeRequest": "RV-123456"},
+            {"id": "t-b", "changeRequest": ["RV-123457"]},
+            {"id": "t-c", "changeRequest": None},
+            {"id": "t-d", "changeRequest": {"id": 123458, "url": {"x": 1}}},
+            {"id": "t-e", "links": "https://github.com/a/b/pull/1"},
+            {"id": "t-f", "links": ["https://github.com/a/b/pull/2", None, 3]},
+            {"id": "t-g", "links": [{"url": 5}, {"url": None}, {"label": "no url"}]},
+            {"id": 5, "changeRequest": {"id": "RV-123460"}},
+            {"id": "t-h", "changeRequest": {"id": "RV-123459"}},
+        ]
+        rows, more = self.tool.collect(bad, links)
+        self.assertEqual([r["key"] for r in rows], ["RV-123459"])
+        for not_list in ("tasks", None, {"t": 1}, 5):
+            self.assertEqual(self.tool.collect(not_list, links), ([], 0))
+
+    def test_r1_at_most_50_newest_tasks_first(self):
+        tasks = [task("t-%d" % i, "2026-12-%02dT%02d:00:00Z" % (1 + i // 24, i % 24), cr={"id": "RV-%d" % (100000 + i)})
+                 for i in range(60)]
+        rows, more = self.tool.collect(tasks, self.tool.review_links({"reviewLinks": LINKS}))
+        self.assertEqual(len(rows), 50)
+        self.assertEqual(more, 10)
+        self.assertEqual(rows[0]["key"], "RV-100059")
+        self.assertNotIn("RV-100000", [r["key"] for r in rows])
+
+
+class R2Argv(Base):
+    def test_r2_refused_arguments_exit_64_and_write_nothing(self):
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        self.write(os.path.join(outside, "agent.json"), {})
+        link = os.path.join(self.pa_home, "spaces", "sp-link")
+        os.symlink(outside, link)
+        noagent = os.path.join(self.pa_home, "spaces", "sp2")
+        os.makedirs(noagent)
+        afile = os.path.join(self.pa_home, "spaces", "file")
+        self.write(afile, "x")
+        nested = os.path.join(self.state, "inner")
+        os.makedirs(nested)
+        self.write(os.path.join(nested, "agent.json"), {})
+        cases = [[], ["refresh"], ["refresh", ""], ["refresh", "-x"], ["refresh", "--help"], ["--help"],
+                 ["show", self.state], ["refresh", "spaces/sp1"], ["refresh", self.state + "/../sp1"],
+                 ["refresh", link], ["refresh", noagent], ["refresh", afile], ["refresh", nested],
+                 ["refresh", self.state, "extra"], ["refresh", "--", self.state], ["refresh", outside],
+                 ["refresh", self.pa_home + "/spaces"], ["refresh", self.state + "\n"]]
+        for argv in cases:
+            code, out, err = self.sub(*argv)
+            self.assertEqual(code, 64, argv)
+            self.assertEqual(len(err.strip().splitlines()), 1, (argv, err))
+            self.assertEqual(out, "", argv)
+        for d in (self.state, outside, noagent, nested):
+            self.assertFalse(os.path.exists(os.path.join(d, "reviews.json")), d)
+        self.assertEqual(self.log(), [])
+
+    def test_r2_symlink_inside_spaces_to_a_space_is_accepted(self):
+        self.ledger([])
+        link = os.path.join(self.pa_home, "spaces", "sp1-link")
+        os.symlink(self.state, link)
+        code, out, err = self.sub("refresh", link)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.doc()["items"], [])
+
+    def test_r2_exit_0_writes_version_1(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        code, out, err = self.sub("refresh", self.state)
+        self.assertEqual(code, 0, err)
+        doc = self.doc()
+        self.assertEqual(doc["version"], 1)
+        self.assertEqual(doc["machine"], MACHINE)
+        self.assertRegex(doc["written"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIsNone(doc["error"])
+        self.assertIsNone(doc["warning"])
+        self.assertEqual(doc["more"], 0)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "reviews.lock")))
+
+    def test_r2_exit_1_when_it_cannot_write(self):
+        self.ledger([])
+        os.chmod(self.state, 0o555)
+        self.addCleanup(os.chmod, self.state, 0o755)
+        if os.access(self.state, os.W_OK):
+            self.skipTest("running as a user who can write anyway")
+        code, out, err = self.sub("refresh", self.state)
+        self.assertEqual(code, 1)
+
+
+class R2Lock(Base):
+    def lock(self, pid, start):
+        self.write(os.path.join(self.state, "reviews.lock"), {"pid": pid, "start": start})
+
+    def test_r2_live_lock_runs_nothing(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.lock(os.getpid(), time.time())
+        code, out, err = self.sub("refresh", self.state)
+        self.assertEqual(code, 0)
+        self.assertIn("already running", out + err)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "reviews.json")))
+        self.assertEqual(self.log(), [])
+        self.assertTrue(os.path.exists(os.path.join(self.state, "reviews.lock")))
+
+    def test_r2_dead_pid_lock_is_taken_over(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait()
+        self.lock(p.pid, time.time())
+        code, out, err = self.sub("refresh", self.state)
+        self.assertEqual(code, 0, err)
+        self.assertIn("RV-123456", self.items())
+        self.assertFalse(os.path.exists(os.path.join(self.state, "reviews.lock")))
+
+    def test_r2_old_lock_is_taken_over(self):
+        self.ledger([])
+        self.lock(os.getpid(), time.time() - 301)
+        code, out, err = self.sub("refresh", self.state)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "reviews.json")))
+
+    def test_r2_broken_lock_is_taken_over_when_old(self):
+        self.ledger([])
+        self.write(os.path.join(self.state, "reviews.lock"), "not json")
+        old = time.time() - 301
+        os.utime(os.path.join(self.state, "reviews.lock"), (old, old))
+        code, out, err = self.sub("refresh", self.state)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "reviews.json")))
+
+
+class R2Ledger(Base):
+    def test_r2_missing_ledger_sets_error_and_keeps_items(self):
+        prev = {"version": 1, "items": [{"key": "RV-123456", "kind": "cr", "title": "kept"}]}
+        self.write(os.path.join(self.state, "reviews.json"), prev)
+        self.assertEqual(self.run_main(), 0)
+        doc = self.doc()
+        self.assertEqual(doc["error"], "ledger.json is not readable")
+        self.assertEqual(doc["items"], prev["items"])
+        self.assertEqual(self.log(), [])
+
+    def test_r2_broken_ledger_sets_error(self):
+        for text in ("{", "[]", '{"tasks": 5}', "null"):
+            self.write(os.path.join(self.state, "ledger.json"), text)
+            self.assertEqual(self.run_main(), 0)
+            self.assertEqual(self.doc()["error"], "ledger.json is not readable", text)
+            self.assertEqual(self.doc()["items"], [], text)
+
+    def test_r2_missing_archive_is_no_tasks(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.assertEqual(self.run_main(), 0)
+        self.assertIsNone(self.doc()["warning"])
+        self.assertEqual(list(self.items()), ["RV-123456"])
+
+    def test_r2_archive_tasks_are_read(self):
+        self.ledger([], archive=[task("t-0", links=["https://github.com/a/b/pull/3"])])
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.items()["a/b#3"]["tasks"], ["t-0"])
+
+    def test_r2_broken_archive_sets_warning(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.write(os.path.join(self.state, "ledger-archive.json"), "{broken")
+        self.assertEqual(self.run_main(), 0)
+        doc = self.doc()
+        self.assertIsNone(doc["error"])
+        self.assertIn("ledger-archive.json", doc["warning"])
+        self.assertEqual(list(self.items()), ["RV-123456"])
+
+    def test_r2_more_count(self):
+        self.ledger([task("t-%d" % i, cr={"id": "RV-%d" % (200000 + i)}) for i in range(52)])
+        self.scenario({"rv-read": {"*": reader(state="merged")}, "gh": {}})
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.doc()["more"], 2)
+        self.assertEqual(len(self.doc()["items"]), 50)
+
+    def test_r2_no_profile_reads_prs_only(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"}, links=["https://github.com/a/b/pull/1"])])
+        for agent in ({"space": "sp1"}, {"space": "sp1", "profile": "../p1"}, {"space": "sp1", "profile": "nope"}):
+            self.write(os.path.join(self.state, "agent.json"), agent)
+            self.clear_log()
+            self.assertEqual(self.run_main(), 0)
+            self.assertEqual(list(self.items()), ["a/b#1"], agent)
+            self.assertEqual({e["tool"] for e in self.log()}, {"gh"}, agent)
+
+    def test_r2_links_without_a_reader_list_crs_unread(self):
+        self.profile({"name": "p1", "reviewLinks": LINKS})
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["RV-123456"]
+        self.assertEqual(row["state"], "unknown")
+        self.assertEqual(row["error"], "no CR reader in this space's profile")
+        self.assertEqual(self.log(), [])
+
+
+class R2Write(Base):
+    def test_r2_symlinked_reviews_json_is_replaced_as_a_link(self):
+        self.ledger([])
+        target = os.path.join(self.tmp, "outside.json")
+        self.write(target, '{"version": 1, "items": [{"key": "RV-999999", "title": "secret"}]}')
+        path = os.path.join(self.state, "reviews.json")
+        os.symlink(target, path)
+        self.assertEqual(self.run_main(), 0)
+        self.assertFalse(os.path.islink(path))
+        with open(target) as f:
+            self.assertIn("secret", f.read())
+        self.assertEqual(self.doc()["items"], [])
+        self.assertEqual([n for n in os.listdir(self.state) if n.startswith(".reviews")], [])
+
+
+class R2ReadOnly(Base):
+    def test_r2_only_the_read_shapes_run_and_env_passes_through(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"}, links=["https://github.com/Own-er/re.po/pull/12"])])
+        self.assertEqual(self.run_main(), 0)
+        entries = self.log()
+        self.assertEqual({e["tool"] for e in entries}, {"gh", "rv-read"})
+        query = self.tool.PR_QUERY
+        self.assertNotIn("mutation", query.lower())
+        for e in entries:
+            if e["tool"] == "gh":
+                self.assertEqual(e["argv"], ["api", "graphql", "-f", "query=" + query, "-f", "owner=Own-er",
+                                             "-f", "name=re.po", "-F", "number=12"])
+            else:
+                self.assertEqual(e["argv"], ["--json", "RV-123456"])
+            env = {k: v for k, v in e["env"].items() if k not in ("__CF_USER_TEXT_ENCODING", "PWD", "SHLVL", "_")}
+            self.assertEqual(env, self.env, e["tool"])
+
+    def test_r2_reader_argv_tilde(self):
+        tb = os.path.join(self.home, "tools")
+        os.makedirs(tb)
+        shutil.move(os.path.join(self.bin, "rv-read"), os.path.join(tb, "rv-read"))
+        self.profile({"name": "p1", "reviewLinks": LINKS, "reviewReader": dict(READER, argv=["~/tools/rv-read"])})
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.assertEqual(self.run_main(), 0)
+        self.assertIsNone(self.items()["RV-123456"]["error"])
+        self.assertEqual(self.log()[0]["argv"], ["RV-123456"])
+
+    def test_r2_bad_reader_argv_reads_no_cr(self):
+        for argv in ([], "rv-read", [5], ["rv-read", None], ["", "x"]):
+            self.profile({"name": "p1", "reviewLinks": LINKS, "reviewReader": dict(READER, argv=argv)})
+            self.ledger([task("t-1", cr={"id": "RV-123456"})])
+            self.drop_reviews()
+            self.clear_log()
+            self.assertEqual(self.run_main(), 0)
+            self.assertEqual(self.items()["RV-123456"]["error"], "no CR reader in this space's profile", argv)
+            self.assertEqual(self.log(), [])
+
+    def test_r2_calls_per_run(self):
+        tasks = [task("t-%d" % i, cr={"id": "RV-%d" % (300000 + i)}) for i in range(3)]
+        tasks += [task("t-p%d" % i, links=["https://github.com/a/b/pull/%d" % (i + 1)]) for i in range(2)]
+        self.ledger(tasks)
+        self.assertEqual(self.run_main(), 0)
+        entries = self.log()
+        self.assertEqual(len([e for e in entries if e["tool"] == "rv-read"]), 3)
+        self.assertEqual(len([e for e in entries if e["tool"] == "gh"]), 2)
+
+    def test_r2_final_rows_are_not_read_again(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"}), task("t-2", links=["https://github.com/a/b/pull/1"])])
+        self.scenario({"rv-read": {"*": reader(state="merged")}, "gh": {"*": pr_answer(state="CLOSED")}})
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.items()["RV-123456"]["state"], "merged")
+        self.assertEqual(self.items()["a/b#1"]["state"], "closed")
+        n = len(self.log())
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.log()), n)
+        self.assertEqual(self.items()["RV-123456"]["state"], "merged")
+        self.assertEqual(self.items()["a/b#1"]["tasks"], ["t-2"])
+
+    def test_r2_no_reviews_starts_no_tool(self):
+        self.ledger([task("t-1", links=["https://example.com/x"])])
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.log(), [])
+        self.assertEqual(self.doc()["items"], [])
+
+
+class R3Rows(Base):
+    def test_r3_cr_row(self):
+        self.ledger([task("t-213", cr={"id": "RV-123456", "url": "https://reviews.example.com/r/RV-123456"})])
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["RV-123456"]
+        self.assertEqual(row["kind"], "cr")
+        self.assertEqual(row["url"], "https://reviews.example.com/r/RV-123456")
+        self.assertEqual(row["tasks"], ["t-213"])
+        self.assertEqual(row["title"], "Add the reviews tool")
+        self.assertEqual(row["state"], "open")
+        self.assertEqual(row["approvals"], {"given": 1, "needed": 2})
+        self.assertIsNone(row["decision"])
+        self.assertEqual(row["unresolved"], 3)
+        self.assertEqual(row["checks"], {"state": "failing", "failed": ["Analyzer X"]})
+        self.assertEqual(row["updated"], "2026-12-12T14:40:00Z")
+        self.assertRegex(row["fetched"], r"Z$")
+        self.assertIsNone(row["error"])
+
+    def test_r3_cr_reader_fields_with_wrong_types_are_absent(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.scenario({"rv-read": {"*": {"code": 0, "stdout": {
+            "state": "draft", "title": ["x"], "approvals": "1/2", "unresolved": "3", "checks": {"state": "weird"},
+            "updated": "yesterday", "extra": 1}}}})
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["RV-123456"]
+        self.assertEqual(row["state"], "draft")
+        for k in ("title", "approvals", "unresolved", "checks", "updated", "error"):
+            self.assertIsNone(row[k], k)
+        self.assertNotIn("extra", row)
+        self.scenario({"rv-read": {"*": {"code": 0, "stdout": {
+            "state": "open", "approvals": {"given": True, "needed": 2}, "unresolved": -1,
+            "checks": {"state": "failing", "failed": ["a", 5, "b\x1b[1m"]}}}}})
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["RV-123456"]
+        self.assertIsNone(row["approvals"])
+        self.assertIsNone(row["unresolved"])
+        self.assertEqual(row["checks"], {"state": "failing", "failed": ["a", "b[1m"]})
+
+    def test_r3_pr_row(self):
+        self.ledger([task("t-9", links=["https://github.com/Owner1/Proj/pull/12"])])
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["owner1/proj#12"]
+        self.assertEqual(row["kind"], "pr")
+        self.assertEqual(row["url"], "https://github.com/Owner1/Proj/pull/12")
+        self.assertEqual(row["title"], "Fix it")
+        self.assertEqual(row["state"], "open")
+        self.assertEqual(row["approvals"], {"given": 2, "needed": None})
+        self.assertEqual(row["decision"], "CHANGES_REQUESTED")
+        self.assertEqual(row["unresolved"], 2)
+        self.assertEqual(row["checks"], {"state": "failing", "failed": ["unit", "ci/legacy"]})
+        self.assertEqual(row["updated"], "2026-12-15T10:00:00Z")
+        self.assertIsNone(row["error"])
+
+    def test_r3_pr_states_and_checks(self):
+        self.ledger([task("t-9", links=["https://github.com/a/b/pull/1"])])
+        for kw, state, checks in [
+                ({"isDraft": True}, "draft", None), ({"state": "MERGED", "merged": True}, "merged", None),
+                ({"state": "CLOSED"}, "closed", None),
+                ({"commits": {"nodes": [{"commit": {"statusCheckRollup": None}}]}}, "open", {"state": "none", "failed": []}),
+                ({"commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": []}}}}]}},
+                 "open", {"state": "passing", "failed": []}),
+                ({"commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "PENDING", "contexts": {"nodes": []}}}}]}},
+                 "open", {"state": "pending", "failed": []}),
+                ({"reviewDecision": "SOMETHING_NEW"}, "open", None)]:
+            self.drop_reviews()
+            sc = default_scenario()
+            sc["gh"]["*"] = pr_answer(**kw)
+            self.scenario(sc)
+            self.assertEqual(self.run_main(), 0)
+            row = self.items()["a/b#1"]
+            self.assertEqual(row["state"], state, kw)
+            if checks:
+                self.assertEqual(row["checks"], checks, kw)
+            if "reviewDecision" in kw:
+                self.assertIsNone(row["decision"])
+
+
+class R3Errors(Base):
+    """Each cause: the row's line, its last good fields kept, and the other rows still read."""
+
+    def first_run(self, tasks):
+        self.ledger(tasks)
+        self.assertEqual(self.run_main(), 0)
+        return self.items()
+
+    def two(self):
+        return [task("t-1", cr={"id": "RV-123456"}), task("t-2", cr={"id": "RV-654321"}),
+                task("t-3", links=["https://github.com/a/b/pull/1"]), task("t-4", links=["https://github.com/c/d/pull/2"])]
+
+    def test_r3_cr_sign_in_line_from_the_profile(self):
+        before = self.first_run(self.two())
+        sc = default_scenario()
+        sc["rv-read"]["RV-123456"] = {"code": 1, "stderr": "error: sign-in expired, run rv-login\n"}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        rows = self.items()
+        self.assertEqual(rows["RV-123456"]["error"], "Review sign-in needed on %s: run rv-login" % MACHINE)
+        self.assertEqual(rows["RV-123456"]["title"], before["RV-123456"]["title"])
+        self.assertEqual(rows["RV-123456"]["fetched"], before["RV-123456"]["fetched"])
+        self.assertIsNone(rows["RV-654321"]["error"])
+        self.assertIsNone(rows["a/b#1"]["error"])
+
+    def test_r3_gh_not_signed_in(self):
+        self.first_run(self.two())
+        sc = default_scenario()
+        sc["gh"]["a/b#1"] = {"code": 4, "stderr": "To get started with GitHub CLI, please run:  gh auth login\n"}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        rows = self.items()
+        self.assertEqual(rows["a/b#1"]["error"], "GitHub sign-in needed on %s: run gh auth login" % MACHINE)
+        self.assertEqual(rows["a/b#1"]["title"], "Fix it")
+        self.assertIsNone(rows["c/d#2"]["error"])
+        self.assertIsNone(rows["RV-123456"]["error"])
+
+    def test_r3_tool_missing(self):
+        keep = os.path.join(self.fakes, "keep")
+        for name, keys in (("gh", ("a/b#1", "c/d#2")), ("rv-read", ("RV-123456", "RV-654321"))):
+            shutil.copy(os.path.join(self.bin, name), keep)
+            os.remove(os.path.join(self.bin, name))
+            self.ledger(self.two())
+            self.assertEqual(self.run_main(), 0)
+            rows = self.items()
+            for k in keys:
+                self.assertEqual(rows[k]["error"], "%s is not installed on %s" % (name, MACHINE), (name, k))
+            for k in [k for k in rows if k not in keys]:
+                self.assertIsNone(rows[k]["error"], (name, k))
+            shutil.copy(keep, os.path.join(self.bin, name))
+            os.chmod(os.path.join(self.bin, name), 0o755)
+
+    def test_r3_cr_not_found(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"}), task("t-2", cr={"id": "RV-654321"})])
+        sc = default_scenario()
+        sc["rv-read"]["RV-123456"] = {"code": 1, "stderr": "lookup returned HTTP 400: RevisionNotFoundException\n"}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        rows = self.items()
+        self.assertEqual(rows["RV-123456"]["error"], "RV-123456 not found or not visible to you")
+        self.assertEqual(rows["RV-123456"]["state"], "unknown")
+        self.assertIsNone(rows["RV-123456"]["fetched"])
+        self.assertEqual(rows["RV-654321"]["state"], "open")
+
+    def test_r3_cr_not_found_keeps_last_state(self):
+        self.first_run([task("t-1", cr={"id": "RV-123456"})])
+        sc = default_scenario()
+        sc["rv-read"]["*"] = {"code": 1, "stderr": "Access denied to RV-123456\n"}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["RV-123456"]
+        self.assertEqual(row["error"], "RV-123456 not found or not visible to you")
+        self.assertEqual(row["state"], "open")
+
+    def test_r3_cr_other_failure_is_its_cleaned_line(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        sc = default_scenario()
+        sc["rv-read"]["*"] = {"code": 3, "stderr": "\n  service \x1b[31munavailable\x07 now\nmore\n"}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.items()["RV-123456"]["error"], "service [31munavailable now")
+        sc["rv-read"]["*"] = {"code": 3}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.items()["RV-123456"]["error"], "rv-read failed (exit 3)")
+
+    def test_r3_pr_not_found(self):
+        self.ledger(self.two())
+        sc = default_scenario()
+        sc["gh"]["a/b#1"] = {"code": 1, "stderr": "gh: Could not resolve to a Repository with the name 'a/b'.\n",
+                             "stdout": '{"data":{"repository":null},"errors":[{"type":"NOT_FOUND"}]}'}
+        sc["gh"]["c/d#2"] = {"code": 0, "stdout": '{"data":{"repository":{"pullRequest":null}}}'}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        rows = self.items()
+        self.assertEqual(rows["a/b#1"]["error"], "a/b#1 not found or not visible to you")
+        self.assertEqual(rows["c/d#2"]["error"], "c/d#2 not found or not visible to you")
+        self.assertEqual(rows["a/b#1"]["state"], "unknown")
+        self.assertIsNone(rows["RV-123456"]["error"])
+
+    def test_r3_gh_rate_limit_stops_gh_for_the_run(self):
+        for stderr in ("gh: API rate limit exceeded for user ID 1. (HTTP 403)\n",
+                       "HTTP 429: Too Many Requests\n",
+                       "HTTP 403\nX-RateLimit-Remaining: 0\n",
+                       "gh: You have exceeded a secondary rate limit.\n"):
+            self.clear_log()
+            self.ledger(self.two())
+            sc = default_scenario()
+            sc["gh"] = {"*": {"code": 1, "stderr": stderr}}
+            self.scenario(sc)
+            self.assertEqual(self.run_main(), 0)
+            rows = self.items()
+            line = "GitHub rate limit; the next refresh tries again"
+            self.assertEqual(rows["a/b#1"]["error"], line, stderr)
+            self.assertEqual(rows["c/d#2"]["error"], line, stderr)
+            self.assertEqual(len([e for e in self.log() if e["tool"] == "gh"]), 1, stderr)
+            self.assertIsNone(rows["RV-123456"]["error"])
+            self.assertIsNone(rows["RV-654321"]["error"])
+
+    def test_r3_timeouts(self):
+        self.tool.CALL_TIMEOUT = 1
+        self.ledger(self.two())
+        sc = default_scenario()
+        sc["gh"]["a/b#1"] = {"sleep": 5, "code": 0}
+        sc["rv-read"]["RV-123456"] = {"sleep": 5, "code": 0}
+        self.scenario(sc)
+        t = time.time()
+        self.assertEqual(self.run_main(), 0)
+        self.assertLess(time.time() - t, 12)
+        rows = self.items()
+        self.assertEqual(rows["a/b#1"]["error"], "timed out after 30 s")
+        self.assertEqual(rows["RV-123456"]["error"], "timed out after 30 s")
+        self.assertIsNone(rows["RV-654321"]["error"])
+        self.assertIsNone(rows["c/d#2"]["error"])
+
+    def test_r3_run_limit_leaves_the_rest_not_refreshed(self):
+        before = self.first_run(self.two())
+        self.tool.RUN_TIMEOUT = 2
+        self.tool.CALL_TIMEOUT = 10
+        sc = default_scenario()
+        sc["gh"]["a/b#1"] = dict(pr_answer(title="late"), sleep=3)
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        rows = self.items()
+        self.assertEqual(rows["c/d#2"]["error"], "not refreshed this run")
+        self.assertEqual(rows["c/d#2"]["title"], before["c/d#2"]["title"])
+        self.assertEqual(rows["c/d#2"]["fetched"], before["c/d#2"]["fetched"])
+
+    def test_r3_cr_answer_not_understood(self):
+        before = self.first_run([task("t-1", cr={"id": "RV-123456"}), task("t-2", cr={"id": "RV-654321"})])
+        for out in ("not json", "[]", '{"state": "weird"}', '{"title": "no state"}', "null"):
+            sc = default_scenario()
+            sc["rv-read"]["RV-123456"] = {"code": 0, "stdout": out}
+            self.scenario(sc)
+            self.assertEqual(self.run_main(), 0)
+            rows = self.items()
+            self.assertEqual(rows["RV-123456"]["error"], "CR answer not understood", out)
+            self.assertIsNone(rows["RV-123456"]["approvals"], out)
+            self.assertEqual(rows["RV-123456"]["title"], before["RV-123456"]["title"], out)
+            self.assertIsNone(rows["RV-654321"]["error"])
+
+    def test_r3_pr_answer_not_understood(self):
+        self.ledger([task("t-1", links=["https://github.com/a/b/pull/1"])])
+        for out in ("not json", '{"data": 5}', '{"data": {"repository": {"pullRequest": {"state": 5}}}}'):
+            sc = default_scenario()
+            sc["gh"]["*"] = {"code": 0, "stdout": out}
+            self.scenario(sc)
+            self.assertEqual(self.run_main(), 0)
+            self.assertEqual(self.items()["a/b#1"]["error"], "GitHub answer not understood", out)
+
+    def test_r3_error_line_is_cleaned(self):
+        self.ledger([task("t-1", links=["https://github.com/a/b/pull/1"])])
+        sc = default_scenario()
+        sc["gh"]["*"] = {"code": 1, "stderr": "boom \x1b[31mred\x07 " + "x" * 400 + "\nsecond line\n"}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        err = self.items()["a/b#1"]["error"]
+        self.assertLessEqual(len(err), 160)
+        self.assertNotIn("\x1b", err)
+        self.assertNotIn("\x07", err)
+        self.assertNotIn("second line", err)
+        self.assertTrue(err.startswith("boom"))
+
+    def test_r3_title_is_cleaned(self):
+        self.ledger([task("t-1", links=["https://github.com/a/b/pull/1"])])
+        sc = default_scenario()
+        sc["gh"]["*"] = pr_answer(title="a\x1b[2Jb\nc" + "y" * 500)
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        title = self.items()["a/b#1"]["title"]
+        self.assertNotIn("\x1b", title)
+        self.assertNotIn("\n", title)
+        self.assertLessEqual(len(title), 200)
+
+
+if __name__ == "__main__":
+    unittest.main()
