@@ -7972,6 +7972,30 @@ cases["RV213-21-collector-stderr-blank"] = async () => { // the timer's collect 
   }
 };
 
+cases["RV213-22-stderr-format-only"] = async () => { // a stderr of only format characters gives way to stdout's first line at every store.js firstLine site
+  const fmt = "\u202e\u2069";
+  // costs.js said (a run's failure line).
+  { const { v } = await costsWorld({ machine: M, summary: null, tool: { reconstruct: () => ({ code: 2, stdout: "pa-costs: the real reason\nmore", stderr: fmt }) } });
+    await click(v, "costs-reconstruct"); await settle();
+    const { text } = costsView(v);
+    check(text.includes("Reconstruct failed: pa-costs: the real reason") && !text.includes(fmt), `costs: stdout's line (got ${text.slice(0, 1200)})`); }
+  // timer.js outcome (the collect record).
+  { const { tick } = await timerMod();
+    timerWorld({ tool: { collect: () => ({ code: 2, stdout: "pa-costs: the real reason\nmore", stderr: ` ${fmt}\n\u200f` }) } });
+    await tickAt(tick, T0);
+    const rec = (g.__shared["project-agent.costs"] ?? {})[S];
+    check(rec?.error === "pa-costs: the real reason", `timer: the record (got ${JSON.stringify(rec)})`); }
+  // costs.js collector line: a record whose first line is format characters only shows its next line.
+  { const { v: cv } = await costsWorld({ summary: costsSummary() });
+    g.__shared["project-agent.costs"] = { [S]: { at: isoAt(T0), ok: false, code: 2, error: `${fmt}\npa-costs: the lock is busy` } };
+    const { text } = costsView(cv);
+    check(/Collector: last run .* failed: pa-costs: the lock is busy/.test(text) && !text.includes(fmt), `collector line (got ${text.slice(0, 1200)})`); }
+  // store.js loadMachines (the suite machines' line).
+  { const { v: pv } = await placesWorld({ exec: suiteExec({ code: 2, stdout: "usage: x\n", stderr: fmt }) });
+    const { text } = look(pv);
+    check(text.includes("Suite machines: could not read them (usage: x)"), `machines: stdout's line (got ${text.slice(0, 1200)})`); }
+};
+
 // ---- t-097 J2: the person's task order and the category moves in the Tasks tab ----
 // The shared cases files, read when a case runs (test_panel_shards copies this file without tests/samples and only lists it).
 const sample = (name) => JSON.parse(fs.readFileSync(path.join(here, "..", "samples", name), "utf8"));
