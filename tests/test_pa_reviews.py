@@ -910,7 +910,8 @@ class R2Forged(Base):
         good = {"key": "RV-123456", "kind": "cr", "title": "kept"}
         self.prev([good, {"key": [1]}, "x"])
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(self.doc()["items"], [good])
+        # Round 3 (REVIEW r2 F1): the kept item goes through kept() like any kept row, so it is no longer verbatim.
+        self.assertEqual([(i["key"], i["title"]) for i in self.doc()["items"]], [("RV-123456", "kept")])
 
     def test_r2_wrong_typed_lock_values_do_not_crash_or_hold(self):
         self.ledger([])
@@ -999,6 +1000,71 @@ class R3Round2(Base):
         rows = self.items()
         self.assertEqual(rows["a/b#1"]["error"], "gh: Something went wrong")
         self.assertIsNone(rows["c/d#2"]["error"])
+
+
+class R3Round3(Base):
+    """Round 3: REVIEW r2 F1 (items kept when ledger.json is unreadable are checked like any kept row), F2 (a deep
+    profile.json), F3 (gh sign-in and not-found read from stderr only), VERIFY r2 F2 (HOST_ANCHOR host shape)."""
+
+    def prev(self, items):
+        self.write(os.path.join(self.state, "reviews.json"), {"version": 1, "items": items})
+
+    def no_ledger(self):
+        self.write(os.path.join(self.state, "ledger.json"), "not json")
+
+    def test_r2_unreadable_ledger_checks_each_kept_item(self):
+        self.no_ledger()
+        self.prev([{"key": "RV-123456", "kind": "cr", "url": "javascript:alert(1)", "title": {"x": 1}, "state": "pwned",
+                    "tasks": "t-1", "approvals": {"given": "1"}, "error": {"a": 1}, "decision": ["APPROVED"]},
+                   {"key": "a/b#1", "kind": "pr", "url": "https://github.com/A/B/pull/1", "title": "PR\nsecond",
+                    "state": "merged", "fetched": "2026-12-01T00:00:00Z", "tasks": ["t-2", 5, "", "t-3"]},
+                   {"key": "a/b#2", "kind": "pr", "url": "https://github.com/c/d/pull/2", "state": "open"},
+                   {"key": "a/b#3", "kind": "pr", "url": None, "state": "open"},
+                   {"key": "evil", "kind": "cr", "state": "open"},
+                   {"key": "RV-654321", "kind": "x", "state": "open"},
+                   {"key": "RV-111111", "kind": "pr", "state": "open"}])
+        self.assertEqual(self.run_main(), 0)
+        doc = self.doc()
+        self.assertEqual(doc["error"], "ledger.json is not readable")
+        rows = {i["key"]: i for i in doc["items"]}
+        self.assertEqual(sorted(rows), ["RV-123456", "a/b#1"])
+        cr = rows["RV-123456"]
+        self.assertEqual(cr["url"], "https://reviews.example.com/r/RV-123456")
+        self.assertEqual((cr["kind"], cr["title"], cr["state"], cr["tasks"], cr["approvals"], cr["error"], cr["decision"]),
+                         ("cr", None, "unknown", [], None, None, None))
+        pr = rows["a/b#1"]
+        self.assertEqual((pr["url"], pr["title"], pr["state"], pr["fetched"], pr["tasks"]),
+                         ("https://github.com/A/B/pull/1", "PR", "merged", "2026-12-01T00:00:00Z", ["t-2", "t-3"]))
+        self.assertEqual(self.log(), [])
+
+    def test_r2_deep_profile_reads_as_no_profile(self):
+        self.ledger([task("t-1", links=["https://github.com/a/b/pull/1"], cr={"id": "RV-123456"})])
+        self.profile("[" * 100000 + "]" * 100000)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(sorted(self.items()), ["a/b#1"])
+        self.assertIsNone(self.items()["a/b#1"]["error"])
+
+    def test_r3_gh_sign_in_and_not_found_words_in_stdout_are_not_matched(self):
+        self.ledger([task("t-1", links=["https://github.com/a/b/pull/1"]),
+                     task("t-2", links=["https://github.com/a/b/pull/2"])])
+        sc = default_scenario()
+        sc["gh"]["a/b#1"] = {"code": 1, "stderr": "gh: Something went wrong\n",
+                             "stdout": '{"data":{"repository":{"pullRequest":{"title":"Say not logged in"}}}}'}
+        sc["gh"]["a/b#2"] = {"code": 1, "stderr": "gh: Something else\n",
+                             "stdout": '{"data":{"repository":{"pullRequest":{"title":"Handle HTTP 404"}}}}'}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        rows = self.items()
+        self.assertEqual(rows["a/b#1"]["error"], "gh: Something went wrong")
+        self.assertEqual(rows["a/b#2"]["error"], "gh: Something else")
+
+    def test_r1_host_anchor_needs_a_well_formed_host(self):
+        for host in ("\\.x", "x\\.", "-x\\.com", "x-\\.com", "a\\.\\.b", "a\\.-b\\.com", "a-\\.b\\.com"):
+            url = "^https://%s/r/(RV-[0-9]{6,10})$" % host
+            self.assertEqual(self.tool.review_links({"reviewLinks": {"id": LINKS["id"], "url": url}}), self.tool.NO_LINKS, url)
+        for host in ("x", "a-b\\.c0\\.com", "1\\.2"):
+            url = "^https://%s/r/(RV-[0-9]{6,10})$" % host
+            self.assertNotEqual(self.tool.review_links({"reviewLinks": {"id": LINKS["id"], "url": url}}), self.tool.NO_LINKS, url)
 
 
 if __name__ == "__main__":
