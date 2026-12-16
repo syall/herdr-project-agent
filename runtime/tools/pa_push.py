@@ -2004,7 +2004,7 @@ def queue_merge_and_push(s, Q, ctx, data, rec, directory, space, card, option, n
         result.update(**{"from": facts.get("remoteNow"), "to": facts.get("commit"), "commits": facts.get("count") or 0})
         if result["state"] in ("refused", "failed"):
             before = {i for i, _c in open_push_cards(directory, repo)}
-            said = Q.push_card(ctx, rec, merged[-1]["task"], merged[-1].get("job"))  # R5 rows 3-4: one more click, never a retry
+            said = Q.push_card(ctx, rec, merged[-1]["task"], merged[-1].get("job"))  # one more click, never a retry
             new = [i for i, _c in open_push_cards(directory, repo) if i not in before]
             result["pushCard"] = new[-1] if new else None
             result["message"] += "; " + "; ".join(said)
