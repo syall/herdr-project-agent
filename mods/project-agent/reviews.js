@@ -31,17 +31,19 @@ const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const safeUrl = (u) => SAFE_URL.test(u) && !/[?#%@\\]/.test(u) && !u.slice(8).split("/").some((p) => p === "." || p === "..");
 
 // The url pattern's host: it must start with ^https://<host>/ (letters, digits, - and \. only), so a loose or
-// alternated pattern cannot accept another host; a link is a change request only on that host.
+// alternated pattern cannot accept another host; a link is a change request only on that host. Round 5: the host is
+// dot-separated labels that start and end with a letter or digit (HOST), as pa-reviews' HOST_ANCHOR and HOST.
 const HOST_ANCHOR = /^\^https:\/\/((?:[A-Za-z0-9-]|\\\.)+)(?:\/|\\\/)/;
+const HOST = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
 
 // The profile's change-request matcher { id, url (RegExps), host, link }, or null: none recognised. link (optional,
 // pa-reviews' contract): an https url template with {0} for the key, the url of a CR named only by id.
 export function reviewMatcher(profile) {
   const l = obj(profile) && obj(profile.reviewLinks) ? profile.reviewLinks : null;
   if (!l || typeof l.id !== "string" || typeof l.url !== "string") return null;
-  const h = HOST_ANCHOR.exec(l.url);
-  if (!h) return null;
-  try { return { id: new RegExp(l.id), url: new RegExp(l.url), host: h[1].replace(/\\\./g, "."),
+  const h = HOST_ANCHOR.exec(l.url), host = h ? h[1].replace(/\\\./g, ".") : null;
+  if (!host || !HOST.test(host)) return null;
+  try { return { id: new RegExp(l.id), url: new RegExp(l.url), host,
     link: typeof l.link === "string" && l.link.startsWith("https://") && l.link.includes("{0}") ? l.link : null }; } catch { return null; }
 }
 
@@ -148,7 +150,8 @@ export function reviewRows(r, tasks, cr = null) {
 export const reviewsOf = (rows, taskId) => (rows?.byTask?.get(taskId) ?? []).map((key) => ({ key, row: rows.all.get(key) ?? null }));
 
 export const reviewsNotInstalled = (machine) => (machine ? `pa-reviews is not installed on ${machine}; run pa-sync --on ${machine}.` : "pa-reviews is not installed here; run ./install.sh.");
-export const firstLine = (s) => clean(String(s ?? "").trim().split("\n").find((l) => l.trim()) ?? "", ERROR_MAX);
+// The first non-blank line, cleaned: lines end at any line break (\r\n, \n, \r, VT, FF, NEL, U+2028, U+2029; round 5).
+export const firstLine = (s) => clean(String(s ?? "").trim().split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/).find((l) => l.trim()) ?? "", ERROR_MAX);
 
 // `pa-reviews refresh <state folder>` on the space's machine (the folder given relative to that machine's home),
 // capped with key reviews:<machine>:<space>. { ok } | { error, missing }: every give-up says so (round 3).
