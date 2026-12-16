@@ -2287,6 +2287,10 @@ CONTROL = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
 # A round: a '#' or '##' heading naming 'Round <n>'. A '###' one is a subsection (every one in this space's evidence
 # is, e.g. '### Round 1 findings' under '## J1 round 2'), so it neither starts nor cuts a round.
 ROUND_HEADING = re.compile(r"^ {0,3}(#{1,2}) .*\bRound (\d+)\b")
+# The one round heading and finding line a check writes (worker.md, pa-handoff). A file with a FINDING line outside
+# fenced code is in the form: only its ROUND_FORM headings start rounds and only its FINDING lines are findings.
+ROUND_FORM = re.compile(r"^## Round \d+ (?:review|verify|check)\s*$")
+FINDING = re.compile(r"^- F\d+ \[(Must fix|Recorded limit|Nit)\] \S")
 
 
 def fenced_rows(lines):
@@ -2306,12 +2310,22 @@ def fenced_rows(lines):
     return rows
 
 
+def findings(lines):
+    """The FINDING matches among lines, outside fenced code blocks."""
+    code = fenced_rows(lines)
+    return [m for i, m in enumerate(map(FINDING.match, lines)) if m and i not in code]
+
+
 def last_round(text):
-    """(heading, text after it) for the last ROUND_HEADING outside fenced code blocks; else (None, the whole text).
+    """(heading, text after it) for the last ROUND_HEADING outside fenced code blocks, of a file in the form its last
+    ROUND_FORM one; else (None, the whole text).
     After a '#' one, a '##' one starts a round only with a higher number (a '# t-x Round 1' title, then '## Round 2'),
     so a '## Round 1 findings' inside a '# Round 2' does not cut it."""
     lines = text.split("\n")
     code = fenced_rows(lines)
+    if findings(lines):
+        marks = [i for i, line in enumerate(lines) if i not in code and ROUND_FORM.match(line)]
+        return (lines[marks[-1]], "\n".join(lines[marks[-1] + 1:])) if marks else (None, text)
     marks, top, last = [], False, 0
     for i, line in enumerate(lines):
         m = None if i in code else ROUND_HEADING.match(line)

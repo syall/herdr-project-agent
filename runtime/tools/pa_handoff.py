@@ -22,7 +22,7 @@ only its judgement lines (--items). What it reads:
   - agent.json: the Project Agent's address (`terminal`) and profile (the --public line);
   - check, recheck, verify and review also carry the brief, before the rules block: `git diff --stat` and `git diff`
     base..HEAD in fences (no hunks over DIFF_MAX characters), plan.md's first verification section, and for a recheck
-    or a --diff check the previous findings (VERIFY and REVIEW files, each after its last '## ... Round <n>' heading,
+    or a --diff check the previous findings (VERIFY and REVIEW files, each after its last '## Round <n> <kind>' heading,
     else whole, at most FINDINGS_MAX characters each); a fix carries the same findings and the checked round's
     probe files (probe-r<round>-<name>.sh or .py, regular files in the evidence folder).
 queue wraps `pa-queue brief <task> --repo <main checkout>` from the task's queue.json entry (its repository and job;
@@ -604,14 +604,11 @@ def r(f):
     return "-r{}".format(f.round) if f.round > 1 else ""
 
 
-def section(f, what):
-    """The section title a check appends ('' when it writes a new file: job main, round 1, full)."""
-    own = f.job == MAIN or bool(getattr(f, "fjob", None))  # t-192 R2: a job with its own files writes them like main
-    parts = ([f.job] if not own else []) + (["Round {}".format(f.round)] if f.round > 1 else []) + \
-        ([what] if what else [])
-    if not parts or (own and f.round == 1 and what == "review"):
-        return ""
-    return "## {} ({} {}..{})".format(" ".join(parts), "diff" if f.diff else "full,", f.base, f.head)
+def write_line(f, kind, names, who=""):
+    """The one form a check writes (pa_hooks.ROUND_FORM, pa_queue.FINDING): its section heading and finding lines."""
+    return ("Append a section headed exactly '## Round {} {}' to {}{}; end each file with {}. No other heading starts "
+            "a round (subsections use '###'); each finding is one line '- F<n> [Must fix|Recorded limit|Nit] <text>'."
+            .format(f.round, kind, " and ".join(names), who, ENDING))
 
 
 def text_check(f):
@@ -626,7 +623,7 @@ def text_check(f):
         "3. " + mutations_line(f, "check-mut{}.log".format(rr)),
         with_items("4. Review against each intent item; {}.".format(SIMPLE), f.items),
         "Must-fix bar: breaks an intent item, a verification point, safety or security. " + FIX_ALL,
-        "Write {} and {}, each ending {}; {} has {}.".format(f.vname, f.rname, ENDING, f.rname, REVIEWER),
+        write_line(f, "check", (f.vname, f.rname), " ({} has {})".format(f.rname, REVIEWER)),
         "Evidence folder: {}.".format(f.ev), rules_line(f, report=check_report(f, f.rname))]
 
 
@@ -650,8 +647,7 @@ def text_recheck(f):
         "3. " + mutations_line(f, "check-mut{}.log".format(rr)),
         with_items("4. Review: {} is closed and nothing else changed; {}.".format(each, SIMPLE), f.items),
         "Must-fix bar: breaks " + bar + ", a verification point, safety or security. " + FIX_ALL,
-        "Append '## Round {} recheck (diff {}..{})' to {} and {}, each ending {}; {}'s section has "
-        "{}.".format(f.round, f.base, f.head, f.vname, f.rname, ENDING, f.rname, REVIEWER),
+        write_line(f, "check", (f.vname, f.rname), " ({}'s has {})".format(f.rname, REVIEWER)),
         "Evidence folder: {}.".format(f.ev), rules_line(f, report=check_report(f, f.rname))]
 
 
@@ -683,9 +679,7 @@ def text_fix(f):
 
 def text_verify(f):
     sfx = ("-" + f.job if f.job != MAIN else "") + r(f)
-    title = section(f, "")
-    write = ("Append '{}' to {}, ending {}.".format(title, f.vname, ENDING) if title
-             else "Write {}, ending {}.".format(f.vname, ENDING))
+    write = write_line(f, "verify", (f.vname,))
     scope = "Diff: {}..{}.".format(f.base, f.head) if f.diff else "Full: the whole diff {}..{}.".format(f.base, f.head)
     return [
         "# {} verifier (verifier role, {} tier, round {}, check: {})".format(f.label, f.tier, f.round, "diff" if f.diff else "full"), "",
@@ -701,9 +695,7 @@ def text_verify(f):
 
 
 def text_review(f):
-    title = section(f, "review")
-    write = ("Append '{}' to {} with {}, ending {}.".format(title, f.rname, REVIEWER, ENDING) if title
-             else "Write {} with {}, ending {}.".format(f.rname, REVIEWER, ENDING))
+    write = write_line(f, "review", (f.rname,), " with {}".format(REVIEWER))
     scope = ("Review the diff {}..{} against the plan.".format(f.base, f.head) if f.diff
              else "Review the whole diff {}..{} against the plan.".format(f.base, f.head))
     f.tests = []  # a reviewer runs no failing-first: the header names the base only

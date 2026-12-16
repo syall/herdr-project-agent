@@ -2444,16 +2444,20 @@ def limit_line(line):
 
 
 def recorded_limits(directory, tid, names=None):
-    """The Recorded limit finding lines (LIMIT_LINE) of the last round of the task's REVIEW.md and VERIFY.md (Q3: the
-    one-line report lists them; an earlier round's were fixed since; the PA adds findings accepted on a stall card);
-    names (t-192 R2): a job's (verify, review, ...) file names (entry_files)."""
+    """The Recorded limit finding lines (pa_hooks.FINDING in a file in the form, else LIMIT_LINE) of the last round of
+    the task's REVIEW.md and VERIFY.md (Q3: the one-line report lists them; an earlier round's were fixed since; the PA
+    adds findings accepted on a stall card); names (t-192 R2): a job's (verify, review, ...) file names (entry_files)."""
     out = []
     for name in ((names[1], names[0]) if names else ("REVIEW.md", "VERIFY.md")):
-        text = pa_hooks.last_round(pa.read_text(os.path.join(directory, "evidence", tid, name)) or "")[1]
-        for line in text.splitlines():
+        whole = pa.read_text(os.path.join(directory, "evidence", tid, name)) or ""
+        lines = pa_hooks.last_round(whole)[1].splitlines()
+        if pa_hooks.findings(whole.splitlines()):
+            rows = [m.string[2:] for m in pa_hooks.findings(lines) if m.group(1) == "Recorded limit"]
+        else:
+            rows = [line for line in lines if limit_line(pa_hooks.clean(line))]
+        for line in rows:
             shown = pa_hooks.clean(line).strip(" -*#_:")
-            if limit_line(pa_hooks.clean(line)) and shown.lower() not in ("recorded limit", "recorded limits") \
-                    and shown not in out:
+            if shown.lower() not in ("recorded limit", "recorded limits") and shown not in out:
                 out.append(pa_hooks.cut(shown, 200))
     return out[:5]
 
