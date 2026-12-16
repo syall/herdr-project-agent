@@ -761,15 +761,21 @@ def implied_job(s, real, directory, task, common, local):
     return merged_job(directory, task["id"], common, local) or default
 
 
-def batch_gates(s, real, directory, tasks, task, job, common, batch):
+def batch_gates(s, real, directory, tasks, task, job, common, batch, commit):
     """The gate of each other task and job that the queue merged into the push (the batch items other than task's
     job): its worktree's settings, its gate now, and its GATE file (phase review, passed, pinning the merged tip with
-    nothing uncommitted). tasks: the ledger's tasks. Raises Refused at the first that fails, oldest merge first. A
-    task and job merged more than once is checked at its last merge (round 3), the tip its GATE file pins now; an
-    earlier merge of it is covered by that gate only when the last merged tip holds it (round 4: else C8e). The
-    pushed task's job is gated by gather at the push commit, which holds every batch tip (queue_labels)."""
-    done, earlier, todo = {(task["id"], job)}, {}, []
-    for item in reversed(batch):
+    nothing uncommitted). tasks: the ledger's tasks. Raises Refused at the first that fails, in the order of each task
+    and job's first merge (round 5). A task and job merged more than once is checked at its last merge (round 3), the
+    tip its GATE file pins now; an earlier merge of it is covered by that gate only when the last merged tip holds it
+    (round 4: else C8e). The pushed task's job is gated by gather at the push commit; each of its merges here gets
+    the same check against that commit, the tip its gate pins (round 5: else C8e)."""
+    mine = (task["id"], job)
+
+    def held(tip, by):  # a tip that is not a commit id is not held (fail-closed, never a git argument)
+        return isinstance(tip, str) and bool(HEX.match(tip)) and s.is_ancestor(real, tip, by)
+
+    earlier, first, todo = {}, {}, []
+    for n, item in reversed(list(enumerate(batch))):
         tid = item.get("task")
         t = task if tid == task["id"] else next((x for x in tasks if isinstance(x, dict) and x.get("id") == tid), None)
         other = job_word(item.get("job"))
@@ -782,16 +788,23 @@ def batch_gates(s, real, directory, tasks, task, job, common, batch):
             except pa.Problem as e:
                 why = Refused("C8a", "the gate of {} job {} cannot be read: {}".format(tid, other, e))
         key = (tid, other)
-        if key in done:
-            earlier.get(key, []).append(item)
+        first[key] = n  # walking newest first: ends at the key's first merge
+        if key in earlier:
+            earlier[key].append(item)
             continue
-        done.add(key)
-        earlier[key] = []
+        earlier[key] = [item] if key == mine else []  # the pushed job: every merge is checked against commit
         todo.append((item, t, key, why))
-    for item, t, key, why in reversed(todo):
+    for item, t, key, why in sorted(todo, key=lambda x: first[x[2]]):
         if why:
             raise why
         tid, other = key
+        if key == mine:
+            for e in earlier[key]:
+                if not held(e.get("tip"), commit):
+                    raise Refused("C8e", "{} job {} was merged at {}, which the push commit {} does not hold: {} checks {} only, "
+                                         "so that merge's commits are not covered; the person decides".format(
+                                             tid, other or "main", e.get("tip"), commit, pa_hooks.check_files(other)[2], short(commit)))
+            continue
         again = tid + (" --job " + other if other else "")
         tree = pa_hooks.gate_job(t, other) if other else t.get("worktree")
         files = pa_hooks.check_files(other)
@@ -811,7 +824,7 @@ def batch_gates(s, real, directory, tasks, task, job, common, batch):
             raise Refused("C8e", "{} for {} does not pin the merged tip {} of job {} with nothing uncommitted; run pa-gate {} again".format(
                 files[2], tid, short(item.get("tip")), other or "main", again))
         for e in earlier[key]:
-            if not s.is_ancestor(real, e.get("tip"), item.get("tip")):
+            if not held(e.get("tip"), item.get("tip")):
                 raise Refused("C8e", "{} job {} was merged at {} and later at {}, which does not hold it: {} checks {} only, "
                                      "so the earlier merge's commits are not covered; the person decides".format(
                                          tid, other or "main", e.get("tip"), item.get("tip"), files[2], short(item.get("tip"))))
@@ -1018,7 +1031,7 @@ def gather(s, directory, space, push, facts, plan=False, ontos=None):
         raise Refused("C11d", "{} commits to push ({}..{}); a card lists at most {} commits, and it never pushes a commit it does "
                               "not list: push fewer at a time".format(facts["count"], short(remote), short(commit), COMMITS_MAX))
     labels, batch = queue_labels(s, real, remote, commit, queue_merged(directory, common))
-    batch_gates(s, real, directory, ledger.get("tasks") or [], task, job, common, batch)
+    batch_gates(s, real, directory, ledger.get("tasks") or [], task, job, common, batch, commit)
     for c in facts["commits"]:
         if c["sha"] in labels:
             c["queueTask"], c["queueJob"] = labels[c["sha"]]
