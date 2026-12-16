@@ -402,7 +402,8 @@ class R2Ledger(Base):
         self.assertEqual(self.run_main(), 0)
         doc = self.doc()
         self.assertEqual(doc["error"], "ledger.json is not readable")
-        self.assertEqual(doc["items"], prev["items"])
+        # Round 3 (REVIEW r2 F1): kept items are checked by kept(), so they are no longer written verbatim.
+        self.assertEqual([(i["key"], i["kind"], i["title"]) for i in doc["items"]], [("RV-123456", "cr", "kept")])
         self.assertEqual(self.log(), [])
 
     def test_r2_broken_ledger_sets_error(self):
