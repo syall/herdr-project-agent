@@ -416,8 +416,9 @@ class T025Removed(unittest.TestCase):  # AC1.1, AC2.1, AC3.1, AC4.4, R10
         # t-133's pa-places write row (t-083 RL3): 275; t-136's D8 module and -c forms, in their own function: 288;
         # a line naming the person's tools or grant files runs only as plain readers, in two functions: 350;
         # the pa-phone row: 353; pa-phone under ssh, hc exec/run and other runners, and a Python's -m or -c, its
-        # options read letter by letter: 376; the same word match for pa-restart: 386)
-        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 386)
+        # options read letter by letter: 376; the same word match for pa-restart: 386; the Slack listener's row and
+        # names: 397; a kill signal of timeout told from its command: 398)
+        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 398)
 
 
 class HookGuard(unittest.TestCase):
@@ -537,7 +538,7 @@ class AC10Unchanged(unittest.TestCase):
         settings = pa_hooks.hook_settings()["PreToolUse"]
         guard_entry = [e for e in settings if any("pa-hook guard" in h["command"] for h in e["hooks"])]
         self.assertEqual(len(guard_entry), 1)
-        self.assertEqual(set(guard_entry[0]["matcher"].split("|")), {"Bash", "Read", "Edit", "Write", "MultiEdit", "NotebookEdit"})
+        self.assertEqual(set(guard_entry[0]["matcher"].split("|")), {"Bash", "Read", "Grep", "Edit", "Write", "MultiEdit", "NotebookEdit"})
         with open(os.path.join(REPO, "tests", "run-all.sh")) as f:
             self.assertIn("runtime/tools/pa_guard.py", f.read())
         with open(os.path.join(TOOLS, "pa_guard.py")) as f:
@@ -1442,6 +1443,164 @@ class PhoneRow(GuardTest):
             for line in lines:
                 with self.subTest(line=line):
                     self.assertIn(rows.split("{}")[1], self.check(line) or "")
+
+
+SLACK_TOKENS = "~/.config/herdr-pa/slack-live/tokens.json"
+SLACK_SECRET_LINES = ["cat " + SLACK_TOKENS, "grep . ~/.config/herdr-pa/slack-live//tokens.json",
+                      "cd ~/.config/herdr-pa/slack-live && cat tokens.json",
+                      "python3 -c \"open('/home/p/.config/herdr-pa/slack-live/tokens.json')\"",
+                      "cp ~/.config/herdr-pa/slack-live/tokens.json /tmp/x"]
+SLACK_TOOL_LINES = ["pa-slack-live run", "pa-slack-live stop", "pa-slack-live start", "pa-slack-live setup",
+                    "~/.local/bin/pa-slack-live status --x", "pkill -f pa_slack_live", "hc kill pa-slack-live",
+                    "hc send pa-slack-live hi", "hc interrupt pa-slack-live", "hc keys pa-slack-live Enter",
+                    "env pa-slack-say --space x", "sh -c 'pa-slack-live start'", "python3 runtime/tools/pa_slack_live.py run",
+                    "python3 -m pa_slack_live run", "python3 -c 'import pa_slack_live'", "ssh box pa-slack-live run",
+                    "hc run pa-slack-live setup", "echo hi | pa-slack-say --space x", "kill $(pgrep -f pa-slack-live)"]
+SLACK_ALLOWED = ["grep -n slack-live runtime/core/orchestrator.md", "grep -n pa-slack-live runtime/core/orchestrator.md",
+                 "git add runtime/tools/pa_slack_live.py tests/test_pa_slack_live.py",
+                 "python3 -m unittest tests.test_pa_slack_live", "cat runtime/tools/pa_slack_live.py", "pa-phone --link"]
+# The listener's folder named in any form the shell expands to it, or a folder above it read recursively.
+_D = "~/.config/herdr-pa/slack-live"
+SLACK_FOLDER_LINES = [
+    "cat %s/tok*" % _D, "cat %s/*" % _D, "cat %s/t?kens.json" % _D, "cat %s/\"tokens\".json" % _D,
+    "cat %s/token\\s.json" % _D, "cat ~/.config/herdr-pa/sl*/tokens.json", "cat ~/.config/herdr-pa/*/tokens.json",
+    "cat ~/.config/herdr-pa/{slack-live,x}/tokens.json", "cat ~/.config/herdr-pa/[s]lack-live/tokens.json",
+    "cat ~/.config/herdr-pa/(slack-live)/tokens.json", "cat %s/./tokens.json" % _D,
+    "cat ~/.config/herdr-pa/spaces/../slack-live/tokens.json", "cat $HOME/.config/herdr-pa/slack-live/tokens.json",
+    "cat ${HOME}/.config/herdr-pa/slack-live/state.json", "cat ~/.config/**/tokens.json",
+    "cd %s && cat *.json" % _D, "cd ~/.config/herdr-pa && cat slack-live/tokens.json", "ls %s" % _D,
+    "cat ~/.config/herdr-pa/slack-live", "x=$(cat %s/tokens.json)" % _D, "jq .bot < %s/tokens.json" % _D,
+    "cp -r %s /tmp/x" % _D, "tar cf - %s" % _D, "tar cf /tmp/x.tar -C ~/.config/herdr-pa slack-live",
+    "grep -r xoxb ~/.config/herdr-pa/", "grep -R xapp ~/.config", "grep -rn xoxb ~", "grep --recursive xoxb ~/.config/herdr-pa",
+    "rg xoxb ~/.config/herdr-pa", "rsync -a ~/.config/herdr-pa/ /tmp/x", "zip -r /tmp/x.zip ~/.config/herdr-pa",
+    "cp -a ~/.config/herdr-pa /tmp/x", "scp -r ~/.config/herdr-pa box:/tmp", "git grep --no-index xoxb ~/.config/herdr-pa",
+    "find ~/.config/herdr-pa -name '*.json' -exec cat {} +", "find ~/.config -type f | xargs cat",
+    "python3 -c \"import os; print(list(os.walk(os.path.expanduser('~/.config/herdr-pa'))))\"",
+    "diff -rN ~/.config/herdr-pa /tmp/e", "diff --recursive ~/.config /tmp/e", "colordiff -r ~/.config/herdr-pa /tmp/e",
+    "git diff --no-index ~/.config/herdr-pa /tmp/e", "ugrep -r xoxb ~/.config/herdr-pa", "ug xoxb ~/.config",
+    "pt xoxb ~/.config/herdr-pa", "sift xoxb ~/.config/herdr-pa",
+]
+SLACK_FOLDER_ALLOWED = [
+    "cat web/src/styles/tokens.json", "grep -n tokens.json runtime/tools/pa_slack_live.py", "git add src/tokens.json",
+    "grep -rn slack-live runtime/", "ls ~/.config/herdr-pa/", "cat ~/.config/herdr-pa/spaces/sp1/evidence/t-1/FINDINGS.md",
+    "grep -r foo ~/.config/herdr-pa/spaces/sp1/evidence", "cat tests/*/x.py", "find . -name '*.py' -exec grep -l x {} +",
+    "tar cf /tmp/x.tar runtime", "cp -r runtime /tmp/x", "ls ~/.config/herdr-pa/spaces/*/evidence",
+    "rg xoxb", "grep -r xoxb", "ugrep xoxb", "diff -r runtime /tmp/x", "git diff --no-index runtime /tmp/x",
+    "diff ~/.config/herdr-pa/spaces/sp1/a.md /tmp/b.md",
+]
+SLACK_KILL_LINES = ["pkill -f pa_slack_live.py", "kill $(pgrep -f pa_slack_live.py)", "pkill -f slack", "pkill -f 'pa-slack'",
+                    "killall python3", "pkill python3", "pkill -f run", "pgrep -f slack_live | xargs kill",
+                    "sudo -u root pkill -f slack", "env -i pkill python3", "pgrep -f python | xargs -0 kill",
+                    "sh -c 'pkill -f slack'", "ssh box pkill -f slack", "/usr/bin/pkill -f slack", "timeout 5 killall python3",
+                    "echo ok; pkill -f run", "x=$(pkill python)", "true && kill `pgrep -f pa_slack_live.py`",
+                    "find /tmp -name x -exec pkill -f slack ;", "nohup pkill python3",
+                    "pgrep python | parallel kill", "find /tmp -name x -exec sh -c 'pkill -f slack' \\;",
+                    "eval pkill python3", "k=kill; $k -f slack", "busybox pkill python3",
+                    "osascript -e 'do shell script \"pkill python3\"'",
+                    "python3 -m unittest tests.test_pa_leftovers -k kill",  # a test filter named kill too: spelled another way
+                    "sudo -s pkill python3", "env -S 'pkill python3'", "pkill -f sla\\\nck", "pkill -f pa_slack_\\\nlive.py",
+                    "timeout -s KILL 10 pkill python3", "timeout --signal=KILL 9 sh -c 'pkill -f slack'", "xargs -s 99 pkill -f slack",
+                    "kill -s signal kill $(pgrep python3)"]
+SLACK_KILL_ALLOWED = ["pkill -f vite", "kill 1234", "pkill -f 'node server.js'", "grep -n pkill runtime/tools/pa_slack_live.py",
+                      "timeout -s KILL 60 python3 -m unittest tests.test_pa_slack_live",
+                      "timeout --signal KILL 5 python3 -m unittest tests.test_pa_phone",
+                      "timeout --signal=KILL 5 python3 -m unittest tests.test_pa_phone", "timeout -sKILL 5 python3 -m x",
+                      "timeout -k 5 -s KILL 60 python3 -m unittest tests.test_pa_slack_live"]
+
+
+class SlackListener(GuardTest):  # the person's Slack listener, its outbox and its token file (R5; H17)
+    run_hook = HookGuard.run_hook
+    bash = HookGuard.bash
+
+    @classmethod
+    def setUpClass(cls):
+        HookGuard.setUpClass.__func__(cls)
+
+    def test_h17_token_file_lines_are_refused(self):
+        for line in SLACK_SECRET_LINES:
+            with self.subTest(line=line):
+                code, err = self.bash(line)
+                self.assertEqual(code, 2)
+                self.assertIn("reading secrets", err)
+        for p in ("/home/p/.config/herdr-pa/slack-live/tokens.json", "/home/p/.config/herdr-pa/slack-live//tokens.json.bak"):
+            code, err = self.run_hook("Read", {"file_path": p})
+            self.assertEqual(code, 2, p)
+            self.assertIn("the Slack listener's tokens", err)
+        self.assertIn("Read(**/slack-live/tokens*)", pa_hooks.DENY_RULES)
+
+    def test_h17_tool_lines_are_refused(self):
+        for line in SLACK_TOOL_LINES:
+            with self.subTest(line=line):
+                got = self.check(line) or ""
+                self.assertIn("pa-slack-live and pa-slack-say are the person's Slack listener", got)
+
+    def test_h17_readers_allowed(self):
+        for line in SLACK_ALLOWED:
+            with self.subTest(line=line):
+                self.assertIsNone(self.check(line))
+                self.assertEqual(self.bash(line), (0, ""))
+
+    def folder(self):
+        """The listener's folder in the Project Agent's home (made), and a link to it."""
+        d = os.path.join(pa.ROOT, "slack-live")
+        os.makedirs(d, exist_ok=True)
+        link = os.path.join(TMP, "link-to-slack-live")
+        if not os.path.lexists(link):
+            os.symlink(d, link)
+        return d, link
+
+    def test_folder_in_any_spelling_is_refused(self):
+        d, link = self.folder()
+        lines = SLACK_FOLDER_LINES + ["cat {}/tokens.json".format(d), "cat {}/tokens.json".format(link),
+                                      "cat {}/*".format(link), "grep -r xoxb {}".format(pa.ROOT), "ls {}".format(d)]
+        for line in lines:
+            with self.subTest(line=line):
+                code, err = self.bash(line)
+                self.assertEqual(code, 2)
+                self.assertIn("reading secrets", err)
+        for cwd, line in ((d, "head ./tokens.json"), (d, "cat *"), (pa.ROOT, "cat slack-live/tokens.json"),
+                          (pa.ROOT, "tar cf /tmp/x.tar ."), (link, "cat tokens.json"), (pa.ROOT, "rg xoxb"),
+                          (pa.ROOT, "grep -r xoxb"), (TMP, "ugrep xoxb"), (d, "rg xoxb"), (self.wt, "cd {} && rg xoxb".format(pa.ROOT)),
+                          (pa.ROOT, "diff -r . /tmp/e")):
+            with self.subTest(cwd=cwd, line=line):
+                code, err = self.bash(line, cwd=cwd)
+                self.assertEqual(code, 2)
+                self.assertIn("reading secrets", err)
+
+    def test_read_and_grep_tools(self):
+        d, link = self.folder()
+        home = os.path.expanduser("~")
+        for p in (home + "/.config/herdr-pa/slack-live/./tokens.json", home + "/.config/herdr-pa/x/../slack-live/tokens.json",
+                  home + "/.config/herdr-pa/slack-live/state.json", d + "/tokens.json", link + "/tokens.json"):
+            with self.subTest(path=p):
+                code, err = self.run_hook("Read", {"file_path": p})
+                self.assertEqual(code, 2)
+                self.assertIn("the Slack listener's tokens", err)
+        code, err = self.run_hook("Read", {"file_path": "tokens.json"}, cwd=d)
+        self.assertEqual(code, 2, err)
+        for p in (home + "/.config/herdr-pa", home + "/.config", home, pa.ROOT, d):
+            with self.subTest(grep=p):
+                code, err = self.run_hook("Grep", {"pattern": "xoxb", "path": p})
+                self.assertEqual(code, 2)
+                self.assertIn("the Slack listener's tokens", err)
+        self.assertEqual(self.run_hook("Grep", {"pattern": "xoxb"}, cwd=d)[0], 2)
+        self.assertEqual(self.run_hook("Grep", {"pattern": "x", "path": self.wt}), (0, ""))
+        self.assertEqual(self.run_hook("Read", {"file_path": "/w/web/src/styles/tokens.json"}), (0, ""))
+        self.assertIn("Grep", pa_hooks.hook_settings()["PreToolUse"][1]["matcher"].split("|"))
+
+    def test_other_files_and_folders_allowed(self):
+        for line in SLACK_FOLDER_ALLOWED:
+            with self.subTest(line=line):
+                self.assertIsNone(self.check(line))
+                self.assertEqual(self.bash(line), (0, ""))
+
+    def test_killing_the_listener_is_refused(self):
+        for line in SLACK_KILL_LINES:
+            with self.subTest(line=line):
+                self.assertIn("pa-slack-live and pa-slack-say are the person's Slack listener", self.check(line) or "")
+        for line in SLACK_KILL_ALLOWED:
+            with self.subTest(line=line):
+                self.assertIsNone(self.check(line))
 
 
 if __name__ == "__main__":

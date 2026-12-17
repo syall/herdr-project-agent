@@ -405,7 +405,9 @@ def caller_refusal(env, ancs, strict=True, mode=None, tty=None, is_local=None):
     pa-push-allow, typed in the person's own terminal): no agent among the ancestors, and not an orphan. "phone"
     (pa-phone, and pa-push-main started by it): no agent, not an orphan, no Herdr terminal or Herdr process among the
     ancestors, an sshd ancestor, the terminal in the foreground (tty: a function giving its refusal or None, default
-    tty_refusal()) and an SSH client that is not this machine (is_local(address), default local_address)."""
+    tty_refusal()) and an SSH client that is not this machine (is_local(address), default local_address). "slack"
+    (pa-push-main started by the pa-slack-live listener, slack_parent): no agent, and slack_refusal; a Herdr terminal
+    and a Herdr process among the ancestors are allowed (the listener runs in a kept Herdr terminal)."""
     mode = mode or ("strict" if strict else "loose")
     for k in AGENT_VARS:
         if k in env:
@@ -427,6 +429,8 @@ def caller_refusal(env, ancs, strict=True, mode=None, tty=None, is_local=None):
                 next(n for n in AGENT_NAMES if n in words), a.get("pid"))
     if mode == "phone":
         return phone_refusal(env, ancs, tty or tty_refusal, is_local or local_address)
+    if mode == "slack":
+        return slack_refusal(ancs, tty or stdin_tty_refusal)
     if mode == "strict" and "HC_TERMINAL_ID" in env:
         return "HC_TERMINAL_ID is set: a Herdr terminal; pa-push-main run belongs to the panel"
     if mode == "strict" and not any(os.path.basename(str(a.get("comm") or "")).lower() in PANEL_NAMES for a in ancs):
@@ -526,9 +530,91 @@ def phone_parent(ancs):
     return False
 
 
+SLACK_NAMES = ("pa-slack-live", "pa_slack_live.py")
+
+
+def slack_tool():
+    """The pa-slack-live listener's file beside this one, links resolved."""
+    return os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "pa_slack_live.py"))
+
+
+def slack_parent(ancs):
+    """True when the parent process (ancs[0]) is the listener: exactly `<python> <file> run`, the file named
+    pa-slack-live or pa_slack_live.py, given by an absolute path whose real path is slack_tool() (as its shebang runs
+    it). Anything else (a Python option, a script from stdin, other words) may run other code: never the listener."""
+    words = str((ancs or [{}])[0].get("args") or "").split()
+    if len(words) != 3 or not re.match(r"^(python|python3|python3\.\d+)$", os.path.basename(words[0]).lower()):
+        return False
+    tool, action = words[1], words[2]
+    return action == "run" and os.path.isabs(tool) and os.path.basename(tool).lower() in SLACK_NAMES \
+        and os.path.realpath(tool) == slack_tool()
+
+
+def parent_env_names(pid):
+    """The names of the variables in process pid's environment (Linux /proc, else ps eww), or None."""
+    try:
+        with open("/proc/{}/environ".format(int(pid)), "rb") as f:
+            return [item.split(b"=", 1)[0].decode("utf-8", "replace") for item in f.read().split(b"\0") if b"=" in item]
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        r = subprocess.run([PS, "eww", "-o", "command=", "-p", str(int(pid))], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, universal_newlines=True, errors="replace", timeout=10)
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode or not r.stdout.strip():
+        return None
+    return re.findall(r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)=", r.stdout)
+
+
+def stdin_tty_refusal():
+    return "stdin is a terminal: the listener passes /dev/null" if os.isatty(0) else None
+
+
+def slack_config():
+    """The listener's config.json (it names the app), or None."""
+    value = pa.read_json_safe(os.path.join(pa.ROOT, "slack-live", "config.json"))
+    return value if isinstance(value, dict) else None
+
+
+# PYTHON* variables that change only how the listener's own code runs; any other may make Python run other code
+PYTHON_SAFE = ("PYTHONUNBUFFERED", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE", "PYTHONUTF8")
+
+
+def slack_refusal(ancs, tty, env_names=None):
+    """The slack mode's own checks: the listener's environment has no agent variable and no PYTHON* variable but
+    PYTHON_SAFE, stdin is not a terminal, and the listener is set up on this machine (slack-live/config.json)."""
+    names = (env_names or parent_env_names)(ancs[0].get("pid"))
+    if names is None:
+        return "the listener's environment could not be read"
+    for k in names:
+        if k in AGENT_VARS or k.upper().startswith(AGENT_PREFIXES):
+            return "{} is set in the listener's environment: an agent's shell".format(k)
+        if k.startswith("PYTHON") and k not in PYTHON_SAFE:
+            return "{} is set in the listener's environment: Python may run other code".format(k)
+    why = tty()
+    if why:
+        return why
+    if slack_config() is None:
+        return "pa-slack-live is not set up on this machine (no slack-live/config.json)"
+    return None
+
+
+# Who answers in this process: [answeredBy, the journal's trigger]; run_push sets it from its caller.
+ANSWERER = ["person, in the panel", "panel"]
+
+
+def answerer(ancs):
+    if slack_parent(ancs):
+        return ["person, in Slack ({})".format((slack_config() or {}).get("app") or "app"), "slack"]
+    return ["person, in the panel", "panel"]
+
+
 def push_caller_refusal(env, ancs):
     """check's and run's C0: strict, or the phone mode when the parent is pa-phone (its stdin the terminal; its
-    stdout is pa-phone's pipe)."""
+    stdout is pa-phone's pipe), or the slack mode when the parent is the pa-slack-live listener."""
+    if slack_parent(ancs):
+        return caller_refusal(env, ancs, mode="slack")
     if phone_parent(ancs):
         return caller_refusal(env, ancs, mode="phone", tty=lambda: tty_refusal((0,)))
     return caller_refusal(env, ancs)
@@ -1762,6 +1848,7 @@ def run_push(space, card_id, answer, note, seen, env, ancs, deadline=None):
     why = push_caller_refusal(env, ancs)
     if why:
         return 1, refused(Refused("C0", RUN_MSG.format(why)), answer)
+    ANSWERER[:] = answerer(ancs)
     if not space:
         return 1, refused(Refused("C1", "pa-push-main run needs --space <id>"), answer)
     space = pa.local_id(space)
@@ -1849,12 +1936,12 @@ def record_attempt(directory, card, r, facts):
     push = card["push"]
     push["attempts"] = (list(push.get("attempts") or []) + [{"at": pa.now(), "check": r.check, "message": r.message}])[-ATTEMPTS_KEPT:]
     save_card(directory, card)
-    pa_hooks.append_journal(directory, {"by": "person", "trigger": "panel", "task": card.get("task"), "decision": card["id"],
+    pa_hooks.append_journal(directory, {"by": "person", "trigger": ANSWERER[1], "task": card.get("task"), "decision": card["id"],
                                         "why": "push refused: " + r.message, "push": journal_push(push, facts.get("remoteNow"), facts.get("merge"))})
 
 
 def answered(card, label, note):
-    card.update(status="answered", answer=label, note=(note or "").strip() or None, answered=pa.now(), answeredBy="person, in the panel")
+    card.update(status="answered", answer=label, note=(note or "").strip() or None, answered=pa.now(), answeredBy=ANSWERER[0])
 
 
 def answer_not_now(directory, card, note):
@@ -1862,7 +1949,7 @@ def answer_not_now(directory, card, note):
     push = card["push"]
     answered(card, "Not now", note)
     save_card(directory, card)
-    pa_hooks.append_journal(directory, {"by": "person", "trigger": "panel", "task": card.get("task"), "decision": card["id"],
+    pa_hooks.append_journal(directory, {"by": "person", "trigger": ANSWERER[1], "task": card.get("task"), "decision": card["id"],
                                         "why": "answered Not now", "push": journal_push(push, push.get("remoteBefore"), False)})
     return 0, outcome(True, False, "Not now", message="{} answered Not now; nothing was pushed.".format(card["id"]))
 
@@ -1878,7 +1965,7 @@ def answer_other(directory, card, note):
     answered(card, pa.OTHER, words)
     card["other"] = True
     save_card(directory, card)
-    pa_hooks.append_journal(directory, {"by": "person", "trigger": "panel", "task": card.get("task"), "decision": card["id"],
+    pa_hooks.append_journal(directory, {"by": "person", "trigger": ANSWERER[1], "task": card.get("task"), "decision": card["id"],
                                         "why": "answered Other: " + pa_hooks.cut(pa_hooks.clean(words), 200),
                                         "push": journal_push(push, push.get("remoteBefore"), False)})
     return 0, outcome(True, False, pa.OTHER, message="{} answered Other; nothing was pushed.".format(card["id"]))
@@ -1905,7 +1992,7 @@ def finish(s, directory, card, note, facts, how, merged, output):
         why = "pushed {} {} {}..{} ({} commits)".format(facts["url"], facts["branch"], short(result["from"]), short(result["to"]), facts.get("count"))
     else:
         why = "already on the remote: {} {} is at {}".format(facts["url"], facts["branch"], short(result["to"]))
-    pa_hooks.append_journal(directory, {"by": "person", "trigger": "panel", "task": card.get("task"), "decision": card["id"],
+    pa_hooks.append_journal(directory, {"by": "person", "trigger": ANSWERER[1], "task": card.get("task"), "decision": card["id"],
                                         "why": why, "push": journal_push(push, result["from"], merged)})
     refresh_tracking(s, facts)
     return 0, outcome(True, True, "Push", result=result, message="{}: {}{}.".format(
@@ -2195,7 +2282,7 @@ def run_queue(directory, space, card_id, answer, note, seen, deadline):
 
 
 def queue_journal(directory, card, why, push=None):
-    line = {"by": "person", "trigger": "panel", "task": card.get("task"), "decision": card["id"], "why": why}
+    line = {"by": "person", "trigger": ANSWERER[1], "task": card.get("task"), "decision": card["id"], "why": why}
     if push:
         line["push"] = push
     pa_hooks.append_journal(directory, line)
@@ -2522,7 +2609,7 @@ def fresh_stop(directory, since, area):
             if card.get("status") != "answered" or not after_since(since, card.get("answered")):
                 continue
             other = pa.is_other(card)
-            note = str(card.get("note") or "").strip() and str(card.get("answeredBy") or "").startswith("person, in the panel")
+            note = str(card.get("note") or "").strip() and str(card.get("answeredBy") or "").startswith(("person, in the panel", "person, in Slack"))
             if not (other or note):
                 continue
             place = counts(card, area, pipeline_now, card.get("answered"))

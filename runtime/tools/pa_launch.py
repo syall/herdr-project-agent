@@ -15,7 +15,8 @@ process.
 When the cache cannot be used, or pa_statusline.py cannot be loaded, the tool is compiled from source as before: the
 launcher never stops a command (the guard must still refuse what it refuses).
 Not here: pa-queue, pa-push-main and pa-push-allow (pa_queue.py, pa_push.py) are linked to their tools as before,
-and pa-phone to pa_phone.py (pa-push-main tells it by its parent's argv).
+and pa-phone to pa_phone.py, pa-slack-live and pa-slack-say to pa_slack_live.py (pa-push-main tells them by
+their parent's argv).
 """
 import importlib.util
 import os

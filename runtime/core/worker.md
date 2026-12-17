@@ -18,7 +18,8 @@ folder and the address to report to.
 - The guard refuses a few commands that the Safety rules below keep for the person: `git push`
   in any form, opening, readying or merging a pull request (`gh pr create`, `gh pr ready`,
   `gh pr merge`), deleting a branch or a worktree (`git branch -d`, `git worktree remove`), and
-  the person's tools `pa-push-main`, `pa-push-allow`, `pa_push.py` and `pa-worktree-allow`. So
+  the person's tools `pa-push-main`, `pa-push-allow`, `pa_push.py` and `pa-worktree-allow`, and
+  the Slack listener (`pa-slack-live`, `pa-slack-say`, its `slack-live/` folder). So
   are commands that discard uncommitted work or read secrets. A line naming those tools or a
   grant file (`*-allow.json*`) may only read (`cat`, `grep`; no `$`, `>`, `(`): put it in a
   file (`git commit -F`). It is a fence, not a wall: the Safety rules still hold. If a refused

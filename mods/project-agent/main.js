@@ -68,7 +68,7 @@ const ownOther = (o) => String(o?.label ?? "").trim().toLowerCase() === "other";
 // The closing line with the card's note: why it was withdrawn, the person's own answer (from the panel or from the
 // conversation), or the note beside a listed answer.
 const noteLine = (c) => (c.status === "withdrawn" ? `Why: ${c.note}`
-  : isOther(c) ? (!c.answeredBy || /in the panel/.test(c.answeredBy) ? `Your answer: “${c.note}”` : `You said: “${c.note}”`)
+  : isOther(c) ? (!c.answeredBy || /in the panel|in Slack/.test(c.answeredBy) ? `Your answer: “${c.note}”` : `You said: “${c.note}”`)
   : c.answeredBy ? `You said: “${c.note}”` : `Note: ${c.note}`);
 // The answer kept on a withdrawn card, and on the card asked again after it (pa.keep_previous, t-046 J1b), or null.
 const earlierLine = (c) => {

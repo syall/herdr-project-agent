@@ -3,10 +3,12 @@
 check_command(line) refuses a Bash line only when a simple command in it (also inside $(...), `...`, <(...), >(...),
 sh -c or eval, to depth 4) pushes (D1), publishes or merges a change request (D2), deletes a branch or a worktree
 (D3, pa-worktree remove too), runs the person's push tools or pa-worktree-allow (D4), pa-restart, pa-context, the
-person's price fetch (D7, t-070 J2), a pa-places write (D8, t-133) or pa-phone but its --link; spec t-025. When unsure, it lets the line run. check_edit(path, spaces_dir, cwd, home) refuses editor writes into .git, the Project Agent's files (evidence excepted) and the
+person's price fetch (D7, t-070 J2), a pa-places write (D8, t-133), pa-phone but its --link, or the Slack
+listener and its outbox (pa-slack-live, pa-slack-say); spec t-025. When unsure, it lets the line run. check_edit(path, spaces_dir, cwd, home) refuses editor writes into .git, the Project Agent's files (evidence excepted) and the
 person's git and gh settings. A fence for workers that follow their rules, not a sandbox: scripts, aliases and names
 built at run time are not caught. The rules this replaced are described in docs/worker-guard-history.md.
-Any line whose text names the person's tools or grant files is refused unless it only reads (names_the_person).
+Any line whose text names the person's tools, grant files or Slack listener is refused unless it only reads
+(names_the_person).
 """
 import os
 import re
@@ -31,6 +33,9 @@ DENY_RESTART = refusal(". pa-restart is the person's command, or the Project Age
                        "restarts a Project Agent. Say in your report what should be restarted and why.", False)
 DENY_PHONE = refusal(". pa-phone is the person's screen in their own SSH login: a worker never runs it (only --link, "
                      "which prints the command and its link). Say in your report what the person should look at.", False)
+DENY_SLACK = refusal(". pa-slack-live and pa-slack-say are the person's Slack listener and the Project Agent's outbox: a "
+                     "worker never runs, starts, stops or signals them, nor reads their files. Say in your report what the "
+                     "person should be told.", False)
 DENY_CONTEXT = refusal(". pa-context is the person's command (its other subcommands are the Project Agent's own hooks): "
                        "a worker never changes a Project Agent's context settings. Say in your report what should change "
                        "and why.", False)
@@ -56,7 +61,9 @@ KEYWORDS = ("!", "{", "if", "then", "else", "elif", "do", "while", "until")
 LAUNCHERS = ("sudo", "env", "command", "builtin", "exec", "nohup", "nice", "time", "timeout", "xargs", "caffeinate", "stdbuf", "ionice", "doas", "chrt", "unbuffer")
 ASSIGNMENT, NUMBER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*="), re.compile(r"^\d+(\.\d+)?[smhd]?$")  # 30, 2.5s, 5m
 PYTHON = re.compile(r"^(python|python3|python3\.\d+|pypy.*)$")
-RUNS = {"phone": ("pa-phone", "pa_phone.py"), "restart": ("pa-restart",)}  # D9, D5: the programs of pa-<tool>
+RUNS = {"phone": ("pa-phone", "pa_phone.py"), "restart": ("pa-restart",),  # D9, D5: the programs of pa-<tool>
+        "slack": ("pa-slack-live", "pa_slack_live.py", "pa-slack-say")}  # the person's Slack listener and its outbox
+MODULES = {"slack": ("pa_slack_live",)}  # -m <module> per tool when it is not pa_<tool>
 RUNNERS = ("ssh", "rsh", "slogin", "mosh", "autossh", "sshpass", "et", "script", "tmux", "screen", "watch", "setsid")  # they run the command they are given
 BRANCH_DELETE = re.compile(r"^(--delete|-[A-Za-z]*[dD][A-Za-z]*)$")  # -d, -D, -dr, -Df
 # The person's tools and grant files, named in a line's text (quote marks, backslashes and $ taken out): any line
@@ -68,6 +75,10 @@ GRANT_FILE = re.compile(r"(push|worktree)-allow\.json")  # a file name, lower ca
 # The same names in the line's words joined with no separator, typed key names dropped: keys typed one by one.
 JOINED = re.compile(r"pa[-_]push[-_](allow|main)|pa[-_]worktree[-_]allow|pa_push\.py(allow|main)|importpa_push|(push|worktree)-allow\.")
 KEY_WORDS = ("space", "enter", "return", "tab")
+# The Slack listener, its outbox, its terminal (pa-slack-live), as TOOL_NAMES (pa_slack_live.py alone is a file name)
+SLACK_NAMES = re.compile(r"(?<![\w-])pa[-_]slack[-_](live|say)(?![\w-]|\.py)")
+KILLS_SLACK = re.compile(r"(?s)(?=.*(?<![\w-])(p?kill|killall)(?![\w-]))(?=.*(slack|live|python|pypy|\brun\b))")  # its patterns
+TIMEOUT_KILL = re.compile(r"(?<![\w-])(timeout(?:[ \t]+(?:-k[ \t]*\S+|--kill-after[= \t]\S+|--foreground|--preserve-status|-v|--verbose))*)[ \t]+(?:-s[ \t]*|--signal[= \t][ \t]*)(?:sig)?kill(?![\w-])")  # its signal, no command
 # Readers: they take no command, write no file, evaluate no argument (not zsh's printf, test, [). git's: no -c, no output.
 READERS = ("cat", "head", "tail", "grep", "egrep", "fgrep", "jq", "wc", "ls", "stat", "shasum", "sha256sum", "sha1sum", "md5",
            "md5sum", "diff", "cmp", "echo", "cd")
@@ -181,7 +192,7 @@ def names_tool(text, tool):
 def runs(words, names, first, n, tool):
     """D9, D5: pa-<tool> as the program (pa-phone --link, which only prints, excepted), a Python's script (or pa.py
     <tool>), -m or -c, or a runner (RUNNERS, hc exec/run) given a command naming the tool, --link or not."""
-    progs, mod = RUNS[tool], "pa_" + tool
+    progs, mods = RUNS[tool], MODULES.get(tool, ("pa_" + tool,))
     p = first  # first may be a launcher option's value (timeout -s KILL 60 ssh, sudo -u me ssh): a runner after it counts
     while 0 < p < n and words[p - 1].startswith("-") and names[p] not in RUNNERS + ("hc",): p += program_position(["env"] + words[p + 1:])
     if p < n and (names[p] in RUNNERS or names[p] == "hc" and words[p + 1:p + 2] in (["exec"], ["run"])) and names_tool(" ".join(words[p + 1:]), tool):
@@ -197,7 +208,7 @@ def runs(words, names, first, n, tool):
         arg = (word[j + 1:] or (words[k] if k < n else "")).lower() if j else ""
         k += bool(j and not word[j + 1:])  # -c, -m, -W, -X take the rest of the word, else the next word
         if j and word[j] in "cm":  # -m pa_<tool>, -m pa <tool>, -c '<code naming the tool>'
-            return (arg.rsplit(".", 1)[-1] == mod or arg == "pa" and words[k:k + 1] == [tool]) if word[j] == "m" else names_tool(arg, tool)
+            return (arg.rsplit(".", 1)[-1] in mods or arg == "pa" and words[k:k + 1] == [tool]) if word[j] == "m" else names_tool(arg, tool)
     return bool(py) and k < n and (names[k] in progs or names[k] == "pa.py" and words[k + 1:k + 2] == [tool])
 
 
@@ -234,7 +245,7 @@ def row_of(words, d7=True):
         row = DENY_ALLOW if names[first] == "pa-worktree-allow" else DENY_TOOLS
     elif tool in ("restart", "context") or any(runs(words, names, first, n, t) for t in RUNS):  # pa-restart, pa-context
         row = DENY_CONTEXT if tool == "context" else DENY_RESTART if tool == "restart" or runs(
-            words, names, first, n, "restart") else DENY_PHONE  # or pa-phone
+            words, names, first, n, "restart") else DENY_SLACK if runs(words, names, first, n, "slack") else DENY_PHONE
     elif places_write(words, names, first, n, after):
         row = DENY_PLACES
     elif d7 and fetches(words, names, first, n):  # d7: the line names pa-costs or pa_costs (check_command's prefilter)
@@ -286,15 +297,16 @@ def names_the_person(line):
     """The refusal for a line that names the person's tools or grant files (TOOL_NAMES, GRANT, JOINED) anywhere in its
     text (quotes, substitutions, heredocs too), unless no ( or ) is unquoted (a glob group, subshell or zsh qualifier:
     /tmp(echo '..' c) runs code), each simple command is a plain reader and no redirect writes or expands; else None."""
-    text = re.sub(r"[\\'\"$]", "", line).lower()
-    if not (TOOL_NAMES.search(text) or GRANT.search(text)
-            or JOINED.search("".join(w for w in text.split() if w not in KEY_WORDS))):
+    text = re.sub(r"[\\'\"$]", "", re.sub(r"\\\n", "", line)).lower()  # a backslash-newline joins the words it splits
+    joined = "".join(w for w in text.split() if w not in KEY_WORDS)
+    slack = SLACK_NAMES.search(text) or KILLS_SLACK.match(TIMEOUT_KILL.sub(r"\1", text))
+    if not (slack or TOOL_NAMES.search(text) or GRANT.search(text) or JOINED.search(joined)):
         return None
     redirects, bare = [], re.sub(r"\\.|\$'(?:\\.|[^'\\])*'|'[^']*'|\"(?:\\.|[^\"\\])*\"", "", line, flags=re.S)  # quotes, escapes out
     readers = not re.search(r"[()]", bare) and all(plain_reader(words) for words in simple_commands(line, redirects))
     if readers and not any(EXPANDS.search(t or "") or ">" in op and not (t in QUIET or op == ">&" and re.fullmatch(r"\d+|-", t or "")) for op, t in redirects):
         return None
-    return DENY_NAMED.format(shown(line))
+    return (DENY_SLACK if slack else DENY_NAMED).format(shown(line))
 
 
 def check_command(line):

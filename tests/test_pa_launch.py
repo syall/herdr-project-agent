@@ -27,7 +27,7 @@ BEFORE = {
     "pa_handoff.py": "pa-handoff",
 }
 ADDED = {"pa-slack-watch": "pa"}  # commands added since, run by the same launcher
-NOT_LAUNCHED = {"pa-phone": "pa_phone.py", "pa-queue": "pa_queue.py", "pa-push-main": "pa_push.py", "pa-push-allow": "pa_push.py"}
+NOT_LAUNCHED = {"pa-phone": "pa_phone.py", "pa-slack-live": "pa_slack_live.py", "pa-slack-say": "pa_slack_live.py", "pa-queue": "pa_queue.py", "pa-push-main": "pa_push.py", "pa-push-allow": "pa_push.py"}
 
 
 def tearDownModule():

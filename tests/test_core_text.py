@@ -550,7 +550,8 @@ WORKER_GUARD_BULLET = (
     "- The guard refuses a few commands that the Safety rules below keep for the person: `git push` in any form, "
     "opening, readying or merging a pull request (`gh pr create`, `gh pr ready`, `gh pr merge`), deleting a branch "
     "or a worktree (`git branch -d`, `git worktree remove`), and the person's tools `pa-push-main`, `pa-push-allow`, "
-    "`pa_push.py` and `pa-worktree-allow`. So are commands that discard uncommitted work or read secrets. A line "
+    "`pa_push.py` and `pa-worktree-allow`, and the Slack listener (`pa-slack-live`, `pa-slack-say`, its "
+    "`slack-live/` folder). So are commands that discard uncommitted work or read secrets. A line "
     "naming those tools or a grant file (`*-allow.json*`) may only read (`cat`, `grep`; no `$`, `>`, `(`): put it in "
     "a file (`git commit -F`). It is a fence, not a wall: the Safety rules still hold. If a refused command is "
     "needed, stop and tell the Project Agent. If the guard says it is unavailable, no Bash command runs, `hc send` "
@@ -1612,7 +1613,7 @@ class T131WorktreesShape(unittest.TestCase):  # t-131 (t-020 J6 RL1): RECIPE.md 
 
 
 CORE_LINES_AT_BASE = {"orchestrator.md": 646, "worker.md": 112, "sdlc.md": 55}  # main 9928f7f, before t-190
-CORE_GROWTH_MAX = 78  # t-190 R9; 12 -> 19 for t-198's R1 + R2.2 text (card d-307 A); 19 -> 64 for t-211's general rules in core (card d-323, d-324); 64 -> 78 for pa-phone's 14 lines
+CORE_GROWTH_MAX = 84  # t-190 R9; 12 -> 19 for t-198's R1 + R2.2 text (card d-307 A); 19 -> 64 for t-211's general rules in core (card d-323, d-324); 64 -> 78 for pa-phone's 14 lines; 78 -> 84 for pa-slack-live: R5, R6, R14 and R20 in 5 orchestrator lines, 1 worker line
 T190_STEP3 = ("decision card. Check each against the text of the active rules that govern it (a new task, a "
               "handoff's numbers, a merge, a card). Take new work from `pa-places tasks`")
 T190_RESTART = ("A rule `pa-doctor` lists as changed since your checkpoint is a `rules changed` notice you have not "

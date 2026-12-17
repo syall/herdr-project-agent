@@ -52,6 +52,7 @@ A failing hook exits with code 2, which sends the agent back to fix it.
 import argparse
 import contextlib
 import datetime
+import fnmatch
 import hashlib
 import importlib.util
 import io
@@ -136,6 +137,86 @@ DENY_COMMANDS = [
 DENY_PATHS = [(r"(^|/)\.env(\.[^/]*)?$", "an environment file with secrets"), (r"(^|/)\.ssh(/|$)", "SSH keys"),
               (r"(^|/)(credentials|\.netrc|\.npmrc|\.pypirc)$", "a credentials file")]
 ROUTE = "This needs the person's approval. Stop, and report it to the Project Agent; it opens a decision card."
+
+# The Slack listener's folder (slack-live in the Project Agent's home) holds its tokens. A Bash line reaches it when a
+# word, read as a glob, names the folder or a path in it; a recursive reader, archiver or script (RECURSIVE) reaches it
+# from any folder above it too, the start folder included: rg or grep -r with no path reads it.
+RECURSIVE = re.compile(r"(?<![\w.-])(rg|ag|ack|ugrep|ug|pt|sift|tar|gtar|bsdtar|zip|7z|7za|rsync|cpio|pax|ditto|python[\d.]*"
+                       r"|pypy\S*|perl|ruby|node|deno|bun|php|lua|osascript)(?![\w.-])"
+                       r"|(?<![\w.-])(diff|gdiff|colordiff)\s([^;&|]*\s)?(-[A-Za-z]*r|--recursive|--no-index)|(?<![\w.-])(grep|egrep|fgrep|zgrep|ggrep)\s([^;&|]*\s)?(-[A-Za-z]*[rR]|--recursive"
+                       r"|--directories=recurse|-d\s*recurse|--no-index)|(?<![\w.-])(cp|gcp|scp)\s([^;&|]*\s)?(-[A-Za-z]*[rRa]"
+                       r"|--recursive|--archive)|(?<![\w.-])find\s[^;&|]*(-exec|-execdir|-ok|-okdir|\|\s*xargs)")
+FOLDER_WORDS = ("cd", "pushd", "-C", "--directory")  # the next word is a folder the later words may be relative to
+SLACK_SECRETS = "reading secrets (the Slack listener's folder slack-live/, which holds its tokens)"
+
+
+def slack_folders(home):
+    """The listener's folder, in home and in ~/.config/herdr-pa, as lower-case component tuples, as written and with
+    links resolved."""
+    found = set()
+    for top in {home, os.path.join(pa.HOME, ".config", "herdr-pa")}:
+        d = os.path.join(top, "slack-live")
+        found |= {tuple(f.lower().split("/")) for f in (os.path.normpath(os.path.abspath(d)), os.path.realpath(d))}
+    return found
+
+
+def glob_reach(pats, comps):
+    """What a glob path (its components pats; ** for any number of them) can name, seen from the folder comps: "in"
+    (the folder or a path in it) and "above" (a folder that holds it)."""
+    found, todo, done = set(), [(0, 0)], set()
+    while todo:
+        i, j = todo.pop()
+        if (i, j) in done:
+            continue
+        done.add((i, j))
+        if j == len(comps):
+            found.add("in")
+        elif i == len(pats):
+            found.add("above")
+        elif pats[i] == "**":
+            todo += [(i + 1, j), (i, j + 1)]
+        elif fnmatch.fnmatchcase(comps[j], pats[i]):
+            todo.append((i + 1, j + 1))
+    return found
+
+
+def shell_path(word):
+    """A word as the shell may expand it: $NAME and ~ expanded, a {a,b} group as *."""
+    return re.sub(r"\{[^{}]*\}", "*", os.path.expanduser(os.path.expandvars(word)))
+
+
+def reaches_slack(words, bases, home, recursive=False):
+    """True when a word names the listener's folder or a path in it (or, with recursive, a folder above it): read
+    from each base when relative, normalized, as written and with links resolved. An absolute path with
+    herdr-pa/slack-live in it is the folder too (another home's)."""
+    folders, bases = slack_folders(home), list(dict.fromkeys(bases + [os.path.realpath(b) for b in bases]))
+    for word in dict.fromkeys(w for w in words if w):
+        path = shell_path(word)
+        forms = {os.path.normpath(os.path.join(base, path)) for base in ([""] if os.path.isabs(path) else bases)}
+        forms |= {os.path.realpath(f) for f in forms if "/" in path}
+        for pats in (f.lower().split("/") for f in forms if os.path.isabs(f)):
+            if os.path.isabs(path) and any(pats[k:k + 2] == ["herdr-pa", "slack-live"] for k in range(len(pats) - 1)):
+                return True
+            if any("in" in r or recursive and "above" in r for r in (glob_reach(pats, c) for c in folders)):
+                return True
+    return False
+
+
+def slack_folder_refusal(line, starts, home):
+    """The refusal for a Bash line that reaches the listener's folder: its words with quote marks and backslashes
+    taken out, split at shell operators (and again with (...) groups read as globs); relative words are read from the
+    start folder and from each folder the line names after cd, pushd or -C."""
+    text = re.sub(r"[\\'\"]", "", line)
+    words = re.split(r"[\s;&|<>()`=,:]+", text) + re.split(r"[\s;&|<>`]+", re.sub(r"\([^()\s]*\)", "*", text))
+    bases = [os.path.normpath(os.path.abspath(s)) for s in starts]
+    for k, w in enumerate(words[:-1]):
+        if w in FOLDER_WORDS and len(bases) < 16:
+            to = shell_path(words[k + 1])
+            bases += [os.path.normpath(os.path.join(b, to)) for b in ([""] if os.path.isabs(to) else bases[:8])]
+    recursive = bool(RECURSIVE.search(text))
+    if reaches_slack(words + ["."] * recursive, bases, home, recursive=recursive):
+        return "Blocked by the Project Agent safety hook: {}. {}".format(SLACK_SECRETS, ROUTE)
+    return None
 
 
 def find_task(start):
@@ -586,11 +667,15 @@ def _hook_guard(data, _args):
             if branch in mains:
                 block("Blocked by the Project Agent safety hook: a push from the main branch ({}). {}".format(branch, ROUTE))
         # After the refusals above (unchanged): the denylist.
-        refusal = _load_guard().check_command(command)
+        refusal = slack_folder_refusal(command, starts[:1], pa.ROOT) or _load_guard().check_command(command)
         if refusal:
             block(refusal)
     else:
         path = tool_input.get("file_path") or tool_input.get("path") or tool_input.get("notebook_path") or ""
+        # The Slack listener's folder holds its tokens: no file in it is read, no folder that holds it is searched
+        if reaches_slack([path or "."], starts[:1], pa.ROOT, recursive=tool == "Grep"):
+            block("Blocked by the Project Agent safety hook: the Slack listener's tokens (its slack-live/ folder; {}). {}".format(
+                path or "the current folder", ROUTE))
         for pattern, what in DENY_PATHS + extra_paths:
             if path and re.search(pattern, path):
                 block("Blocked by the Project Agent safety hook: {} ({}). {}".format(what, path, ROUTE))
@@ -611,7 +696,7 @@ def hook_settings():
     run = lambda name: {"type": "command", "command": os.path.join("$HOME", ".local", "bin", "pa-hook") + " " + name}
     return {
         "PreToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [dict(run("test-file-lock"), timeout=10)]},
-                       {"matcher": "Bash|Read|Edit|Write|MultiEdit|NotebookEdit", "hooks": [dict(run("guard"), timeout=10)]}],
+                       {"matcher": "Bash|Read|Grep|Edit|Write|MultiEdit|NotebookEdit", "hooks": [dict(run("guard"), timeout=10)]}],
         "PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [dict(run("lint-after-edit"), timeout=150)]}],
         "TaskCompleted": [{"hooks": [dict(run("affected-tests"), timeout=AFFECTED_LIMIT + 30)]}],
         "Stop": [{"hooks": [dict(run("affected-tests --stop"), timeout=AFFECTED_LIMIT + 30)]}],
@@ -619,7 +704,7 @@ def hook_settings():
     }
 
 
-DENY_RULES = ["Read(.env)", "Read(.env.*)", "Read(**/.env)", "Read(**/.env.*)", "Read(~/.ssh/**)",
+DENY_RULES = ["Read(.env)", "Read(.env.*)", "Read(**/.env)", "Read(**/.env.*)", "Read(~/.ssh/**)", "Read(**/slack-live/tokens*)",
               "Bash(git push --force*)", "Bash(git push -f*)", "Bash(git reset --hard*)", "Bash(git clean -f*)"]
 
 

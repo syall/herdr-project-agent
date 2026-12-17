@@ -6663,11 +6663,18 @@ def panel_notice(card_id, card):
 PHONE_BY = "person, in the panel (pa-phone)"
 
 
-def answer_card(directory, card_id, label, note, shown_text):
+def journal_decision(directory, stamp, by, trigger, task, decision, why):
+    """One journal line for a card's answer: {at, by, trigger, task, decision, why} (pa-decide, pa-slack-live)."""
+    with open(os.path.join(directory, "journal.jsonl"), "a") as journal:
+        journal.write(json.dumps({"at": stamp, "by": by, "trigger": trigger, "task": task, "decision": decision,
+                                  "why": why}) + "\n")
+
+
+def answer_card(directory, card_id, label, note, shown_text, by=PHONE_BY):
     """The panel's answer write (answerDecision), for pa-phone: under an exclusive lock of the card file, the file
     must still read `shown_text` (the copy the person saw) and be open; a push card is refused (pa-push-main answers
     it); `label` must be on the card, or Other (any case) with the person's words in `note` (1..OTHER_MAX after
-    trim). Writes status, answer, note, answered and answeredBy PHONE_BY (Other adds other: true). Returns the card.
+    trim). Writes status, answer, note, answered and answeredBy `by` (Other adds other: true). Returns the card.
     No journal line and no rule change here (the caller decides the rule, as the panel does)."""
     if not isinstance(card_id, str) or not CARD_ID.match(card_id):
         raise Problem("invalid card id: {!r}".format(card_id))
@@ -6700,12 +6707,12 @@ def answer_card(directory, card_id, label, note, shown_text):
                 raise Problem("an Other answer needs your own words")
             if len(words) > OTHER_MAX:
                 raise Problem(OTHER_TOO_LONG)
-            card.update(status="answered", answer=OTHER, other=True, note=words, answered=stamp, answeredBy=PHONE_BY)
+            card.update(status="answered", answer=OTHER, other=True, note=words, answered=stamp, answeredBy=by)
         else:
             if not any(isinstance(o, dict) and o.get("label") == label for o in card.get("options") or []):
                 raise Problem("that option is no longer on the card; nothing was written")
             card.update(status="answered", answer=label, note=str(note or "").strip() or None, answered=stamp,
-                        answeredBy=PHONE_BY)
+                        answeredBy=by)
         put_card(directory, card_id, card)
     return card
 
@@ -6799,10 +6806,9 @@ def decide_card(directory, path, args):
         if card.get("rule") and decided:
             decide_rule(directory, card["rule"], decided, ("approved" if decided == "active" else "declined") + " in conversation", stamp)
     write_card(directory, path, card)  # in decisions/: one that was archived comes back
-    with open(os.path.join(directory, "journal.jsonl"), "a") as journal:
-        journal.write(json.dumps({"at": stamp, "by": "orchestrator", "trigger": "conversation", "task": card.get("task"), "decision": args.card,
-                                  "why": "{}{}: {}".format(what, ' (was Other: "{}")'.format(words_cut(card.get("previousNote"))) if withdraw_other else "",
-                                                           card["note"])}) + "\n")
+    journal_decision(directory, stamp, "orchestrator", "conversation", card.get("task"), args.card,
+                     "{}{}: {}".format(what, ' (was Other: "{}")'.format(words_cut(card.get("previousNote"))) if withdraw_other else "",
+                                       card["note"]))
     print("{} {} ({}).".format(args.card, what, card["answeredBy"]))
     if after:
         print(after)

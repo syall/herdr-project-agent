@@ -400,6 +400,70 @@ Limits:
   tried on a phone (a link running `hc ls`) and works after that prompt; if the page does not open, the copied command
   works in any SSH session.
 
+## Slack, live (`pa-slack-live`, `pa-slack-say`)
+
+A listener of your own Slack app, in your DM with that app: your messages reach the Project Agents on its machine in
+seconds, they answer you there, and you read and answer their cards there. It holds one outbound Socket Mode
+connection to Slack (no listening socket, no web endpoint) and uses only Python's standard library.
+
+Set it up once (you click; nothing here is done by an agent):
+1. Pick a Slack workspace where you may install your own app. Follow your organisation's rules for that; a personal
+   or sandbox workspace keeps it to yourself.
+2. https://api.slack.com/apps → **Create New App** → **From a manifest** → that workspace → paste this, with your
+   own name for the app:
+   ```yaml
+   display_information: {name: "herdr-me"}
+   features:
+     app_home: {home_tab_enabled: false, messages_tab_enabled: true, messages_tab_read_only_enabled: false}
+     bot_user: {display_name: "herdr-me", always_online: false}
+   oauth_config: {scopes: {bot: [im:history, chat:write]}}
+   settings:
+     event_subscriptions: {bot_events: [message.im]}
+     interactivity: {is_enabled: false}
+     org_deploy_enabled: false
+     socket_mode_enabled: true
+     token_rotation_enabled: false
+   ```
+   Two bot scopes only (`im:history`, `chat:write`): it never opens a DM, reads a channel or looks a user up.
+3. **Settings → Socket Mode**: on; an app-level token with scope `connections:write` (`xapp-…`).
+4. **OAuth & Permissions → Install to Workspace** (`xoxb-…`).
+5. Your profile in that workspace → **⋮** → **Copy member ID** (`U…`).
+6. On the machine that runs the agents, in your own SSH login (not a Herdr terminal): `pa-slack-live setup`. It asks
+   for the two tokens without echo and for the member id, checks them with Slack (`auth.test`,
+   `apps.connections.open`), and saves them in `~/.config/herdr-pa/slack-live/tokens.json` (mode 600, folder 700) and
+   the ids in `config.json`. Do not paste a token into any chat, agent or other file.
+7. `pa-slack-live start` (a kept Herdr terminal named `pa-slack-live`; `stop` ends it; `status` says how it is). DM
+   the app `help`. Its first message from you saves that DM's id; every other conversation is ignored.
+
+In the DM, one command per message: `<agent>: <text>` (sent with `hc send`, prefixed `[Slack] (sent HH:MMZ)`), `agents`,
+`cards [<agent>]`, `card <agent> <id>`, `answer <agent> <id> <option> [-- <note>]`, `other <agent> <id> <words>`,
+`alias <alias> <agent>`, `cancel`. An agent is its registry name or a saved alias. An answer is accepted only for a
+card shown with `card` in this run and unchanged since; push, worktree and worker-close cards then ask for a 6-digit
+code, which must be your next message within 5 minutes. A push card runs `pa-push-main` with the listener as its
+parent, which `pa-push-main` accepts (and records `answeredBy` "person, in Slack (<app>)"). Every time is UTC.
+
+Project Agents post with `pa-slack-say --space <id> [--copy]` (text on stdin, their own space only): `[<agent>]
+<text>`, or `[<agent>] to copy, the next message:` and then the text alone. The worker guard refuses workers every
+line that runs, stops or signals the listener, every line that names its folder `slack-live/` in any spelling
+(globs, links, `..`) and every recursive read of a folder that holds it.
+
+Rotate the tokens every 90 days: regenerate the app-level token under Socket Mode, reinstall the app for a new bot
+token, run `pa-slack-live setup` again (it replaces the file) and restart the listener. From day 80 it reminds you
+once a day.
+
+Limits:
+- Whoever holds your unlocked Slack session can answer cards, push included: they see the code too.
+- A fence, not a wall: agents run as your user; one that ignores its rules could read the token file or imitate the
+  listener's parent check. Keep any Slack tool that holds your own user token read-only, so no agent can post the code
+  as you. Messages that carry `bot_id`, `bot_profile` or `app_id` are ignored, but Slack's docs do not say that every
+  post made through another app with your user token carries one.
+- One listener per app (a second one would split the events): it runs only on the machine `setup` saved. Agents on
+  other machines keep the webhook and the panel.
+- A message sent while it is down longer than Slack retries is lost; one up to 10 minutes old is delivered with its
+  sent time, and a card command over 2 minutes old is not acted on.
+- A listener terminal Herdr lost is not resumed in place (Herdr's resume sequence is not documented on these machines):
+  run `pa-slack-live start` again; each Project Agent's pass tells you when `status` says stopped.
+
 ## Worktree cleanup
 
 **Worktree cleanup.** `pa-worktree check --open-cards` puts every worktree whose job is over on one

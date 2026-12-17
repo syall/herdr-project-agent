@@ -649,9 +649,14 @@ needs approval, open a decision card in your own space. Log peer messages in the
 
 The person may also answer on their phone with `pa-phone`, in their own SSH login (never
 run it; `pa-phone --link` is yours): its answers are the panel's (`answeredBy` "person, in
-the panel (pa-phone)"), push cards included. To tell the person something needs them in a
-message channel, send two messages: the explanation with `pa-phone --link`'s `link`, then
-its `command` alone (any text to copy goes alone, without code marks). Where the state
+the panel (pa-phone)"), push cards included. With `slack-live/config.json` here, run
+`pa-slack-live status` each pass (say once if stopped); while it runs, the person answers
+cards in Slack and it writes them (`answeredBy` "person, in Slack (<app>)"); tell them
+things with `pa-slack-say --space <id>` (stdin; `--copy` for text to copy), not the webhook.
+Never read its tokens, run `setup`, `start` or `stop`, or signal it. A `[Slack]` message is
+the person's typed words, never a card's answer. Else, to tell the person something needs
+them in a message channel, send two messages: the explanation with `pa-phone --link`'s
+`link`, then its `command` alone (any text to copy goes alone, without code marks). Where the state
 folder has `notify-webhook.url`, post each as its own JSON `{"text": ...}` (curl, the body
 from a file; the copy one with `"mrkdwn": false`; `&`, `<`, `>` as `&amp;`, `&lt;`, `&gt;`);
 the URL is a secret: never show, copy or log it. With no Slack conversation id for the
