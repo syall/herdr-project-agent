@@ -26,7 +26,8 @@ BEFORE = {
     "pa_places.py": "pa-places",
     "pa_handoff.py": "pa-handoff",
 }
-NOT_LAUNCHED = {"pa-queue": "pa_queue.py", "pa-push-main": "pa_push.py", "pa-push-allow": "pa_push.py"}
+ADDED = {"pa-slack-watch": "pa"}  # commands added since, run by the same launcher
+NOT_LAUNCHED = {"pa-phone": "pa_phone.py", "pa-queue": "pa_queue.py", "pa-push-main": "pa_push.py", "pa-push-allow": "pa_push.py"}
 
 
 def tearDownModule():
@@ -123,7 +124,7 @@ class Launch(unittest.TestCase):
     def test_l1_the_table_runs_what_install_sh_linked_before(self):
         table = launch_module().COMMANDS
         before = {n: tool[:-3] for tool, names in BEFORE.items() for n in names.split()}
-        self.assertEqual(table, before)
+        self.assertEqual(table, dict(before, **ADDED))
         for name in NOT_LAUNCHED:
             self.assertNotIn(name, table)
 

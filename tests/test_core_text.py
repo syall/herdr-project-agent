@@ -1613,7 +1613,7 @@ class T131WorktreesShape(unittest.TestCase):  # t-131 (t-020 J6 RL1): RECIPE.md 
 
 
 CORE_LINES_AT_BASE = {"orchestrator.md": 646, "worker.md": 112, "sdlc.md": 55}  # main 9928f7f, before t-190
-CORE_GROWTH_MAX = 64  # t-190 R9; 12 -> 19 for t-198's R1 + R2.2 text (card d-307 A); 19 -> 64 for t-211's general rules in core (card d-323, d-324)
+CORE_GROWTH_MAX = 78  # t-190 R9; 12 -> 19 for t-198's R1 + R2.2 text (card d-307 A); 19 -> 64 for t-211's general rules in core (card d-323, d-324); 64 -> 78 for pa-phone's 14 lines
 T190_STEP3 = ("decision card. Check each against the text of the active rules that govern it (a new task, a "
               "handoff's numbers, a merge, a card). Take new work from `pa-places tasks`")
 T190_RESTART = ("A rule `pa-doctor` lists as changed since your checkpoint is a `rules changed` notice you have not "

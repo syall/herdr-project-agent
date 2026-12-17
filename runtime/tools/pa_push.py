@@ -398,11 +398,15 @@ def ancestors(pid=None, table=None):
     return out
 
 
-def caller_refusal(env, ancs, strict=True):
+def caller_refusal(env, ancs, strict=True, mode=None, tty=None, is_local=None):
     """Why this caller is not the person (C0), or None. env: the environment; ancs: ancestors() (None when ps
-    failed: refused). strict (check and run, the panel's) adds C0.3, a Herdr terminal, and C0.4, the Herdr app or
-    its core (PANEL_NAMES) must be among the ancestors. Not strict (pa-push-allow, typed in the person's own
-    terminal): no agent among the ancestors, and not an orphan."""
+    failed: refused). mode "strict" (the default when strict is true: check and run, the panel's) adds C0.3, a Herdr
+    terminal, and C0.4, the Herdr app or its core (PANEL_NAMES) must be among the ancestors. "loose" (strict false:
+    pa-push-allow, typed in the person's own terminal): no agent among the ancestors, and not an orphan. "phone"
+    (pa-phone, and pa-push-main started by it): no agent, not an orphan, no Herdr terminal or Herdr process among the
+    ancestors, an sshd ancestor, the terminal in the foreground (tty: a function giving its refusal or None, default
+    tty_refusal()) and an SSH client that is not this machine (is_local(address), default local_address)."""
+    mode = mode or ("strict" if strict else "loose")
     for k in AGENT_VARS:
         if k in env:
             return "{} is set: an agent's shell".format(k)
@@ -411,7 +415,7 @@ def caller_refusal(env, ancs, strict=True):
             return "{} is set: an agent's shell".format(k)
     if ancs is None:
         return "the process tree could not be read (ps failed), so the caller is unknown"
-    if not strict and all(a.get("pid") == 1 for a in ancs):
+    if mode != "strict" and all(a.get("pid") == 1 for a in ancs):
         return "the caller is unknown (an orphaned process): its only ancestor is the system's first process"
     for a in ancs:
         name = os.path.basename(str(a.get("comm") or "")).lower()
@@ -421,12 +425,113 @@ def caller_refusal(env, ancs, strict=True):
         if name == "node" and any(n in words for n in AGENT_NAMES):
             return "an ancestor process is node running {} (pid {})".format(
                 next(n for n in AGENT_NAMES if n in words), a.get("pid"))
-    if strict and "HC_TERMINAL_ID" in env:
+    if mode == "phone":
+        return phone_refusal(env, ancs, tty or tty_refusal, is_local or local_address)
+    if mode == "strict" and "HC_TERMINAL_ID" in env:
         return "HC_TERMINAL_ID is set: a Herdr terminal; pa-push-main run belongs to the panel"
-    if strict and not any(os.path.basename(str(a.get("comm") or "")).lower() in PANEL_NAMES for a in ancs):
+    if mode == "strict" and not any(os.path.basename(str(a.get("comm") or "")).lower() in PANEL_NAMES for a in ancs):
         return "the caller is not the panel: no Herdr app or core process ({}) among its ancestors ({})".format(
             ", ".join(PANEL_NAMES), ", ".join(ancestor_names(ancs)) or "none")
     return None
+
+
+PHONE_NAMES = ("pa-phone", "pa_phone.py")
+LOGIN_NAMES = ("sshd", "sshd-session")  # OpenSSH 9.8+ runs each login under sshd-session
+
+
+def phone_refusal(env, ancs, tty, is_local):
+    """The phone mode's own checks (after the agent checks): a person's SSH login on this machine, from elsewhere."""
+    if "HC_TERMINAL_ID" in env:
+        return "HC_TERMINAL_ID is set: a Herdr terminal; pa-phone runs only in an SSH login"
+    for a in ancs:
+        if os.path.basename(str(a.get("comm") or "")).lower() in PANEL_NAMES:
+            return "an ancestor process is {} (pid {}): a Herdr terminal; pa-phone runs only in an SSH login".format(
+                os.path.basename(str(a.get("comm"))), a.get("pid"))
+    if not any(os.path.basename(str(a.get("comm") or "")).lower() in LOGIN_NAMES for a in ancs):
+        return "no sshd among the ancestors ({}): pa-phone runs only in an SSH login".format(
+            ", ".join(ancestor_names(ancs)) or "none")
+    why = tty()
+    if why:
+        return why
+    words = str(env.get("SSH_CONNECTION") or "").split()
+    if not words:
+        return "SSH_CONNECTION is not set: pa-phone runs only in an SSH login"
+    if is_local(words[0]):
+        return "the SSH client ({}) is this machine: pa-phone runs only in a login from elsewhere".format(words[0])
+    return None
+
+
+def tty_refusal(fds=(0, 1, 2)):
+    """Why the descriptors fds are not one terminal in this process group's foreground, or None."""
+    try:
+        names = {os.ttyname(fd) for fd in fds}
+        foreground = os.tcgetpgrp(fds[0]) == os.getpgrp()
+    except OSError:
+        return "stdin, stdout and stderr must be the login's terminal (one is not a terminal)"
+    if len(names) != 1:
+        return "stdin, stdout and stderr must be the same terminal"
+    if not foreground:
+        return "the terminal is not this process's foreground terminal"
+    return None
+
+
+def local_address(address):
+    """True when address is a loopback, unspecified or link-local address (IPv4 or IPv6, also inside an IPv4-mapped,
+    IPv4-compatible or 6to4 IPv6 address), or one of this machine's own (it can be bound here, with its %scope);
+    an address that does not parse counts as local (refused). A link-local address is on this machine's own link,
+    and without its scope it cannot be told from this machine's, so it is never "elsewhere"."""
+    import ipaddress
+    import socket
+    try:
+        ip = ipaddress.ip_address(address.split("%")[0])
+    except ValueError:
+        return True
+    inner = [ip]
+    if ip.version == 6:
+        compatible = ipaddress.IPv4Address(int(ip)) if 1 < int(ip) < 2 ** 32 else None  # ::a.b.c.d
+        inner += [v for v in (ip.ipv4_mapped, ip.sixtofour, compatible) if v]
+    if any(v.is_loopback or v.is_unspecified or v.is_link_local for v in inner):
+        return True
+    try:
+        family, _type, _proto, _name, sockaddr = socket.getaddrinfo(address, 0, 0, socket.SOCK_DGRAM, 0,
+                                                                    socket.AI_NUMERICHOST)[0]
+        s = socket.socket(family, socket.SOCK_DGRAM)
+    except OSError:
+        return True
+    try:
+        s.bind(sockaddr)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def phone_parent(ancs):
+    """True when the parent process (ancs[0]) is pa-phone: its program, or the script a Python runs, is named
+    pa-phone or pa_phone.py."""
+    words = str((ancs or [{}])[0].get("args") or "").split()
+    if not words:
+        return False
+    first = os.path.basename(words[0]).lower()
+    if first in PHONE_NAMES:
+        return True
+    if not re.match(r"^(python|python3|python3\.\d+)$", first):
+        return False
+    for w in words[1:]:
+        if w in ("-c", "-m") or w.startswith(("-c", "-m")):
+            return False
+        if not w.startswith("-"):
+            return os.path.basename(w) in PHONE_NAMES
+    return False
+
+
+def push_caller_refusal(env, ancs):
+    """check's and run's C0: strict, or the phone mode when the parent is pa-phone (its stdin the terminal; its
+    stdout is pa-phone's pipe)."""
+    if phone_parent(ancs):
+        return caller_refusal(env, ancs, mode="phone", tty=lambda: tty_refusal((0,)))
+    return caller_refusal(env, ancs)
 
 
 def ancestor_names(ancs, n=8):
@@ -1407,7 +1512,7 @@ def check_card(directory, space, card_id, env, ancs):
     in the space (git may fetch the remote branch into FETCH_HEAD to compare it)."""
     if is_queue_card(directory, card_id):
         return check_queue_card(directory, space, card_id, env, ancs)
-    why = caller_refusal(env, ancs)
+    why = push_caller_refusal(env, ancs)
     report = {"card": card_id, "ok": False, "refusal": None, "caller": {"ok": why is None, "why": why, "ancestors": ancestor_names(ancs)},
               "status": None, "done": False, "result": None, "facts": blank_facts(), "seen": None}
     s = Session(deadline=time.monotonic() + 55)
@@ -1654,7 +1759,7 @@ def run_push(space, card_id, answer, note, seen, env, ancs, deadline=None):
     """pa-push-main run, as (exit code, outcome). env and ancs (ancestors()) decide C0; there is no other way past it.
     deadline: time.monotonic() by which the run must end (default BUDGET from now)."""
     deadline = deadline or time.monotonic() + BUDGET
-    why = caller_refusal(env, ancs)
+    why = push_caller_refusal(env, ancs)
     if why:
         return 1, refused(Refused("C0", RUN_MSG.format(why)), answer)
     if not space:
@@ -2047,7 +2152,7 @@ def queue_context(directory, card):
 
 def check_queue_card(directory, space, card_id, env, ancs):
     """pa-push-main check of a pushing queue card (R2): read only, no lock, nothing written in the space."""
-    why = caller_refusal(env, ancs)
+    why = push_caller_refusal(env, ancs)
     report = {"card": card_id, "kind": "queue", "ok": False, "refusal": None,
               "caller": {"ok": why is None, "why": why, "ancestors": ancestor_names(ancs)},
               "status": None, "done": False, "result": None, "facts": {}, "options": [], "seen": None}

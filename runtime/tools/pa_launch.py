@@ -14,7 +14,8 @@ pa_guard, pa_suite, pa_run and pa_push ask the Finder on sys.meta_path (pa_tool_
 process.
 When the cache cannot be used, or pa_statusline.py cannot be loaded, the tool is compiled from source as before: the
 launcher never stops a command (the guard must still refuse what it refuses).
-Not here: pa-queue, pa-push-main and pa-push-allow (pa_queue.py, pa_push.py) are linked to their tools as before.
+Not here: pa-queue, pa-push-main and pa-push-allow (pa_queue.py, pa_push.py) are linked to their tools as before,
+and pa-phone to pa_phone.py (pa-push-main tells it by its parent's argv).
 """
 import importlib.util
 import os
@@ -28,7 +29,7 @@ TOOLS = os.path.dirname(os.path.realpath(__file__))
 COMMANDS = {}
 for _tool, _names in (
         ("pa", "pa-start pa-session pa-claude pa-codex pa-profile pa-peers pa-pass pa-cleanup pa-doctor pa-task pa-ledger "
-               "pa-decide pa-sync pa-core-check pa-stamp pa-restart pa-context"),
+               "pa-decide pa-sync pa-core-check pa-stamp pa-restart pa-context pa-slack-watch"),
         ("pa_hooks", "pa-gate pa-hooks pa-hook pa-full-suite pa-run pa-worktree pa-worktree-allow pa-worker pa-trust"),
         ("pa_costs", "pa-costs"),
         ("pa_places", "pa-places"),

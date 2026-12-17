@@ -144,9 +144,15 @@ D5_FORMS = [
     ("./runtime/tools/pa.py restart --dry-run",), ("env X=1 pa-restart",), ("cd x && pa-restart", "pa-restart"),
     ("sh -c 'pa-restart --now'", "pa-restart --now"), ("y=$(pa-restart --dry-run)", "pa-restart --dry-run"),
     ("pa-restart --space s --end-terminal --anyway",),  # t-037 J3
+    # the pa-phone row's word match: under a program that runs another command, a Python's script or -m
+    ("ssh box pa-restart",), ("ssh -tt box pa-restart --now",), ("hc exec -- pa-restart",), ("hc run pa-restart",),
+    ("script -q /dev/null pa-restart",), ("tmux new-session pa-restart",), ("python3 ~/.local/bin/pa-restart --now",),
+    ("python3 -m pa restart --space s",), ("ssh box python3 pa.py restart",),
 ]
+D5_ONE_WORD = ["ssh box 'pa-restart --now'", "ssh box 'cd x && pa-restart'"]  # a quoted word with spaces
 D5_ALLOWED = ["grep -n pa-restart README.md", "python3 runtime/tools/pa.py peers", "pa-peers --older",
-              "echo pa-restart", "man pa-restart-notes"]
+              "echo pa-restart", "man pa-restart-notes", "python3 -m pa peers",
+              "ssh box pa-peers", "hc exec -- pa-peers restart"]
 # t-041 J3: pa-context (set, and J4's fresh) is the person's; its hook subcommands run in the Project Agent's
 # session, never through a worker's Bash, so every pa-context subcommand is refused to a worker.
 D6 = ("Refused by the Project Agent's guard: {}. pa-context is the person's command (its other subcommands are the "
@@ -408,8 +414,10 @@ class T025Removed(unittest.TestCase):  # AC1.1, AC2.1, AC3.1, AC4.4, R10
         # t-070 J2's price fetch row: 262; its round 3, a dotted module, runpy and python -c naming the module: 266;
         # its round 6, the D7 scan in its own function, run only on a line that names pa-costs: 269;
         # t-133's pa-places write row (t-083 RL3): 275; t-136's D8 module and -c forms, in their own function: 288;
-        # a line naming the person's tools or grant files runs only as plain readers, in two functions: 350)
-        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 350)
+        # a line naming the person's tools or grant files runs only as plain readers, in two functions: 350;
+        # the pa-phone row: 353; pa-phone under ssh, hc exec/run and other runners, and a Python's -m or -c, its
+        # options read letter by letter: 376; the same word match for pa-restart: 386)
+        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 386)
 
 
 class HookGuard(unittest.TestCase):
@@ -909,6 +917,9 @@ class T037Restart(GuardTest):  # t-037 J2: workers never run pa-restart
             line, inner = form[0], form[-1]
             with self.subTest(line=line):
                 self.assertEqual(self.check(line), msg(D5, inner))
+        for line in D5_ONE_WORD:
+            with self.subTest(line=line):
+                self.assertEqual(self.check(line), D5.format(line))
 
     def test_d5_allowed(self):
         for line in D5_ALLOWED:
@@ -1327,6 +1338,110 @@ D7_SPLIT_FORMS = [("pa_co''sts prices fetch", "pa_costs prices fetch"), ("pa\\_c
                   ("sh -c \"pa_co''sts prices fetch\"", "pa_costs prices fetch"),
                   ("echo $(PA_CO\\STS prices fetch)", "PA_COSTS prices fetch"),
                   ("eval 'pa_\\\ncosts' prices fetch", "pa_costs prices fetch")]
+
+
+# pa-phone is the person's screen in their SSH login; a worker never runs it (its --link prints text only).
+D9 = ("Refused by the Project Agent's guard: {}. pa-phone is the person's screen in their own SSH login: a worker never "
+      "runs it (only --link, which prints the command and its link). Say in your report what the person should look "
+      "at. There is no override.")
+D9_FORMS = [
+    ("pa-phone",), ("pa-phone --space s --card d-1",), ("pa-phone --hint",), ("~/.local/bin/pa-phone",), ("PA-PHONE",),
+    ("python3 runtime/tools/pa_phone.py",), ("python3 -I ~/.config/herdr-pa/tools/pa_phone.py --space s",),
+    ("env X=1 pa-phone",), ("cd x && pa-phone", "pa-phone"),
+    ("sh -c 'pa-phone --space s'", "pa-phone --space s"), ("printf '1\\n' | pa-phone", "pa-phone"),
+    ("y=$(pa-phone --hint)", "pa-phone --hint"),
+    # under a program that runs another command, and as a Python's script, module or code
+    ("ssh -tt box pa-phone",),
+    ("mosh box -- pa-phone",), ("hc exec -- pa-phone",), ("hc run pa-phone",), ("script -q /dev/null pa-phone",),
+    ("python3 ~/.local/bin/pa-phone --space s",), ("python3 -I ~/.local/bin/pa-phone",), ("python3 -m pa_phone",),
+    ("cd ~/.config/herdr-pa/tools && python3 -m pa_phone", "python3 -m pa_phone"), ("python3 -mpa_phone",),
+    ("python3 -I -m pa_phone --space s",), ("python3 -W ignore ~/.local/bin/pa-phone",),
+    ("tmux new-session pa-phone",), ("xargs pa-phone",),
+    # a Python's options with their values attached or after them (-Wmodule is -W module, not -m odule)
+    ("python3 -Wmodule ~/.local/bin/pa-phone",), ("python3 -IWmodule ~/.local/bin/pa-phone",),
+    ("python3 -Xdev pa_phone.py",), ("python3 -IXdev -m pa_phone",), ("python3 -Im pa_phone",),
+    ("python3 --check-hash-based-pycs always pa_phone.py",),
+    ("env -i pa-phone ssh box ls",),  # pa-phone the program, a runner after it among its words
+]
+D9_ONE_WORD = ["ssh box 'pa-phone --space s'", "ssh -t box 'cd /tmp && pa-phone'",  # a quoted word with spaces:
+               "python3 -c 'import pa_phone; pa_phone.main()'"]  # shown as the line itself
+D9_ALLOWED = ["pa-phone --link", "pa-phone --link --space s --card d-1", "grep -n pa-phone README.md", "echo pa-phone",
+              "python3 -m unittest tests.test_pa_phone", "man pa-phone-notes",
+              "cat runtime/tools/pa_phone.py", "sed -n 1,9p runtime/tools/pa_phone.py",
+              "git add runtime/tools/pa_phone.py", "git commit -m 'pa-phone: words'", "python3 -m py_compile runtime/tools/pa_phone.py",
+              "python3 -I probe.py runtime/tools/pa_phone.py", "python3 -m unittest discover -s tests -p test_pa_phone.py",
+              "./runtime/tools/pa_phone.py --link", "env X=1 pa-phone --link --space s", "pa-phone --link | jq .link",
+              "python3 -m unittest tests.test_pa_phone tests.test_pa_guard", "git diff -- runtime/tools/pa_phone.py",
+              "git commit -m 'pa-phone: ssh box pa-phone --link'", "grep -rn 'ssh -tt box pa-phone' docs",
+              "hc send t2cr 'pa-phone --link printed the link'", "ssh box ls", "timeout -s KILL 60 ssh box ls",
+              "env -u X git status", "sudo -u me git status", "stdbuf -o0 grep -n pa-phone README.md",
+              "env -u X grep -rn 'ssh -tt box pa-phone' docs", "sudo -u me hc send t2cr 'pa-phone runs'",
+              "timeout -s KILL 60 python3 -m unittest tests.test_pa_phone",
+              "rsh box ls", "slogin box uptime"]
+# Under a program that runs the command it is given (ssh and the other runners, hc exec/run), any word or part of a
+# word of the command naming pa-phone, pa_phone or pa.py with the phone word refuses it: --link exempts nothing there.
+D9_RUNNER = [
+    "ssh -tt box 'pa-phone --link --space s && pa-phone --space s'", "ssh -tt box 'pa-phone; echo --link'",
+    "ssh -tt box pa-phone '#' --link", "ssh -tt box 'pa-phone --space s # --link'", "ssh box 'pa-phone --link --space s'",
+    "ssh -tt box pa-phone --link", "ssh -tt box 'pa-phone --link'",
+    "ssh -tt box 'cd ~/.config/herdr-pa/tools && python3 -m pa_phone'",
+    "ssh -tt box 'PYTHONPATH=~/.config/herdr-pa/tools python3 -m pa_phone'",
+    "ssh -tt box 'python3 -c \"import pa_phone; pa_phone.main()\"'", "ssh -tt box python3 -m pa_phone",
+    "ssh -tt box python3 -mpa_phone", "ssh -tt box 'python3 -Im pa_phone --link'", "ssh -tt box python3 pa_phone.py --link",
+    "ssh -tt box 'python3 ~/.config/herdr-pa/tools/pa.py phone'", "ssh -tt box python3 -m pa phone",
+    "ssh -tt box 'python3 -mpa phone'", "ssh -tt box \"pa-ph''one\"", "ssh -tt box 'pa-ph\\one'", "ssh -tt box PA-PHONE",
+    "ssh -tt box ~/.local/bin/pa-phone", "ssh -tt box 'cd ~/.config/herdr-pa/tools; python3 pa_phone.py'",
+    "ssh -tt box bash -lc pa-phone", "ssh -tt box 'sh -c pa-phone'", "nohup ssh -tt box 'python3 -m pa_phone'",
+    "env ssh -tt box pa-phone --link", "/usr/bin/ssh -tt box pa-phone --link", "ssh box cat pa-phone-notes.txt",
+    "mosh box -- python3 -m pa_phone", "autossh box 'pa-phone --link; pa-phone'", "script -q /dev/null python3 -m pa_phone",
+    "tmux new-session 'pa-phone --link; pa-phone'", "tmux send-keys -t x 'python3 -m pa_phone' Enter",
+    "screen -dm python3 -m pa_phone", "watch pa-phone --link", "setsid python3 -c 'import pa_phone'",
+    "hc exec -- python3 -m pa_phone", "hc exec -- sh -c 'pa-phone --link'", "hc run 'pa-phone --link; pa-phone'",
+    "hc exec -- sh -c 'pa-phone; true --link'", "sshpass -p x ssh -tt box pa-phone", "et box -c pa-phone",
+    # the direct local --link exemption is the program pa-phone's own: a Python running it is not exempt
+    "python3 -m pa_phone --link", "python3 runtime/tools/pa_phone.py --link", "python3 -c 'import pa_phone' --link",
+    "pa-phone --link; pa-phone", "pa-phone --link && pa-phone --space s",
+    # a launcher before the runner, its options' values (KILL, me, X) skipped: the runner is still found
+    "env -u X ssh -tt box pa-phone", "timeout -s KILL 60 ssh -tt box pa-phone", "sudo -u me ssh -tt box pa-phone",
+    "stdbuf -o0 ssh -tt box pa-phone", "stdbuf -o 0 ssh -tt box pa-phone", "env -u X -u Y ssh -tt box pa-phone",
+    "sudo -u me -- ssh -tt box pa-phone", "timeout -k 5 -s KILL 60 ssh box pa-phone", "exec -a x ssh box pa-phone",
+    "xargs -I{} ssh {} pa-phone", "caffeinate -t 60 ssh box pa-phone", "time -f %e ssh box pa-phone",
+    "nice -n 5 sudo -u me ssh box pa-phone", "sudo -u me hc exec -- pa-phone", "env -u X tmux new-session pa-phone",
+    "ionice -c 3 ssh box pa-phone", "doas -u me ssh box pa-phone", "chrt -f 10 ssh box pa-phone",
+    "unbuffer ssh box pa-phone", "rsh box pa-phone", "slogin box pa-phone", "rsh box python3 -m pa_phone", "env -u X ssh -tt box 'python3 -m pa_phone'",
+]
+D5_RUNNER = [
+    "ssh -tt box 'cd ~/.config/herdr-pa/tools && python3 -m pa restart'", "ssh -tt box python3 -m pa restart --now",
+    "ssh -tt box 'python3 -mpa restart'", "ssh -tt box 'python3 -c \"import pa; pa.main([\\\"restart\\\"])\"'",
+    "ssh -tt box 'python3 ~/.config/herdr-pa/tools/pa.py restart'", "ssh -tt box \"pa-re''start\"",
+    "ssh -tt box pa-restart --link", "ssh box cat pa-restart-notes.txt", "hc exec -- python3 -m pa restart",
+    "tmux new-session 'python3 -m pa restart'", "sshpass -p x ssh box pa-restart", "nohup ssh box 'pa-restart'",
+    "env -u X ssh -tt box pa-restart", "timeout -s KILL 60 ssh -tt box pa-restart", "sudo -u me ssh -tt box pa-restart",
+    "stdbuf -o0 ssh -tt box pa-restart", "sudo -u me ssh box 'python3 -m pa restart'", "doas -u me ssh box pa-restart",
+    "rsh box pa-restart", "slogin box pa-restart", "slogin box 'python3 -m pa restart'",
+]
+
+
+class PhoneRow(GuardTest):
+    def test_d9_forms(self):
+        for form in D9_FORMS:
+            line, inner = form[0], form[-1]
+            with self.subTest(line=line):
+                self.assertEqual(self.check(line), msg(D9, inner))
+        for line in D9_ONE_WORD:
+            with self.subTest(line=line):
+                self.assertEqual(self.check(line), D9.format(line))
+
+    def test_d9_allowed(self):
+        for line in D9_ALLOWED:
+            with self.subTest(line=line):
+                self.assertIsNone(self.check(line))
+
+    def test_under_a_runner(self):
+        for rows, lines in ((D9, D9_RUNNER), (D5, D5_RUNNER)):
+            for line in lines:
+                with self.subTest(line=line):
+                    self.assertIn(rows.split("{}")[1], self.check(line) or "")
 
 
 if __name__ == "__main__":

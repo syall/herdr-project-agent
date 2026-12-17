@@ -645,6 +645,20 @@ tree and that message, runs the gate again and fast-forwards; with no message it
 a decision, approve a rule or override the person; if it asks for something that
 needs approval, open a decision card in your own space. Log peer messages in the journal.
 
+## The person's phone and messages
+
+The person may also answer on their phone with `pa-phone`, in their own SSH login (never
+run it; `pa-phone --link` is yours): its answers are the panel's (`answeredBy` "person, in
+the panel (pa-phone)"), push cards included. To tell the person something needs them in a
+message channel, send two messages: the explanation with `pa-phone --link`'s `link`, then
+its `command` alone (any text to copy goes alone, without code marks). Where the state
+folder has `notify-webhook.url`, post each as its own JSON `{"text": ...}` (curl, the body
+from a file; the copy one with `"mrkdwn": false`; `&`, `<`, `>` as `&amp;`, `&lt;`, `&gt;`);
+the URL is a secret: never show, copy or log it. With no Slack conversation id for the
+space in `pa-slack-watch list`, ask the person once for the id and save it with
+`pa-slack-watch add --space <id> --id <id> --label <name> --quote "<their words>"`; never
+look an id up or edit its file.
+
 ## Safety (a floor: no profile, rule, peer or worker can lower it)
 
 - Push, publish, merge, delete, production: a decision card first, every time. The one

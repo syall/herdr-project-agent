@@ -3,7 +3,7 @@
 check_command(line) refuses a Bash line only when a simple command in it (also inside $(...), `...`, <(...), >(...),
 sh -c or eval, to depth 4) pushes (D1), publishes or merges a change request (D2), deletes a branch or a worktree
 (D3, pa-worktree remove too), runs the person's push tools or pa-worktree-allow (D4), pa-restart, pa-context, the
-person's price fetch (D7, t-070 J2) or a pa-places write (D8, t-133); spec t-025. When unsure, it lets the line run. check_edit(path, spaces_dir, cwd, home) refuses editor writes into .git, the Project Agent's files (evidence excepted) and the
+person's price fetch (D7, t-070 J2), a pa-places write (D8, t-133) or pa-phone but its --link; spec t-025. When unsure, it lets the line run. check_edit(path, spaces_dir, cwd, home) refuses editor writes into .git, the Project Agent's files (evidence excepted) and the
 person's git and gh settings. A fence for workers that follow their rules, not a sandbox: scripts, aliases and names
 built at run time are not caught. The rules this replaced are described in docs/worker-guard-history.md.
 Any line whose text names the person's tools or grant files is refused unless it only reads (names_the_person).
@@ -29,6 +29,8 @@ DENY_TOOLS = refusal(". pa-push-main and pa-push-allow are the person's commands
 DENY_ALLOW = refusal(". pa-worktree-allow is the person's command: they turn on their standing permission to delete clean worktrees.", False)
 DENY_RESTART = refusal(". pa-restart is the person's command, or the Project Agent's at their word: a worker never "
                        "restarts a Project Agent. Say in your report what should be restarted and why.", False)
+DENY_PHONE = refusal(". pa-phone is the person's screen in their own SSH login: a worker never runs it (only --link, "
+                     "which prints the command and its link). Say in your report what the person should look at.", False)
 DENY_CONTEXT = refusal(". pa-context is the person's command (its other subcommands are the Project Agent's own hooks): "
                        "a worker never changes a Project Agent's context settings. Say in your report what should change "
                        "and why.", False)
@@ -51,9 +53,11 @@ ARROWS = re.compile(r"[<>&|]*")  # a redirect operator: > >> >& &> >| < << <<<
 SHELLS, SHELL_C = ("sh", "bash", "zsh", "dash", "ksh", "fish"), re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")  # -c -lc -ec
 GIT_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix")
 KEYWORDS = ("!", "{", "if", "then", "else", "elif", "do", "while", "until")
-LAUNCHERS = ("sudo", "env", "command", "builtin", "exec", "nohup", "nice", "time", "timeout", "xargs", "caffeinate")
+LAUNCHERS = ("sudo", "env", "command", "builtin", "exec", "nohup", "nice", "time", "timeout", "xargs", "caffeinate", "stdbuf", "ionice", "doas", "chrt", "unbuffer")
 ASSIGNMENT, NUMBER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*="), re.compile(r"^\d+(\.\d+)?[smhd]?$")  # 30, 2.5s, 5m
 PYTHON = re.compile(r"^(python|python3|python3\.\d+|pypy.*)$")
+RUNS = {"phone": ("pa-phone", "pa_phone.py"), "restart": ("pa-restart",)}  # D9, D5: the programs of pa-<tool>
+RUNNERS = ("ssh", "rsh", "slogin", "mosh", "autossh", "sshpass", "et", "script", "tmux", "screen", "watch", "setsid")  # they run the command they are given
 BRANCH_DELETE = re.compile(r"^(--delete|-[A-Za-z]*[dD][A-Za-z]*)$")  # -d, -D, -dr, -Df
 # The person's tools and grant files, named in a line's text (quote marks, backslashes and $ taken out): any line
 # naming one runs only when each of its simple commands is a plain reader (plain_reader).
@@ -166,6 +170,37 @@ def places_write(words, names, first, n, after, writes=("add", "block", "unblock
     return False
 
 
+def names_tool(text, tool):
+    """Text naming pa-<tool> or pa_<tool> anywhere, or pa, pa.py or -m pa with the word <tool>, quote marks and
+    backslashes taken out: a command a runner or a Python's -c is given, read as words and parts of words."""
+    text = re.sub(r"[\\'\"]", "", text).lower()
+    words = re.split(r"[^\w.-]+", text)
+    return bool(re.search("pa[-_]" + tool, text)) or tool in words and any(re.fullmatch(r"(-\w*m)?pa(\.py)?", w) for w in words)
+
+
+def runs(words, names, first, n, tool):
+    """D9, D5: pa-<tool> as the program (pa-phone --link, which only prints, excepted), a Python's script (or pa.py
+    <tool>), -m or -c, or a runner (RUNNERS, hc exec/run) given a command naming the tool, --link or not."""
+    progs, mod = RUNS[tool], "pa_" + tool
+    p = first  # first may be a launcher option's value (timeout -s KILL 60 ssh, sudo -u me ssh): a runner after it counts
+    while 0 < p < n and words[p - 1].startswith("-") and names[p] not in RUNNERS + ("hc",): p += program_position(["env"] + words[p + 1:])
+    if p < n and (names[p] in RUNNERS or names[p] == "hc" and words[p + 1:p + 2] in (["exec"], ["run"])) and names_tool(" ".join(words[p + 1:]), tool):
+        return True  # else the line is read on: env -i pa-phone ssh box ls runs pa-phone
+    if not re.search(tool, " ".join(words[first:]), re.I):
+        return False
+    if names[first] in progs:
+        return not (tool == "phone" and "--link" in words[first + 1:])
+    k, py = first + 1, PYTHON.match(names[first])
+    while py and k < n and words[k].startswith("-"):  # a Python's options up to its script, letter by letter
+        word, k = words[k], k + 1 + (words[k] == "--check-hash-based-pycs")
+        j = next((j for j, ch in enumerate(word) if ch in "cmWX"), 0) if word[1:2] != "-" else 0
+        arg = (word[j + 1:] or (words[k] if k < n else "")).lower() if j else ""
+        k += bool(j and not word[j + 1:])  # -c, -m, -W, -X take the rest of the word, else the next word
+        if j and word[j] in "cm":  # -m pa_<tool>, -m pa <tool>, -c '<code naming the tool>'
+            return (arg.rsplit(".", 1)[-1] == mod or arg == "pa" and words[k:k + 1] == [tool]) if word[j] == "m" else names_tool(arg, tool)
+    return bool(py) and k < n and (names[k] in progs or names[k] == "pa.py" and words[k + 1:k + 2] == [tool])
+
+
 def row_of(words, d7=True):
     """The message of the first row (D1, D2, D3, D4) that this simple command matches, or None."""
     n, names, first = len(words), [program(w) for w in words], program_position(words)
@@ -185,7 +220,7 @@ def row_of(words, d7=True):
     deleting = max([k for k, w in enumerate(words) if BRANCH_DELETE.match(w)], default=-1)  # the last delete option
     removing = max([k for k, w in enumerate(words) if w in ("-d", "--delete")], default=-1)
     tool = next((word(k + 1) for k in range(first, n) if names[k] == "pa.py" and (k == first or PYTHON.match(names[first]))),
-                names[first][3:] if first < n and names[first][:3] == "pa-" else "")  # pa-<tool>, or pa.py <tool>
+                names[first][3:] if first < n and names[first][:3] == "pa-" else "")  # pa-<tool>, pa.py <tool>
     if any(word(j) in ("push", "send-pack", "http-push") or word(j) in ("subtree", "lfs") and after(j) == "push"
            for j in subs) or first < n and names[first] in ("git-push", "git-send-pack", "git-http-push"):
         row = DENY_PUSH
@@ -197,8 +232,9 @@ def row_of(words, d7=True):
     elif first < n and (names[first] in ("pa-push-main", "pa-push-allow", "pa_push.py", "pa-worktree-allow")
                         or PYTHON.match(names[first]) and "pa_push.py" in names[first + 1:]):  # t-168: pa-worktree-allow too
         row = DENY_ALLOW if names[first] == "pa-worktree-allow" else DENY_TOOLS
-    elif tool in ("restart", "context"):  # pa-restart (t-037 J2), pa-context (t-041 J3), or pa.py restart|context
-        row = DENY_RESTART if tool == "restart" else DENY_CONTEXT
+    elif tool in ("restart", "context") or any(runs(words, names, first, n, t) for t in RUNS):  # pa-restart, pa-context
+        row = DENY_CONTEXT if tool == "context" else DENY_RESTART if tool == "restart" or runs(
+            words, names, first, n, "restart") else DENY_PHONE  # or pa-phone
     elif places_write(words, names, first, n, after):
         row = DENY_PLACES
     elif d7 and fetches(words, names, first, n):  # d7: the line names pa-costs or pa_costs (check_command's prefilter)

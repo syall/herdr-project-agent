@@ -352,6 +352,54 @@ push it yourself with one click in the panel.
   or delete the file. It applies at the next check: open push cards show the refusal. Nothing
   else needs undoing.
 
+## Answering from a phone (`pa-phone`)
+
+`pa-phone` is a plain line-by-line screen for the Project Agents of the machine it runs on, made for a phone's
+browser terminal over SSH (only machines you reach directly; not this Mac's own panel). It lists the agents (status,
+open cards, the end of the space id); for one agent it shows its last reply (from its Claude transcript, else its
+screen), sends it one typed line (`hc send <terminal> -- <text>`, after `send? y/n`), and lists and answers its open
+cards. Every answer is a number or one letter (`b back  h home  r refresh  q quit`), then Enter; spaces, case and one
+trailing `.` are ignored, so autocorrect does no harm. No arrow keys, Tab, Esc or Ctrl are needed, and nothing clears
+the screen or uses colour.
+
+- **Answers are the panel's.** A card is written as the panel writes it, with `answeredBy` `person, in the panel
+  (pa-phone)`, and the Project Agent gets the panel's notice. A push card (or a queue card that pushes) runs
+  `pa-push-main check` and then `run` with the panel's arguments; pa-phone never writes a push card itself. A push
+  card, and a card that deletes worktrees or closes workers, needs a fresh 4-digit code typed back; any other answer
+  needs `y`. Input typed ahead is dropped before each confirm.
+- **Only you, in your own SSH login.** It starts only with no agent among its parents or in its environment, outside
+  any Herdr terminal, under `sshd`, with stdin, stdout and stderr the login's terminal in the foreground, and from a
+  client that is not the machine itself; otherwise it exits 3 having read nothing. `pa-push-main` accepts that same
+  check only when pa-phone started it; with any other parent it keeps the panel's check. The worker guard refuses a
+  line that runs pa-phone, or names it in the command given to ssh, hc exec and the other programs that run one; only
+  `pa-phone --link` itself, run directly, is allowed.
+- **The link.** `pa-phone --link [--space ID [--card ID]]` prints `{"link", "command", "why"}`. The link comes from
+  the profile's `phoneLink` (`{"host": "<pattern of this machine's name>", "url": "<template with {host} and
+  {cmd}>"}`); without one, or where this machine's name does not match, `link` is null and `why` says so. The Project
+  Agent sends you the explanation with the link, then the command alone in its own message, so you can copy it whole.
+  Where a space's state folder has `notify-webhook.url`, it posts both to that incoming webhook.
+- **Slack conversation ids.** `pa-slack-watch add --space ID --id C… --label TEXT --quote "<your words>"` saves an id
+  you gave (`~/.config/herdr-pa/slack-watch.json`, mode 600; one id belongs to one space); `pa-slack-watch list
+  [--space ID]` prints them. It takes only the id itself (`C`, `D` or `G`, then 8 to 11 capitals or digits), never a
+  name or a link.
+- **A login hint (optional).** `pa-phone --hint` prints at most 6 lines when something waits (open cards, tasks done
+  in the last 24 h), from files only, and nothing otherwise. To see it at each SSH login, add this line to `~/.zshrc`
+  yourself:
+
+  ```sh
+  [[ -o interactive && -t 0 && -t 1 && -n $SSH_TTY ]] && (( $+commands[pa-phone] )) && pa-phone --hint
+  ```
+
+Limits:
+- It is a fence, not a wall: an agent elsewhere with your SSH credentials could open a real SSH session and read the
+  code off the screen, as it could already get past the panel's check with `hc exec`. The worker guard refuses it to
+  workers that follow their rules.
+- It refuses inside tmux or screen started by a login script (their server has no `sshd` parent): run it in the plain
+  login.
+- A link opens your SSH web page, which shows the command and runs it only after its own security prompt. It was
+  tried on a phone (a link running `hc ls`) and works after that prompt; if the page does not open, the copied command
+  works in any SSH session.
+
 ## Worktree cleanup
 
 **Worktree cleanup.** `pa-worktree check --open-cards` puts every worktree whose job is over on one

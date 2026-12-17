@@ -61,7 +61,7 @@ HOME = os.path.expanduser("~")
 ROOT = os.environ.get("HERDR_PA_HOME") or os.path.join(HOME, ".config", "herdr-pa")
 APP = os.environ.get("HERDR_APP_HOME") or os.path.join(HOME, ".config", "herdr-app")
 CLAUDE_HOME = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
-ID = re.compile(r"^[A-Za-z0-9_-]+$")
+ID = re.compile(r"^[A-Za-z0-9_-]+\Z")  # \Z: `$` would match before a final newline
 
 
 class Problem(Exception):
@@ -6629,6 +6629,87 @@ def pushing_queue_card(card):
     return isinstance(card, dict) and card.get("kind") == "queue" and isinstance(q, dict) and isinstance(q.get("push"), dict)
 
 
+def is_push(card):
+    """A card whose answer runs pa-push-main (the panel's isPush): a push object, kind push, or a queue card that
+    pushes. A push array counts too, as JavaScript's typeof "object" takes one."""
+    return isinstance(card, dict) and (isinstance(card.get("push"), (dict, list)) or card.get("kind") == "push"
+                                       or pushing_queue_card(card))
+
+
+CARD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")  # a card file's name; never a leading `-`; \Z: no final newline
+
+
+def decide_rule(directory, rule_id, decided, change, at=None):
+    """Sets proposed rule `rule_id` to `decided` (active or declined) with a history entry by the person, as a rule
+    card's answer does (pa-decide, the panel, pa-phone). A rule that is not proposed is left as it is."""
+    rules_path = os.path.join(directory, "rules.json")
+    rules = read_json(rules_path) or {}
+    for r in rules.get("rules", []):
+        if r.get("id") == rule_id and r.get("status") == "proposed":
+            r["status"] = decided
+            r.setdefault("history", []).append({"at": at or now(), "by": "person", "change": change})
+    if rules.get("rules") is not None:
+        write_json(rules_path, rules)
+
+
+def panel_notice(card_id, card):
+    """The notice the panel sends the Project Agent after it writes an answer (not a push card's); the words on one
+    line, cut at 400 characters (the panel's oneLine)."""
+    if is_other(card):
+        return 'decision {} answered Other, in the person\'s own words: "{}"'.format(card_id, words_cut(card.get("note"), 400))
+    return "decision {} answered".format(card_id)
+
+
+PHONE_BY = "person, in the panel (pa-phone)"
+
+
+def answer_card(directory, card_id, label, note, shown_text):
+    """The panel's answer write (answerDecision), for pa-phone: under an exclusive lock of the card file, the file
+    must still read `shown_text` (the copy the person saw) and be open; a push card is refused (pa-push-main answers
+    it); `label` must be on the card, or Other (any case) with the person's words in `note` (1..OTHER_MAX after
+    trim). Writes status, answer, note, answered and answeredBy PHONE_BY (Other adds other: true). Returns the card.
+    No journal line and no rule change here (the caller decides the rule, as the panel does)."""
+    if not isinstance(card_id, str) or not CARD_ID.match(card_id):
+        raise Problem("invalid card id: {!r}".format(card_id))
+    path = os.path.join(directory, "decisions", card_id + ".json")
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise Problem("no card file {} (or it is a link); nothing was written".format(card_id))
+    with open(path, "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, ValueError):
+            text = None
+        if text != shown_text:
+            raise Problem("the card changed; reloaded. Nothing was written")
+        try:
+            card = json.loads(text)
+        except ValueError:
+            raise Problem("the card file is not valid JSON; nothing was written")
+        if not isinstance(card, dict):
+            raise Problem("the card file is not a card; nothing was written")
+        if is_push(card):
+            raise Problem("a push card is answered by pa-push-main; nothing was written")
+        if card.get("status") != "open":
+            raise Problem("this card was already answered; nothing was written")
+        stamp = now()
+        if isinstance(label, str) and label.strip().lower() == OTHER.lower():
+            words = str(note or "").strip()
+            if not words:
+                raise Problem("an Other answer needs your own words")
+            if len(words) > OTHER_MAX:
+                raise Problem(OTHER_TOO_LONG)
+            card.update(status="answered", answer=OTHER, other=True, note=words, answered=stamp, answeredBy=PHONE_BY)
+        else:
+            if not any(isinstance(o, dict) and o.get("label") == label for o in card.get("options") or []):
+                raise Problem("that option is no longer on the card; nothing was written")
+            card.update(status="answered", answer=label, note=str(note or "").strip() or None, answered=stamp,
+                        answeredBy=PHONE_BY)
+        put_card(directory, card_id, card)
+    return card
+
+
 def push_card_lock(directory):
     """The space's push lock (<space>/.push.lock, as pa_push.push_lock takes it): every write of a push card holds
     it, so pa-decide never writes one while pa-push-main runs. Returns the open file; close it to unlock."""
@@ -6655,7 +6736,7 @@ def cmd_decide(args):
     card = read_json(path)
     if not card:
         raise Problem("no decision card {}".format(args.card))
-    if not (card.get("push") or card.get("kind") == "push" or pushing_queue_card(card)):
+    if not is_push(card):  # the panel's test; a push card is read and written under the push lock
         return decide_card(directory, path, args)
     lock = push_card_lock(directory)
     try:
@@ -6687,7 +6768,7 @@ def decide_card(directory, path, args):
             raise Problem("a card that deletes a worktree is answered in the panel, not in conversation")
         if card.get("kind") == "worktrees":
             raise Problem("a card that deletes worktrees is answered in the panel, not in conversation")
-        if card.get("push") or card.get("kind") == "push":
+        if is_push(card) and not pushing_queue_card(card):
             raise Problem("a push card is answered in the panel, not in conversation (its answer runs the push)")
         if pushing_queue_card(card):
             raise Problem("a queue card that pushes is answered in the panel, not in conversation (its answer runs the push)")
@@ -6716,14 +6797,7 @@ def decide_card(directory, path, args):
         lower = "" if match == OTHER else str(match).lower()
         decided = "active" if lower.startswith("approve") else "declined" if lower.startswith("decline") else None
         if card.get("rule") and decided:
-            rules_path = os.path.join(directory, "rules.json")
-            rules = read_json(rules_path) or {}
-            for r in rules.get("rules", []):
-                if r.get("id") == card["rule"] and r.get("status") == "proposed":
-                    r["status"] = decided
-                    r.setdefault("history", []).append({"at": stamp, "by": "person", "change": ("approved" if decided == "active" else "declined") + " in conversation"})
-            if rules.get("rules") is not None:
-                write_json(rules_path, rules)
+            decide_rule(directory, card["rule"], decided, ("approved" if decided == "active" else "declined") + " in conversation", stamp)
     write_card(directory, path, card)  # in decisions/: one that was archived comes back
     with open(os.path.join(directory, "journal.jsonl"), "a") as journal:
         journal.write(json.dumps({"at": stamp, "by": "orchestrator", "trigger": "conversation", "task": card.get("task"), "decision": args.card,
@@ -6732,6 +6806,80 @@ def decide_card(directory, path, args):
     print("{} {} ({}).".format(args.card, what, card["answeredBy"]))
     if after:
         print(after)
+
+
+# ---- pa-slack-watch: the Slack conversation ids the person gave, per space ----------------------------------------
+# ~/.config/herdr-pa/slack-watch.json, mode 600: {"version": 1, "spaces": {"<space id>": [{"id", "label", "added",
+# "quote"}]}}. Written only by `pa-slack-watch add`, with the id exactly as the person gave it; never looked up.
+SLACK_ID = re.compile(r"[CDG][A-Z0-9]{8,11}")  # a channel, DM or group conversation id (ASCII only)
+CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+SLACK_LABEL_MAX = 80
+
+
+def slack_watch_path():
+    return os.path.join(ROOT, "slack-watch.json")
+
+
+def slack_watch_read(path):
+    """(text, document) of the list; a missing file is (None, empty list). Refuses a link, bad JSON or another shape."""
+    if os.path.islink(path):
+        raise Problem("{} is a symbolic link; nothing was written".format(path))
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None, {"version": 1, "spaces": {}}
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        raise Problem("{} is not valid JSON; fix it by hand. Nothing was written".format(path))
+    spaces = doc.get("spaces") if isinstance(doc, dict) else None
+    if not (isinstance(doc, dict) and doc.get("version") == 1 and isinstance(spaces, dict)
+            and all(isinstance(v, list) and all(isinstance(e, dict) and isinstance(e.get("id"), str) for e in v)
+                    for v in spaces.values())):
+        raise Problem("{} does not have the shape {{\"version\": 1, \"spaces\": {{...}}}}; nothing was written".format(path))
+    return text, doc
+
+
+def cmd_slack_watch(args):
+    path = slack_watch_path()
+    if args.action == "list":
+        _text, doc = slack_watch_read(path)
+        spaces = doc["spaces"]
+        if args.space:
+            spaces = {args.space: spaces.get(args.space, [])}
+        print(json.dumps(spaces, indent=2))
+        return 0
+    space, conv = (args.space or "").strip(), (args.id or "").strip()
+    if not CARD_ID.match(space) or os.path.islink(os.path.join(ROOT, "spaces", space)) \
+            or not os.path.isfile(os.path.join(ROOT, "spaces", space, "agent.json")):
+        raise Problem("no space {!r} on this machine; nothing was written".format(space))
+    if not SLACK_ID.fullmatch(conv):
+        raise Problem("{!r} is not a conversation id (C, D or G, then 8 to 11 capital letters or digits): give the id "
+                      "itself, not a name, link or user id. Nothing was written".format(conv[:100]))
+    label, quote = (args.label or "").strip(), (args.quote or "").strip()
+    if not label or len(label) > SLACK_LABEL_MAX or CONTROL.search(label):
+        raise Problem("--label needs 1 to {} characters and no control characters".format(SLACK_LABEL_MAX))
+    if len(quote) < 2 or CONTROL.search(quote.replace("\n", " ")):
+        raise Problem("--quote needs the person's own words that gave the id")
+    os.makedirs(ROOT, exist_ok=True)
+    with open(os.path.join(ROOT, ".slack-watch.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        text, doc = slack_watch_read(path)
+        for other, entries in doc["spaces"].items():
+            if any(e.get("id") == conv for e in entries):
+                if other == space:
+                    print("{} is already listed for space {}; nothing changed.".format(conv, space))
+                    return 0
+                raise Problem("{} is already listed for space {}: one id belongs to one space. Nothing was written".format(
+                    conv, other))
+        doc["spaces"].setdefault(space, []).append({"id": conv, "label": label, "added": now(), "quote": quote})
+        again = slack_watch_read(path)[0]
+        if again != text:
+            raise Problem("{} changed while it was read; try again. Nothing was written".format(path))
+        write_json(path, doc)  # write_text's mkstemp file is mode 600 from its creation
+    print("Saved {} ({}) for space {}.".format(conv, label, space))
+    return 0
 
 
 def stamp_script():
@@ -6919,6 +7067,18 @@ def main():
         if not args.withdraw and not args.answer:
             raise Problem("give --answer LABEL --quote TEXT, or --withdraw --why TEXT")
         return cmd_decide(args)
+    if kind == "pa-slack-watch":
+        parser.description = ("The Slack conversation ids the person gave, per space (slack-watch.json). add: save one "
+                              "(the id itself, with the person's words); list: print them (read-only).")
+        parser.add_argument("action", choices=("add", "list"))
+        parser.add_argument("--space", required=sys.argv[1:2] == ["add"])
+        parser.add_argument("--id")
+        parser.add_argument("--label")
+        parser.add_argument("--quote")
+        args = parser.parse_args()
+        if args.action == "add" and not (args.id and args.label and args.quote):
+            raise Problem("add needs --space, --id, --label and --quote")
+        return cmd_slack_watch(args)
     if kind == "pa-sync":
         parser.add_argument("--on", required=True, help="the machine's name in `hc machine ls`")
         parser.add_argument("--dry-run", action="store_true")
@@ -6973,7 +7133,7 @@ def main():
         parser.add_argument("--dirty", action="store_true", help="the checkout had uncommitted changes")
         parser.add_argument("--synced-from", help="the machine pa-sync copied from")
         return cmd_stamp(parser.parse_args())
-    raise Problem("invoke as pa-start, pa-session, pa-claude, pa-codex, pa-profile, pa-peers, pa-pass, pa-cleanup, pa-doctor, pa-task, pa-ledger, pa-decide, pa-sync, pa-core-check, pa-stamp, pa-restart or pa-context")
+    raise Problem("invoke as pa-start, pa-session, pa-claude, pa-codex, pa-profile, pa-peers, pa-pass, pa-cleanup, pa-doctor, pa-task, pa-ledger, pa-decide, pa-slack-watch, pa-sync, pa-core-check, pa-stamp, pa-restart or pa-context")
 
 
 if __name__ == "__main__":
