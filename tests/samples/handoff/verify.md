@@ -7,7 +7,7 @@ You report; you never fix.
 2. Failing-first: the tests of <C1> fail at <C0> with the tests overlay and pass at HEAD (pa-run, --local only where a test needs this Mac; say where each ran) -> verify-j2-failing-first.out.
 3. No mutations: this handoff names none (the default). A test gap you find is a Recorded limit, never a Must fix, unless the spec or plan names it.
 4. Each verification point in plan.md: met or not, with the proof.
-Must-fix bar: breaks a requirement, the plan, a verification point, safety or security. Else Recorded limit or Nit: the fix that follows fixes every finding.
+Must-fix bar: breaks a requirement, the plan, a verification point, or safety or security within the `Done when` threat model. Else Recorded limit or Nit: the fix that follows fixes every finding.
 Append a section headed exactly '## Round 1 verify j2' to VERIFY.md; end each file with 'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'. No other heading starts a round (subsections use '###'); each finding is one line '- F<n> [Must fix|Recorded limit|Nit] <text>'.
 Evidence folder: <EV>.
 

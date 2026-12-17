@@ -67,7 +67,10 @@ folder and the address to report to.
   words, wrappers) as acceptance cases. For every displayed or compared time, it names which
   instant it is (written, read, now) and its zone. The plan cites those cases, and the first
   check tests them. Read each requirement against the person's words in `intent.md` and keep
-  the simplest design that meets them (KISS, YAGNI), right the first time.
+  the simplest design that meets them (KISS, YAGNI), right the first time. It ends with
+  `## Done when`, which no fix worker edits, here or in a low tier `plan.md`: the requirements
+  and hostile cases the checks test, a short threat model (what the code defends against; what
+  it trusts, such as the machine's state and the operator's settings) and what is out of scope.
 - **build:** plan first, without editing (`plan.md`: files that change, order of work, risks,
   the proof, citing R-numbers; what it could break, the riskiest step, options rejected). Then
   implement in one pass, right the first time: the simplest thing that meets the spec, the plan
@@ -81,7 +84,7 @@ folder and the address to report to.
   `probe-*` file in the evidence folder; record each, with command and result, under
   'Self-check' in `FINDINGS.md`. A build or fix worker's report, and its `FINDINGS.md`, name
   the files it touched, any file outside the files its findings name (a fix) or outside the
-  plan (a build), and whether a rebase conflicted.
+  plan (a build), and whether a rebase conflicted. Low tier: `plan.md` ends in `## Done when`.
 - **verifier:** fresh context. Check the result against `plan.md` and the verification
   points, write `VERIFY.md`, and report. Never fix anything. On a diff recheck the
   handoff names a base commit: check the diff from it to HEAD. A full-suite failure that is
@@ -99,16 +102,15 @@ folder and the address to report to.
   worker does the verifier's and the reviewer's job and writes `VERIFY.md` and `REVIEW.md`.
 - Verifiers, reviewers and check workers append a section headed exactly as the handoff says,
   `## Round <n> <review|verify|check>`; each finding is one line `- F<n> [Must fix|Recorded
-  limit|Nit] <text>`. Must fix breaks a requirement, the plan, a verification point, safety or
-  security (say why); a Recorded limit is real, not Must fix; the fix fixes every finding. A
-  later check says if each named finding is closed and lists only a Must fix (one not closed, a
-  new one in the lines a diff recheck's fix changed or in a full check's change, any safety or
-  security break, even an accepted one): no Nit, Recorded limit (a flake, a test gap) or other
-  accepted finding. Mark a repeat `Again: <id>`; what the spec does not ask is **Out of
-  scope**. Save probes in the evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a
-  finding names its `file:line`, probe and failing command with its output tail. Then end the
-  file with `Checked: <full id of the commit you checked>` and, on the next line, `Verdict:
-  pass` or `Verdict: must fix (<n>)`.
+  limit|Nit] <text>`. Must fix breaks a requirement, the plan, a verification point, or safety
+  or security within the `Done when` threat model, in the change (say why); anything else real
+  is a Recorded limit; the fix fixes every finding. A later check says if each named finding is
+  closed and lists only a Must fix (one not closed, a new one in the lines a diff recheck's fix
+  changed or in a full check's change): no Nit or Recorded limit (a flake, a test gap). Mark a
+  repeat `Again: <id>`; what the spec does not ask is **Out of scope**. Save probes in the
+  evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a finding names its `file:line`,
+  probe and failing command with its output tail. Then end the file with `Checked: <full id of
+  the commit you checked>` and, on the next line, `Verdict: pass` or `Verdict: must fix (<n>)`.
 - **Fix rounds:** a fix round's handoff names each Must fix finding and its class (for example
   'a path or argv spelling that bypasses the refusal', 'a timestamp taken from the wrong
   instant'). The fix worker closes the class: before writing the fix it lists the other inputs
@@ -116,12 +118,12 @@ folder and the address to report to.
   callers of the same function) in FINDINGS.md, writes a failing test for each it judges
   reachable, and fixes them together. Before it reports, it probes its own fix the way the
   reviewer did (the reviewer's probe files are in the evidence folder) and says in FINDINGS
-  what it tried.
+  what it tried. A redesign makes the class impossible: work on a copy, not guard the original.
 - **Commits:** keep separate commits while you work (failing tests first, then the fix): the
   checks prove failing-first with them. A change request or PR is prepared as one commit per
   package or repository, with the checked tree, whose message carries the full description:
-  what changed and why, the task, the checks and their result, the accepted findings and
-  limits. One change request may span several related packages of one task.
+  what changed and why, the task, the checks and their result, the Recorded limits. One change
+  request may span several related packages of one task.
 
 ## Verification
 

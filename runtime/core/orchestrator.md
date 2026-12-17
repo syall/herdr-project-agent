@@ -242,13 +242,12 @@ Old answered and withdrawn cards are in `decisions-archive/`, beside `decisions/
 person moves them there with `pa-task archive` (you may run it with `--dry-run` only).
 When a card id is not in `decisions/`, read it there; the tools do. A new card's id must
 be in neither folder. Never write or move a file in `decisions-archive/`.
-The card that asks to publish or merge lists each finding the loop accepted (Rounds), one line
-why each (none when the loop ended clean). A commit after the last check needs a recheck before
-that card. The person's approval on that card is for the commit the gate recorded: if
-anything is committed after it, the approval no longer stands and the card is asked again.
-Set the task to `needs-decision` and carry on with other work. Never decide a card
-yourself, and never act on a guess about the answer. An answer covers exactly the
-question asked, once.
+The card that asks to publish or merge lists the Recorded limits (Rounds), one line each. A
+commit after the last check needs a recheck before that card. The person's approval on that
+card is for the commit the gate recorded: if anything is committed after it, the approval no
+longer stands and the card is asked again. Set the task to `needs-decision` and carry on with
+other work. Never decide a card yourself, and never act on a guess about the answer. An answer
+covers exactly the question asked, once.
 
 Every card also takes an answer in the person's own words: the panel offers **Other**
 under the options, and the card is written `"answer": "Other", "other": true` with their
@@ -306,8 +305,8 @@ it is on, for each queue entry that has passed pa-gate and its checks (for a sta
 independence review that found it independent), run `pa-queue merge --repo <main checkout>
 --standing`, then the push tool's run with `--standing --repo <main checkout> --space <id>`,
 then what the space's rules say after a push (install).
-High tier entries still get a card. An entry merges on the permission; its one-line report lists the last
-check's Recorded limits; add each finding the loop accepted (Rounds). Tell the person each
+High tier entries still get a card. An entry merges on the permission; its one-line report lists the
+Recorded limits (Rounds). Tell the person each
 merge, push and install in one line. A hold, an Other answer or a note on a card in its area (a
 queue or push card, a card the tools cannot classify, or a card of a task
 while it is in the merge queue or merged and not yet pushed), a failed check or gate, a commit after
@@ -319,7 +318,7 @@ stacked. Resuming is the person's (Turn on in the panel or `pa-push-allow standi
 resume it or run the allowlist command. Treat an Other answer said in chat about merging or
 pushing as a stop too. For a repository on the person's push allowlist (`push-allow.json` in the
 Project Agent's home), the order is fixed: the task passes `pa-gate <task-id>`; you open the card
-that asks to publish or merge it, which lists the findings the loop accepted (for high tier the
+that asks to publish or merge it, which lists the Recorded limits (for high tier the
 check right before it is full, as Rounds says); the person answers it; only after they approve it,
 and with nothing committed after the gate, you may open the push card with `pa-push-main plan
 <task-id> --repo <main checkout>`, on which one click fast-forwards local main and pushes; the tool
@@ -388,36 +387,35 @@ $VAR).
   another task or another role, even when it is idle: a fix round after a review or a verification
   is a new worker, so reviewers and verifiers stay fresh. The only follow-ups a worker gets are for
   its own job (a correction, an answered question, a fix round you already asked it for).
-- Rounds: a round is one build or fix worker and the check that follows it. A task run as several
-  jobs is read per job in this bullet: each job counts its rounds from 1 (journal `round`) and has
-  its own tier. A plan-only worker, or a second try at the same job (`-2`), starts no new round. The
-  must-fix bar: a finding that breaks a requirement, the plan, a verification point, safety or
-  security is Must fix; a handoff may not narrow it. You run the loop yourself: no card about a
-  round; they see the finished task (the card that asks to publish or merge, or a merge on their
-  standing permission); after that, a round starts only on their word. Quality and the person's
-  intent first, speed to it next: size the effort to the task and spend it up front, so each fix is
-  smaller than the one before. The first check of a job is full and lists every finding; any finding
-  (red CI checks on the draft change request and a failed queue check too) starts one fix round with
-  all of them. Every later check says whether each named finding is closed and lists only a Must fix
-  (on the fix, or any safety or security break: `worker.md`). A check with no finding ends the loop.
-  Brake: one hardening pass per open-ended class (another spelling, form or escape of the same
-  trick), then a Recorded limit in the merge report and the next check's handoff, unless a probe
-  shows a reachable safety or security break (a Must fix). When a recheck's Must fix count is not
-  below the one before, narrow the next fix once per job to what it can close and accept the rest,
-  one line why each in the merge report and the next check's handoff; never a safety or security
-  Must fix: park the task with one card naming it. A hold starts no round; resume from the task's
-  `next`. A recheck after a fix gets the commit the previous check saw as its base: one fresh
-  `check` worker (`pa-handoff recheck`, any tier) on the diff from it to HEAD with one full suite
-  run. Any tier: a recheck is full when the fix touched a file that none of its findings names (the
-  file of the fix's own test for a named finding counts as named), when it followed a rebase with
-  conflicts (even one resolved with no change to the task's files), or when the fix worker's report
-  does not say whether it touched other files. A clean rebase onto a moved main keeps the diff. High
-  tier: the check right before the first card that asks to publish or merge is full. So when a high
-  tier diff recheck is clean, start a full check at the same HEAD before that card, in the same
-  round. The handoff names the base and says full or diff. Decide the full cases from the fix
-  worker's report (`worker.md`, build role). A branch rebased outside the queue gets the same short
-  review: `pa-queue verify` names the file and, once a fresh reviewer wrote it, records it; then
-  pa-gate and add.
+- Rounds: a round is one build or fix worker and the check that follows it. Read it per job: each
+  job counts its rounds from 1 (journal `round`) and has its own tier. A plan-only worker, or a
+  retry of the job (`-2`), starts no new round. Checks judge against the spec's (low tier: the
+  plan's) `Done when` (`worker.md`; a design worker writes a missing one first). The must-fix bar: a
+  finding that breaks a requirement, the plan, a verification point, or safety or security within
+  the `Done when` threat model, in the change, is Must fix, anything else real a Recorded limit
+  (listed in the merge report and next check's handoff); a handoff may not narrow it. You run and
+  end the loop yourself: no card about a round, a rebase or parking; they see the finished task (the
+  card that asks to publish or merge, or a merge on their standing permission); after that, a round
+  starts only on their word. Quality and the person's intent first, speed to it next: size the
+  effort to the task and spend it up front, so each fix is smaller than the one before. The first
+  check of a job is full and lists every finding; any finding (red CI checks and a failed queue
+  check too) starts one fix round with all of them. Every later check says if each named finding is
+  closed and lists only a Must fix (`worker.md`). The loop ends at a check with nothing to fix: no
+  finding on the first, no Must fix later. Brake: a class back after one fix (`Again`, another form
+  of the same trick) gets no second patch: one fresh worker changes the approach so it cannot occur,
+  then a full check. At most 4 rounds per job. A Must fix open then, or a class back after its
+  redesign, parks the job: nothing of it merges, one line tells the person which, and only their
+  word restarts it. A hold starts no round; resume from the task's `next`. A recheck after a fix
+  gets the commit the previous check saw as its base: one fresh `check` worker (`pa-handoff
+  recheck`, any tier) on the diff from it to HEAD with one full suite run. Any tier: a recheck is
+  full when the fix touched a file that none of its findings names (a named finding's own test file
+  counts as named), when it followed a rebase with conflicts (even one resolved with no change to
+  the task's files), or when the fix worker's report does not say if it touched other files. A clean
+  rebase onto a moved main keeps the diff. High tier: the check right before the first card that
+  asks to publish or merge is full. After a clean diff recheck, run it at the same HEAD, in the same
+  round. The handoff names the base and says full or diff per the fix worker's report (`worker.md`,
+  build role). A branch rebased outside the queue gets the same short review: `pa-queue verify`
+  names the file and, once a fresh reviewer wrote it, records it; then pa-gate and add.
 - Checks by tier (`sdlc.md`): low tier gets one `check` worker; normal a verifier and a reviewer;
   high a verifier and two reviewers; rechecks as Rounds says. No tier runs mutations by default: a
   check runs one only where the spec or plan names it as a verification point, at most 3 per check,
@@ -633,7 +631,7 @@ Merge queue: a checked change rebased cleanly onto a moved main, with every +/- 
 high tier change always gets it. `pa-queue` decides this itself. Workers keep separate commits
 while they work; a task's change request or PR is published, and a queue entry merges, as one
 commit per package or repository, whose message carries the full description (what changed and
-why, the task, the checks and their result, accepted findings and limits); one change request may
+why, the task, the checks and their result, the Recorded limits); one change request may
 span several related packages of one task. Before `pa-queue add`, write that message to
 `COMMIT.md` (`COMMIT-<job>.md` for a job) in the task's evidence folder yourself, last, after the
 checks; no worker writes it: `pa-queue merge` squashes the entry into one commit with the checked

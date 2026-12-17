@@ -220,12 +220,16 @@ class Orchestrator(unittest.TestCase):
     # t-017 J1 (R1, R5, R8): finding labels, must-fix bar, stop rule, scope, gate before the check
     def test_t017_r1_stop_rule(self):  # AC1.3, AC1.5
         self.assertIn("- Rounds: a round is one build or fix worker and the check that follows it. ", self.text)
-        self.assertIn("starts no new round. The must-fix "
-                      "bar: a finding that breaks a requirement, the plan, a verification point, safety or "
-                      "security is Must fix; a handoff may not narrow it. You run the loop yourself:", self.text)
+        self.assertIn("starts no new round. Checks judge against the spec's (low tier: the plan's) `Done when` "
+                      "(`worker.md`; a design worker writes a missing one first). The must-fix bar: a finding that "
+                      "breaks a requirement, the plan, a verification point, or safety or security within the `Done "
+                      "when` threat model, in the change, is Must fix, anything else real a Recorded limit (listed in "
+                      "the merge report and next check's handoff); a handoff may not narrow it. You run and end the "
+                      "loop yourself:", self.text)
 
     def test_loop_runs_without_the_person(self):  # t-215 R1
-        self.assertIn("You run the loop yourself: no card about a round; they see the finished task (the card that "
+        self.assertIn("You run and end the loop yourself: no card about a round, a rebase or parking; they see the "
+                      "finished task (the card that "
                       "asks to publish or merge, or a merge on their standing permission); after that, a round starts "
                       "only on their word.", self.rounds())
 
@@ -234,20 +238,18 @@ class Orchestrator(unittest.TestCase):
                       "it up front, so each fix is smaller than the one before.", self.rounds())
 
     def test_every_finding_fixed_rechecks_on_the_fix(self):  # t-215 R3
-        self.assertIn("The first check of a job is full and lists every finding; any finding (red CI checks on the "
-                      "draft change request and a failed queue check too) starts one fix round with all of them. Every "
-                      "later check says whether each named finding is closed and lists only a Must fix (on the fix, or "
-                      "any safety or security break: `worker.md`). A check with no finding ends the loop.",
+        self.assertIn("The first check of a job is full and lists every finding; any finding (red CI checks and a "
+                      "failed queue check too) starts one fix round with all of them. Every "
+                      "later check says if each named finding is closed and lists only a Must fix (`worker.md`). The "
+                      "loop ends at a check with nothing to fix: no finding on the first, no Must fix later.",
                       self.rounds())
 
     def test_brake(self):  # t-215 R5
-        self.assertIn("Brake: one hardening pass per open-ended class (another spelling, form or escape of the same "
-                      "trick), then a Recorded limit in the merge report and the next check's handoff, unless a probe "
-                      "shows a reachable safety or "
-                      "security break (a Must fix). When a recheck's Must fix count is not below the one before, "
-                      "narrow the next fix once per job to what it can close and accept the rest, one line why each in "
-                      "the merge report and the next check's handoff; never a safety or security Must fix: park the "
-                      "task with one card naming it.", self.rounds())
+        self.assertIn("Brake: a class back after one fix (`Again`, another form of the same trick) gets no "
+                      "second patch: one fresh worker changes the approach so it cannot occur, then a full check. At "
+                      "most 4 rounds per job. A Must fix open then, or a class back after its redesign, parks the job: "
+                      "nothing of it merges, one line tells the person which, and only their word restarts it.",
+                      self.rounds())
         for name in ("orchestrator.md", "sdlc.md", "worker.md"):  # no safety or security break becomes a limit
             self.assertNotIn("with a simple fix", flat(read("runtime", "core", name)), name)
 
@@ -279,8 +281,8 @@ class Orchestrator(unittest.TestCase):
 
     def test_t017_r1_merge_card_limits(self):  # AC1.3, G6
         cards = flat(self.raw[self.raw.index("## Decision cards"):self.raw.index("## Workers")])
-        self.assertIn("The card that asks to publish or merge lists each finding the loop accepted (Rounds), one "
-                      "line why each (none when the loop ended clean).", cards)
+        self.assertIn("The card that asks to publish or merge lists the Recorded limits (Rounds), one line each.",
+                      cards)
         self.assertNotIn("merge card", self.text)  # J1 fix M2
 
     def test_t017_r5_scope(self):  # AC5.1-5.3
@@ -306,9 +308,9 @@ class Orchestrator(unittest.TestCase):
         self.assertIn("resume from the task's `next`. A recheck after a fix gets the commit the previous check saw "
                       "as its base: one fresh `check` worker (`pa-handoff recheck`, any tier) on the diff from it to "
                       "HEAD with one full suite run. Any tier: a recheck is full when the fix "
-                      "touched a file that none of its findings names (the file of the fix's own test for a named "
-                      "finding counts as named), when it followed a rebase with conflicts (even one resolved with no "
-                      "change to the task's files), or when the fix worker's report does not say whether it touched "
+                      "touched a file that none of its findings names (a named finding's own test file counts as "
+                      "named), when it followed a rebase with conflicts (even one resolved with no "
+                      "change to the task's files), or when the fix worker's report does not say if it touched "
                       "other files. A clean rebase onto a moved main keeps the diff. High tier: the check right before "
                       "the first card that asks to publish or merge is full.", self.rounds())
 
@@ -320,7 +322,7 @@ class Orchestrator(unittest.TestCase):
                 self.assertNotIn(gone, text, name)
 
     def test_t017_j2fix_m1_decide_from_report(self):  # REVIEW J2 M1, G4 d, e
-        self.assertIn("The handoff names the base and says full or diff. Decide the full cases from the fix worker's "
+        self.assertIn("The handoff names the base and says full or diff per the fix worker's "
                       "report (`worker.md`, build role).", self.rounds())
 
     def test_t017_j2fix_m2_handoff_tier(self):  # REVIEW J2 M2, AC6.2
@@ -364,16 +366,16 @@ class Orchestrator(unittest.TestCase):
 
     # t-017 J8: Recorded limits REVIEW J2 RL-A..RL-F, VERIFY J2 recheck RL, REVIEW-7b-B2 RL2, VERIFY-7b-B-recheck F2
     def test_t017_j8_rounds_per_job(self):  # RL-F
-        self.assertIn("- Rounds: a round is one build or fix worker and the check that follows it. A task run as "
-                      "several jobs is read per job in this bullet: each job counts its rounds from 1 (journal "
-                      "`round`) and has its own tier. A plan-only worker, or a second try at the same job (`-2`), starts no new "
-                      "round. The must-fix bar:", self.rounds())
+        self.assertIn("- Rounds: a round is one build or fix worker and the check that follows it. Read it per job: "
+                      "each job counts its rounds from 1 (journal "
+                      "`round`) and has its own tier. A plan-only worker, or a retry of the job (`-2`), starts no new "
+                      "round. Checks judge against", self.rounds())
         self.assertNotIn("the task's round", self.text)
 
     def test_t017_j8_commit_and_approval(self):  # RL-E, 7b F2
         cards = flat(self.raw[self.raw.index("## Decision cards"):self.raw.index("## Workers")])
-        self.assertIn("The card that asks to publish or merge lists each finding the loop accepted (Rounds), one "
-                      "line why each (none when the loop ended clean). A commit after the last check needs a recheck before that "
+        self.assertIn("The card that asks to publish or merge lists the Recorded limits (Rounds), one line each. A "
+                      "commit after the last check needs a recheck before that "
                       "card. The person's approval on that card is for the commit the gate recorded: if anything is "
                       "committed after it, the approval no longer stands and the card is asked again. Set the task",
                       cards)
@@ -384,9 +386,8 @@ class Orchestrator(unittest.TestCase):
                       "writes one): ```json", cards)
 
     def test_t017_j8_high_full_before_card(self):  # RL-A
-        self.assertIn("High tier: the check right before the first card that asks to publish or merge is full. So "
-                      "when a high tier diff recheck is clean, start a full check at the same HEAD before "
-                      "that card, in the same round.", self.rounds())
+        self.assertIn("High tier: the check right before the first card that asks to publish or merge is full. "
+                      "After a clean diff recheck, run it at the same HEAD, in the same round.", self.rounds())
 
     def test_t017_j8_stop_card_no_clean_review(self):  # RL-D
         self.assertNotIn("needs a full review that found no Must fix", self.rounds())
@@ -431,11 +432,11 @@ class Worker(unittest.TestCase):
         self.assertIn("- Verifiers, reviewers and check workers append a section headed exactly as the handoff "
                       "says, `## Round <n> <review|verify|check>`; each finding is one line `- F<n> [Must "
                       "fix|Recorded limit|Nit] <text>`. Must fix breaks a requirement, the plan, a verification point, "
-                      "safety or security (say why); a Recorded limit is real, not Must fix; the fix fixes every finding. A "
-                      "later check says if each named finding is closed and lists only a Must fix (one not closed, a "
-                      "new one in the lines a diff recheck's fix changed or in a full check's change, any safety or "
-                      "security break, even an accepted one): no Nit, Recorded limit (a flake, a test gap) or other "
-                      "accepted finding. Mark a repeat "
+                      "or safety or security within the `Done when` threat model, in the change (say why); anything "
+                      "else real is a Recorded limit; the fix fixes every finding. A later check says if each named "
+                      "finding is closed and lists only a Must fix (one not closed, a new one in the lines a diff "
+                      "recheck's fix changed or in a full check's change): no Nit or Recorded limit (a flake, a test "
+                      "gap). Mark a repeat "
                       "`Again: <id>`; what the spec does not ask is **Out of scope**.", self.text)
         # REVIEW r6 F3, VERIFY r6 F3: the output tail and the next fix round are named again
         self.assertIn("Save probes in the evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a finding "
@@ -469,7 +470,8 @@ class Worker(unittest.TestCase):
         roles = flat(self.raw[self.raw.index("## Roles"):self.raw.index("## Verification")])
         self.assertIn("result, under 'Self-check' in `FINDINGS.md`. A build or fix worker's report, and its `FINDINGS.md`, name the "
                       "files it touched, any file outside the files its findings name (a fix) or outside the plan (a "
-                      "build), and whether a rebase conflicted. - **verifier:**", roles)
+                      "build), and whether a rebase conflicted. Low tier: `plan.md` ends in `## Done when`. "
+                      "- **verifier:**", roles)
 
     def test_build_simplest_self_check_comments(self):
         roles = flat(self.raw[self.raw.index("## Roles"):self.raw.index("## Verification")])
@@ -625,8 +627,8 @@ class Sdlc(unittest.TestCase):  # t-017 J1 (R1)
 
     def test_t017_r1_gate_cell(self):
         text = flat(read("runtime", "core", "sdlc.md"))
-        self.assertIn("| Every finding fixed (or accepted by the loop, see Rounds), checks green, then the person "
-                      "approves publishing (decision card: it lists the accepted findings) |", text)
+        self.assertIn("| Every Must fix fixed (see Rounds), checks green, then the person "
+                      "approves publishing (decision card: it lists the Recorded limits) |", text)
         self.assertNotIn("merge card", text)  # J1 fix M2
         self.assertNotIn("Important findings", text)
 
@@ -708,8 +710,8 @@ PUSH_STANDING = (
     "(for a stacked entry, an independence review that found it independent), run `pa-queue merge --repo <main "
     "checkout> --standing`, then the push tool's run with `--standing --repo <main checkout> --space <id>`, then what "
     "the space's rules say after a push (install). "
-    "High tier entries still get a card. An entry merges on the permission; its one-line report lists the last check's "
-    "Recorded limits; add each finding the loop accepted (Rounds). Tell the person each merge, push and "
+    "High tier entries still get a card. An entry merges on the permission; its one-line report lists the "
+    "Recorded limits (Rounds). Tell the person each merge, push and "
     "install in one line. A hold, an Other answer or "
     "a note on a card in its area (a queue or push card, a card the tools cannot classify, or a "
     "card of a task while it is in the merge queue or merged and not yet pushed), a failed check or gate, a commit after "
@@ -731,7 +733,7 @@ PUSH_OFF = ("In a space with no enabled entry on the person's push allowlist (no
             "are, the person's own step after their card.")
 PUSH_ORDER = ("For a repository on the person's push allowlist (`push-allow.json` in the Project Agent's home), the "
               "order is fixed: the task passes `pa-gate <task-id>`; you open the card that asks to publish or merge it, "
-              "which lists the findings the loop accepted (for high tier the check right before it is full, as Rounds says); the "
+              "which lists the Recorded limits (for high tier the check right before it is full, as Rounds says); the "
               "person answers it; only after they approve it, and with nothing committed after the gate, you may open "
               "the push card with `pa-push-main plan <task-id> --repo <main checkout>`, on which one click "
               "fast-forwards local main and pushes; the tool refuses any other repository.")
@@ -830,7 +832,7 @@ class PushText(unittest.TestCase):
         self.assertNotIn("once its task has passed `pa-gate <task-id>` and nothing was committed after it, you may open",
                          text)
         order = [PUSH_ORDER.index(words) for words in ("`pa-gate <task-id>`", "the card that asks to publish or merge",
-                                                       "the findings the loop accepted", "the person answers it",
+                                                       "the Recorded limits", "the person answers it",
                                                        "after they approve it", "`pa-push-main plan")]
         self.assertEqual(order, sorted(order))
         # The high-tier rule still names the card with the limits as the first card that asks to publish or merge.
@@ -1734,7 +1736,7 @@ RUNS = "Runs go through pa-run without --local; use `pa-run --local` only when a
 COMMITS = ("keep separate commits while you work (failing tests first, then the fix): the checks prove failing-first "
            "with them. A change request or PR is prepared as one commit per package or repository, with the checked "
            "tree, whose message carries the full description: what changed and why, the task, the checks and their "
-           "result, the accepted findings and limits. One change request may span several related packages of one "
+           "result, the Recorded limits. One change request may span several related packages of one "
            "task.")
 PREFLIGHT = ("Before starting a verifier, reviewer or check, or `pa-queue add`, run pa-gate for the phases done so far "
              "and get any missing artifact from its owner first; a miss at the review gate is yours, journaled.")
@@ -1744,7 +1746,7 @@ CARRY = ("Merge queue: a checked change rebased cleanly onto a moved main, with 
          "`pa-queue` decides this itself.")
 PUBLISH = ("Workers keep separate commits while they work; a task's change request or PR is published, and a queue "
            "entry merges, as one commit per package or repository, whose message carries the full description (what "
-           "changed and why, the task, the checks and their result, accepted findings and limits); one change request "
+           "changed and why, the task, the checks and their result, the Recorded limits); one change request "
            "may span several related packages of one task. Before `pa-queue add`, write that message to `COMMIT.md` "
            "(`COMMIT-<job>.md` for a job) in the task's evidence folder yourself, last, after the checks; no worker "
            "writes it: `pa-queue merge` squashes the entry into one "
@@ -1795,6 +1797,130 @@ class T211CoreRules(unittest.TestCase):  # the space rules that every space foll
 
     def test_orchestrator_consolidate(self):
         self.assertIn(CONSOLIDATE, part(self.orch_raw, "## Files", "## Decision cards"))
+
+
+FROZEN = "which no fix worker edits, here or in a low tier `plan.md`:"
+DONE_WHEN = ("It ends with `## Done when`, " + FROZEN + " the requirements and hostile cases the checks test, a short "
+             "threat model (what the code defends against; what it trusts, such as the machine's state and the "
+             "operator's settings) and what is out of scope.")
+LOW_TIER_DONE_WHEN = "Low tier: `plan.md` ends in `## Done when`."
+REDESIGN = "A redesign makes the class impossible: work on a copy, not guard the original."
+ROUNDS_WORDS_AT_BASE = 327  # words of the Rounds bullet up to "resume from the task's" on main 76c5968
+ACCEPTED = ("the loop accepted", "accepted by the loop", "accepted finding", "names as accepted")
+CORE = ("orchestrator.md", "worker.md", "sdlc.md")
+
+
+class T218DoneWhen(unittest.TestCase):  # a definition of done the checks judge against, and a loop that ends itself
+    def setUp(self):
+        self.orch_raw = read("runtime", "core", "orchestrator.md")
+        self.worker_raw = read("runtime", "core", "worker.md")
+        self.worker = flat(self.worker_raw)
+        self.sdlc = read("runtime", "core", "sdlc.md")
+
+    def rounds(self):
+        return flat(self.orch_raw[self.orch_raw.index("- Rounds:"):self.orch_raw.index("- One git worktree")])
+
+    def row(self, phase):
+        return next(line for line in self.sdlc.splitlines() if line.startswith("| {} |".format(phase)))
+
+    def test_done_when_in_design_role(self):  # R1, cases 9, 10
+        design = flat(part(self.worker_raw, "- **design:**", "- **build:**"))
+        self.assertIn(DONE_WHEN, design)
+        self.assertIn("| `spec.md`, ending in `## Done when` |", self.row("design"))
+        self.assertIn("| `plan.md` (low tier: with `## Done when`) |", self.row("plan"))
+        self.assertIn("Checks judge against the spec's (low tier: the plan's) `Done when` (`worker.md`; a design "
+                      "worker writes a missing one first).", self.rounds())
+
+    def test_bar_names_threat_model(self):  # R2, case 2
+        self.assertIn("The must-fix bar: a finding that breaks a requirement, the plan, a verification point, or "
+                      "safety or security within the `Done when` threat model, in the change, is Must fix, anything "
+                      "else real a Recorded limit (listed in the merge report and next check's handoff); a handoff "
+                      "may not narrow it.", self.rounds())
+        self.assertIn("Must fix breaks a requirement, the plan, a verification point, or safety or security within "
+                      "the `Done when` threat model, in the change (say why); anything else real is a Recorded limit;",
+                      self.worker)
+
+    def test_no_bar_anywhere(self):  # R3, case 1
+        for name in CORE:
+            text = flat(read("runtime", "core", name))
+            for gone in ("any safety or security break", "even an accepted one", "anywhere, even",
+                         "safety or security break anywhere"):
+                self.assertNotIn(gone, text, name)
+
+    def test_redesign_once(self):  # R4, cases 3, 4
+        self.assertIn("Brake: a class back after one fix (`Again`, another form of the same trick) gets no "
+                      "second patch: one fresh worker changes the approach so it cannot occur, then a full check.",
+                      self.rounds())
+        self.assertIn("or a class back after its redesign, parks the job", self.rounds())
+        self.assertIn("what it tried. " + REDESIGN, flat(part(self.worker_raw, "- **Fix rounds:**", "- **Commits:**")))
+
+    def test_loop_ends_and_cap(self):  # R5, cases 5, 11
+        rounds = self.rounds()
+        self.assertIn("The loop ends at a check with nothing to fix: no finding on the first, no Must fix later.",
+                      rounds)
+        self.assertIn("At most 4 rounds per job.", rounds)
+        self.assertIn("A Must fix open then, or a class back after its redesign, parks the job: nothing of it "
+                      "merges, one line tells the person which, and only their word restarts it.", rounds)
+
+    def test_no_card_about_the_loop(self):  # R5, R6, case 7
+        self.assertIn("no card about a round, a rebase or parking;", self.rounds())
+        for name in CORE:
+            text = flat(read("runtime", "core", name))
+            for gone in ("one card naming it", "hardening pass", "narrow the next fix", "another round",
+                         "park this job?"):
+                self.assertNotIn(gone, text, name)
+
+    def test_rounds_per_job_from_1(self):  # R8, case 6
+        self.assertIn("each job counts its rounds from 1 (journal `round`)", self.rounds())
+
+    def test_bar_not_narrowed(self):  # case 8
+        self.assertIn("a handoff may not narrow it", self.rounds())
+
+    def test_safety_sections_unchanged(self):  # R7, case 12
+        self.assertEqual(section(self.orch_raw, "## Safety"), ORCHESTRATOR_SAFETY)
+        self.assertEqual(section(self.worker_raw, "## Safety"), WORKER_SAFETY)
+
+    def test_rounds_bullet_length(self):  # R10: the Rounds bullet, counted as ROUNDS_WORDS_AT_BASE is, gains at most 10
+        raw = self.orch_raw[self.orch_raw.index("- Rounds:"):]
+        self.assertLessEqual(len(raw[:raw.index("resume from the task's")].split()), ROUNDS_WORDS_AT_BASE + 10)
+
+    def test_recorded_limits_reach_the_card(self):  # R2, R6: every limit is listed; nothing else is "accepted"
+        self.assertIn("anything else real a Recorded limit (listed in the merge report and next check's handoff)",
+                      self.rounds())
+        orch = flat(self.orch_raw)
+        self.assertIn("The card that asks to publish or merge lists the Recorded limits (Rounds), one line each.", orch)
+        self.assertIn("its one-line report lists the Recorded limits (Rounds).", orch)
+        self.assertIn("which lists the Recorded limits (for high tier", orch)
+        self.assertIn("(decision card: it lists the Recorded limits)", self.sdlc)
+        for name in CORE:
+            text = flat(read("runtime", "core", name))
+            for gone in ACCEPTED:
+                self.assertNotIn(gone, text, name)
+        self.assertNotIn("names as accepted", read("runtime", "tools", "pa_handoff.py"))
+
+    def test_low_tier_plan_has_done_when(self):  # R1: low tier has no spec; its plan carries `Done when`
+        build = flat(part(self.worker_raw, "- **build:**", "- **verifier:**"))
+        self.assertIn("and whether a rebase conflicted. " + LOW_TIER_DONE_WHEN, build)
+        self.assertIn("against the spec's (low tier: the plan's) `Done when`", self.rounds())
+        lines = [n for n, line in enumerate(self.worker_raw.splitlines(), 1) if "`## Done when`" in line]
+        self.assertGreaterEqual(len(lines), 2, "`## Done when` on one line, so grep finds it")
+
+    def test_no_fix_edits_either_tiers_done_when(self):  # R1, case 10: the edit rule covers spec.md and plan.md
+        design = flat(part(self.worker_raw, "- **design:**", "- **build:**"))
+        self.assertIn("It ends with `## Done when`, " + FROZEN, design)
+        self.assertIn(LOW_TIER_DONE_WHEN, flat(part(self.worker_raw, "- **build:**", "- **verifier:**")))
+
+    def test_workers_bullets_keep_their_shape(self):  # the Workers bullets outside Rounds as on main 76c5968
+        self.assertIn("- To start workers, run `pa-places next` and start the jobs it marks `start`, in its order,\n"
+                      "  and never more than the person can review; for each, run\n"
+                      "  `pa-places start <id> --worker <addr>` and record the `place` it prints in the worker's\n",
+                      self.orch_raw)
+        start = self.orch_raw.index("- You can update a running worker at any time:")
+        update = self.orch_raw[start:self.orch_raw.index("- A worker's report is evidence")]
+        self.assertEqual(len(re.findall(r"^  - ", update, re.MULTILINE)), 4, update)
+        self.assertIn("at any time:\n  - `hc send <t> \"<update>\"`: new information", update)
+        self.assertIn("\n  - One prompt is an exception: Claude Code's folder trust prompt.", update)
+        self.assertIn("\n  Journal every update you send, with the task and the reason.\n", update)
 
 
 if __name__ == "__main__":

@@ -80,10 +80,10 @@ CHECKS_SUFFIX = ("Scripts in a file under $T, run with sh \"$T\"/x.sh. No rm of 
 HOME_RULES = ("no tool against the real ~/.config/herdr-pa or a real space{}; open no file under ~/.claude, ~/.codex "
               "or ~/.config/herdr-app; start no Claude session; do not reload Herdr; no push, merge or install; ")
 FIX_ALL = "Else Recorded limit or Nit: the fix that follows fixes every finding."
-LATER = ("A later check lists only a Must fix (a named finding not closed, or a new one {}, and a safety or security "
-         "break anywhere, even one this handoff names as accepted), no Nit, no Recorded limit (a flake, a test gap) "
-         "and no other finding this handoff names as accepted.")
-BREAKS_BUILD = "a requirement, the plan, a verification point, safety or security"
+LATER = ("A later check lists only a Must fix (a named finding not closed, or a new one {}), no Nit and no Recorded "
+         "limit (a flake, a test gap, or one this handoff names).")
+THREAT = "or safety or security within the `Done when` threat model"
+BREAKS_BUILD = "a requirement, the plan, a verification point, " + THREAT
 MUST_COUNT = r"must fix\s*\((\d+)\)"  # a verdict's count, read in any case
 ENDING = "'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'"
 REVIEWER = "'Reviewer:' your own address (echo $HC_TERMINAL_ID)"
@@ -632,7 +632,7 @@ def later(f):
 
 def bar_line(f, breaks):
     """The must-fix bar, and what the check lists: every finding on a first check, only a Must fix on a later one
-    (in the lines the fix changed on a diff check, anywhere in the change on a full one)."""
+    (in the lines the fix changed on a diff check, in the whole change on a full one)."""
     if not later(f):
         return "Must-fix bar: breaks {}. {}".format(breaks, FIX_ALL)
     where = "in the lines the fix changed" if f.kind == "recheck" or f.diff else "in the change"
@@ -658,7 +658,7 @@ def text_check(f):
         "2. {} -> check-failing-first{}.out.".format(failing_first(f), rr),
         "3. " + mutations_line(f, "check-mut{}.log".format(rr)),
         with_items("4. Review against each intent item{}.".format("" if later(f) else "; " + SIMPLE), f.items),
-        bar_line(f, "an intent item, a verification point, safety or security"),
+        bar_line(f, "an intent item, a verification point, " + THREAT),
         write_line(f, "check", (f.vname, f.rname), " ({} has {})".format(f.rname, REVIEWER)),
         "Evidence folder: {}.".format(f.ev), rules_line(f, report=check_report(f, f.rname))]
 

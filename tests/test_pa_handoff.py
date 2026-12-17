@@ -532,18 +532,17 @@ class Round2(Base):
         self.assertIn("The round 1 check at {} passed with findings to fix; round 2 fixed them: "
                       "read FINDINGS.md".format(self.c["C2"]), text)
         self.assertIn("4. Review: say whether each finding of round 1 is closed.", text)
-        self.assertIn("Must-fix bar: breaks a requirement, the plan, a verification point, safety or security. " + LATER_DIFF,
+        self.assertIn("Must-fix bar: breaks a requirement, the plan, a verification point, or safety or security within "
+                      "the `Done when` threat model. " + LATER_DIFF,
                       text)
         self.assertNotIn("'## Must fix'", text)
 
 
 FIX_ALL = "Else Recorded limit or Nit: the fix that follows fixes every finding."
 LATER_DIFF = ("A later check lists only a Must fix (a named finding not closed, or a new one in the lines the fix "
-              "changed, and a safety or security break anywhere, even one this handoff names as accepted), no Nit, no "
-              "Recorded limit (a flake, a test gap) and no other finding this handoff names as accepted.")
-LATER_FULL = ("A later check lists only a Must fix (a named finding not closed, or a new one in the change, and a safety "
-              "or security break anywhere, even one this handoff names as accepted), no Nit, no Recorded limit (a flake, "
-              "a test gap) and no other finding this handoff names as accepted.")
+              "changed), no Nit and no Recorded limit (a flake, a test gap, or one this handoff names).")
+LATER_FULL = ("A later check lists only a Must fix (a named finding not closed, or a new one in the change), no Nit and "
+              "no Recorded limit (a flake, a test gap, or one this handoff names).")
 
 
 class FixEveryFinding(Base):
@@ -576,6 +575,33 @@ class FixEveryFinding(Base):
                 else:
                     self.assertIn(FIX_ALL, text)
                     self.assertNotIn("A later check lists only", text)
+
+    def test_no_handoff_says_anywhere(self):  # a check judges the change against `Done when`, not the whole file
+        full = git(self.wt, "rev-parse", "HEAD")
+        write(os.path.join(self.ev("t-1"), "REVIEW.md"), "## Must fix\n\nF1\n\nChecked: {}\nVerdict: must fix (1)\n".format(full))
+        write(os.path.join(self.ev("t-2"), "REVIEW.md"), "## Must fix\n\nF1\n\nChecked: {}\nVerdict: must fix (1)\n".format(full))
+        old, pa_handoff.queue_brief = pa_handoff.queue_brief, lambda directory, repo, task, job: "t-1 (position 1 of 1)"
+        self.addCleanup(setattr, pa_handoff, "queue_brief", old)
+        for argv in (("check", "t-1"), ("check", "t-1", "--round", "2"), ("recheck", "t-1", "--round", "2"),
+                     ("fix", "t-1"), ("verify", "t-2"), ("verify", "t-2", "--diff", "--round", "2"), ("review", "t-2"),
+                     ("review", "t-2", "--round", "2"), ("queue", "t-1")):
+            with self.subTest(argv=argv):
+                _p, text, _ = self.ok(*argv, "--force")
+                self.assertNotIn("anywhere", text)
+                self.assertNotIn("names as accepted", text)
+                bars = [line for line in text.splitlines() if line.startswith("Must-fix bar:")]
+                self.assertEqual(len(bars), 0 if argv[0] in ("fix", "queue") else 1, text)
+                for line in bars:
+                    self.assertIn("safety or security within the `Done when` threat model.", line)
+
+    def test_done_when_file_by_tier(self):  # low tier has no spec: its check reads `Done when` in plan.md
+        _p, text, _ = self.ok("check", "t-1", "--force")
+        self.assertIn("Open intent.md, plan.md or a source file", text)
+        self.assertNotIn("spec.md", text)
+        for argv in (("verify", "t-2"), ("review", "t-2")):
+            with self.subTest(argv=argv):
+                _p, text, _ = self.ok(*argv, "--force")
+                self.assertIn("Open spec.md, plan.md or a source file", text)
 
     def test_later_full_check_lists_must_fix_only(self):  # t-215 R3: a full check after the first, anywhere in the change
         _p, text, _ = self.ok("verify", "t-2", "--round", "2")

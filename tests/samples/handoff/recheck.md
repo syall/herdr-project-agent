@@ -7,7 +7,7 @@ You report; you never fix.
 2. Failing-first: the tests of <C3> fail at <C2> and pass at HEAD (pa-run, --local only where a test needs this Mac; say where each ran) -> check-failing-first-r2.out.
 3. No mutations: this handoff names none (the default).
 4. Review: say whether each finding of round 1 is closed. M1: the lock is read first.
-Must-fix bar: breaks a requirement, the plan, a verification point, safety or security. A later check lists only a Must fix (a named finding not closed, or a new one in the lines the fix changed, and a safety or security break anywhere, even one this handoff names as accepted), no Nit, no Recorded limit (a flake, a test gap) and no other finding this handoff names as accepted.
+Must-fix bar: breaks a requirement, the plan, a verification point, or safety or security within the `Done when` threat model. A later check lists only a Must fix (a named finding not closed, or a new one in the lines the fix changed), no Nit and no Recorded limit (a flake, a test gap, or one this handoff names).
 Append a section headed exactly '## Round 2 check' to VERIFY.md and REVIEW.md (REVIEW.md's has 'Reviewer:' your own address (echo $HC_TERMINAL_ID)); end each file with 'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'. No other heading starts a round (subsections use '###'); each finding is one line '- F<n> [Must fix|Recorded limit|Nit] <text>'.
 Evidence folder: <EV>.
 
