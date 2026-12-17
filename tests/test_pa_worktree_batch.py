@@ -1,5 +1,5 @@
-"""t-168: one Delete card for many worktrees (Part A, R1-R11) and deleting clean worktrees on the person's standing rule
-(Part B, R12-R16). Each test is named after the verification point it proves (spec.md, V<r>.<n>).
+"""t-168: one Delete card for many worktrees (Part A, R1-R11) and deleting clean worktrees on the person's standing
+permission in worktree-allow.json (Part B, R12-R16; t-211: no rule grants it). Each test is named after the verification point it proves (spec.md, V<r>.<n>).
 
 Run: python3 -m unittest -v tests/test_pa_worktree_batch.py
 Uses the fixture of tests/test_pa_worker.py (temp homes, a stub hc, git only under a temp folder). Only Base is bound in
@@ -645,6 +645,8 @@ class RemoveCard(Batch):
 
 RULE_TEXT = ("Delete a worktree with no card when every commit in it is merged into main and pushed, nothing is uncommitted "
              "or untracked, no terminal is in it, and no keep is set.")
+SINCE = "2026-11-01T00:00:00Z"
+ON_MSG = "on the person's standing permission"
 AGENT_ENV = {"CLAUDECODE": "1", "HC_TERMINAL_ID": "t0"}
 AGENT_TREE = [{"pid": 40, "comm": "claude", "args": "claude"}, {"pid": 1, "comm": "launchd", "args": ""}]
 PERSON_TREE = [{"pid": 50, "comm": "zsh", "args": "-zsh"}, {"pid": 1, "comm": "launchd", "args": ""}]
@@ -652,7 +654,7 @@ PERSON_TREE = [{"pid": 50, "comm": "zsh", "args": "-zsh"}, {"pid": 1, "comm": "l
 
 class Standing(Batch):
     """Part B: pa-worktree-allow (R12) and pa-worktree remove --standing (R13-R16). A remote holds main; clean worktrees
-    sit under <tmp>/worktrees/<task>/proj."""
+    sit under <tmp>/worktrees/<task>/proj. The permission is on since SINCE."""
 
     def setUp(self):
         super().setUp()
@@ -660,27 +662,31 @@ class Standing(Batch):
         sh(self.tmp, "git", "init", "-q", "--bare", self.remote)
         sh(self.proj, "git", "remote", "add", "origin", self.remote)
         sh(self.proj, "git", "push", "-q", "origin", "main")
-        self.rule()
         self.bind()
         here = os.getcwd()
         os.chdir(self.tmp)  # no task record above the caller's folder
         self.addCleanup(os.chdir, here)
         self.push = pa_hooks.push_tool()
 
-    # ---- the rule and its binding ----
+    # ---- the permission ----
     def rule(self, **over):
+        """A rule in rules.json (an old one, or a forged one): no rule is read for the permission."""
         rule = dict({"id": "r-wt", "text": RULE_TEXT, "status": "active", "appliesTo": "all", "source": "person",
-                     "history": [{"at": "2026-11-01T00:00:00Z", "by": "person", "change": "created"}]}, **over)
+                     "history": [{"at": SINCE, "by": "person", "change": "created"}]}, **over)
         dump({"version": 1, "rules": [rule]}, os.path.join(self.dir, "rules.json"))
         return rule
 
     def allow_file(self):
         return os.path.join(pa.ROOT, "worktree-allow.json")
 
-    def bind(self, rule="r-wt", text=RULE_TEXT, enabled=True, entry_enabled=True, **extra):
-        dump(dict({"version": 1, "enabled": enabled, "spaces": [{"space": "sp1", "enabled": entry_enabled, "standing": {
-            "rule": rule, "textSha": self.push.text_sha(text) if hasattr(self, "push") else pa_hooks.push_tool().text_sha(text)}}]}, **extra),
-             self.allow_file())
+    def bind(self, since=SINCE, enabled=True, entry_enabled=True, holders=False, **extra):
+        """worktree-allow.json as the person's standing on writes it (since None: no standing)."""
+        entry = {"space": "sp1", "enabled": entry_enabled}
+        if since is not None:
+            entry["standing"] = {"since": since}
+        if holders:
+            entry["holders"] = True
+        dump(dict({"version": 1, "enabled": enabled, "spaces": [entry]}, **extra), self.allow_file())
 
     # ---- worktrees ----
     def clean(self, tid, commit=True, state="done"):
@@ -696,12 +702,12 @@ class Standing(Batch):
         return path
 
     # ---- running it ----
-    def standing(self, rule="r-wt", env=AGENT_ENV, tree=AGENT_TREE):
+    def standing(self, env=AGENT_ENV, tree=AGENT_TREE):
         drop = {k: "" for k in ("CLAUDE_PROJECT_DIR",)}
         with mock.patch.dict(os.environ, dict(env)), mock.patch.object(self.push, "ancestors", lambda *a, **k: tree):
             for k in drop:
                 os.environ.pop(k, None)
-            return self.run_cmd("pa-worktree", "remove", "--standing", rule, "--space", "sp1")
+            return self.run_cmd("pa-worktree", "remove", "--standing", "--space", "sp1")
 
     def allow(self, *argv, env=None, tree=PERSON_TREE):
         with mock.patch.dict(os.environ, dict(env or {})), mock.patch.object(self.push, "ancestors", lambda *a, **k: tree):
@@ -720,37 +726,49 @@ class Standing(Batch):
 
 
 class AllowFile(Standing):
-    def test_v12_1_set_refuses_an_agent(self):
+    def test_v12_1_standing_on_refuses_an_agent(self):
         os.unlink(self.allow_file())
-        code, out, err = self.allow("set", "--space", "sp1", "--standing", "r-wt", env=AGENT_ENV, tree=AGENT_TREE)
-        self.assertNotEqual(code, 0)
-        self.assertIn("is the person's command", err)
-        self.assertFalse(os.path.exists(self.allow_file()))
+        for argv in (("standing", "on", "--space", "sp1"), ("holders", "on", "--space", "sp1"), ("migrate",)):
+            with self.subTest(argv=argv):
+                code, out, err = self.allow(*argv, env=AGENT_ENV, tree=AGENT_TREE)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("is the person's command", err)
+                self.assertFalse(os.path.exists(self.allow_file()))
 
-    def test_v12_2_set_as_the_person(self):
+    def test_v12_2_standing_on_as_the_person(self):
         before = raw(self.allow_file())
-        self.rule(text=RULE_TEXT + " Edited.", history=[{"at": "2026-11-01T00:00:00Z", "by": "person", "change": "created"}])
-        code, out, err = self.allow("set", "--space", "sp1", "--standing", "r-wt")
+        with mock.patch.object(pa, "now", return_value="2026-12-16T10:00:00Z"):
+            code, out, err = self.allow("standing", "on", "--space", "sp1")
         self.assertEqual(code, 0, err)
         data = load(self.allow_file())
-        self.assertEqual(data["spaces"][0]["standing"], {"rule": "r-wt", "textSha": self.push.text_sha(RULE_TEXT + " Edited.")})
+        self.assertEqual(data["spaces"][0]["standing"], {"since": "2026-12-16T10:00:00Z"})
         self.assertEqual(raw(self.allow_file() + ".bak-pa-worktree-allow"), before)
         self.assertIsNone(pa_hooks.worktree_allow_validate(data))
 
-    def test_v12_2b_show_unbind_on_off(self):
+    def test_v12_2b_show_standing_off_on_off(self):
         code, out, err = self.allow("show", "--space", "sp1", env=AGENT_ENV, tree=AGENT_TREE)
         self.assertEqual(code, 0, err)
-        self.assertIn("on", out)
-        self.assertIn("r-wt", out)
-        code, out, _ = self.allow("show", "--json")
-        self.assertTrue(json.loads(out)["valid"])
+        self.assertIn("on since " + SINCE, out)
+        code, out, _ = self.allow("show", "--json", "--space", "sp1")
+        report = json.loads(out)
+        self.assertTrue(report["valid"])
+        self.assertEqual((report["spaces"][0]["permission"], report["spaces"][0]["holders"]), ({"state": "on", "since": SINCE}, False))
         self.assertEqual(self.allow("off", "--space", "sp1")[0], 0)
         self.assertFalse(load(self.allow_file())["spaces"][0]["enabled"])
         self.assertEqual(self.allow("off")[0], 0)
         self.assertFalse(load(self.allow_file())["enabled"])
         self.assertEqual(self.allow("on")[0], 0)
-        self.assertEqual(self.allow("unbind", "--space", "sp1")[0], 0)
+        self.assertEqual(self.allow("standing", "off", "--space", "sp1")[0], 0)
         self.assertNotIn("standing", load(self.allow_file())["spaces"][0])
+
+    def test_v12_2c_the_old_commands_are_refused(self):
+        before = raw(self.allow_file())
+        for argv in (("set", "--space", "sp1", "--standing", "r-wt"), ("unbind", "--space", "sp1")):
+            with self.subTest(argv=argv):
+                code, out, err = self.allow(*argv)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("use standing o", err)
+        self.assertEqual(raw(self.allow_file()), before)
 
     def test_v12_3_an_invalid_file_refuses(self):
         self.clean("t-003")
@@ -761,13 +779,13 @@ class AllowFile(Standing):
 
     def test_v12_3b_validation_is_all_or_nothing(self):
         good = load(self.allow_file())
-        sha = good["spaces"][0]["standing"]["textSha"]
         bad = [dict(good, version=2), dict(good, enabled="yes"), dict(good, spaces={}),
                dict(good, spaces=[{"space": "sp1", "enabled": True, "bogus": 1}]),
                dict(good, spaces=[{"space": "s p", "enabled": True}]),
                dict(good, spaces=[{"space": "sp1", "enabled": True, "standing": {"rule": "r-wt", "textSha": "x"}}]),
+               dict(good, spaces=[{"space": "sp1", "enabled": True, "standing": {"since": 1}}]),
                dict(good, spaces=[{"space": "sp1", "enabled": True, "note": "n" * 201}]),
-               dict(good, spaces=[{"space": "sp1", "enabled": True, "standing": {"rule": "r-wt", "textSha": sha}},
+               dict(good, spaces=[{"space": "sp1", "enabled": True, "standing": {"since": SINCE}},
                                   {"space": "sp1", "enabled": False}])]
         for data in bad:
             with self.subTest(data=data):
@@ -782,7 +800,7 @@ class RuleInForce(Standing):
         super().setUp()
         self.clean("t-003")
 
-    def test_v13_0_in_force_removes(self):
+    def test_v13_0_on_removes(self):
         code, out, err = self.standing()
         self.assertEqual(code, 0, err)
         self.assertFalse(os.path.isdir(self.trees["t-003"]))
@@ -801,53 +819,42 @@ class RuleInForce(Standing):
         dump({"version": 1, "enabled": True, "spaces": []}, self.allow_file())
         self.refused(self.standing(), "space sp1 is not in worktree-allow.json")
 
-    def test_v13_4_bound_to_another_rule(self):
-        self.bind(rule="r-other")
-        self.refused(self.standing(), "bound to rule r-other, not r-wt")
+    def test_v13_4_not_turned_on_or_the_old_binding(self):
+        self.bind(since=None)
+        self.refused(self.standing(), "the person has not turned it on in space sp1")
+        dump({"version": 1, "enabled": True, "spaces": [{"space": "sp1", "enabled": True, "standing": {
+            "rule": "r-wt", "textSha": self.push.text_sha(RULE_TEXT)}}]}, self.allow_file())
+        self.refused(self.standing(), "bound to rule r-wt (old form): rules are gone; the person runs pa-worktree-allow migrate")
 
-    def test_v13_4b_a_push_binding_does_not_count(self):
+    def test_v13_4b_a_push_entry_does_not_count(self):
         os.unlink(self.allow_file())
         dump({"version": 1, "enabled": True, "repos": [{"path": self.proj, "url": "file://" + self.remote, "branch": "main",
-              "space": "sp1", "enabled": True, "standing": {"rule": "r-wt", "textSha": self.push.text_sha(RULE_TEXT)}}]},
-             os.path.join(pa.ROOT, "push-allow.json"))
+              "space": "sp1", "enabled": True, "standing": {"since": SINCE}}]}, os.path.join(pa.ROOT, "push-allow.json"))
         self.refused(self.standing(), "no worktree-allow.json")
 
-    def test_v13_5_rule_missing_or_twice(self):
-        dump({"version": 1, "rules": []}, os.path.join(self.dir, "rules.json"))
-        self.refused(self.standing(), "no rule r-wt in this space's rules.json")
-        rule = self.rule()
-        dump({"version": 1, "rules": [rule, rule]}, os.path.join(self.dir, "rules.json"))
-        self.refused(self.standing(), "2 rules have the id r-wt")
-
-    def test_v13_6_not_active(self):
-        self.rule(status="paused")
-        self.refused(self.standing(), "rule r-wt is paused, not active")
-
-    def test_v13_7_applies_to_all_only(self):
-        self.rule(appliesTo="release")
-        self.refused(self.standing(), "applies to release, not all")
-
-    def test_v13_8_the_persons_only(self):
-        self.rule(source="orchestrator", history=[{"at": "2026-11-01T00:00:00Z", "by": "orchestrator", "change": "created"}])
-        self.refused(self.standing(), "is not the person's: the person never approved it")
-        self.rule(history=[{"at": "2026-11-01T00:00:00Z", "by": "person", "change": "created"},
-                           {"at": "2026-11-02T00:00:00Z", "by": "orchestrator", "change": "edited"}])
-        self.refused(self.standing(), "a later change by orchestrator")
-
-    def test_v13_9_text_changed(self):
-        self.rule(text=RULE_TEXT + " And more.")
-        self.refused(self.standing(), "text of rule r-wt changed since the person bound it")
+    def test_v13_5_no_rule_is_read(self):
+        for rules in ("[]", "not json", None):
+            with self.subTest(rules=rules):
+                path = os.path.join(self.dir, "rules.json")
+                if rules is None:
+                    self.rule(status="paused", appliesTo="release", source="orchestrator")
+                else:
+                    write(path, rules)
+                self.assertEqual(pa_hooks.standing_delete_on("sp1"), pa.parse_time(SINCE))
+        code, out, err = self.standing()
+        self.assertEqual(code, 0, err)
 
     def test_v13_10_a_hold_stops_it_with_a_stop_line(self):
         with open(os.path.join(self.dir, "journal.jsonl"), "a") as f:
             f.write(json.dumps({"at": pa.now(), "hold": "on"}) + "\n")
         self.refused(self.standing(), "a hold is on", stop=True)
-        self.refused(self.standing(), "the rule stopped", stop=True)
+        self.refused(self.standing(), "the permission stops here: stopped at", stop=True)
         self.assertEqual(len(self.stops()), 1, "an existing stop writes no second line")
+        self.assertEqual((self.stops()[0]["permission"], self.stops()[0].get("rule")), ("worktree", None))
 
     def test_v13_11_an_other_answer_or_a_panel_note_stops_it(self):
         dump({"id": "d-x", "worktree": "/elsewhere/t-9/proj", "status": "answered", "answer": "Other", "other": True, "note": "no",
-              "answered": pa.now(), "answeredBy": PANEL}, self.path("d-x"))  # t-197: a card of the rule's area
+              "answered": pa.now(), "answeredBy": PANEL}, self.path("d-x"))  # t-197: a card of the permission's area
         self.refused(self.standing(), "card d-x (a worktree card) was answered Other", stop=True)
         os.unlink(self.path("d-x"))
         self.journal_reset()
@@ -875,7 +882,7 @@ class NoteStops(Standing):
         self.assertEqual(self.dec("d-wt-batch-1")["status"], "withdrawn")
         self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) carries a note", stop=True)
         self.check()  # asked again on a new card, carrying the note: the rule stays stopped
-        self.refused(self.standing(), "the rule stopped", stop=True)
+        self.refused(self.standing(), "the permission stops here: stopped at", stop=True)
 
     def test_v13_11c_delete_all_with_a_note_then_remove_card_then_standing(self):  # probe B
         self.two_on_a_batch("all", "but keep t-004")
@@ -886,7 +893,7 @@ class NoteStops(Standing):
         self.two_on_a_batch("keep", "keep t-004")
         self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) has a note written in the panel", stop=True)
         self.assertEqual(self.remove_card()[0], 2)
-        self.refused(self.standing(), "the rule stopped", stop=True)
+        self.refused(self.standing(), "the permission stops here: stopped at", stop=True)
 
     def test_v13_11e_keep_all_without_a_note(self):  # probe D (control): kept, and the rule does not stop
         self.two_on_a_batch("keep", None)
@@ -927,9 +934,8 @@ class NoteStops(Standing):
 
     # ---- round 4 MF1: the person's note or Keep holds each worktree on it, also once the rule is resumed ----
     def resume(self):
-        """The person turns the rule off and on in the panel: a later person change; earlier stops no longer count."""
-        self.rule(history=[{"at": "2026-11-01T00:00:00Z", "by": "person", "change": "created"},
-                           {"at": "2099-01-01T00:00:00Z", "by": "person", "change": "turned on"}])
+        """The person turns it on again: a later since (ahead of every line the case wrote, within the 300 s allowed)."""
+        self.bind(since=pa.iso_time(int(time.time()) + 200))
 
     def kept(self, *fragments):
         code, out, err = self.standing()
@@ -1066,7 +1072,7 @@ class NoteStops(Standing):
     def test_v13_11r_a_batch_asked_again_then_answered_delete_all(self):  # N8: the later answer replaces the carried note
         self.two_on_a_batch("keep", "keep t-004")
         card = self.dec("d-wt-batch-1")
-        card.update(answered="2026-10-01T00:00:00Z")  # before the rule's last change: no stop line
+        card.update(answered="2026-10-01T00:00:00Z")  # before since: no stop line
         dump(card, self.path("d-wt-batch-1"))
         self.assertEqual(self.remove_card()[0], 2)
         self.check()
@@ -1409,7 +1415,7 @@ class Clean(Standing):
         self.assertEqual(code, 0, err + out)
         self.assertTrue(os.path.isdir(kind or self.trees["t-003"]), "nothing is removed")
         self.assertIn("t-003 (main) (changed while it ran", out)
-        self.assertIn("Removed 0 worktrees on rule r-wt: nothing is clean; 1 not clean, left for cards", out)
+        self.assertIn("Removed 0 worktrees on the person's standing permission: nothing is clean; 1 not clean, left for cards", out)
         return out
 
     def test_v15_5a_a_profile_worktree_unpushed_at_the_re_read(self):
@@ -1457,19 +1463,20 @@ class OneRun(Standing):
         lines = out.strip().split("\n")
         report = [l for l in lines if l.startswith("Removed ")]
         self.assertEqual(len(report), 1, out)
-        self.assertIn("Removed 3 worktrees on rule r-wt: t-003 (main), t-004 (main), t-005 (main); 2 not clean, left for cards: "
+        self.assertIn("Removed 3 worktrees on the person's standing permission: t-003 (main), t-004 (main), t-005 (main); 2 not "
+                      "clean, left for cards: "
                       "t-006 (main) (", report[0])
         self.assertIn("t-007 (main) (not every commit", report[0])
         standing = [l for l in self.journal() if l.get("trigger") == "standing"]
         self.assertEqual(len(standing), 1)
-        self.assertEqual((standing[0]["by"], standing[0]["rule"], standing[0]["textSha"], len(standing[0]["removed"])),
-                         ("agent", "r-wt", self.push.text_sha(RULE_TEXT), 3))
-        self.assertEqual(len([l for l in self.journal() if "on rule r-wt" in str(l.get("why")) and l.get("trigger") == "worktree"]), 3)
+        self.assertEqual((standing[0]["by"], standing[0]["standing"], len(standing[0]["removed"])), ("agent", "worktree", 3))
+        self.assertNotIn("textSha", standing[0])
+        self.assertEqual(len([l for l in self.journal() if ON_MSG in str(l.get("why")) and l.get("trigger") == "worktree"]), 3)
 
     def test_v16_1b_nothing_clean(self):
         code, out, err = self.standing()
         self.assertEqual(code, 0, err)
-        self.assertIn("Removed 0 worktrees on rule r-wt: nothing is clean", out)
+        self.assertIn("Removed 0 worktrees on the person's standing permission: nothing is clean", out)
         self.assertEqual([l for l in self.journal() if l.get("trigger") == "standing"], [])
 
     def test_v16_2_a_failed_removal_stops_the_rule(self):
@@ -1492,7 +1499,7 @@ class OneRun(Standing):
         pa_hooks.remove_worktree = saved
         code, out, err = self.standing()
         self.assertEqual(code, 2)
-        self.assertIn("the rule stopped", err)
+        self.assertIn("stopped at", err)
         self.assertTrue(os.path.isdir(self.trees["t-005"]))
 
     def test_v16_3_under_the_lock(self):
@@ -1580,6 +1587,10 @@ class HolderBase(Standing):
     def removals(self):
         return pa.read_text(self.hlog).split("--\n")[:-1] if os.path.exists(self.hlog) else []
 
+    def hlog_reset(self):
+        if os.path.exists(self.hlog):
+            os.unlink(self.hlog)
+
 
 class T192HolderPath(HolderBase):
     """R3: a package path recorded in a holder is under a worktrees folder (the one recorded form)."""
@@ -1590,7 +1601,7 @@ class T192HolderPath(HolderBase):
         code, out, err = self.standing()
         self.assertEqual(code, 0, out + err)
         self.assertNotIn("not under a worktrees folder", out)
-        self.assertIn("Removed 1 worktrees on rule r-wt: t-007 (main)", out)
+        self.assertIn("Removed 1 worktrees on the person's standing permission: t-007 (main)", out)
         self.assertFalse(os.path.exists(pkg))
 
     def test_vp5_check_offers_a_package_path_recorded_for_a_job(self):
@@ -1647,24 +1658,13 @@ class T192HolderPath(HolderBase):
 
 
 class T192HolderRemove(HolderBase):
-    """R6 (VP8): with rule r-holder active, removing a package also removes its holder when everything in it is merged,
+    """R6 (VP8): with holders on in worktree-allow.json, removing a package also removes its holder when everything in it is merged,
     pushed and clean and nothing else is in it (the stub remove script once, with H, no --force); else the package goes
     by git and the holder stays, said why (H6.1-H6.9)."""
 
     def setUp(self):
         super().setUp()
-        self.rules()
-
-    def rules(self, status="active", rid="r-holder", raw_text=None):
-        path = os.path.join(self.dir, "rules.json")
-        if raw_text is not None:
-            write(path, raw_text)
-            return
-        wt = {"id": "r-wt", "text": RULE_TEXT, "status": "active", "appliesTo": "all", "source": "person",
-              "history": [{"at": "2026-11-01T00:00:00Z", "by": "person", "change": "created"}]}
-        holder = {"id": rid, "text": "Remove the holder too when it is all merged.", "status": status, "appliesTo": "all",
-                  "source": "person", "history": [{"at": "2026-11-01T00:00:00Z", "by": "person", "change": "created"}]}
-        dump({"version": 1, "rules": [wt, holder]}, path)
+        self.bind(holders=True)
 
     def one(self, tid="t-010", pkgs=("Pkg",), name=None):
         h, paths = self.holder(name or tid + "-x", pkgs)
@@ -1690,7 +1690,7 @@ class T192HolderRemove(HolderBase):
         code, out, err = self.standing()
         self.assertEqual(code, 0, out + err)
         self.gone(h, pkg, out)
-        self.assertIn("Removed the test workspace worktree {} with {} (rule r-holder)".format(os.path.realpath(h), os.path.realpath(pkg)), out)
+        self.assertIn("Removed the test workspace worktree {} with {} (holders are on)".format(os.path.realpath(h), os.path.realpath(pkg)), out)
         self.assertIn(os.path.realpath(h), self.journal()[-1]["why"])
         self.assertIsNone(next(t for t in self.ledger()["tasks"] if t["id"] == "t-010")["worktree"])
 
@@ -1703,7 +1703,7 @@ class T192HolderRemove(HolderBase):
         code, out, err = self.run_cmd("pa-worktree", "remove", "t-020", "--space", "sp1")
         self.assertEqual(code, 0, out + err)
         self.gone(h, pkg, out)
-        self.assertIn("Removed the test workspace worktree {} with {} (rule r-holder)".format(os.path.realpath(h), os.path.realpath(pkg)), out)
+        self.assertIn("Removed the test workspace worktree {} with {} (holders are on)".format(os.path.realpath(h), os.path.realpath(pkg)), out)
 
     def test_r6_4_the_card_and_worktree_md_name_the_holder(self):
         h, (pkg,) = self.one("t-021")
@@ -1711,32 +1711,41 @@ class T192HolderRemove(HolderBase):
         self.assertEqual(code, 0, out + err)
         cid = next(f[:-5] for f in self.files() if f.startswith("d-wt-t-021"))
         card = self.dec(cid)
-        words = ("The test workspace worktree {} is deleted too when rule r-holder is active and everything in it is merged, "
-                 "pushed and clean; else it stays.".format(os.path.realpath(h)))
+        words = ("The test workspace worktree {} is deleted too when everything in it is merged, pushed and clean (holders "
+                 "are on in this space); else it stays.".format(os.path.realpath(h)))
         self.assertIn(words, card["context"])
         self.assertIn("the branch t-021-x-pkg is deleted when every commit is merged and pushed, else kept", card["context"])
         md = pa.read_text(os.path.join(self.dir, "evidence", "t-021", next(n for n in os.listdir(os.path.join(self.dir, "evidence", "t-021"))
                                                                           if n.startswith("WORKTREE"))))
         self.assertIn(words, md.replace("\n", " "))
 
-    def test_h6_8_the_rule_not_active(self):
-        for i, kw in enumerate((dict(status="proposed"), dict(status="retired"), dict(rid="R-holder"))):
-            with self.subTest(kw=kw):
-                h, (pkg,) = self.one("t-03{}".format(i))
-                self.rules(**kw)
-                code, out, err = self.standing()
-                self.assertEqual(code, 0, out + err)
-                self.stays(h, pkg, out, "rule r-holder is not active")
+    def test_h6_8_holders_off(self):
+        h, (pkg,) = self.one("t-030")
+        self.bind(holders=False)
+        dump({"version": 1, "rules": [{"id": "r-holder", "text": "x", "status": "active", "appliesTo": "all", "source": "person",
+                                       "history": [{"at": SINCE, "by": "person", "change": "created"}]}]},
+             os.path.join(self.dir, "rules.json"))  # the profile's old rule, active: not read
+        code, out, err = self.standing()
+        self.assertEqual(code, 0, out + err)
+        self.stays(h, pkg, out, "holders are off in space sp1")
 
-    def test_h6_8_rules_json_unreadable_on_a_card_answer(self):  # remove --standing itself stops on it
-        h, (pkg,) = self.one("t-039")
-        code, out, err = self.check()
-        self.assertEqual(code, 0, out + err)
-        self.answer(next(f[:-5] for f in self.files() if f.startswith("d-wt-t-039")), "Delete")
-        self.rules(raw_text="{not json")
-        code, out, err = self.run_cmd("pa-worktree", "remove", "t-039", "--space", "sp1")
-        self.assertEqual(code, 0, out + err)
-        self.stays(h, pkg, out, "rule r-holder is not active")
+    def test_h6_8_holders_need_a_valid_enabled_file_and_entry_on_a_card_answer(self):  # remove --standing itself stops
+        for i, change in enumerate((lambda: write(self.allow_file(), "{not json"), lambda: self.bind(enabled=False, holders=True),
+                                    lambda: self.bind(entry_enabled=False, holders=True),
+                                    lambda: dump({"version": 1, "enabled": True, "spaces": [{"space": "sp1", "enabled": True,
+                                                                                            "holders": "true"}]}, self.allow_file()))):
+            with self.subTest(i=i):
+                self.bind(holders=True)
+                tid = "t-03{}".format(5 + i)
+                h, (pkg,) = self.one(tid)
+                code, out, err = self.check()
+                self.assertEqual(code, 0, out + err)
+                self.answer(next(f[:-5] for f in self.files() if f.startswith("d-wt-" + tid)), "Delete")
+                change()
+                code, out, err = self.run_cmd("pa-worktree", "remove", tid, "--space", "sp1")
+                self.assertEqual(code, 0, out + err)
+                self.stays(h, pkg, out, "holders are off in space sp1")
+                self.hlog_reset()
 
     def test_h6_1_another_package_recorded_by_a_task_in_progress(self):
         h, (p1, p2) = self.holder("t-040-x", ("Pkg", "Two"), merged=("Pkg",))  # Two: no commits (so "merged")
@@ -2051,7 +2060,7 @@ class T192Branch(Standing):
         self.addCleanup(os.chmod, os.path.join(project, "src"), 0o755)
         code, out, err = self.standing()
         self.assertEqual(code, 0, out + err)
-        self.assertIn("Removed 0 worktrees on rule r-wt", out)
+        self.assertIn("Removed 0 worktrees on the person's standing permission", out)
 
     def old_removed(self, tid, move=False, merged=True):
         """A worktree removed before R7: its branch kept, its card spent, the ledger entry marked removed."""

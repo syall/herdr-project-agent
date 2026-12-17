@@ -2353,6 +2353,71 @@ cases["P-push-rules-invalid"] = async () => { // AC3.2: an invalid file says why
   check(look(w).text.includes("Push allowlist: could not read it (pa-push-allow: command not found)"), `a failed read says so (got ${look(w).text.slice(0, 1500)})`);
 };
 
+// ---- The Permissions box: the person's standing permissions, read from the two allowlists' show --json; Turn on and
+// Turn off run their own command on the space's machine (stand-ins here: the real tools never run) ----
+const SINCE = "2026-12-16T10:00:00Z", AT = "2026-12-16T11:00:00Z";
+const wtShow = (entry = {}, over = {}) => json(0, { file: "/home/u/.config/herdr-pa/worktree-allow.json", exists: true, valid: true, problem: null, state: "on", enabled: true,
+  spaces: [{ space: S, enabled: true, thisSpace: true, holders: false, permission: { state: "off" }, ...entry }], ...over });
+function permissionTools({ push = { state: "off" }, wt = {}, run = () => json(0, "done") } = {}) {
+  const runs = [];
+  g.__execFn = (command, args, on) => {
+    if (command === "pa-push-allow" && args[0] === "show") return allowShow({ permission: push });
+    if (command === "pa-worktree-allow" && args[0] === "show") return wtShow(wt);
+    if ((command === "pa-push-allow" || command === "pa-worktree-allow") && args[0] === "standing") { runs.push([command, args, on]); return run(command, args); }
+    if (/^pa-push|pa_push|pa-worktree-allow/.test(command)) throw new Error(`unexpected ${command} ${args.join(" ")}`);
+    return undefined;
+  };
+  return runs;
+}
+const wtShows = () => g.__execs.filter(([c, a]) => c === "pa-worktree-allow" && a[0] === "show");
+async function permissionWorld(tools, machine = null) {
+  world({ machine });
+  pushFiles({ machine });
+  const runs = permissionTools(tools);
+  const v = await mount(); await settle();
+  await click(v, "view-rules"); await settle();
+  return { v, runs };
+}
+
+cases["P-permissions-states"] = async () => { // each area's three states, since and at as stored (UTC, Z), holders shown
+  for (const [p, w, wants] of [
+    [{ state: "on", since: SINCE }, { permission: { state: "stopped", since: SINCE, at: AT }, holders: true },
+      [`Merge and push: on since ${SINCE}`, `Worktree delete: stopped at ${AT}`, `Holders: on (change it in your terminal: pa-worktree-allow holders on|off --space ${S})`]],
+    [{ state: "stopped", since: SINCE, at: AT }, { permission: { state: "on", since: SINCE } },
+      [`Merge and push: stopped at ${AT}`, `Worktree delete: on since ${SINCE}`, "Holders: off"]],
+    [{ state: "off" }, { permission: { state: "off" } }, ["Merge and push: off", "Worktree delete: off"]],
+    [{ state: "off", why: "the allowlist entry for /p in space sp1 is turned off" }, { permission: { state: "off", why: "worktree-allow.json is turned off (enabled: false)" } },
+      ["Merge and push: off: the allowlist entry for /p in space sp1 is turned off", "Worktree delete: off: worktree-allow.json is turned off (enabled: false)"]],
+    [{ state: "old", rule: "r-x" }, { permission: { state: "old", rule: "r-wt" } },
+      ["Merge and push: bound to rule r-x (old form): run migrate in your terminal", "Worktree delete: bound to rule r-wt (old form)"]]]) {
+    const { v } = await permissionWorld({ push: p, wt: w });
+    const { text } = look(v);
+    check(wtShows().length === 1 && JSON.stringify(wtShows()[0][1]) === JSON.stringify(["show", "--json", "--space", S]), `one worktree-allow show (got ${JSON.stringify(wtShows().map((x) => x[1]))})`);
+    for (const want of wants) check(text.includes(want), `shows "${want}" (got ${text.slice(text.indexOf("Permissions"), text.indexOf("Permissions") + 600)})`);
+    check(!/\d{2}:\d{2}(?!:\d{2}Z)/.test(text.slice(text.indexOf("Permissions")).split("Holders")[0].replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/g, "")), "times only as stored");
+  }
+};
+
+cases["P-permissions-turn"] = async () => { // Turn on runs exactly the person's command on the space's machine, then reads both again
+  for (const machine of [null, M]) {
+    const { v, runs } = await permissionWorld({ push: { state: "stopped", since: SINCE, at: AT }, wt: { permission: { state: "on", since: SINCE } } }, machine);
+    const before = [shows().length, wtShows().length];
+    check(look(v).text.includes("Turn on") && look(v).text.includes("Turn off"), "the buttons");
+    await click(v, "permission-merge-push"); await settle();
+    check(JSON.stringify(runs) === JSON.stringify([["pa-push-allow", ["standing", "on", "--space", S], machine]]), `standing on, on ${machine} (got ${JSON.stringify(runs)})`);
+    check(shows().length === before[0] + 1 && wtShows().length === before[1] + 1, `both read again (got ${shows().length}, ${wtShows().length})`);
+    await click(v, "permission-worktree"); await settle();
+    check(JSON.stringify(runs[1]) === JSON.stringify(["pa-worktree-allow", ["standing", "off", "--space", S], machine]), `worktree standing off (got ${JSON.stringify(runs[1])})`);
+  }
+};
+
+cases["P-permissions-error"] = async () => { // a refusal is shown, not hidden
+  const why = "pa-push-allow: refused: pa-push-allow standing is the person's command; run it in your own terminal. (the caller is unknown (an orphaned process))";
+  const { v } = await permissionWorld({ run: () => ({ code: 1, stdout: "", stderr: why }) });
+  await click(v, "permission-merge-push"); await settle();
+  check(look(v).text.includes(why), `the refusal (got ${look(v).text.slice(look(v).text.indexOf("Permissions"), look(v).text.indexOf("Permissions") + 800)})`);
+};
+
 // ---- t-009 Costs view (step 9c): R9, R11, R12, R14; every pa-costs call is answered by costsTool (an unanswered one is recorded) ----
 const isoAt = (ms) => new Date(ms).toISOString().replace(/\.\d+Z$/, "Z");
 // Where the panel's zone table starts (t-036 round 2): 3653 days (10 years) before now, at that day's UTC midnight.

@@ -13,9 +13,10 @@
   pa-queue refresh --repo R [--no-merge]        record short reviews and answered queue cards, set passed or failed,
                                                 restack after a failure, then merge what is approved and passed
   pa-queue card --repo R --limits T             one queue card for the ready entries at the front (at most 4)
-  pa-queue merge --repo R [--standing RULE]     fast-forward local main, entry by entry, through R9's tests; with
-                                                --standing (t-140 R11), the passed entries the person's standing rule
-                                                covers, with no queue card (pa-push-main pushes them after)
+  pa-queue merge --repo R [--standing]          fast-forward local main, entry by entry, through its checks; with
+                                                --standing, the passed entries, with no queue card, while
+                                                the person's standing permission (push-allow.json) is on (pa-push-main
+                                                pushes them after)
   pa-queue brief <task> [--job J] --repo R      the carry-over handoff for one worker per entry (reads only)
 
 queue.json, in the space's state folder, is written by this tool only, under <state>/.queue.lock; each state change
@@ -1771,7 +1772,7 @@ def outside_lines(tid, need, last, state, text, line, rebase):
 def cmd_refresh(args):
     with writing(args) as (ctx, data, rec):
         sync_main(ctx, rec)
-        void_standing(ctx, rec)  # t-140 R11 (5): refresh never merges on the rule
+        void_standing(ctx, rec)  # refresh never merges on the standing permission
         record_reviews(ctx, rec)
         restored = restore_approvals(ctx, rec)
         restored += apply_cards(ctx, rec)  # approvals are recorded even with --no-merge; merging is what it skips
@@ -2337,11 +2338,10 @@ def merge_front(ctx, data, rec, only=None):
         if why:
             stop_at(ctx, e, why, void, main_tip, lines)
             if approved and stop_cause(why, void):
-                # t-163 R3: a cause the rule names, seen at a card's merge step, stops the rule too (d-291 Q1)
-                rid = rule_in_force(ctx)
-                if rid:
-                    pa_push.write_stop(ctx.directory, rid, "{}: {}".format(e["task"], why), task=e["task"])
-                    lines.append("the standing rule {} stopped: {}: {}".format(rid, label(e), why))
+                # a stop cause seen at a card's merge step stops the standing permission too
+                if standing_in_force(ctx):
+                    pa_push.write_stop(ctx.directory, "merge-push", "{}: {}".format(e["task"], why), task=e["task"])
+                    lines.append("the standing permission to merge and push stopped: {}: {}".format(label(e), why))
             break
         merged_record(ctx, data, rec, e, main_tip, suite, lines)
         merged.append(e)
@@ -2358,8 +2358,8 @@ def stop_at(ctx, e, why, void, main_tip, lines):
 
 
 def merged_record(ctx, data, rec, e, main_tip, suite, lines, **extra):
-    """After the fast-forward of e: its merged[] record (extra: the rule and its text's SHA, t-140 R11), the entries
-    behind it onto main, the journal line, queue.json saved."""
+    """After the fast-forward of e: its merged[] record (extra: standing="merge-push" for a merge on the person's
+    standing permission), the entries behind it onto main, the journal line, queue.json saved."""
     tip = e["tip"]
     count = ctx.out("rev-list", "--count", main_tip + ".." + tip)
     record = {"task": e["task"], "job": e.get("job"), "tip": tip, "from": main_tip, "to": tip, "at": now(), "by": "queue",
@@ -2379,16 +2379,16 @@ def merged_record(ctx, data, rec, e, main_tip, suite, lines, **extra):
     if record["suite"].get("flake"):
         kw["flake"] = record["suite"]["flake"]
     if extra.get("standing"):
-        kw.update(rule=extra["standing"], textSha=extra.get("textSha"))
+        kw["standing"] = extra["standing"]
     ctx.event("merge", e, tip=tip, **kw)
     save(ctx, data, rec)
     lines.append("merged {} into {}: {} -> {} ({} commit{}){}".format(
         label(e), rec["main"], short(main_tip), short(tip), record["commits"], "" if record["commits"] == 1 else "s",
-        " on rule {}".format(extra["standing"]) if extra.get("standing") else ""))
+        " on the person's standing permission" if extra.get("standing") else ""))
     return record
 
 
-# ---- t-140 Part B: the person's rule as their standing approval to merge (R11, R12) ----------------------
+# ---- the person's standing permission to merge ----------------------------------
 
 STANDING_VOID = "a standing approval is used only in the hold of the merge that recorded it"
 
@@ -2399,7 +2399,7 @@ def void_standing(ctx, rec):
         a = e.get("approval")
         if isinstance(a, dict) and a.get("standing") and not a.get("void"):
             a["void"] = STANDING_VOID
-            ctx.event("void", e, why=STANDING_VOID, rule=a.get("standing"))
+            ctx.event("void", e, why=STANDING_VOID, standing=a.get("standing"))
 
 
 def below_of(x):
@@ -2475,26 +2475,24 @@ def standing_need(ctx, rec, e, tip, below):
             "file": apart_name(e), "oldBase": below[0], "newBase": below[1]}
 
 
-def space_id_of(directory):
-    return pa.local_id((pa.read_json_safe(os.path.join(directory, "agent.json")) or {}).get("space") or os.path.basename(directory))
+def standing_space(directory):
+    """The space whose standing permission a state folder may use: its folder's name, the id push-allow.json entries
+    carry; None when agent.json names another space (a state file never picks the entry)."""
+    space = os.path.basename(os.path.normpath(directory))
+    named = (pa.read_json_safe(os.path.join(directory, "agent.json")) or {}).get("space")
+    return None if isinstance(named, str) and named and pa.local_id(named) != space else space
 
 
-def rule_in_force(ctx):
-    """The id of a standing rule bound for this repository and space that the push tool accepts now, else None
-    (t-170: only then is the stacked review asked early; merge --standing checks the rule again under the lock)."""
-    data, problem, _sha, _mtime = pa_push.load_allow()
-    if not isinstance(data, dict) or problem:
-        return None
-    space_id, real = space_id_of(ctx.directory), os.path.realpath(ctx.repo)
-    for entry in data.get("repos") or []:
-        rid = (entry.get("standing") or {}).get("rule") if isinstance(entry, dict) else None
-        if rid and entry.get("space") == space_id and os.path.realpath(str(entry.get("path"))) == real:
-            try:
-                pa_push.standing_rule(ctx.directory, space_id, ctx.repo, rid)
-                return rid
-            except pa_push.Refused:
-                continue
-    return None
+def standing_in_force(ctx):
+    """True when the person's standing permission to merge and push is on for this repository and space now
+    (pa_push.standing_on), else False (only then is the stacked review asked early; merge --standing checks it
+    again under the lock)."""
+    space = standing_space(ctx.directory)
+    try:
+        pa_push.standing_on(space, ctx.repo)
+    except pa_push.Refused:
+        return False
+    return True
 
 
 def stacked_below(rec, e):
@@ -2505,12 +2503,12 @@ def stacked_below(rec, e):
 
 
 def pair_stacked(ctx, rec):
-    """R3 (t-170): with a standing rule in force, a stacked entry's independence review is asked with its other
+    """With the standing permission on, a stacked entry's independence review is asked with its other
     checks, not only when merge --standing reaches it: needs.stacked for its recorded tip and pair. When a partner
     review (the shared-file one, else the carry one) is open for the same tip and its file is not written yet, the
     stacked need shares that file and its since (one brief, one file; joint names the partner). Returns lines."""
     lines = []
-    rid = None
+    on = None
     for e in rec["entries"]:
         tip = e.get("tip")
         if not stacked(e, rec) or not tip or ctx.tip(e.get("branch")) != tip or e.get("state") not in ("checking", "passed"):
@@ -2523,8 +2521,8 @@ def pair_stacked(ctx, rec):
         if isinstance(need, dict) and need.get("standing") and need.get("tip") in (tip, unsquashed(ctx, e, tip)[0]) and \
                 (need.get("oldBase"), need.get("newBase")) == tuple(below):
             continue
-        rid = rid or rule_in_force(ctx)
-        if not rid:
+        on = on or standing_in_force(ctx)
+        if not on:
             return lines
         need = standing_need(ctx, rec, e, tip, below)
         have = pa_hooks.review_runs(ctx.directory)
@@ -2537,7 +2535,7 @@ def pair_stacked(ctx, rec):
                 need.update(file=p["file"], since=p.get("since") or need["since"], joint=key)
             break
         e["needs"] = dict(needs, stacked=need)
-        ctx.event("standing-need", e, file=need["file"], tip=tip, rule=rid, early=True, joint=need.get("joint"))
+        ctx.event("standing-need", e, file=need["file"], tip=tip, early=True, joint=need.get("joint"))
         lines.append("{}: its stacked independence review is asked now{} (pa-queue brief {})".format(
             e["task"], " in the same file as its {} ({})".format(
                 "short review" if need.get("joint") == "shortReview" else "independence review", need["file"])
@@ -2552,7 +2550,7 @@ def standing_lines(e, need):
     label = "Independent (stacked)" if need.get("joint") == "independence" else "Independent"
     question = STACKED_QUESTION.replace("'Independent: yes' or 'Independent: no'",
                                         "'{0}: yes' or '{0}: no'".format(label))
-    return ["{}: a short review of independence is needed (the person's standing rule: stacked entries must first be "
+    return ["{}: a short review of independence is needed (the person's standing permission: stacked entries must first be "
             "found independent): a fresh reviewer writes evidence/{}/{}".format(t, t, need["file"]),
             "  the change: git diff {} {}; what it is stacked on: git diff {} {}".format(
                 need.get("newBase"), need["tip"], need.get("oldBase"), need.get("newBase")),
@@ -2571,7 +2569,7 @@ def joint_lines(partner, e, need):
               "is stacked on, each with one line of reason, or one 'Independent (both): yes|no' that answers both"
               if two else "'Independent: yes|no' with one line of reason")
     return partner[:-1] + [
-        "  the same file also answers the stacked review (the person's standing rule: stacked entries must first be "
+        "  the same file also answers the stacked review (the person's standing permission: stacked entries must first be "
         "found independent): the change: git diff {} {}; what it is stacked on: git diff {} {}".format(
             need.get("newBase"), need["tip"], need.get("oldBase"), need.get("newBase")),
         "  question: " + asked + " Write " + answer + ".",
@@ -2694,19 +2692,19 @@ def archived_queue_cards(directory, common):
 
 
 def stop_cause(why, void):
-    """A merge_check refusal that stops the rule (R13): one that voids the approval, a failing gate, a failed suite."""
+    """A merge_check refusal that stops the permission: one that voids the approval, a failing gate, a failed
+    suite."""
     return void or why.startswith("the gate fails now") or why.startswith("not passed: the full suite exited")
 
 
-def merge_standing(ctx, data, rec, rule, binding, space_id):
+def merge_standing(ctx, data, rec, space_id):
     """R11: under both locks, from the front: an entry with a card approval merges as today (its push card follows);
-    else an entry eligible under R12 gets a standing approval and merges; the first that is not ends the run. A cause
-    the rule names writes the stop line (pa_push.write_stop). One order for each entry on the rule (fix round 3): the
-    rule's waits (R12), then merge_check (a stop cause stops, else a wait), then, for a stacked entry, the stacked
-    review of its checked tip against what it was stacked on, then the merge. (lines, stopped)."""
+    else an entry eligible for the permission gets a standing approval and merges; the first that is not ends the run.
+    A stop cause writes the stop line (pa_push.write_stop). One order for each entry on the permission: the
+    waits, then merge_check (a stop cause stops, else a wait), then, for a stacked entry, the stacked review of
+    its checked tip against what it was stacked on, then the merge. (lines, stopped)."""
     lines, merged, stopped = [], [], None
     suites, reviews = pa_hooks.suite_runs(ctx.directory), pa_hooks.review_runs(ctx.directory)
-    rid, sha = rule["id"], binding["standing"]["textSha"]
     while rec["entries"]:
         e = rec["entries"][0]
         resume_squash(ctx, data, rec, e)
@@ -2719,14 +2717,14 @@ def merge_standing(ctx, data, rec, rule, binding, space_id):
             why = why or ff_merge(ctx, rec, e, e["tip"])
             if why:
                 stop_at(ctx, e, why, void, main_tip, lines)
-                if stop_cause(why, void):  # fix round 4: an R13 cause on a card entry stops the rule too; a wait waits
+                if stop_cause(why, void):  # a stopping cause on a card entry stops the permission too; a wait waits
                     stopped = "{}: {}".format(e["task"], why)
                 break
             merged_record(ctx, data, rec, e, main_tip, suite, lines)
             merged.append((e, False))
             continue
         a = e.get("approval")
-        if isinstance(a, dict) and a.get("card") and a.get("void"):  # t-163 R3: the rule never replaces it
+        if isinstance(a, dict) and a.get("card") and a.get("void"):  # the permission never replaces it
             wait = "its approval by {} is void ({}); open a new queue card".format(a["card"], a["void"])
         else:
             wait = declined_by(ctx, rec, e) or standing_wait(ctx, rec, e, ctx.task(e["task"]))
@@ -2734,7 +2732,7 @@ def merge_standing(ctx, data, rec, rule, binding, space_id):
             lines.append("waits at {}: {}".format(label(e), wait))
             break
         c = e.get("checked") or {}
-        e["approval"] = {"standing": rid, "textSha": sha, "answeredAt": now(), "answeredBy": "the person's standing rule " + rid,
+        e["approval"] = {"standing": "merge-push", "answeredAt": now(), "answeredBy": "the person's standing permission",
                          "option": None, "card": None, "commit": c.get("commit"), "change": c.get("change"),
                          "sequence": c.get("sequence"), "added": e.get("added"), "instance": e.get("instance"), "void": None}
         why, void, suite = merge_check(ctx, rec, e, main_tip, suites, reviews)
@@ -2760,7 +2758,7 @@ def merge_standing(ctx, data, rec, rule, binding, space_id):
                     e["approval"] = None  # never saved with the need
                     need = standing_need(ctx, rec, e, tip, below)
                     e["needs"] = dict(e.get("needs") or {}, stacked=need)
-                    ctx.event("standing-need", e, file=need["file"], tip=tip, rule=rid)
+                    ctx.event("standing-need", e, file=need["file"], tip=tip)
                     save(ctx, data, rec)
                 # t-170: asked early (pair_stacked) or now, the wait names the question and the file each time
                 lines += standing_lines(e, need)
@@ -2777,18 +2775,18 @@ def merge_standing(ctx, data, rec, rule, binding, space_id):
             e["approval"] = None  # a wait: the standing approval is not kept (R11 (5))
             lines.append("waits at {}: {}".format(label(e), why))
             break
-        merged_record(ctx, data, rec, e, main_tip, suite, lines, standing=rid, textSha=sha)
+        merged_record(ctx, data, rec, e, main_tip, suite, lines, standing="merge-push")
         merged.append((e, True))
         cfiles = entry_files(ctx, e["task"], e.get("job"))
         limits = recorded_limits(ctx.directory, e["task"], cfiles) if cfiles else []
         found = ("; last check's Recorded limits: " + " | ".join(limits)) if limits else \
             "; no Recorded limits in the last check"
-        lines.append("report: merged {} into {} on rule {}{}".format(label(e), rec["main"], rid, found))
+        lines.append("report: merged {} into {} on the person's standing permission{}".format(label(e), rec["main"], found))
     if any(not on_rule for _e, on_rule in merged):
         lines += push_card(ctx, rec, merged[-1][0]["task"], merged[-1][0].get("job"))  # the push card is for the last merge of the run
     elif merged and not stopped:
-        lines.append("next: pa-push-main run --standing {} --repo {} --space {} (pushes the rule's merges; then "
-                     "pa-install-all as r-pa-installs-2 says)".format(rid, ctx.repo, space_id))
+        lines.append("next: pa-push-main run --standing --repo {} --space {} (pushes the merges made on the permission; "
+                     "then what the space's rules say after a push)".format(ctx.repo, space_id))
     return lines, stopped
 
 
@@ -2799,28 +2797,29 @@ def cmd_merge_standing(args):
         applied = apply_cards(ctx, rec)  # t-163 R2: a card answered since the last refresh merges as the card's
         save(ctx, data, rec)
         directory = ctx.directory
-        space_id = space_id_of(directory)
+        space_id = standing_space(directory)
         try:
             with pa_push.push_lock(directory):
                 try:
-                    rule, binding = pa_push.standing_rule(directory, space_id, ctx.repo, args.standing)
+                    _entry, since = pa_push.standing_on(space_id, ctx.repo)
                 except pa_push.Refused as r:
-                    raise Refused("the standing rule is not in force: {}; open a queue card".format(r.message))
-                stop = pa_push.standing_stops(directory, rule, "merge-push")
+                    raise Refused("the standing permission is not on: {}; open a queue card".format(r.message))
+                stop = pa_push.standing_stops(directory, since, "merge-push")
                 if stop:
                     if stop[1]:  # a new cause: its stop line; one already written stands until the person resumes
-                        pa_push.write_stop(directory, rule["id"], stop[0], task=None)
-                    raise Refused("the standing rule {} stops here: {}; fall back to cards".format(rule["id"], stop[0]))
-                lines, stopped = merge_standing(ctx, data, rec, rule, binding, space_id)
+                        pa_push.write_stop(directory, "merge-push", stop[0], task=None)
+                    raise Refused("the standing permission stops here: {}; fall back to cards".format(stop[0]))
+                lines, stopped = merge_standing(ctx, data, rec, space_id)
                 lines = applied + lines
                 if stopped:
-                    pa_push.write_stop(directory, rule["id"], stopped, task=stopped.split(":")[0])
+                    pa_push.write_stop(directory, "merge-push", stopped, task=stopped.split(":")[0])
                 save(ctx, data, rec)
         except pa_push.Refused as r:
             raise Refused("{}: nothing was merged; merge again after it".format(r.message))
     print("\n".join(lines))
     if stopped:
-        print("pa-queue: the standing rule {} stopped: {}; fall back to cards".format(args.standing, stopped), file=sys.stderr)
+        print("pa-queue: the standing permission to merge and push stopped: {}; fall back to cards".format(stopped),
+              file=sys.stderr)
         return 1
     return 0
 
@@ -2892,8 +2891,8 @@ def cmd_brief(args):
                 partner, ind = joint_lines(partner, e, ind), None  # t-170 R1: one block, one file
             lines += partner
         if ind:
-            lines += standing_lines(e, ind)  # t-140 R12: the person's rule asks it of a stacked entry
-            what = "independence review (the standing rule)"
+            lines += standing_lines(e, ind)  # the person's standing permission asks it of a stacked entry
+            what = "independence review (the standing permission)"
         if what not in ("none", "-"):
             lines.append("report with hc send {} when done: what ran, its result, and the review file's path".format(
                 agent.get("terminal") or "<the orchestrator>"))
@@ -2937,8 +2936,8 @@ def parser():
             s.add_argument("--max", type=int, help="list at most N entries of the ready front (1 to {}, default {}; "
                                                    "t-109 RL-2)".format(CARD_MAX, CARD_MAX))
         if name == "merge":
-            s.add_argument("--standing", help="the id of the person's standing rule to merge and push (t-140 R11): merge "
-                                              "the passed entries it covers, with no queue card")
+            s.add_argument("--standing", action="store_true", help="merge the passed entries with no queue card, while the "
+                                                                   "person's standing permission is on")
     return p
 
 

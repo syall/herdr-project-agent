@@ -21,10 +21,13 @@ Selected by the name it is invoked as (symlinks in ~/.local/bin):
   pa-worktree remove <task-id>                  delete a task's worktree, only with an answered "Delete" card
   pa-worktree remove --card <d-wt-batch-n>      delete each worktree an answered batch card covers, each re-checked;
                                                 one that changed is skipped and listed (t-168)
-  pa-worktree remove --standing <rule>          the Project Agent's: delete the clean worktrees (merged into main and
+  pa-worktree remove --standing                 the Project Agent's: delete the clean worktrees (merged into main and
                                                 pushed, nothing uncommitted or untracked, no terminal, no keep) on the
-                                                person's rule bound in worktree-allow.json (t-168)
-  pa-worktree-allow show|set|unbind|on|off      the person's binding of that rule (show: anyone)
+                                                person's standing permission in worktree-allow.json
+  pa-worktree-allow show|on|off                 the person's worktree-allow.json (show: anyone)
+  pa-worktree-allow standing on|off --space S   their standing permission to delete clean worktrees with no card
+  pa-worktree-allow holders on|off --space S    their permission to delete a holder with its last package
+  pa-worktree-allow migrate                     once: each space bound to a rule (the old form) becomes on or off
   pa-worker info <address>                      what deleting a worker would remove, as JSON
   pa-worker delete <address> [--keep-worktree] [--discard] [--with-task]
                                                 the person's command: end a worker and remove what belongs to it
@@ -3103,7 +3106,8 @@ def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=N
     the worktree's own withdrawn card, asked again under it; else a new id no other card holds (new_card_id, t-073)."""
     task, job, main = owner
     named, extra = card_extra(row, owner, rule)
-    facts = dict(facts, holderNote=holder_note(row, profile))  # t-192 R6.4: its Deleting line names the holder
+    # its Deleting line names the holder
+    facts = dict(facts, holderNote=holder_note(row, profile, os.path.basename(directory)))
     if desc is None:
         desc = describe_safely(row, facts, profile)
     loss, dirty = card_loss(desc, facts)
@@ -3293,7 +3297,8 @@ def worktree_item(directory, cand, profile, on_card):
     The md file is the one its single card would use (md_for of that card's id), written once the card is fitted."""
     row, owner, rule, gone = cand["row"], cand["owner"], cand["rule"], cand["gone"]
     task, job, main = owner
-    facts = dict(row["facts"], holderNote=holder_note(row, profile))  # t-192 R6.4: its Deleting line names the holder
+    # its Deleting line names the holder
+    facts = dict(row["facts"], holderNote=holder_note(row, profile, os.path.basename(directory)))
     _named, extra = card_extra(row, owner, rule)
     desc = cand.get("desc") or describe_safely(row, facts, profile)
     loss, dirty = card_loss(desc, facts)
@@ -3884,7 +3889,7 @@ def cmd_worktree(args):
     if getattr(args, "card", None):
         return remove_card(directory, agent, profile, args.card)
     if getattr(args, "standing", None):
-        return remove_standing(directory, space, agent, profile, args.standing)
+        return remove_standing(directory, space, agent, profile)
     row = pick_row(rows, args.task, args.job)
     owner = card_owner(row)
     task, job, main = owner
@@ -4132,15 +4137,15 @@ def remove_card(directory, agent, profile, cid):
         return 1 if skipped else 0
 
 
-# ---- deleting clean worktrees on the person's standing rule (t-168 Part B) ---------------------------------------
-# The person's rule, bound by them in worktree-allow.json (their command pa-worktree-allow only), is their standing
+# ---- deleting clean worktrees on the person's standing permission ---------------------------------
+# The person's standing permission in worktree-allow.json (written by their command pa-worktree-allow only) is their
 # approval to delete, with no card, the worktrees whose every commit is merged into main and pushed, with nothing
 # uncommitted or untracked, no terminal in them and no keep. Only this space's Project Agent runs it. pa_push's
-# standing-rule checks (t-140) are reused; anything unknown refuses.
+# standing checks are reused; anything unknown refuses.
 
 WORKTREE_ALLOW = "worktree-allow.json"
 ALLOW_TOP = ("version", "enabled", "spaces")
-ALLOW_ENTRY = ("space", "enabled", "standing", "note")
+ALLOW_ENTRY = ("space", "enabled", "standing", "holders", "note")
 _PUSH = [None]
 
 
@@ -4197,15 +4202,14 @@ def worktree_allow_validate(data):
         extra = sorted(set(e) - set(ALLOW_ENTRY))
         if extra:
             return where + "unknown key {}".format(", ".join(extra))
-        if not isinstance(e.get("space"), str) or not pa.ID.match(e["space"]):
+        if not isinstance(e.get("space"), str) or not pa.ID.fullmatch(e["space"]):
             return where + "space must be a space id (letters, digits, _ and -)"
         if not isinstance(e.get("enabled"), bool):
             return where + "enabled must be true or false"
-        b = e.get("standing")
-        if "standing" in e and (not isinstance(b, dict) or sorted(b) != ["rule", "textSha"] or not isinstance(b.get("rule"), str)
-                                or not pa.ID.match(b["rule"]) or not isinstance(b.get("textSha"), str)
-                                or not re.match(r"^[0-9a-f]{64}$", b["textSha"])):
-            return where + "standing must be {\"rule\": <rule id>, \"textSha\": <SHA-256 of its text>} (pa-worktree-allow set)"
+        if "standing" in e and not push_tool().standing_shape(e["standing"]):
+            return where + "standing must be {\"since\": <UTC time>} (pa-worktree-allow standing on)"
+        if "holders" in e and e["holders"] is not True:
+            return where + "holders must be true, or absent (pa-worktree-allow holders on|off)"
         if "note" in e and (not isinstance(e["note"], str) or len(e["note"]) > 200):
             return where + "note must be a string of at most 200 characters"
         if e["space"] in seen:
@@ -4231,28 +4235,34 @@ def worktree_allow_load():
 
 
 def cmd_worktree_allow(args, env=None, ancestors=None):
-    """pa-worktree-allow: show (anyone); set, unbind, on, off: the person's own changes, refused in an agent's shell
-    (pa_push.caller_refusal, not strict, as pa-push-allow). The old file is kept as .bak-pa-worktree-allow[-n]."""
+    """pa-worktree-allow: show (anyone); on, off, standing on|off, holders on|off, migrate: the person's own changes,
+    refused in an agent's shell (pa_push.caller_refusal, not strict, as pa-push-allow). The old file is kept as
+    .bak-pa-worktree-allow[-n]."""
     push = push_tool()
     path = worktree_allow_path()
     data, problem = worktree_allow_load()
-    space = pa.local_id(args.space or "") or None
+    space = pa.local_id(getattr(args, "space", None) or "") or None
     if args.action == "show":
         exists = data is not None or problem is not None
         state = ("off (the default): no worktree-allow.json" if not exists else "not valid, so off: " + problem if problem
                  else "on" if data["enabled"] else "off (enabled: false)")
-        spaces = [dict(e, thisSpace=e["space"] == space) for e in (data or {}).get("spaces") or []] if exists and not problem else []
+        spaces = [dict(e, thisSpace=e["space"] == space, **worktree_view(data, e)) for e in (data or {}).get("spaces") or []
+                  ] if exists and not problem else []
         if args.json:
             print(json.dumps({"file": path, "exists": exists, "valid": problem is None, "problem": problem, "state": state,
                               "enabled": bool(exists and not problem and data["enabled"]), "spaces": spaces}, indent=2))
             return 0
-        print("Worktree deletion rule bindings {}: {}".format(path, state))
+        print("Worktree delete permissions {}: {}".format(path, state))
         for e in spaces:
-            b = e.get("standing") or {}
-            print("  {} {} space {}: {}{}".format("*" if e["thisSpace"] else "-", "on " if e["enabled"] else "off", e["space"],
-                                                  "rule {} (text sha256 {})".format(b["rule"], b["textSha"]) if b else "no rule bound",
-                                                  "  note: " + e["note"] if e.get("note") else ""))
+            print("  {} {} space {}: delete clean worktrees with no card: {}; holders: {}{}".format(
+                "*" if e["thisSpace"] else "-", "on " if e["enabled"] else "off", e["space"],
+                push.permission_words(e["permission"], "pa-worktree-allow"), "on" if e["holders"] else "off",
+                "  note: " + e["note"] if e.get("note") else ""))
         return 0
+    if getattr(args, "space", None) is not None and push.space_arg(args.space) is None:
+        print("pa-worktree-allow: not changed: --space {!r} is not a space id (an id, or machine/id)".format(args.space),
+              file=sys.stderr)
+        return 2
     env = os.environ if env is None else env
     why = push.caller_refusal(env, push.ancestors() if ancestors is None else ancestors, strict=False)
     if why:
@@ -4262,35 +4272,45 @@ def cmd_worktree_allow(args, env=None, ancestors=None):
     if problem:
         print("pa-worktree-allow: {} is not valid: {}; fix it by hand".format(path, problem), file=sys.stderr)
         return 1
+    if args.action == "migrate":
+        return worktree_allow_migrate(data)
     data = data or {"version": 1, "enabled": True, "spaces": []}
     found = [e for e in data["spaces"] if e["space"] == space]
-    if args.action in ("on", "off") and not space:
+    if args.action in ("standing", "holders"):
+        on = args.onoff == "on"
+        if not found and not on:
+            print("{} already off in space {}: it has no entry in {} (nothing written).".format(
+                "deleting clean worktrees with no card is" if args.action == "standing" else "holders are", space, path))
+            return 0
+        if not found:  # the entry has no other field to get wrong: it is added, on
+            found = [{"space": space, "enabled": True}]
+            data["spaces"].append(found[0])
+        if args.action == "standing" and on:
+            found[0]["standing"] = {"since": pa.now()}
+        elif args.action == "holders" and on:
+            found[0]["holders"] = True
+        else:
+            found[0].pop(args.action, None)
+        what = ("deleting clean worktrees with no card is on since {} in space {}; Turn off in the panel or pa-worktree-allow "
+                "standing off --space {} stops it".format(found[0]["standing"]["since"], space, space)
+                if args.action == "standing" and on else
+                "deleting clean worktrees with no card is off in space {}".format(space) if args.action == "standing" else
+                "holders are {} in space {}: a holder is {}deleted with its last package".format(
+                    args.onoff, space, "" if on else "never "))
+    elif args.action in ("on", "off") and not space:
         data["enabled"] = args.action == "on"
         what = "worktree-allow.json is {}".format(args.action)
-    elif not space:
-        print("pa-worktree-allow: {} needs --space <id>".format(args.action), file=sys.stderr)
-        return 1
-    elif args.action == "set":
-        binding, why = push.binding_for(space, args.standing)
-        if why:
-            print("pa-worktree-allow: not changed: " + why, file=sys.stderr)
-            return 1
-        if found:
-            found[0]["standing"] = binding
-        else:
-            data["spaces"].append({"space": space, "enabled": True, "standing": binding})
-        if args.note is not None:
-            (found or data["spaces"][-1:])[0]["note"] = args.note
-        what = "space {} is bound to rule {} (text sha256 {})".format(space, binding["rule"], binding["textSha"])
     elif not found:
         print("pa-worktree-allow: space {} is not in {}".format(space, path), file=sys.stderr)
         return 1
-    elif args.action == "unbind":
-        found[0].pop("standing", None)
-        what = "space {} has no rule bound".format(space)
     else:
         found[0]["enabled"] = args.action == "on"
         what = "space {} is {}".format(space, args.action)
+    return worktree_allow_write(data, what)
+
+
+def worktree_allow_write(data, what):
+    path = worktree_allow_path()
     problem = worktree_allow_validate(data)
     if problem:
         print("pa-worktree-allow: not changed: the result would not be valid: {}".format(problem), file=sys.stderr)
@@ -4301,50 +4321,136 @@ def cmd_worktree_allow(args, env=None, ancestors=None):
     return 0
 
 
-def standing_delete_rule(directory, space, rule_id):
-    """(rule, binding) when the person's rule rule_id is in force for deleting worktrees in this space (R13), read now;
-    else pa.Problem with why not. The binding is in worktree-allow.json only (a push binding does not count)."""
+def worktree_allow_migrate(data):
+    """pa-worktree-allow migrate: each space bound to a rule becomes {"since": now} when the rule passes the checks it
+    had (pa_push.legacy_why, appliesTo all), else loses standing; that same entry also gets holders: true when its
+    profile's worktree.holderRule is active and the person's in the space's rules.json (holder_rule_of). Only an entry
+    that still has its old binding changes, so a migrated file is never granted again. One line per space; a space of
+    this PA home whose holder rule passes but that has no old binding gets a line saying holders stay off."""
+    push = push_tool()
+    data = data or {"version": 1, "enabled": True, "spaces": []}
+    now, changed, migrated = pa.now(), 0, set()
+    for e in data["spaces"]:
+        b = e.get("standing")
+        if push.standing_shape(b) != "legacy":
+            print("space {}: {} (unchanged)".format(e["space"], "on since " + b["since"] if b else "off"))
+            continue
+        changed += 1
+        migrated.add(e["space"])
+        why = push.legacy_why(e["space"], b, ("all",), "worktree")
+        if why:
+            e.pop("standing")
+            print("space {}: off: rule {}: {}; turn it on with pa-worktree-allow standing on --space {} when you mean it".format(
+                e["space"], b["rule"], why, e["space"]))
+        else:
+            e["standing"] = {"since": now}
+            print("space {}: on since {}: rule {} passed the checks it had".format(e["space"], now, b["rule"]))
+        rid, why = holder_rule_of(e["space"])
+        if not rid or e.get("holders") is True:
+            continue
+        if why:
+            print("space {}: holders off: rule {}: {}; turn them on with pa-worktree-allow holders on --space {} when you "
+                  "mean it".format(e["space"], rid, why, e["space"]))
+        else:
+            e["holders"] = True
+            print("space {}: holders on: rule {} was active and is the person's".format(e["space"], rid))
+    spaces = os.path.join(pa.ROOT, "spaces")
+    held = migrated | {e["space"] for e in data["spaces"] if e.get("holders") is True}
+    for space in sorted(set(os.listdir(spaces) if os.path.isdir(spaces) else []) - held):
+        rid, why = holder_rule_of(space)
+        if rid and not why:
+            print("space {}: holders off: no old binding; turn them on in your terminal when you mean it".format(space))
+    if not changed:
+        print("pa-worktree-allow: nothing to migrate ({}).".format(worktree_allow_path()))
+        return 0
+    return worktree_allow_write(data, "migrated {} change{}".format(changed, "" if changed == 1 else "s"))
+
+
+def holder_rule_of(space):
+    """(rule id, None) when the profile's worktree.holderRule is active and the person's (pa_push.not_persons) in that
+    space's rules.json read now; (rule id, why not) when it is not; (None, None) when the profile names none (migrate)."""
+    if not pa.ID.fullmatch(space):
+        return None, None
+    directory = os.path.join(pa.ROOT, "spaces", space)
+    agent = pa.read_json_safe(os.path.join(directory, "agent.json"))
+    try:
+        profile = pa.load_profile(agent.get("profile")) if isinstance(agent, dict) and agent.get("profile") else None
+    except pa.Problem:
+        profile = None
+    rid = ((profile or {}).get("worktree") or {}).get("holderRule") if isinstance((profile or {}).get("worktree"), dict) else None
+    if not isinstance(rid, str) or not rid:
+        return None, None
+    found = [r for r in push_tool().space_rules(directory) or [] if r.get("id") == rid]
+    if len(found) != 1:
+        return rid, "{} rules have the id {}".format(len(found), rid)
+    if found[0].get("status") != "active":
+        return rid, "the rule is {}, not active".format(found[0].get("status"))
+    why = push_tool().not_persons(found[0])
+    return rid, "it is not the person's: " + why if why else None
+
+
+def worktree_entry(space):
+    """(entry, None) for the space's enabled entry of a valid, enabled worktree-allow.json, read now and nothing else;
+    else (None, why not)."""
+    if not push_tool().space_ok(space):
+        return None, "{} is not a space of this PA home".format(cut(repr(space), 60))
+    return worktree_entry_of(*worktree_allow_load(), space)
+
+
+def worktree_entry_of(data, problem, space):
+    """worktree_entry on a file already read: (data, problem) as worktree_allow_load gives them."""
+    if data is None and problem is None:
+        return None, "no worktree-allow.json ({})".format(worktree_allow_path())
+    if problem:
+        return None, "worktree-allow.json is not valid: {}".format(problem)
+    if not data["enabled"]:
+        return None, "worktree-allow.json is turned off (enabled: false)"
+    entry = next((e for e in data["spaces"] if e["space"] == space), None)
+    if entry is None:
+        return None, "space {} is not in worktree-allow.json".format(space)
+    if not entry["enabled"]:
+        return None, "worktree-allow.json is turned off for space {}".format(space)
+    return entry, None
+
+
+def standing_delete_on(space):
+    """since (epoch) when the person's standing permission to delete clean worktrees is on in this space: its entry
+    (worktree_entry) has standing {"since": <pa.now()'s form, not ahead>}; else pa.Problem with why not. A push-allow.json
+    entry does not count."""
     push = push_tool()
 
     def no(why):
-        raise pa.Problem("the rule is not in force: {}; nothing was removed".format(why))
-    if not isinstance(rule_id, str) or not pa.ID.match(rule_id):
-        no("--standing needs the rule's id")
-    data, problem = worktree_allow_load()
-    if data is None and problem is None:
-        no("no worktree-allow.json ({}): the rule is not bound; the person binds it with pa-worktree-allow set --space {} "
-           "--standing {}".format(worktree_allow_path(), space, rule_id))
-    if problem:
-        no("worktree-allow.json is not valid: {}".format(problem))
-    if not data["enabled"]:
-        no("worktree-allow.json is turned off (enabled: false)")
-    entry = next((e for e in data["spaces"] if e["space"] == space), None)
-    if entry is None:
-        no("space {} is not in worktree-allow.json".format(space))
-    if not entry["enabled"]:
-        no("worktree-allow.json is turned off for space {}".format(space))
-    bound = (entry.get("standing") or {}).get("rule")
-    if bound != rule_id:
-        no("space {} is bound to rule {}, not {}".format(space, bound, rule_id) if bound else "space {} has no rule bound".format(space))
-    rules = push.space_rules(directory)
-    if rules is None:
-        no("this space has no valid rules.json")
-    found = [r for r in rules if r.get("id") == rule_id]
-    if not found:
-        no("no rule {} in this space's rules.json".format(rule_id))
-    if len(found) > 1:
-        no("{} rules have the id {}".format(len(found), rule_id))
-    rule = found[0]
-    if rule.get("status") != "active":
-        no("rule {} is {}, not active".format(rule_id, rule.get("status")))
-    if rule.get("appliesTo") != "all":
-        no("rule {} applies to {}, not all".format(rule_id, rule.get("appliesTo")))
-    why = push.not_persons(rule)
+        raise pa.Problem("the permission is not on: {}; nothing was removed".format(why))
+    entry, why = worktree_entry(space)
     if why:
-        no("rule {} is not the person's: {}".format(rule_id, why))
-    if not isinstance(rule.get("text"), str) or push.text_sha(rule["text"]) != entry["standing"]["textSha"]:
-        no("the text of rule {} changed since the person bound it; they bind it again".format(rule_id))
-    return rule, entry["standing"]
+        no(why)
+    if "standing" not in entry:
+        no("the person has not turned it on in space {} (Turn on in the panel or pa-worktree-allow standing on --space {})".format(
+            space, space))
+    if push.standing_shape(entry["standing"]) == "legacy":
+        no(push.LEGACY_MSG.format(entry["standing"]["rule"], "pa-worktree-allow"))
+    since, why = push.since_time(entry["standing"])
+    if why:
+        no(why)
+    return since
+
+
+def holders_on(space):
+    """True when the person's permission to delete a holder with its last package is on in this space: its
+    entry (worktree_entry) has holders: true. Read now, nothing else."""
+    return holders_of(worktree_entry(space)[0])
+
+
+def holders_of(entry):
+    return bool(entry) and entry.get("holders") is True
+
+
+def worktree_view(data, e):
+    """What show and the panel say of one space's entry of a valid file: its permission and holders, through the
+    checks standing_delete_on and holders_on make (worktree_entry_of, pa_push.permission_of)."""
+    push = push_tool()
+    entry, why = worktree_entry_of(data, None, e["space"]) if push.space_ok(e["space"]) else (None, None)
+    return {"permission": push.permission_of(e.get("standing"), e["space"], "worktree", why), "holders": holders_of(entry)}
 
 
 def merged_and_pushed(path, profile, rev="HEAD"):
@@ -4592,22 +4698,22 @@ def standing_who(owner):
     return "{} (main)".format(clean(task)) if main and job == "main" else "{} {}".format(clean(task), clean(job))
 
 
-def remove_standing(directory, space, agent, profile, rule_id, env=None, ancs=None, cwd=None):
-    """pa-worktree remove --standing <rule> (R13-R16): the Project Agent deletes the clean candidate worktrees on the
-    person's rule, all in one run, and reports one line. A failed removal writes the rule's stop line and ends the run."""
+def remove_standing(directory, space, agent, profile, env=None, ancs=None, cwd=None):
+    """pa-worktree remove --standing: the Project Agent deletes the clean candidate worktrees on the person's
+    standing permission, all in one run, and reports one line. A failed removal writes the stop line and ends the run."""
     push = push_tool()
     env = os.environ if env is None else env
     why = push.standing_caller_refusal(env, push.ancestors() if ancs is None else ancs, cwd or os.getcwd(), directory)
     if why:
-        raise pa.Problem("pa-worktree remove --standing is the Project Agent's, under the person's standing rule in its own "
-                         "space; without it, the person answers a card in the panel ({}). Nothing was removed".format(why))
+        raise pa.Problem("pa-worktree remove --standing is the Project Agent's, under the person's standing permission in "
+                         "its own space; without it, the person answers a card in the panel ({}). Nothing was removed".format(why))
     with worktree_lock(directory):
-        rule, binding = standing_delete_rule(directory, space, rule_id)
-        stop = push.standing_stops(directory, rule, "worktree")
+        since = standing_delete_on(space)
+        stop = push.standing_stops(directory, since, "worktree")
         if stop:
             if stop[1]:
-                push.write_stop(directory, rule_id, stop[0])
-            raise pa.Problem("the rule stops here: {}; nothing was removed".format(stop[0]))
+                push.write_stop(directory, "worktree", stop[0])
+            raise pa.Problem("the permission stops here: {}; nothing was removed".format(stop[0]))
         rows = worktree_state(directory, agent, profile)
         entries = ledger_tasks(directory)
         listing = card_listing(directory)
@@ -4634,19 +4740,22 @@ def remove_standing(directory, space, agent, profile, rule_id, env=None, ancs=No
             except pa.Problem as e:
                 failed = "removing {} failed: {}".format(row["path"], clean(e))
                 if not os.path.lexists(row["path"]):
-                    mark_removed_everywhere(directory, row, "the worktree {} is gone after a failed removal on rule {}".format(row["path"], rule_id))
-                push.write_stop(directory, rule_id, failed)
+                    mark_removed_everywhere(directory, row, "the worktree {} is gone after a failed removal on the person's "
+                                                           "standing permission".format(row["path"]))
+                push.write_stop(directory, "worktree", failed)
                 break
             if card and card.get("status") == "open" and not card.get("batch"):
                 with contextlib.redirect_stdout(io.StringIO()):  # journaled; the report line is the run's only output
-                    withdraw_card(directory, cpath, card, owner[0], "its worktree was removed on the person's rule " + rule_id)
+                    withdraw_card(directory, cpath, card, owner[0], "its worktree was removed on the person's standing permission")
             if card and card.get("status") in ("open", "answered", "withdrawn"):
                 spend_card(directory, cpath, card)
             remove_container(row["given"])  # one report line for the person (R16): the container's outcome is not printed
-            mark_removed_everywhere(directory, row, "removed the worktree {} on rule {} (standing): {}".format(row["path"], rule_id, done))
+            mark_removed_everywhere(directory, row, "removed the worktree {} on the person's standing permission: {}".format(
+                row["path"], done))
             removed.append(standing_who(owner))
             paths.append(row["path"])
-        line = "Removed {} worktrees on rule {}: {}".format(len(removed), rule_id, ", ".join(removed) or "nothing is clean")
+        line = "Removed {} worktrees on the person's standing permission: {}".format(len(removed), ", ".join(removed) or
+                                                                                     "nothing is clean")
         if left:
             line += "; {} not clean, left for cards: {}".format(len(left), ", ".join(left))
         if notes:  # t-192 R6, R7: what became of each removed worktree's holder and branch
@@ -4657,13 +4766,13 @@ def remove_standing(directory, space, agent, profile, rule_id, env=None, ancs=No
                 len(old), "" if len(old) == 1 else "es", ", ".join(clean(b) for b in old[:10]),
                 " and {} more".format(len(old) - 10) if len(old) > 10 else "")
         if failed:
-            line += "; then {}: the rule is stopped, and resuming it is the person's".format(failed)
+            line += "; then {}: the permission is stopped, and resuming it is the person's".format(failed)
         if removed:
-            append_journal(directory, {"by": "agent", "trigger": "standing", "rule": rule_id, "textSha": binding["textSha"],
-                                       "why": cut(line, 1000), "removed": paths})
+            append_journal(directory, {"by": "agent", "trigger": "standing", "standing": "worktree", "why": cut(line, 1000),
+                                       "removed": paths})
         print(line)
         if failed:
-            raise pa.Problem(failed + "; the rule is stopped")
+            raise pa.Problem(failed + "; the permission is stopped")
         return 0
 
 
@@ -4762,20 +4871,9 @@ def changed_since_card(snapshot):
     return None
 
 
-# ---- t-192 R6: removing a package of a holder removes the holder too, on the profile's rule ------------------------
+# ---- Removing a package of a holder removes the holder too, on the person's holders permission ----------
 HOLDER_STATUS_LIMIT = 60  # seconds for the profile's status script on a holder
 HOLDER_REMOVE_LIMIT = 900  # seconds for the profile's remove script on a holder
-
-
-def rule_active(directory, rule_id):
-    """True when rules.json, read now, has a rule whose id is exactly rule_id and whose status is exactly active."""
-    try:
-        data = pa.read_json(os.path.join(directory, "rules.json"), None)
-    except Exception:  # noqa: BLE001 - unreadable is never active
-        return False
-    rules = data.get("rules") if isinstance(data, dict) else None
-    return isinstance(rules, list) and any(isinstance(r, dict) and r.get("id") == rule_id and r.get("status") == "active"
-                                           for r in rules)
 
 
 def holder_status(h, profile):
@@ -4884,39 +4982,37 @@ def holder_why(directory, profile, h, p, status):
     return status_branches_why(status.get("branch"), repos, os.path.basename(h), profile)
 
 
-def holder_note(row, profile):
+def holder_note(row, profile, space):
     """t-192 R6.4: for a package of a holder, what a card and WORKTREE.md say of the holder (a leading blank), else ''."""
     hold = None if (row.get("facts") or {}).get("remove") else holder_of(row["path"], profile)
     if not hold:
         return ""
-    rid = profile["worktree"].get("holderRule")
     status = holder_status(hold[0], profile)
     kind = clean(status.get("kind")) if status and isinstance(status.get("kind"), str) and status["kind"].strip() else \
         "worktree that holds it"
-    if not isinstance(rid, str) or not rid:
-        return " The {} {} stays (the profile names no rule for removing it).".format(kind, hold[0])
-    return (" The {} {} is deleted too when rule {} is active and everything in it is merged, pushed and clean; else it "
-            "stays.".format(kind, hold[0], clean(rid)))
+    if not holders_on(space):
+        return " The {} {} stays (holders are off in this space: pa-worktree-allow holders on --space {}).".format(
+            kind, hold[0], space)
+    return (" The {} {} is deleted too when everything in it is merged, pushed and clean (holders are on in this space); "
+            "else it stays.".format(kind, hold[0]))
 
 
 def remove_with_holder(directory, row, profile, facts):
-    """Removes the worktree of a row (remove_worktree) and, for a package of a holder (holder_of) on the profile's
-    rule (worktree.holderRule, active in rules.json now), the holder with it when holder_why finds nothing to keep:
-    the profile's remove script on the holder, never --force (R6). (done, lines, holder or None): lines say what became
+    """Removes the worktree of a row (remove_worktree) and, for a package of a holder (holder_of) while the person's
+    holders permission is on in this space (holders_on, read now), the holder with it when holder_why finds nothing to
+    keep: the profile's remove script on the holder, never --force. (done, lines, holder or None): lines say what became
     of the holder. Raises pa.Problem as remove_worktree does."""
     hold = None if facts.get("remove") else holder_of(row["path"], profile)
     if not hold:
         return git_route(directory, row, profile, facts, [])
     h, p = hold
     custom = profile["worktree"]
-    rid = custom.get("holderRule") if isinstance(custom.get("holderRule"), str) and custom.get("holderRule") else None
     status = holder_status(h, profile)
     kind = clean(status.get("kind")) if status and isinstance(status.get("kind"), str) and status["kind"].strip() else \
         "worktree that holds it"
-    if not rid:
-        why = "the profile names no rule for it"
-    elif not rule_active(directory, rid):
-        why = "rule {} is not active".format(clean(rid))
+    space = os.path.basename(directory)
+    if not holders_on(space):
+        why = "holders are off in space {} (pa-worktree-allow holders on --space {})".format(space, space)
     else:
         why = holder_why(directory, profile, h, p, status)
     lines = []
@@ -4929,7 +5025,7 @@ def remove_with_holder(directory, row, profile, facts):
         except (OSError, subprocess.TimeoutExpired) as e:
             out, code = str(e), 1
         if not code and not os.path.lexists(h):
-            return "Removed the {} {} with {} (rule {}).".format(kind, h, p, rid), [], h
+            return "Removed the {} {} with {} (holders are on).".format(kind, h, p), [], h
         lines.append("the {} {} stays: its remove script did not remove it:\n{}".format(kind, h, tail(out, 15)))
         if not os.path.lexists(row["path"]):
             return "The worktree {} is gone with the failed removal of the {} {}.".format(row["path"], kind, h), lines, None
@@ -6680,12 +6776,12 @@ def main():
         parser.add_argument("--open-cards", action="store_true", help="open a decision card for each candidate")
         parser.add_argument("--job", help="remove: the job whose worktree to remove (default: the task's main worktree)")
         parser.add_argument("--card", help="remove: every worktree on this answered batch card d-wt-batch-<n> (t-168)")
-        parser.add_argument("--standing", metavar="RULE", help="remove: the clean worktrees, on the person's bound rule (the "
-                                                               "Project Agent's; t-168)")
+        parser.add_argument("--standing", action="store_true", help="remove: the clean worktrees, on the person's standing "
+                                                                    "permission (the Project Agent's)")
         parser.add_argument("--space")
         args = parser.parse_args()
         if args.action == "remove" and sum(map(bool, (args.task, args.card, args.standing))) != 1:
-            raise pa.Problem("pa-worktree remove needs a task id, --card <id> or --standing <rule>")
+            raise pa.Problem("pa-worktree remove needs a task id, --card <id> or --standing")
         if (args.card or args.standing) and (args.action != "remove" or args.job):
             raise pa.Problem("--card and --standing are for pa-worktree remove, with nothing else")
         code = cmd_worktree(args)
@@ -6693,18 +6789,22 @@ def main():
             sys.exit(code)
         return code
     if kind == "pa-worktree-allow":
-        parser.description = "The person's binding of their rule to delete clean worktrees ({}).".format(worktree_allow_path())
+        if sys.argv[1:2] in (["set"], ["unbind"]):  # the old binding to a rule
+            print("pa-worktree-allow: {} is gone: use standing {} --space S (rules no longer grant)".format(
+                sys.argv[1], "off" if sys.argv[1] == "unbind" else "on"), file=sys.stderr)
+            sys.exit(2)
+        parser.description = "The person's permissions to delete worktrees with no card ({}).".format(worktree_allow_path())
         sub = parser.add_subparsers(dest="action")
         sub.required = True
-        show = sub.add_parser("show", help="print the bindings (anyone)")
+        show = sub.add_parser("show", help="print the permissions (anyone)")
         show.add_argument("--json", action="store_true")
         show.add_argument("--space")
-        bind = sub.add_parser("set", help="bind the rule, as its text stands now (the person's command)")
-        bind.add_argument("--space", required=True)
-        bind.add_argument("--standing", required=True, help="the rule's id in the space's rules.json")
-        bind.add_argument("--note")
-        unbind = sub.add_parser("unbind", help="take the space's binding away (the person's command)")
-        unbind.add_argument("--space", required=True)
+        for name, what in (("standing", "deleting clean worktrees with no card"),
+                           ("holders", "deleting a holder with its last package")):
+            p = sub.add_parser(name, help="turn the person's permission for {} on or off (the person's command)".format(what))
+            p.add_argument("onoff", choices=("on", "off"))
+            p.add_argument("--space", required=True)
+        sub.add_parser("migrate", help="once: turn each space bound to a rule (the old form) on or off (the person's command)")
         for name in ("on", "off"):
             p = sub.add_parser(name, help="turn the file, or one space, {} (the person's command)".format(name))
             p.add_argument("--space")

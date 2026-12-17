@@ -237,14 +237,17 @@ no passes and no answer notices.
 
 Each worker's `pa-hook guard` refuses a short list of commands that the core Safety rules keep for you:
 `git push` in any form, opening, readying or merging a pull request, deleting a branch or a worktree, and
-`pa-push-main`, `pa-push-allow` and `pa_push.py`; it also refuses a worker the Project Agent's own commands
-`pa-restart`, `pa-context`, a price fetch and the `pa-places` writes (`add`, `block`, `unblock`, `drop`, `start`;
-its read commands run). It keeps the older refusals (force pushes, pushes to a main
-branch, discarding uncommitted work, reading secrets, a profile's `releaseTools`) and refuses editor writes
-into `.git` and the Project Agent's state. It is a fence for workers that follow their rules, not a sandbox: a
-script a worker writes can still do what your user can. When it cannot load, it refuses everything. The rules
-it had before (an allowlist, plain lines, a Bash write rule) are described in `docs/worker-guard-history.md`,
-with the commits that hold them.
+`pa-push-main`, `pa-push-allow`, `pa-worktree-allow` and `pa_push.py`; it also refuses a worker the Project Agent's
+own commands `pa-restart`, `pa-context`, a price fetch and the `pa-places` writes (`add`, `block`, `unblock`, `drop`,
+`start`; its read commands run). A worker's line that names your commands (`pa-push-main`, `pa-push-allow`,
+`pa-worktree-allow`, `pa_push.py`) or your grant files (`push-allow.json`, `worktree-allow.json` and their backups)
+runs only when each of its commands is a plain reader (cat, grep, jq, git log, ...) with no redirect to a file, no
+`$` but a plain `$NAME` and no unquoted `(` or `)`; a worker writes text that names them in a file (`git commit -F`,
+a report file's path in `hc send`). It keeps the older refusals (force pushes, pushes to a main branch, discarding
+uncommitted work, reading secrets, a profile's `releaseTools`) and refuses editor writes into `.git` and the Project
+Agent's state. It is a fence for workers that follow their rules, not a sandbox: a script a worker writes can still
+do what your user can. When it cannot load, it refuses everything. The rules it had before (an allowlist, plain
+lines, a Bash write rule) are described in `docs/worker-guard-history.md`, with the commits that hold them.
 
 ## The merge queue (`pa-queue`)
 
@@ -254,7 +257,7 @@ is **stacked**: `pa-queue add` joins it at the end, on the branch of the entry b
 rebases it there when needed), so the entries merge in order as one chain. `pa-queue verify` decides
 from git whether a rebased branch still holds the content that was checked (clean, moved, a union of
 both sides, changed, or stale); moved and union ones need a short review rather than a new check,
-and a stacked entry under your standing rule also needs a short review that finds it independent of
+and a stacked entry under your standing permission also needs a short review that finds it independent of
 the entry below it. A branch rebased outside the queue can be verified the same way, and its short
 review counts. An entry taken out (`pa-queue out`, with its dependents) leaves the entries behind it
 invalidated, and `pa-queue restack` rebases them again as a chain (`refresh` does so itself after a
@@ -274,7 +277,7 @@ reads `VERIFY.md` and `REVIEW.md` and writes `GATE.json` as before.
 ## Pushing main from the panel
 
 Off by default. No agent pushes a main branch: not a worker, and not the Project Agent, except
-under your own standing rule (below). For the repositories you name, a **push card** lets you
+under your own standing permission (below). For the repositories you name, a **push card** lets you
 push it yourself with one click in the panel.
 
 - **The allowlist** is `~/.config/herdr-pa/push-allow.json` (under `HERDR_PA_HOME` when that is
@@ -294,9 +297,8 @@ push it yourself with one click in the panel.
   the commit; a non-zero exit refuses the push. Placeholders: `{path}` (that clone), `{repo}` (the
   main checkout), `{commit}`, `{url}`, `{branch}`.
 - **`pa-push-allow`**: `show [--json]` (anyone, read-only); `add --path P --space S [--url U]
-  [--branch B] [--pre-push ARG...] [--standing <rule id>]`, `set --path P --space S --standing
-  <rule id> | --unbind`, `remove --path P --space S`, `on` and `off` (you only: it refuses agent
-  shells).
+  [--branch B] [--pre-push ARG...]`, `remove --path P --space S`, `on` and `off`, `standing on|off
+  --space S [--path P]` and `migrate` (you only: it refuses agent shells).
 - **The push card.** Once a task for a listed repository has passed its gate, you have approved
   the card that asks to publish or merge it (the one that lists the findings you accepted), and
   nothing was committed after the gate, the Project Agent may open a push card with `pa-push-main
@@ -318,23 +320,34 @@ push it yourself with one click in the panel.
   own run of `pa-push-main`, the entries that can merge now and pushes exactly those commits, with
   every check above. The card shows what would merge and what would be pushed, read when you look.
   A push it cannot make leaves the merges standing and opens a push card; nothing is retried.
-- **A standing rule to merge and push.** A rule you wrote (or approved) can be your standing
-  approval to merge and push in one space: it stands in for the queue card and the push card. It
-  counts only while it is active, yours (no later change by anyone else), and bound by you on the
-  allowlist entry with its text unchanged: `pa-push-allow set --path P --space S --standing <rule
-  id>` in your own terminal (`--unbind` removes it; any edit of the rule's text ends it until you
-  bind again). Then the Project Agent merges passed entries with `pa-queue merge --repo <main checkout>
-  --standing <rule id>` and pushes them with `pa-push-main run --standing <rule id> --repo <main
-  checkout> --space <id>` (refused without `--space`), with every check above except that no card
-  is shown; high tier entries still get a card. An entry that you held back on a queue card (**Not
-  now**, or past the "Merge up to" you chose) is held from the rule too, until a later card
+- **A standing permission to merge and push.** Your standing permission to merge and push in one
+  space stands in for the queue card and the push card. You turn it on with Turn on in the panel or
+  `pa-push-allow standing on --space S [--path P]` in your own terminal, which writes `"standing":
+  {"since": "<now, UTC>"}` on the allowlist entries; `standing off` removes it. Only that file grants
+  it: nothing in the space's state folder (rules, settings, the ledger) grants or widens it; what is
+  read there (stop lines, holds, cards, the queue) can only stop it. The worker guard refuses a
+  worker's command line that names your commands or `push-allow.json`, `worktree-allow.json` and their
+  backups anywhere in its text (also through `hc exec`, `hc keys`, tmux, ssh or any other runner),
+  unless each of its commands only reads (cat, grep, jq, git log, ...), nothing is redirected
+  to a file, no word holds a `$` but a plain `$NAME` and no `(` or `)` stands unquoted. It is a
+  fence, not a wall: a script file the agent wrote, a name built at run time or an agent of the
+  same user that leaves its rules can still turn a permission on. Then the Project
+  Agent merges passed entries with `pa-queue merge --repo <main checkout> --standing` and pushes them
+  with `pa-push-main run --standing --repo <main checkout> --space <id>` (refused without
+  `--space`), with every check above except that no card is shown; high tier entries still get a
+  card. An entry that you held back on a queue card (**Not
+  now**, or past the "Merge up to" you chose) is held from the permission too, until a later card
   approves it. A stacked entry must first be found independent of
   the one it is stacked on: `pa-queue brief` asks that with the entry's other checks, in the same
   review file as its shared-file review when it has one, and that one file must answer both. A hold, an Other answer or a note on a card
-  in its area (a queue or push card, a card about this rule, a card the tools cannot classify, or a card of a task while it
+  in its area (a queue or push card, a card the tools cannot classify, or a card of a task while it
   is in the merge queue or merged and not yet pushed), a failed check or gate, a commit after the checked commit, or a
   refused push stops it and the
-  cards come back; you resume it by turning the rule off and on in the panel.
+  cards come back; you resume it with Turn on in the panel or `pa-push-allow standing on` (a new `since`).
+- **From the old rule binding:** an entry bound to a rule (`"standing": {"rule": ..., "textSha": ...}`) is still a
+  valid entry but grants nothing. Run `pa-push-allow migrate` and `pa-worktree-allow migrate` once in your own
+  terminal on each machine: each binding whose rule still passes the checks it had becomes on (since now), every other
+  one off, one line each saying why.
 - **Turning it off:** set `"enabled": false` on the file or on an entry, run `pa-push-allow off`,
   or delete the file. It applies at the next check: open push cards show the refusal. Nothing
   else needs undoing.
@@ -349,13 +362,14 @@ answer removes nothing: the card is withdrawn and the Project Agent asks which o
 git ignores (build output, a local settings file) are never counted on a card.
 
 To let the Project Agent delete clean worktrees without a card (every commit merged into main and
-pushed, nothing uncommitted or untracked, no terminal in it, no keep), write or approve a rule that
-says so, then bind it in your own terminal: `pa-worktree-allow set --space S --standing <rule id>`.
-`pa-worktree-allow show` lists the bindings; `off` stops it. The rule counts only while it is
-active, applies to all, is yours with its text unchanged and is bound in `worktree-allow.json` (in
-the Project Agent's home; only your command writes it). A hold, an Other answer or a note on a
-worktree card, on a card about this rule or on a card the tools cannot classify, or a failed removal
-stops it; you resume it by turning the rule off and on in the panel. An Other answer or note on
+pushed, nothing uncommitted or untracked, no terminal in it, no keep), turn on your standing
+permission: Turn on in the panel or `pa-worktree-allow standing on --space S` in your own terminal.
+`pa-worktree-allow show` lists the permissions; `standing off` stops it. Only `worktree-allow.json`
+(in the Project Agent's home; only your command writes it) grants it. `pa-worktree-allow holders
+on|off --space S` (in your terminal only) lets a removal also delete the holder (a profile's worktree) that holds
+a package when it removes its last one, on a card or on the permission. A hold, an Other answer or
+a note on a worktree card or on a card the tools cannot classify, or a failed removal stops it; you
+resume it with Turn on in the panel or `pa-worktree-allow standing on`. An Other answer or note on
 another card (a design or build card, say) does not stop it; your words there are read by the
 Project Agent as always.
 Merged and pushed are read from local refs, with no fetch: a squash-merged branch is not clean here

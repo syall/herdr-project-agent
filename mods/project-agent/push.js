@@ -85,6 +85,26 @@ export async function readAllow(space, cx, host = null, click = false) {
   return printed(r) ?? { error: said(r) || `pa-push-allow exited with ${r?.code}` };
 }
 
+// `pa-worktree-allow show --json` (read-only), for the Permissions box: its report, or { error }.
+export async function readWorktreeAllow(space, cx, host = null, click = false) {
+  const { r, error, busy, refused } = await call(ctxOf(host, cx, click), space, "pa-worktree-allow", ["show", "--json", "--space", localId(space.id)], ALLOW_TIMEOUT, `wtallow:${space.id}`);
+  if (busy || refused) return { busy: true };
+  if (error) return { error };
+  return printed(r) ?? { error: said(r) || `pa-worktree-allow exited with ${r?.code}` };
+}
+
+// The person's click on Turn on / Turn off in the Permissions box: their own command on the space's machine (the
+// panel is not an agent; the command's caller check still runs there). which: "merge-push" (pa-push-allow) or
+// "worktree" (pa-worktree-allow); on: true or false. { ok, text }: text is what the command printed.
+export const PERMISSION_TOOLS = { "merge-push": "pa-push-allow", worktree: "pa-worktree-allow" };
+export async function runPermission(space, which, on, cx, host = null) {
+  const command = PERMISSION_TOOLS[which];
+  const { r, error, busy, refused } = await call(ctxOf(host, cx, true), space, command, ["standing", on ? "on" : "off", "--space", localId(space.id)], ALLOW_TIMEOUT, `permission:${space.id}:${which}`);
+  if (busy || refused) return { ok: false, text: `${command} did not start: another call is still running` };
+  if (error) return { ok: false, text: error };
+  return { ok: r?.code === 0, text: String(r?.code === 0 ? r?.stdout || "" : said(r) || `${command} exited with ${r?.code}`).trim().slice(0, 600) };
+}
+
 // A check that read the card open now (t-045 round 2): its status is open and it is not done, whether it passed or
 // refused for another reason (a moved or unreachable remote, the gate); never a check that could not run, or C4.
 export const readOpen = (c) => Boolean(c && c.status === "open" && c.done !== true && c.refusal?.check !== "C4");

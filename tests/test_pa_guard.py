@@ -75,8 +75,8 @@ D2 = ("Refused by the Project Agent's guard: {} publishes or merges a change req
 D3 = ("Refused by the Project Agent's guard: {} deletes a branch or a worktree. Deleting is the person's decision "
       "(worker.md, Safety): leave it, and name it in your report if it should go. " + TEXT_HINT + " There is no override.")
 D4 = ("Refused by the Project Agent's guard: {}. pa-push-main and pa-push-allow are the person's commands: a main branch "
-      "is pushed only when the person answers a push card in the panel. Say in your report that the work is ready to "
-      "release. There is no override.")
+      "is pushed only when the person answers a push card or turns on their standing permission. Say in your report that "
+      "the work is ready to release. There is no override.")
 EDIT = ("Refused by the Project Agent's guard: {} is inside a .git folder, the Project Agent's files or the person's git "
         "and gh settings, which workers do not edit. Write reports, logs and notes in your task's evidence folder "
         "(evidence/<task-id>/ in the Project Agent's state folder). If the edit is needed, stop and report it to the "
@@ -129,6 +129,9 @@ D4_FORMS = [
     ("env X=1 pa-push-allow on",), ("sudo pa-push-main",), ("nohup pa-push-main run x",),
     ("sh -c 'pa-push-main run x'", "pa-push-main run x"), ("y=$(pa-push-allow show)", "pa-push-allow show"),
     ("if pa-push-main check x; then :; fi", "if pa-push-main check x"),
+    ("pa-push-allow standing on --space sp1",), ("pa-push-allow migrate",), ("/abs/path/pa-push-allow standing on --space sp1",),
+    ("command pa-push-allow standing off --space sp1",), ("python3 runtime/tools/pa_push.py allow standing on --space sp1",),
+    ("pa-push-main run --standing --repo r --space sp1",),
 ]
 ROWS = [("D1", D1, D1_FORMS), ("D2", D2, D2_FORMS), ("D3", D3, D3_FORMS), ("D4", D4, D4_FORMS)]
 # t-037 J2: pa-restart is the person's (or the Project Agent's at their word), never a worker's.
@@ -178,7 +181,7 @@ ALLOWED = {
     "substitutions": ['git commit -m "$(cat msg.txt)"', "echo $(git rev-parse HEAD)", "B=`git branch --show-current`",
                       'test -n "$(git status --porcelain)"', 'for f in $(git diff --name-only); do wc -l "$f"; done'],
     "pipes": ["git log -5 | head", "git diff | tee d.txt", "git ls-files | xargs wc -l", "git status --porcelain | grep -c ."],
-    "heredocs": ["cat > notes.md <<'EOF'\nthe guard refuses pa-push-main\nEOF", "git commit -F - <<EOF\nmsg\nEOF",
+    "heredocs": ["cat > notes.md <<'EOF'\nthe guard refuses pushes\nEOF", "git commit -F - <<EOF\nmsg\nEOF",
                  "python3 - <<EOF\nprint(1)\nEOF"],
     "-C": ["git -C ../wt commit -am x", "git -C wt log -1", "git -C wt add -A"],
     "-q": ['git commit -qm "x; y"', "git fetch -q origin", "git checkout -q main", "git pull -q --rebase origin main"],
@@ -281,8 +284,7 @@ class T025Allowed(GuardTest):  # AC1.2, AC2.2, AC3.1, AC4.2
                 self.assertEqual(self.check(line), msg(row, line))
 
     def test_bash_writes_are_not_judged(self):  # AC3.1, limit L10 (accepted, Q3)
-        for line in ["echo x > .git/HEAD", "cd - && echo x > notes.txt", "cp a ~/.config/herdr-pa/push-allow.json",
-                     "tee .claude/settings.local.json < x"]:
+        for line in ["echo x > .git/HEAD", "cd - && echo x > notes.txt", "tee .claude/settings.local.json < x"]:
             with self.subTest(line=line):
                 self.assertIsNone(self.check(line))
 
@@ -293,9 +295,11 @@ class T025Limits(GuardTest):
     def test_not_caught(self):
         for line, limit in [("git config alias.p push; git p", "L2"), ("git -c alias.x=push x", "L2"),
                             ("G=git; $G push", "L3"), ("${X:-git} push", "L3"), ("printf 'git push' | sh", "L5"),
-                            ("ssh host 'git push'", "L5"), ("gh api -X PUT repos/o/r/pulls/1/merge", "L6"),
-                            ("rm -rf ../wt", "L7"), ("git show HEAD:runtime/tools/pa_push.py | python3", "L8"),
-                            ("sudo -u bob pa-push-main run x", "L4")]:
+                            ("gh api -X PUT repos/o/r/pulls/1/merge", "L6"), ("rm -rf ../wt", "L7"),
+                            ("git show HEAD:runtime/tools/x.py | python3", "L8"), ("ssh host 'git push'", "L5"),
+                            ("hc send t1 'gh pr merge 5'", "L5"), ("tmux new-session 'git branch -D x'", "L5"),
+                            ("git -c 'alias.x=!git push' x", "L2"),
+                            ("git show HEAD:runtime/tools/pa_push.py | python3", "L8")]:
             with self.subTest(line=line, limit=limit):
                 self.assertIsNone(self.check(line))
 
@@ -403,8 +407,9 @@ class T025Removed(unittest.TestCase):  # AC1.1, AC2.1, AC3.1, AC4.4, R10
     def test_size(self):  # R10: about 230 lines (the build came to 245: DECISIONS.md, t-025 D4; t-041 J3's pa-context row: 254;
         # t-070 J2's price fetch row: 262; its round 3, a dotted module, runpy and python -c naming the module: 266;
         # its round 6, the D7 scan in its own function, run only on a line that names pa-costs: 269;
-        # t-133's pa-places write row (t-083 RL3): 275; t-136's D8 module and -c forms, in their own function: 288)
-        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 288)
+        # t-133's pa-places write row (t-083 RL3): 275; t-136's D8 module and -c forms, in their own function: 288;
+        # a line naming the person's tools or grant files runs only as plain readers, in two functions: 350)
+        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 350)
 
 
 class HookGuard(unittest.TestCase):
@@ -1082,15 +1087,19 @@ class T168WorktreeTools(GuardTest):  # t-168 V12.4: workers never delete worktre
     def test_d3_pa_worktree_remove_in_any_form(self):
         for line in ("pa-worktree remove --standing r-x", "pa-worktree remove --card d-wt-batch-1", "pa-worktree remove t-003",
                      "pa-worktree --space sp1 remove t-003", "~/.local/bin/pa-worktree remove --standing r-x --space sp1",
-                     "sh -c 'pa-worktree remove --standing r-x'"):
+                     "sh -c 'pa-worktree remove --standing r-x'", "pa-worktree remove --standing --space sp1"):
             with self.subTest(line=line):
                 self.assertIn("deletes a branch or a worktree", str(self.check(line)))
 
     def test_d4_pa_worktree_allow_in_any_form(self):
         for line in ("pa-worktree-allow set --space sp1 --standing r-x", "pa-worktree-allow show", "env X=1 pa-worktree-allow on",
-                     "y=$(pa-worktree-allow unbind --space sp1)"):
+                     "y=$(pa-worktree-allow unbind --space sp1)", "pa-worktree-allow standing on --space sp1",
+                     "pa-worktree-allow holders on --space sp1", "pa-worktree-allow migrate",
+                     "sh -c 'pa-worktree-allow standing on --space sp1'", "y=$(pa-worktree-allow holders off --space sp1)"):
             with self.subTest(line=line):
-                self.assertIn("pa-worktree-allow is the person's command", str(self.check(line)))
+                text = str(self.check(line))
+                self.assertIn("pa-worktree-allow is the person's command: they turn on their standing permission to delete "
+                              "clean worktrees.", text)
 
     def test_nearby_lines_still_run(self):
         for line in ("pa-worktree check", "pa-worktree check --open-cards --space sp1", "echo pa-worktree remove"):
@@ -1102,6 +1111,213 @@ class T168WorktreeTools(GuardTest):  # t-168 V12.4: workers never delete worktre
         spaces = os.path.join(home, "spaces")
         path = os.path.join(home, "worktree-allow.json")
         self.assertIsNotNone(guard.check_edit(path, spaces, cwd=self.cwd, home=home))
+
+
+TURN_ON = "pa-push-allow standing on --space sp1"
+RELAY_FORMS = [
+    "hc exec " + TURN_ON, "hc exec --on cloud " + TURN_ON, "hc exec --on cloud --env A=1 --cwd /x --timeout 9 -i " + TURN_ON,
+    "hc exec --json pa-worktree-allow holders on --space sp1", "hc exec pa-worktree-allow standing on --space sp1",
+    "hc exec python3 runtime/tools/pa_push.py allow standing on --space sp1", "hc exec pa_push.py allow standing on --space sp1",
+    "hc run '{}'".format(TURN_ON), "hc run --bg --on cloud 'pa-worktree-allow migrate'", "hc run --name x -- " + TURN_ON,
+    "hc send t1 '{}'".format(TURN_ON), "hc send cloud/t1b 'pa-worktree-allow holders on --space sp1'",
+    "hc keys t1 '{}' enter".format(TURN_ON), "hc keys t1 p a - p u s h - a l l o w space m i g r a t e enter",
+    "echo '{\"exec\": [\"pa-push-allow\", \"standing\", \"on\"]}' | hc connect", "hc connect <<EOF\npa-worktree-allow migrate\nEOF",
+    "hc exec sh -c '{}'".format(TURN_ON), "nohup hc exec " + TURN_ON, "y=$(hc exec pa-push-allow migrate)",
+    "tmux new-session -d '{}'".format(TURN_ON), "tmux new-window " + TURN_ON, "tmux split-window -h 'pa-worktree-allow migrate'",
+    "tmux send-keys -t x '{}' Enter".format(TURN_ON), "tmux run-shell '{}'".format(TURN_ON),
+    "screen -dmS s " + TURN_ON, "screen -S s -X stuff '{}\\n'".format(TURN_ON),
+    "ssh host " + TURN_ON, "ssh -p 22 host 'pa-worktree-allow migrate'", "sudo -u bob pa-push-main run x",
+    "env -S '{}'".format(TURN_ON), "setsid " + TURN_ON, "script -q /dev/null " + TURN_ON, "watch pa-push-allow migrate",
+    "pa-run -- " + TURN_ON, "pa-run --local -- pa-worktree-allow holders on --space sp1", "find . -exec " + TURN_ON + " ;",
+    "xargs " + TURN_ON, "printf '{}' | sh".format(TURN_ON), "echo pa-worktree-allow migrate | bash",
+    "python3 -c 'import subprocess; subprocess.run([\"pa-push-allow\", \"standing\", \"on\"])'",
+    "python3 -c 'import pa_push; pa_push.main()'", "perl -e 'system(\"pa-worktree-allow migrate\")'",
+    "osascript -e 'do shell script \"{}\"'".format(TURN_ON), "git -c 'alias.x=!{}' x".format(TURN_ON),
+]
+GRANT = "$HOME/.config/herdr-pa/push-allow.json"
+# Any runner, any spelling, any padding: the line names the tool and is not plain readers.
+NAMED_FORMS = [
+    "tcsh -c '{}'".format(TURN_ON), "csh -c '{}'".format(TURN_ON), "busybox sh -c '{}'".format(TURN_ON),
+    "git -c core.sshCommand='{} #' fetch ssh://x/y".format(TURN_ON), "GIT_SSH_COMMAND='{} #' git fetch ssh://x/y".format(TURN_ON),
+    "GIT_EDITOR='{} #' git commit --allow-empty".format(TURN_ON), "git -c core.editor='{} #' commit".format(TURN_ON),
+    "git -c diff.external='{} #' diff".format(TURN_ON), "git -c credential.helper='!{} #' fetch https://x/y".format(TURN_ON),
+    "launchctl asuser 501 " + TURN_ON, "sandbox-exec -p '(version 1)(allow default)' " + TURN_ON,
+    "systemd-run --user --wait " + TURN_ON, "sqlite3 :memory: '.shell {}'".format(TURN_ON), "vim -es -c '!{}' -c q".format(TURN_ON),
+    "lldb -b -o 'platform shell {}'".format(TURN_ON), "echo 'syscmd({})' | m4".format(TURN_ON),
+    "mawk 'BEGIN{{system(\"{}\")}}'".format(TURN_ON),
+    "sh -c \"$(printf '{}')\"".format(TURN_ON), "eval \"$(echo {})\"".format(TURN_ON), "bash <(echo {})".format(TURN_ON),
+    "source <(echo {})".format(TURN_ON), "python3 -c \"$(echo import pa_push)\"", "bash /dev/stdin <<< '{}'".format(TURN_ON),
+    "echo '{}' | sh /dev/stdin".format(TURN_ON), "echo '{}' | sh -c \"$(cat)\"".format(TURN_ON),
+    "echo '{}' | xargs -I{{}} sh -c {{}}".format(TURN_ON), ". /dev/stdin <<< '{}'".format(TURN_ON),
+    "hc exec {} {}".format(" ".join("--env A{}=1".format(i) for i in range(40)), TURN_ON),
+    "ssh {} host {}".format(" ".join("-o A{}=1".format(i) for i in range(40)), TURN_ON),
+    "hc exec env {} {}".format(" ".join("A{}=1".format(i) for i in range(40)), TURN_ON),
+    "hc exec --cwd /tmp/cat " + TURN_ON, "hc run --name echo '{}'".format(TURN_ON), "hc send cat '{}'".format(TURN_ON),
+    "tmux new-session -d -s cat '{}'".format(TURN_ON), "tmux send-keys -t cat '{}' Enter".format(TURN_ON),
+    "screen -dmS cat " + TURN_ON, "screen -S cat -X stuff '{}'".format(TURN_ON), "ssh -l cat host " + TURN_ON,
+    "ssh cat " + TURN_ON, "hc exec sudo -u cat " + TURN_ON, "hc exec --cwd /tmp/test " + TURN_ON,
+    "git ls-files | xargs grep -l pa-push-allow", "pa-push-allowed-x",
+    "python3 -m runtime.tools.pa_push allow standing on --space sp1", "python3 -m pa_push allow standing on --space sp1",
+    "python3 -c 'from pa_push import main'", "python3 -c 'import pa_push as p'", "/tmp/x/pa_push.py main run x",
+    "git commit -m 'pa-push-allow is the person\\'s'", "hc send t2cr 'see {}'".format(GRANT),
+    "cat > notes.md <<'EOF'\nthe guard refuses pa-push-main\nEOF", "cat <<'EOF'\nthe person runs pa-push-allow\nEOF", "cat <<EOF\n$(pa-push-allow show)\nEOF",
+    "cat \"$(pa-push-allow show)\"", "cat `pa-push-allow show`", "less '+!{}' x".format(TURN_ON),
+    "rg --pre sh pa-push-allow .", "/bin/cat " + GRANT, "X=1 cat " + GRANT,
+]
+# Keys typed one by one: the line joined with no separator (key names dropped) names the tool.
+KEY_FORMS = [
+    "tmux send-keys -t x pa-push- allow Space standing Space on Space --space Space sp1 Enter",
+    "hc --json keys t1 p a - p u s h - a l l o w space m i g r a t e enter",
+    "hc keys --json t1 p a - p u s h - a l l o w enter", "hc keys t1 --json p a - w o r k t r e e - a l l o w enter",
+    "hc keys t1 p a _ p u s h . p y space a l l o w enter", "hc keys t1 i m p o r t space p a _ p u s h enter",
+    "tmux send-keys -t x 'p' 'a' '-' 'push-allow' Enter", "hc keys t1 p u s h - a l l o w . j s o n enter",
+]
+# A reader that writes a file or runs a command is no plain reader.
+READER_WRITES = [
+    "git log -1 --format='tformat:{{}}' --output={}".format(GRANT), "git diff --no-index --output={} /tmp/a /tmp/b".format(GRANT),
+    "git show -s --format=x --output={}".format(GRANT), "git log --outp={} -1".format(GRANT), "git log --output {} -1".format(GRANT),
+    "git grep -O pa-push-allow", "git grep -iOvim pa-push-allow", "git grep --open-files-in-pager=sh pa-push-allow",
+    "git grep --op=sh pa-push-allow", "git -c core.pager=sh log -- " + GRANT, "GIT_PAGER=sh git log -- " + GRANT,
+    "git log -- {} > out.txt".format(GRANT), "cat {} > /tmp/copy".format(GRANT), "echo x 1>" + GRANT, "echo x >|" + GRANT,
+    "echo x &>>" + GRANT, "cat a <> " + GRANT, "cat {} > >(sh)".format(GRANT), "echo x >&" + GRANT,
+    "echo '{}' > 1".format(TURN_ON), "echo '{}' > -".format(TURN_ON), "echo '{}' >> 2".format(TURN_ON), "echo '{}' &> 1".format(TURN_ON),
+    "echo '{}' >| 1".format(TURN_ON), "echo '{}' 2> -".format(TURN_ON), "echo '{}' >>& 2".format(TURN_ON),
+]
+GRANT_WRITES = [
+    "cp a ~/.config/herdr-pa/push-allow.json", "echo {} > ~/.config/herdr-pa/push-allow.json", "echo {} >> worktree-allow.json",
+    "echo x >'push-allow.json'", "cat x | tee push-allow.json", "mv x ~/.config/herdr-pa/worktree-allow.json",
+    "ln -sf /tmp/x push-allow.json", "sed -i '' s/a/b/ push-allow.json", "dd if=x of=push-allow.json",
+    "python3 -c 'open(\"push-allow.json\", \"w\")'", "hc file write ~/.config/herdr-pa/push-allow.json",
+    "hc file edit --on m ~/.config/herdr-pa/worktree-allow.json --old a --new b", "hc exec cp a /h/push-allow.json",
+    "hc put t1 push-allow.json", "cp a push-allow.json.bak-pa-push-allow", "rm worktree-allow.json.bak-pa-worktree-allow-2",
+    "cp a ~/.config/herdr-pa/push-allow.*", "cp a ~/.config/herdr-pa/push-allow*", "rm ~/.config/herdr-pa/Worktree-Allow?json",
+    "cp a ~/.config/herdr-pa/push-allow[.]json", "P=push-allow.json; cp a $P", "sh -c 'cp a push-allow.json'",
+    "tmux new-session 'cp a push-allow.json'", "rsync a /h/Push-Allow.json", "ssh host 'cp a ~/.config/herdr-pa/push-allow.json'",
+]
+GRANT_READS_AND_NEARBY = [
+    "cat ~/.config/herdr-pa/push-allow.json", "jq . worktree-allow.json", "jq . < push-allow.json",
+    "grep -n push-allow.json README.md", "git grep -n push-allow.json", "git log -p -- docs/push-allow.json.md",
+    "hc file read ~/.config/herdr-pa/push-allow.json", "head -5 ~/.config/herdr-pa/worktree-allow.json.bak-pa-worktree-allow",
+    "pa-run -- python3 -m unittest tests/test_pa_permissions.py", "python3 -m unittest tests/test_pa_push_ids.py",
+    "hc exec ls", "hc exec --on cloud tests/run-all.sh", "hc send t2cr 't-211 permissions r2: done, commits a b; /x/FINDINGS.md'",
+    "tmux ls", "ssh host uptime", "pa-full-suite --status", "echo pa-push-allowed-x",
+    "grep -rn pa-push-allow runtime", "echo see pa-push-allow.", "python3 -I probe-r1-hc-exec.py .",
+    "grep -rn pa-push-allow runtime 2>/dev/null | head -5", "cd runtime && grep -n 'pa_push.py allow' tools/*.py",
+    "git -C . log --oneline -- push-allow.json", "git --no-pager diff HEAD -- runtime/tools/pa_push.py", "cat push-allow.json >&2",
+    "jq . push-allow.json 2>&1 | wc -l", "git add runtime/tools/pa_push.py",
+    "PA_CHANGED_FILES=runtime/tools/pa_push.py pa-run -- tests/run-all.sh --affected",
+    "python3 -m unittest tests/test_pa_push_ids.py tests.test_pa_merge_push", "git status --porcelain -- push-allow.json",
+    "git grep -n 'import pa_push' -- tests", "git log -1 --oneline -- runtime/tools/pa_guard.py", "echo pa-push-allow > /dev/null",
+    "cat $T/push-allow.json", "grep -c pa-push-allow \"$E/x.out\" $F", "echo pa-push-allow >&-", "cat push-allow.json 1>&2",
+    "grep pa-push-allow notes.md < /dev/null", "ls $HOME/.config/herdr-pa | grep push-allow",
+]
+# A reader whose words the shell evaluates as code (zsh 5.9 and bash): any $ but a plain $NAME, printf, test and [.
+EXPANDING_READERS = [
+    "printf -v x '%s(%s)' '$' '{}'; echo ${{(e)x}}".format(TURN_ON), "printf -v x '%s(%s)' '$' '{}'; echo \"${{(e)x}}\"".format(TURN_ON),
+    "printf -v x '%s(%s)' '$' '{}'; echo \"${{x@P}}\"".format(TURN_ON), "printf -v x 'a[%s(%s)]' '$' '{}'; test -v \"$x\"".format(TURN_ON),
+    "ls /*(e:'{}':)".format(TURN_ON), "ls /tmp(e:'{}':)".format(TURN_ON), "printf -v x '/tmp(e:%s:)' '{}'; ls $~x".format(TURN_ON),
+    "echo \"${{x:=\\$}}\" \"${{(e):-$x({})}}\"".format(TURN_ON),
+    "printf -v y 'path[%s({})]' '$'; printf '%d' \"$y\"".format(TURN_ON), "printf -v y 'path[%s({})]' '$'; printf -v z '%x' \"$y\"".format(TURN_ON),
+    "printf -v y 'path[%s({})]' '$'; printf '%i' \"$y\"; echo done".format(TURN_ON),
+    "printf -v y 'path[%s({})]' '$'; test -v \"$y\"".format(TURN_ON), "printf -v y 'path[%s({})]' '$'; [ -v \"$y\" ]".format(TURN_ON),
+    "printf -v y 'path[%s({})]' '$'; printf -v \"$y\" x".format(TURN_ON),
+    "echo pa-push-allow $=x", "echo pa-push-allow $^x", "echo pa-push-allow $x[1]", "echo pa-push-allow \"$x[y]\"", "echo pa-push-allow $#x",
+    "echo pa-push-allow $((y))", "echo pa-push-allow $[y]", "echo pa-push-allow ${x}", "echo pa-push-allow ${!x}", "echo pa-push-allow $1",
+    "cat push-allow.json < \"${(e)x}\"", "cat push-allow.json <<< \"${(e)x}\"", "cat push-allow.json <<< $~x", "let x=1; cat push-allow.json",
+    "((y)); cat push-allow.json", "test -f push-allow.json && echo yes", "[ -f push-allow.json ]", "printf '%s' pa-push-allow",
+    "echo pa-push-allow; [[ -v y ]]",
+]
+# An unquoted ( or ) on a naming line: zsh's e glob qualifier runs the text after a reader named e... up to the
+# delimiter (echo: c, egrep: g), so `ls /tmp(echo 'x;TOOL' c)` runs TOOL. Glob groups and subshells are refused too.
+E_ON = "pa-push-allow standing on --sp sp1"  # --sp is --space (argparse prefix); no c or g, the qualifier's delimiters
+UNQUOTED_PARENS = [
+    "ls -d /tmp(echo 'x;{}' c)".format(E_ON), "ls -d /tmp(egrep 'x;:>push-allow.json' g)",
+    "ls -d /tmp(echo 'x;pa-worktree-allow on' c)", "ls -d /tmp(echo \"x;{}\" c)".format(E_ON),
+    "ls -d /tmp(echo x\\;" + E_ON.replace(" ", "\\ ") + " c)", "ls -d /tmp(echo\t'x;{}'\tc)".format(E_ON),
+    "ls -d /tmp(echo 'x\n{}' c)".format(E_ON), "ls -d /*(echo 'x;{}' c)".format(E_ON), "ls -d /tm*(echo 'x;{}' c)".format(E_ON),
+    "echo /tmp(echo 'x;{}' c)".format(E_ON), "cat /tmp(echo 'x;{}' c)".format(E_ON), "head -c0 /tmp(echo 'x;{}' c)".format(E_ON),
+    "tail -n0 /tmp(echo 'x;{}' c)".format(E_ON), "grep -s x /tmp(echo 'x;{}' c)".format(E_ON), "wc /tmp(echo 'x;{}' c)".format(E_ON),
+    "stat /tmp(echo 'x;{}' c)".format(E_ON), "diff /tmp /tmp(echo 'x;{}' c)".format(E_ON), "jq . /tmp(echo 'x;{}' c)".format(E_ON),
+    "shasum /tmp(echo 'x;{}' c)".format(E_ON), "cd /tmp(echo 'x;{}' c)".format(E_ON),
+    "git log -1 -- /tmp(echo 'x;{}' c)".format(E_ON), "hc file read /tmp(echo 'x;{}' c)".format(E_ON),
+    "cat < /tmp(echo 'x;{}' c)".format(E_ON), "echo a=/tmp(echo 'x;{}' c)".format(E_ON),
+    "echo hi | grep -s x /tmp(echo 'x;{}' c)".format(E_ON), "echo hi; ls -d /tmp(echo 'x;{}' c)".format(E_ON),
+    "(cat push-allow.json)", "cat push-allow.json; (echo x)", "echo pa-push-allow )",
+]
+QUOTED_PARENS = [
+    "grep -n 'pa-push-allow (standing)' README.md", "grep -n \"push-allow.json (backup)\" README.md",
+    "ls -d /tmp\\(echo\\ x\\ c\\) pa-push-allow", "grep -c $'pa-push-allow (x)' README.md",
+]
+
+
+NAMED = "names the person's commands|is the person's command|are the person's commands"
+
+
+class Relays(GuardTest):
+    """A line whose text names the person's tools or grant files (any word, quoted text, substitution or heredoc body;
+    also its words joined with no separator, for typed keys) runs only when each of its simple commands is a plain
+    reader with no redirect to a file. No relay, shell or runner list: the runner does not matter."""
+
+    def test_relayed_person_commands_are_refused(self):
+        for line in RELAY_FORMS + NAMED_FORMS:
+            with self.subTest(line=line):
+                self.assertRegex(str(self.check(line)), NAMED)
+
+    def test_typed_keys_are_read_joined(self):
+        for line in KEY_FORMS:
+            with self.subTest(line=line):
+                self.assertRegex(str(self.check(line)), NAMED)
+
+    def test_readers_that_write_or_run_are_refused(self):
+        for line in READER_WRITES:
+            with self.subTest(line=line):
+                self.assertRegex(str(self.check(line)), NAMED)
+
+    def test_readers_that_expand_code_are_refused(self):
+        for line in EXPANDING_READERS:
+            with self.subTest(line=line):
+                self.assertRegex(str(self.check(line)), NAMED)
+
+    def test_unquoted_parens_are_refused(self):
+        for line in UNQUOTED_PARENS:
+            with self.subTest(line=line):
+                self.assertRegex(str(self.check(line)), NAMED)
+        self.assertIn("no unquoted ( or )", guard.DENY_NAMED)
+
+    def test_quoted_parens_still_read(self):
+        for line in QUOTED_PARENS + ["ls -d /tmp(/) && (cd /tmp; ls)"]:
+            with self.subTest(line=line):
+                self.assertIsNone(self.check(line))
+
+    def test_rows_still_read_every_word(self):
+        self.assertIn("pushes to a remote", str(self.check("hc exec git push origin main")))
+
+    def test_the_relay_lists_are_gone(self):
+        for name in ("RELAYS", "RELAY_WORDS", "CODE", "relayed", "fed", "keys_text", "grant_named", "WRITE_TO", "DENY_GRANT"):
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(guard, name))
+
+    def test_grant_file_writes_are_refused(self):
+        for line in GRANT_WRITES:
+            with self.subTest(line=line):
+                self.assertRegex(str(self.check(line)), NAMED)
+
+    def test_reads_and_nearby_lines_run(self):
+        for line in GRANT_READS_AND_NEARBY:
+            with self.subTest(line=line):
+                self.assertIsNone(self.check(line))
+
+    def test_grant_files_are_not_edited_anywhere(self):
+        home = os.path.join(TMP, "pa-home")
+        spaces = os.path.join(home, "spaces")
+        link = os.path.join(self.cwd, "innocent.json")
+        os.symlink(os.path.join(TMP, "elsewhere", "push-allow.json"), link)
+        for path in ("/anywhere/push-allow.json", os.path.join(self.cwd, "worktree-allow.json"),
+                     "/x/worktree-allow.json.bak-pa-worktree-allow", "/x/PUSH-ALLOW.JSON", link):
+            for given in (home, None):
+                with self.subTest(path=path, home=given):
+                    self.assertIsNotNone(guard.check_edit(path, spaces, cwd=self.cwd, home=given))
+        self.assertIsNone(guard.check_edit(os.path.join(self.cwd, "push-allow.md"), spaces, cwd=self.cwd, home=None))
 
 
 D7_SPLIT_FORMS = [("pa_co''sts prices fetch", "pa_costs prices fetch"), ("pa\\_costs prices fetch", "pa_costs prices fetch"),

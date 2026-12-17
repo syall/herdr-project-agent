@@ -3,13 +3,17 @@
 // stays theirs: every change is applied to what is on disk at that moment, and an invalid file
 // is flagged, never written over. Below them, a read-only view of the person's push allowlist
 // (t-007b), from `pa-push-allow show --json`: read when the view opens, on its Refresh, and on
-// reloads while it is shown, at most once per ALLOW_EVERY; never written here.
+// reloads while it is shown, at most once per ALLOW_EVERY; never written here. Below it, the
+// Permissions box: the person's standing permissions (merge and push, worktree delete) from the
+// same read and `pa-worktree-allow show --json`, with since and at shown as stored (UTC, Z); its
+// Turn on / Turn off buttons run the person's own command (`... standing on|off --space S`) on the
+// space's machine and read both again. Holders are shown only: changed in the person's terminal.
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { home } from "herdr";
 import { loadRules, changeRules, touched, reorder, newRuleId, exportRules, importRules, oneLine } from "./store.js";
-import { readAllow } from "./push.js";
+import { readAllow, readWorktreeAllow, runPermission } from "./push.js";
 import { Copier, sel } from "./copy.js";
 
 export const ALLOW_EVERY = 30000; // the push allowlist is read at most this often, but for Refresh
@@ -110,9 +114,47 @@ export class RulesPane {
     a.busy = true; a.asked = Date.now();
     cx.spawn(async (cx) => {
       try { const got = await readAllow(space, cx, this.host, force); if (!got?.busy) a.data = got; } catch (e) { a.data = { error: String(e.message ?? e) }; } // busy (t-053): the last read still pending; keep what is shown
+      try { const got = await readWorktreeAllow(space, cx, this.host, force); if (!got?.busy) a.wt = got; } catch (e) { a.wt = { error: String(e.message ?? e) }; }
       a.busy = false;
       cx.notify();
     });
+  }
+
+  // Turn on / Turn off: the person's command for one permission, then both files read again. Its output is shown.
+  turn(space, which, on, cx) {
+    const a = (this.allow[space.id] ??= { data: null, asked: 0, busy: false });
+    if (a.running) return;
+    a.running = which; a.said = null;
+    cx.spawn(async (cx) => {
+      try { a.said = await runPermission(space, which, on, cx, this.host); } catch (e) { a.said = { ok: false, text: String(e.message ?? e) }; }
+      a.running = null; a.asked = 0;
+      this.wantAllow(space, cx, true);
+      cx.notify();
+    });
+  }
+
+  permissionsView(t, space) {
+    const a = this.allow[space.id], d = a?.data, w = a?.wt, id = String(space.id).split("/").pop();
+    const line = (s, color) => div().px(4).text_size(11.5).text_color(color ?? t.muted).child(s);
+    const words = (p) => (!p ? "off" : p.state === "on" ? `on since ${p.since}` : p.state === "stopped" ? `stopped at ${p.at}`
+      : p.state === "old" ? `bound to rule ${p.rule} (old form): run migrate in your terminal` : p.state === "not valid" || p.why ? `off: ${p.why}` : "off");
+    const fileState = (r) => (!r ? "not read yet" : r.error ? `could not read it (${r.error})` : !r.exists ? null : !r.valid ? `off: the file is not valid: ${r.problem}` : !r.enabled ? "off (enabled: false)" : null);
+    const mine = (w?.spaces ?? []).find((e) => e?.thisSpace) ?? null;
+    const rows = [["merge-push", "Merge and push", fileState(d) ?? (d?.exists ? words(d?.permission) : "off (no push allowlist)")],
+      ["worktree", "Worktree delete", fileState(w) ?? (w?.exists ? (mine && !mine.enabled ? "off (this space is turned off)" : words(mine?.permission)) : "off (no worktree-allow.json)")]];
+    const box = v_flex().id("permissions").flex_none().mt(8).p(10).gap(4).rounded(7).border(1).border_color(t.border).bg(t.surface)
+      .child(div().px(4).text_size(12).font_semibold().text_color(t.foreground).child("Permissions"));
+    for (const [which, label, state] of rows) {
+      const on = state.startsWith("on since");
+      box.child(h_flex().gap(8).items_center()
+        .child(div().flex_1().min_w(0).px(4).text_size(12).text_color(on ? t.foreground : t.muted).child(`${label}: ${state}`))
+        .child(div().id(`permission-${which}`).flex_none().text_size(11.5).text_color(t.accent).cursor_pointer()
+          .on_click((_e, cx) => { this.turn(space, which, !on, cx); cx.notify(); })
+          .child(a?.running === which ? "Running…" : on ? "Turn off" : "Turn on")));
+    }
+    box.child(line(`Holders: ${mine?.holders ? "on" : "off"} (change it in your terminal: pa-worktree-allow holders on|off --space ${id})`, t.dim));
+    if (a?.said) box.child(line(a.said.text || (a.said.ok ? "Done." : "It failed."), a.said.ok ? t.dim : t.blocked));
+    return box;
   }
 
   allowView(t, space) {
@@ -307,7 +349,7 @@ export class RulesPane {
   render(t, space, onDecided) {
     const d = this.data;
     const note = (text, color) => div().px(4).py(4).text_size(12).text_color(color ?? t.dim).child(text);
-    if (!d) return v_flex().p(8).child(note("Loading…")).child(this.allowView(t, space));
+    if (!d) return v_flex().p(8).child(note("Loading…")).child(this.allowView(t, space)).child(this.permissionsView(t, space));
     const proposed = d.rules.filter((r) => r.status === "proposed"), live = d.rules.filter((r) => r.status === "active" || r.status === "off"), declined = d.rules.filter((r) => r.status === "declined");
     if (this.revealing?.space === space.id) { // t-160: once, with this render's rows
       const id = this.revealing.id; this.revealing = null;
@@ -352,6 +394,6 @@ export class RulesPane {
         .when(declined.length > 0, (e) => e.child(div().id("rules-declined").px(4).py(4).text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
           .on_click((_e, cx) => { this.declined = !this.declined; cx.notify(); }).child(`${this.declined ? "▾" : "▸"} ${declined.length} declined (kept so they aren't proposed again)`)))
         .when(this.declined, (e) => e.children(declined.map((r) => this.row(t, space, r, onDecided, false)))))
-      .child(this.allowView(t, space));
+      .child(this.allowView(t, space)).child(this.permissionsView(t, space));
   }
 }

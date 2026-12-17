@@ -18,13 +18,13 @@ folder and the address to report to.
 - The guard refuses a few commands that the Safety rules below keep for the person: `git push`
   in any form, opening, readying or merging a pull request (`gh pr create`, `gh pr ready`,
   `gh pr merge`), deleting a branch or a worktree (`git branch -d`, `git worktree remove`), and
-  `pa-push-main`, `pa-push-allow` and `pa_push.py`. A few commands that discard uncommitted
-  work or read secrets are refused too. Everything else runs as written: redirects, pipes,
-  substitutions, `-C` and compound lines included. The guard is a fence, not a wall: the Safety
-  rules hold for what it does not catch. If a refused command is needed, stop and report it to
-  the Project Agent. If the guard says it is unavailable, no Bash command runs, `hc send`
-  included: stop, and say so as your last message. Do not write files inside `.git` or the git
-  and gh settings (`~/.gitconfig`, `~/.config/git/`, `~/.config/gh/`).
+  the person's tools `pa-push-main`, `pa-push-allow`, `pa_push.py` and `pa-worktree-allow`. So
+  are commands that discard uncommitted work or read secrets. A line naming those tools or a
+  grant file (`*-allow.json*`) may only read (`cat`, `grep`; no `$`, `>`, `(`): put it in a
+  file (`git commit -F`). It is a fence, not a wall: the Safety rules still hold. If a refused
+  command is needed, stop and tell the Project Agent. If the guard says it is unavailable, no
+  Bash command runs, `hc send` included: stop, and say so as your last message. Write no files
+  in `.git` or the git and gh settings (`~/.gitconfig`, `~/.config/git/`, `~/.config/gh/`).
 - Never run `pa-push-main` or `pa-push-allow`, and never write `push-allow.json`; the
   guard refuses them. When work is ready to release, say so in your report.
 - Report with `hc send <address from the handoff> "..."`, in one line, when done or stuck: a

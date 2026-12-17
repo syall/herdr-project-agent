@@ -1,4 +1,4 @@
-"""t-197: a standing rule's stop counts only the cards of its own area (spec R1-R7, V2-V5, hostile cases H1-H22;
+"""t-197: a standing permission's stop counts only the cards of its own area (spec R1-R7, V2-V5, hostile cases H1-H22;
 the person's answers on d-304: Q1 A plain cards never count for the worktree rule, Q2 A plain cards count for the
 merge-and-push rule only while their task is in the merge pipeline).
 
@@ -59,11 +59,12 @@ QUEUED = "2026-11-21T00:10:00Z"
 ANS = "2026-11-21T01:02:03Z"
 AFTER = "2026-11-21T02:00:00Z"
 BEFORE_SINCE = "2026-11-20T23:00:00Z"
-BOTH = ((WT, "worktree"), (MP, "merge-push"))
+BOTH = ((WT, "worktree"), (MP, "merge-push"))  # the old rule ids name the case's area only: no rule is read
 
 
-def rule(rid):
-    return {"id": rid, "history": [{"at": SINCE, "by": "person", "change": "turned on"}]}
+def since():
+    """The entry's since (epoch) the cases check against."""
+    return pa.parse_time(SINCE)
 
 
 def dump(value, path):
@@ -108,7 +109,7 @@ class Scope(unittest.TestCase):
         return path
 
     def stop(self, rid, area):
-        return pa_push.standing_stops(self.dir, rule(rid), area)
+        return pa_push.standing_stops(self.dir, since(), area)
 
     def assertCounts(self, rid, area, msg=None):
         self.assertIsNotNone(self.stop(rid, area), msg or (rid, area))
@@ -191,16 +192,13 @@ class Areas(Scope):
         self.assertCounts(WT, "worktree")
         self.assertNot(MP, "merge-push")
 
-    def test_h8_the_rules_own_card_counts_case_folded(self):
-        self.card(rule="R-Standing-Worktree-Delete")
-        self.assertCounts(WT, "worktree")
-        self.assertNot(MP, "merge-push")
-        self.assertIn("a card about rule", self.stop(WT, "worktree")[0])
-
-    def test_h8b_the_rules_own_card_counts_in_either_area(self):
-        self.card(rule=MP)
-        self.assertCounts(MP, "merge-push")
-        self.assertCounts(MP, "worktree")  # the rule checked for a removal: its own card still stops it
+    def test_h8_a_card_about_a_rule_counts_for_both(self):  # rules grant nothing: its area cannot be told
+        for r in ("R-Standing-Worktree-Delete", MP, WT):
+            with self.subTest(rule=r):
+                self.reset()
+                self.card(rule=r)
+                self.both(True, r)
+                self.assertIn("its kind could not be read: rule", self.stop(WT, "worktree")[0])
 
     def test_h9_a_rule_field_that_is_not_an_id_counts_for_both(self):
         for r in (" r-x", "r-x/../r-y", "../r-x", "", "-r", "--standing", "x", ["r-x"]):
@@ -217,11 +215,9 @@ class Areas(Scope):
                 self.card(rule=r)
                 self.both(True, r)
 
-    def test_h10_another_rules_card_counts_for_neither(self):
+    def test_h10_any_rules_card_counts_for_both(self):
         self.card(rule="r-other")
-        self.both(False)
-        self.assertCounts("r-other", "worktree")
-        self.assertCounts("r-other", "merge-push")
+        self.both(True)
 
 
 # ---- R4: plain cards (Q1 A, Q2 A) -------------------------------------------------------------------------------
@@ -428,7 +424,7 @@ class AskedAgain(Scope):
 class Argument(Scope):
     def test_h21_a_missing_area_is_a_type_error(self):
         with self.assertRaises(TypeError):
-            pa_push.standing_stops(self.dir, rule(WT))
+            pa_push.standing_stops(self.dir, since())
 
     def test_h21_any_other_area_counts_every_card(self):
         for area in ("Worktree", None, "merge_push", "", "worktree ", "all"):
@@ -442,12 +438,12 @@ class Argument(Scope):
 
     def test_h22_one_rule_for_both_actions(self):
         self.card(cid="d-wt-t-3", worktree="/w/t-3/proj", task="t-3")
-        self.assertIsNotNone(pa_push.standing_stops(self.dir, rule(WT), "worktree"))
-        self.assertIsNone(pa_push.standing_stops(self.dir, rule(WT), "merge-push"))
+        self.assertIsNotNone(pa_push.standing_stops(self.dir, since(), "worktree"))
+        self.assertIsNone(pa_push.standing_stops(self.dir, since(), "merge-push"))
         self.reset()
         self.card(cid="d-queue-1", kind="queue")
-        self.assertIsNone(pa_push.standing_stops(self.dir, rule(WT), "worktree"))
-        self.assertIsNotNone(pa_push.standing_stops(self.dir, rule(WT), "merge-push"))
+        self.assertIsNone(pa_push.standing_stops(self.dir, since(), "worktree"))
+        self.assertIsNotNone(pa_push.standing_stops(self.dir, since(), "merge-push"))
 
     def test_h20_files_that_are_not_cards(self):
         os.makedirs(os.path.join(self.dir, "decisions", "d-1.json"))
@@ -475,15 +471,19 @@ class Argument(Scope):
             self.assertIsNotNone(stop)
             self.assertTrue(stop[1])
             self.assertIn("a hold is on", stop[0])
-        dump(json.dumps({"at": AFTER, "by": "agent", "trigger": "standing", "standing": "stopped", "rule": WT, "why": "x"})
-             + "\n", os.path.join(self.dir, "journal.jsonl"))
+        dump(json.dumps({"at": AFTER, "by": "agent", "trigger": "standing", "standing": "stopped", "permission": "worktree",
+                         "why": "x"}) + "\n", os.path.join(self.dir, "journal.jsonl"))
         stop = self.stop(WT, "worktree")
         self.assertFalse(stop[1])
-        self.assertIn("the rule stopped at", stop[0])
-        self.assertNot(MP, "merge-push")  # another rule's stop line
+        self.assertIn("stopped at " + AFTER, stop[0])
+        self.assertNot(MP, "merge-push")  # the other permission's stop line
         self.card(kind="queue")
         stop = self.stop(MP, "merge-push")
         self.assertTrue(stop[1])
+        self.reset()
+        dump(json.dumps({"at": AFTER, "by": "agent", "trigger": "standing", "standing": "stopped", "rule": WT, "why": "x"})
+             + "\n", os.path.join(self.dir, "journal.jsonl"))
+        self.both(True)  # a stop line of the old form (a rule, no permission) counts for both
 
 
 # ---- R7: the words of a stop ---------------------------------------------------------------------------------------
@@ -494,7 +494,7 @@ class Words(Scope):
                                          ({"kind": "queue"}, "merge-push", MP, "(a merge and push card)"),
                                          ({"worktree": "/w"}, "worktree", WT, "(a worktree card)"),
                                          ({"kind": "worktrees"}, "worktree", WT, "(a worktree card)"),
-                                         ({"rule": WT}, "worktree", WT, "(a card about rule " + WT + ")"),
+                                         ({"rule": WT}, "worktree", WT, "(its kind could not be read: rule '" + WT + "')"),
                                          ({"kind": "Push"}, "worktree", WT, "(its kind could not be read: 'Push')")):
             with self.subTest(fields=fields):
                 self.reset()

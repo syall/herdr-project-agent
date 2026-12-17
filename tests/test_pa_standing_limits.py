@@ -1,4 +1,4 @@
-"""t-163: t-140's Recorded limits on the person's standing rule to merge and push (spec R1-R14, with the person's
+"""t-163: t-140's Recorded limits on the person's standing permission to merge and push (spec R1-R14, with the person's
 answers on d-291: Q1 a failure refresh sees drops only that entry; Q2 a stacked entry's review covers the whole stack
 below it; Q3 an entry rebased straight onto main is no longer stacked; Q4 a declined card holds its entries).
 
@@ -21,7 +21,7 @@ from queue_fixtures import setUpModule, tearDownModule  # noqa: F401
 import test_pa_merge_push as mp  # noqa: E402
 from test_pa_queue_merge import review_file  # noqa: E402
 
-RULE = mp.RULE
+ON = mp.ON
 EARLY, LATER = mp.EARLY, mp.LATER
 T1 = "2026-11-19T10:00:00Z"
 T2 = "2026-11-19T11:00:00Z"
@@ -172,14 +172,11 @@ class R3Void(Limits):
         self.assertTrue(self.approval("t-A")["void"], out + err)
         s = self.stops()
         self.assertEqual(len(s), 1, out + err)
-        self.assertEqual((s[0]["rule"], s[0].get("task")), (RULE, "t-A"), s)
+        self.assertEqual((s[0]["permission"], s[0].get("task")), (ON, "t-A"), s)
         self.assertIn("a commit after the check", s[0]["why"])
 
-    def test_r3_without_a_binding_no_stop_line(self):
-        args = mp.args_of(action="set", path=self.proj, space=SPACE, unbind=True)
-        with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
-            pa_push.allow_change(args, mp.PERSON_ENV, [{"pid": 11, "comm": "/bin/zsh", "args": "-zsh"},
-                                                       {"pid": 1, "comm": "launchd", "args": "launchd"}])
+    def test_r3_with_the_permission_off_no_stop_line(self):
+        self.assertEqual(self.turn("off"), 0)
         self.approved_then_changed()
         code, out, err = self.merge()
         self.assertTrue(self.approval("t-A")["void"], out + err)
@@ -215,7 +212,7 @@ class R3Void(Limits):
         self.joined("t-A", "fa.txt")
         self.passed("t-A")
         self.set_entries(lambda r: r["entries"][0].update(approval={
-            "standing": RULE, "textSha": "0" * 64, "answeredAt": pa.now(), "card": None, "void": "a dead run"}))
+            "standing": ON, "answeredAt": pa.now(), "card": None, "void": "a dead run"}))
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
@@ -240,8 +237,8 @@ class R4RefreshFailure(Limits):
 class R5Times(Limits):
     def setUp(self):
         super().setUp()
-        self.rule = rule_with({"at": T1, "by": "person", "change": "turned on"})
-        self.rules([self.rule])
+        self.turn("on", at=T1)
+        self.since = pa.parse_time(T1)
 
     def other_card(self, answered, **extra):
         card = {"id": "d-8", "task": "t-Z", "kind": "queue", "status": "answered", "answer": "Other", "other": True,
@@ -252,7 +249,7 @@ class R5Times(Limits):
         dump(card, os.path.join(self.dir, "decisions", "d-8.json"))
 
     def stop_of(self):
-        return pa_push.standing_stops(self.dir, self.rule, "merge-push")
+        return pa_push.standing_stops(self.dir, self.since, "merge-push")
 
     def test_r5_an_other_card_with_no_readable_time_counts(self):
         for answered in (mock.DEFAULT, None, "", "yesterday", "2026-11-19T12:00:00+00:00"):
@@ -272,21 +269,21 @@ class R5Times(Limits):
         self.assertIsNone(self.stop_of())
 
     def test_r5_a_stop_line_in_the_same_second_as_since_counts(self):
-        self.rejournal({"at": T1, "by": "agent", "trigger": "standing", "standing": "stopped", "rule": RULE, "why": "x"})
+        self.rejournal({"at": T1, "by": "agent", "trigger": "standing", "standing": "stopped", "permission": ON, "why": "x"})
         stop = self.stop_of()
         self.assertIsNotNone(stop)
         self.assertFalse(stop[1])
 
     def test_r5_a_stop_line_one_second_before_since_does_not_count(self):
         self.rejournal({"at": "2026-11-19T09:59:59Z", "by": "agent", "trigger": "standing", "standing": "stopped",
-                        "rule": RULE, "why": "x"})
+                        "permission": ON, "why": "x"})
         self.assertIsNone(self.stop_of())
 
     def test_r5_a_stop_line_with_no_readable_time_counts(self):
         for at in (None, "", "soon"):
             with self.subTest(at=at):
                 os.remove(os.path.join(self.dir, "journal.jsonl")) if os.path.exists(os.path.join(self.dir, "journal.jsonl")) else None
-                line = {"by": "agent", "trigger": "standing", "standing": "stopped", "rule": RULE, "why": "x"}
+                line = {"by": "agent", "trigger": "standing", "standing": "stopped", "permission": ON, "why": "x"}
                 if at is not None:
                     line["at"] = at
                 self.rejournal(line)
@@ -301,7 +298,7 @@ class R5Times(Limits):
     def test_r5_a_worktree_note_with_no_readable_time_counts(self):  # t-168's previousAnswered too
         dump({"id": "d-9", "kind": "worktrees", "status": "withdrawn", "previousNote": "keep t-003", "question": "Q?",
               "options": []}, os.path.join(self.dir, "decisions", "d-9.json"))
-        stop = pa_push.standing_stops(self.dir, self.rule, "worktree")  # t-197: a worktree card counts in its own area
+        stop = pa_push.standing_stops(self.dir, self.since, "worktree")  # t-197: a worktree card counts in its own area
         self.assertIsNotNone(stop)
         self.assertIn("time unreadable", stop[0])
 
@@ -315,60 +312,39 @@ class R5Times(Limits):
         self.assertEqual(self.merged(), [])
 
 
-# ---- R6: only off and on resumes ------------------------------------------------------------------------------
+# ---- R6: since is the entry's; only the person's standing on resumes ------------------------------------------
 
 class R6Since(Limits):
-    def since(self, *history):
-        return pa_push.since_of(rule_with(*history))
+    def test_r6_since_is_the_entrys(self):
+        self.turn("on", at=T1)
+        self.assertEqual(self.in_force()[1], pa.parse_time(T1))
+        self.turn("on", at=T2)  # on again re-stamps since
+        self.assertEqual(self.in_force()[1], pa.parse_time(T2))
 
-    def test_r6_the_four_changes_move_since(self):
-        for change in ("created", "approved", "edited and approved", "turned on"):
-            with self.subTest(change=change):
-                self.assertEqual(self.since({"at": T1, "by": "person", "change": change}), pa.parse_time(T1))
+    def test_r6_a_rules_history_does_not_move_since(self):
+        self.turn("on", at=T1)
+        self.rules([rule_with({"at": LATER, "by": "person", "change": "turned on"})])
+        self.assertEqual(self.in_force()[1], pa.parse_time(T1))
 
-    def test_r6_other_changes_do_not_move_since(self):
-        on = {"at": T1, "by": "person", "change": "turned on"}
-        for change in ("Turned on", "turned on ", "turned on by agent", "edited", "reordered", "imported", "declined",
-                       "turned off", "approved; reverted", ""):
-            with self.subTest(change=change):
-                self.assertEqual(self.since(on, {"at": T2, "by": "person", "change": change}), pa.parse_time(T1))
-        self.assertEqual(self.since(on, {"at": T2, "by": "orchestrator", "change": "turned on"}), pa.parse_time(T1))
-
-    def test_r6_an_entry_with_no_readable_time_is_skipped(self):
-        on = {"at": T1, "by": "person", "change": "turned on"}
-        for at in (None, "", "2026-11-19T12:00:00+00:00", "2026-11-19T12:00:00.5Z"):
-            with self.subTest(at=at):
-                late = {"by": "person", "change": "turned on"}
-                if at is not None:
-                    late["at"] = at
-                self.assertEqual(self.since(on, late), pa.parse_time(T1))
-
-    def test_r6_none_when_no_entry_matches(self):
-        self.assertIsNone(pa_push.since_of(mp.person_rule(history=[{"at": T1, "by": "person", "change": "edited"}])))
-
-    def test_r6_a_reorder_after_a_stop_does_not_resume_it(self):
+    def test_r6_a_rule_turned_off_and_on_does_not_resume_it(self):
         self.joined("t-A", "fa.txt")
         self.passed("t-A")
-        self.rules([rule_with({"at": T1, "by": "person", "change": "turned on"})])
-        self.rejournal({"at": T2, "by": "agent", "trigger": "standing", "standing": "stopped", "rule": RULE, "why": "x"})
-        self.rules([rule_with({"at": T1, "by": "person", "change": "turned on"},
-                              {"at": LATER, "by": "person", "change": "reordered"},
-                              {"at": LATER, "by": "person", "change": "edited"})])
-        code, out, err = self.smerge()
-        self.assertEqual(code, 1, out + err)
-        self.assertIn("stopped", err)
-        self.assertEqual(self.merged(), [])
+        self.turn("on", at=T1)
+        self.rejournal({"at": T2, "by": "agent", "trigger": "standing", "standing": "stopped", "permission": ON, "why": "x"})
         self.rules([rule_with({"at": T1, "by": "person", "change": "turned on"},
                               {"at": LATER, "by": "person", "change": "turned off"},
                               {"at": LATER, "by": "person", "change": "turned on"})])
         code, out, err = self.smerge()
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("stopped", err)
+        self.assertEqual(self.merged(), [])
+        self.resume()
+        code, out, err = self.smerge()
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
 
-    def test_r6_a_turned_on_older_than_a_stop_does_not_lift_it(self):
-        self.rules([rule_with({"at": T1, "by": "person", "change": "turned on"})])
-        self.rejournal({"at": T2, "by": "agent", "trigger": "standing", "standing": "stopped", "rule": RULE, "why": "x"})
-        self.assertIsNotNone(pa_push.standing_stops(self.dir, rule_with({"at": T1, "by": "person", "change": "turned on"}),
-                                                    "merge-push"))
+    def test_r6_a_since_older_than_a_stop_does_not_lift_it(self):
+        self.rejournal({"at": T2, "by": "agent", "trigger": "standing", "standing": "stopped", "permission": ON, "why": "x"})
+        self.assertIsNotNone(pa_push.standing_stops(self.dir, pa.parse_time(T1), "merge-push"))
 
 
 # ---- R7 (Q2): a stacked entry is reviewed against the whole stack below it --------------------------------------
@@ -551,7 +527,6 @@ class R9Seed(unittest.TestCase):
         r = next(r for r in seeded["rules"] if r["id"] == "r-forged")
         self.assertEqual(r["source"], "profile:x")
         self.assertEqual([(h["by"], h["change"]) for h in r["history"]], [("profile:x", "seeded")])
-        self.assertIn("its source is profile:x", pa_push.not_persons(r))
 
 
 # ---- R10: an error after the answer is recorded, not a traceback ----------------------------------------------
@@ -606,7 +581,7 @@ class R11Guards(Limits):
         self.assertEqual(self.standing_merged(), ["t-B"], out + err)
         code, out = self.spush()
         self.assertEqual(code, 1, out)
-        self.assertIn("not merged on the rule", out["refusal"]["message"])
+        self.assertIn("not merged on the permission", out["refusal"]["message"])
         self.assertEqual(len(self.stops()), 1)
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
@@ -719,7 +694,7 @@ class R12Nothing(Limits):
     def test_r12_no_merge_yet(self):
         code, out = self.spush()
         self.assertEqual(code, 0, out)
-        self.assertIn("nothing merged on the rule; nothing to push", out["message"])
+        self.assertIn("nothing merged on the permission; nothing to push", out["message"])
         self.assertEqual(self.stops(), [])
 
     def card_merge(self):
@@ -742,7 +717,7 @@ class R12Nothing(Limits):
         self.card_merge()
         code, out = self.spush()
         self.assertEqual(code, 1, out)
-        self.assertIn("not merged on the rule", out["refusal"]["message"])
+        self.assertIn("not merged on the permission", out["refusal"]["message"])
         self.assertEqual(len(self.stops()), 1)
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
@@ -754,7 +729,7 @@ class R12Nothing(Limits):
         self.assertEqual(len(self.stops()), 1)
 
 
-# ---- R13: "edited and approved" is the person's approval -------------------------------------------------------
+# ---- R13: "edited and approved" is the person's approval (migrate's check of an old binding) -----------------
 
 class R13Approved(Limits):
     def orchestrator_rule(self, change, by="person"):
@@ -765,8 +740,6 @@ class R13Approved(Limits):
         for change in ("approved", "edited and approved"):
             with self.subTest(change=change):
                 self.assertIsNone(pa_push.not_persons(self.orchestrator_rule(change)))
-        self.rules([self.orchestrator_rule("edited and approved")])
-        self.in_force()
 
     def test_r13_other_strings_do_not(self):
         for change in ("Approved", "approved ", "not approved", "edited and approved; reverted", "edited", "approved by agent"):
@@ -837,12 +810,11 @@ class R14Text(unittest.TestCase):
         with open(os.path.join(TOOLS_DIR, name), encoding="utf-8") as f:
             return f.read()
 
-    def test_r14_no_tool_names_the_old_install_rule(self):
+    def test_r14_no_tool_names_an_install_rule(self):
         for name in ("pa_push.py", "pa_queue.py"):
             text = self.source(name)
-            self.assertNotIn("as r-pa-installs says", text, name)
-        self.assertIn("as r-pa-installs-2 says", self.source("pa_push.py"))
-        self.assertIn("as r-pa-installs-2 says", self.source("pa_queue.py"))
+            self.assertNotIn("r-pa-installs", text, name)
+            self.assertIn("what the space's rules say after a push", text, name)
 
     def test_r14_stop_cause_has_no_dead_clause(self):
         tree = ast.parse(self.source("pa_queue.py"))

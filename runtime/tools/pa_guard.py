@@ -6,6 +6,7 @@ sh -c or eval, to depth 4) pushes (D1), publishes or merges a change request (D2
 person's price fetch (D7, t-070 J2) or a pa-places write (D8, t-133); spec t-025. When unsure, it lets the line run. check_edit(path, spaces_dir, cwd, home) refuses editor writes into .git, the Project Agent's files (evidence excepted) and the
 person's git and gh settings. A fence for workers that follow their rules, not a sandbox: scripts, aliases and names
 built at run time are not caught. The rules this replaced are described in docs/worker-guard-history.md.
+Any line whose text names the person's tools or grant files is refused unless it only reads (names_the_person).
 """
 import os
 import re
@@ -23,9 +24,9 @@ DENY_PR = refusal(" publishes or merges a change request. That is the person's d
                   "report that the work is ready, and the Project Agent asks them on a decision card.")
 DENY_DELETE = refusal(" deletes a branch or a worktree. Deleting is the person's decision (worker.md, Safety): leave it, "
                       "and name it in your report if it should go.")
-DENY_TOOLS = refusal(". pa-push-main and pa-push-allow are the person's commands: a main branch is pushed only when the "
-                     "person answers a push card in the panel. Say in your report that the work is ready to release.", False)
-DENY_ALLOW = refusal(". pa-worktree-allow is the person's command: they bind their rule to delete clean worktrees.", False)
+DENY_TOOLS = refusal(". pa-push-main and pa-push-allow are the person's commands: a main branch is pushed only when the person answers "
+                     "a push card or turns on their standing permission. Say in your report that the work is ready to release.", False)
+DENY_ALLOW = refusal(". pa-worktree-allow is the person's command: they turn on their standing permission to delete clean worktrees.", False)
 DENY_RESTART = refusal(". pa-restart is the person's command, or the Project Agent's at their word: a worker never "
                        "restarts a Project Agent. Say in your report what should be restarted and why.", False)
 DENY_CONTEXT = refusal(". pa-context is the person's command (its other subcommands are the Project Agent's own hooks): "
@@ -35,6 +36,12 @@ DENY_PRICES = refusal(". A price fetch (pa-costs prices fetch) is the person's c
                       "the profile's price file. Say in your report that the prices should be fetched.", False)
 DENY_PLACES = refusal(". pa-places add, block, unblock, drop and start are the Project Agent's: a worker never changes the "
                       "waiting list. Say in your report what is ready or what it waits for.", False)
+DENY_NAMED = refusal(" names the person's commands (pa-push-main, pa-push-allow, pa-worktree-allow, pa_push) or their grant "
+                     "files (push-allow.json, worktree-allow.json or their backups) in a line that does more than read: only "
+                     "plain readers may name them (cat, head, tail, grep, jq, wc, ls, diff, echo, cd; git log, show, diff, grep "
+                     "or status with no -c and no output option; hc file read), with no redirect to a file, no $ but a "
+                     "plain $NAME and no unquoted ( or ). Only the person runs these commands and writes these files. Text that names them goes in "
+                     "a file written with the editor tool (git commit -F <file>; a report file's path in hc send).", False)
 EDIT = refusal(" is inside a .git folder, the Project Agent's files or the person's git and gh settings, which workers do "
                "not edit. Write reports, logs and notes in your task's evidence folder (evidence/<task-id>/ in the Project "
                "Agent's state folder). If the edit is needed, stop and report it to the Project Agent with hc send.", False)
@@ -48,6 +55,23 @@ LAUNCHERS = ("sudo", "env", "command", "builtin", "exec", "nohup", "nice", "time
 ASSIGNMENT, NUMBER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*="), re.compile(r"^\d+(\.\d+)?[smhd]?$")  # 30, 2.5s, 5m
 PYTHON = re.compile(r"^(python|python3|python3\.\d+|pypy.*)$")
 BRANCH_DELETE = re.compile(r"^(--delete|-[A-Za-z]*[dD][A-Za-z]*)$")  # -d, -D, -dr, -Df
+# The person's tools and grant files, named in a line's text (quote marks, backslashes and $ taken out): any line
+# naming one runs only when each of its simple commands is a plain reader (plain_reader).
+TOOL_NAMES = re.compile(r"(?<![\w-])(pa[-_]push[-_](allow|main)|pa[-_]worktree[-_]allow)(?!\w)|(?<!\w)pa_push(?!\w|\.py)"
+                        r"|pa_push\.py\s+(allow|main)(?!\w)")  # pa_push.py allow|main runs the tool; pa_push.py alone is a file
+GRANT = re.compile(r"(?<![\w-])(push|worktree)-allow(?![\w-])", re.I)  # push-allow.json, its backups, push-allow* globs
+GRANT_FILE = re.compile(r"(push|worktree)-allow\.json")  # a file name, lower case
+# The same names in the line's words joined with no separator, typed key names dropped: keys typed one by one.
+JOINED = re.compile(r"pa[-_]push[-_](allow|main)|pa[-_]worktree[-_]allow|pa_push\.py(allow|main)|importpa_push|(push|worktree)-allow\.")
+KEY_WORDS = ("space", "enter", "return", "tab")
+# Readers: they take no command, write no file, evaluate no argument (not zsh's printf, test, [). git's: no -c, no output.
+READERS = ("cat", "head", "tail", "grep", "egrep", "fgrep", "jq", "wc", "ls", "stat", "shasum", "sha256sum", "sha1sum", "md5",
+           "md5sum", "diff", "cmp", "echo", "cd")
+GIT_READS = ("grep", "log", "show", "diff", "blame", "status", "ls-files", "cat-file")
+GIT_WRITES = re.compile(r"^(--o[up]|-[A-Za-z0-9]*O)")  # --output, --open-files-in-pager (or a prefix of them), -O<pager>
+QUIET = ("/dev/null", "/dev/stdout", "/dev/stderr")  # redirect targets that are no file; >& 2 and >& - are descriptors
+# Text the shell may run as code: a backtick, or a $ that starts no plain $NAME (${..}, $~x, $((..)), $x[..] in zsh, bash)
+EXPANDS = re.compile(r"`|\$(?![A-Za-z_]\w*(?![\w\[]))")
 
 
 def program(word):
@@ -59,9 +83,11 @@ def shown(text):
     return text if len(text) <= SHOWN else text[:SHOWN - 3] + "..."
 
 
-def simple_commands(line):
-    """The simple commands of a line, as lists of words: quote marks, escapes and redirect targets taken out."""
+def simple_commands(line, redirects=None):
+    """The simple commands of a line, as lists of words: quote marks, escapes and redirect targets taken out. Each
+    redirect is added to redirects as [operator, target] (target None when no word follows it)."""
     commands, words, word, drop, i, n = [], [], None, False, 0, len(line)  # drop: the next word is a redirect target
+    redirects = [] if redirects is None else redirects
     while i < n:
         c = line[i]
         if c in "'\"" or line.startswith("$'", i):  # up to the closing quote, or the end of the text
@@ -82,9 +108,12 @@ def simple_commands(line):
                 word = None  # 2>: the file descriptor
             if word is not None and not drop:
                 words.append("".join(word))
+            elif word is not None:
+                redirects[-1][1] = "".join(word)
             drop, word = drop and word is None, None
             if redirect:  # > >> >& &> < << <<< and the next word, its target
-                i, drop = ARROWS.match(line, i).end(), True
+                start, i, drop = i, ARROWS.match(line, i).end(), True
+                redirects.append([line[start:i], None])
                 continue
             if c not in " \t":  # the end of a simple command
                 commands += [words] if words else []
@@ -92,6 +121,8 @@ def simple_commands(line):
             i += 1
     if word is not None and not drop:
         words.append("".join(word))
+    elif word is not None:
+        redirects[-1][1] = "".join(word)
     return commands + [words] if words else commands
 
 
@@ -202,9 +233,40 @@ def judge(line, depth, d7):
     return found
 
 
+def plain_reader(words):
+    """A simple command that only reads: a reader (READERS, git's GIT_READS with no -c and no output or pager option, hc
+    file read) as its first word, with no NAME=value before it and no word that expands to code."""
+    if not words or any(EXPANDS.search(w) for w in words):
+        return False
+    if words[0] in READERS or words[:3] == ["hc", "file", "read"]:
+        return True
+    j = 1
+    while words[0] == "git" and j < len(words) and words[j] in ("-C", "--no-pager"):
+        j += 2 if words[j] == "-C" else 1
+    return words[0] == "git" and j < len(words) and words[j] in GIT_READS and not any(GIT_WRITES.match(w) for w in words)
+
+
+def names_the_person(line):
+    """The refusal for a line that names the person's tools or grant files (TOOL_NAMES, GRANT, JOINED) anywhere in its
+    text (quotes, substitutions, heredocs too), unless no ( or ) is unquoted (a glob group, subshell or zsh qualifier:
+    /tmp(echo '..' c) runs code), each simple command is a plain reader and no redirect writes or expands; else None."""
+    text = re.sub(r"[\\'\"$]", "", line).lower()
+    if not (TOOL_NAMES.search(text) or GRANT.search(text)
+            or JOINED.search("".join(w for w in text.split() if w not in KEY_WORDS))):
+        return None
+    redirects, bare = [], re.sub(r"\\.|\$'(?:\\.|[^'\\])*'|'[^']*'|\"(?:\\.|[^\"\\])*\"", "", line, flags=re.S)  # quotes, escapes out
+    readers = not re.search(r"[()]", bare) and all(plain_reader(words) for words in simple_commands(line, redirects))
+    if readers and not any(EXPANDS.search(t or "") or ">" in op and not (t in QUIET or op == ">&" and re.fullmatch(r"\d+|-", t or "")) for op, t in redirects):
+        return None
+    return DENY_NAMED.format(shown(line))
+
+
 def check_command(line):
-    """None when the Bash line may run; else the refusal of the first row its simple commands match (spec 3)."""
-    return judge(line, 0, re.search("pa[_-]costs", re.sub(r"[\\'\"$\n]", "", line).lower())) if isinstance(line, str) else None
+    """None when the Bash line may run; else the refusal of the first row its simple commands match (spec 3), or the
+    refusal of a line naming the person's tools or grant files outside plain readers."""
+    if not isinstance(line, str):
+        return None
+    return judge(line, 0, re.search("pa[_-]costs", re.sub(r"[\\'\"$\n]", "", line).lower())) or names_the_person(line)
 
 
 # ---- The editor rule (t-007 R8, kept by t-025) --------------------------------------------------------------------
@@ -240,7 +302,7 @@ def protected(full, tops):
         parts = low.split(os.sep)
         if ".git" in parts:
             return True
-        if tuple(parts[-2:]) in GUARDED:
+        if tuple(parts[-2:]) in GUARDED or GRANT_FILE.match(parts[-1]):
             return True
         if any(low == top or low.startswith(top + os.sep) for top in personal):
             return True

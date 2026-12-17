@@ -15,21 +15,24 @@ Selected by the name it is invoked as (symlinks in ~/.local/bin):
                                                  A), check reads what each merge option would merge and push now, and
                                                  run (--answer <the card's label>) takes the queue lock, then the push
                                                  lock, merges the option's entries and pushes exactly those commits
-  pa-push-main run --standing <rule id> --repo <main checkout> --space ID [--json]
+  pa-push-main run --standing --repo <main checkout> --space ID [--json]
                                                  the Project Agent's push of the queue's merges made on the person's
-                                                 standing rule (t-140 Part B): only while the rule is in force (active,
-                                                 the person's, bound on the allowlist with its text unchanged) and not
-                                                 stopped; every check of run but the card's; a refusal stops the rule
+                                                 standing permission (push-allow.json): only while it is on for the
+                                                 repository and space and not stopped; every check of run but the
+                                                 card's; a refusal stops the permission
   pa-push-allow show [--json] [--space ID]       the push allowlist (<PA home>/push-allow.json): valid or why not,
                                                  on or off, its SHA-256 and time, each entry
-  pa-push-allow add --path P --space S [--url U] [--branch B] [--note T] [--pre-push ARG...] [--standing RULE]
-  pa-push-allow set --path P --space S --standing RULE | --unbind
-                                                 bind (or unbind) the person's standing rule: its id and its text's SHA
+  pa-push-allow add --path P --space S [--url U] [--branch B] [--note T] [--pre-push ARG...]
+  pa-push-allow standing on|off --space S [--path P]
+                                                 the person's standing permission to merge and push with no card: on
+                                                 stamps "since" (now, UTC) on each entry of S (or P's); on again
+                                                 resumes it after a stop; off removes it
+  pa-push-allow migrate                          once: each entry bound to a rule (the old form) becomes on or off
   pa-push-allow remove --path P --space S
   pa-push-allow on|off [--path P --space S]      the person's commands: change the allowlist (refused for agents)
 
 Off by default: with no push-allow.json, or "enabled": false, nothing here pushes. Agents never push, but for the
-Project Agent's --standing run under the person's bound rule: the person-only commands refuse an agent's shell (its
+Project Agent's --standing run under the person's standing permission: the person-only commands refuse an agent's shell (its
 variables, a claude or codex ancestor process, or a failed ps). That fence stops agents that follow their rules; it
 does not prove a human.
 """
@@ -59,7 +62,10 @@ MAX_REPOS = 50
 NOTE_MAX = 200
 TOP_KEYS = ("version", "enabled", "repos")
 ENTRY_KEYS = ("path", "url", "branch", "space", "enabled", "prePush", "note", "standing")
-STANDING_KEYS = ("rule", "textSha")  # t-140 R10: the person's binding of their standing rule to this entry
+STANDING_KEYS = ("since",)  # the person's standing permission: when they turned it on (pa.now()'s form)
+LEGACY_KEYS = ("rule", "textSha")  # the old binding to a rule: still a valid shape, never in force
+LEGACY_MSG = "bound to rule {} (old form): rules are gone; the person runs {} migrate"
+FUTURE_SLACK = 300  # seconds a since may be ahead of the reader's clock
 _QUEUE = [None]
 
 
@@ -169,12 +175,35 @@ def entry_problem(e):
                         name, ", ".join("{" + p + "}" for p in PLACEHOLDERS))
     if "note" in e and (not isinstance(e["note"], str) or len(e["note"]) > NOTE_MAX):
         return "note must be a string of at most {} characters".format(NOTE_MAX)
-    if "standing" in e:
-        b = e["standing"]
-        if not isinstance(b, dict) or sorted(b) != sorted(STANDING_KEYS) or not isinstance(b.get("rule"), str) or \
-                not pa.ID.fullmatch(b["rule"]) or not isinstance(b.get("textSha"), str) or not re.match(r"^[0-9a-f]{64}\Z", b["textSha"]):
-            return "standing must be {\"rule\": <rule id>, \"textSha\": <SHA-256 of its text>} (pa-push-allow set --standing)"
+    if "standing" in e and not standing_shape(e["standing"]):
+        return "standing must be {\"since\": <UTC time>} (pa-push-allow standing on)"
     return None
+
+
+def standing_shape(b):
+    """"since" for {"since": <string>}, "legacy" for the old {"rule": <id>, "textSha": <SHA-256>}, else None (not
+    valid). Shared by push-allow.json and worktree-allow.json."""
+    if not isinstance(b, dict):
+        return None
+    if sorted(b) == list(STANDING_KEYS) and isinstance(b["since"], str):
+        return "since"
+    if sorted(b) == sorted(LEGACY_KEYS) and isinstance(b["rule"], str) and pa.ID.fullmatch(b["rule"]) and \
+            isinstance(b["textSha"], str) and re.match(r"^[0-9a-f]{64}\Z", b["textSha"]):
+        return "legacy"
+    return None
+
+
+def since_time(b, now=None):
+    """(epoch, None) when b is {"since": s} with s exactly in pa.now()'s form and at most FUTURE_SLACK seconds after
+    now (the reader's clock); else (None, why not). A round trip through parse_time and iso_time refuses unpadded or
+    impossible dates, other zones and any extra character."""
+    s = b.get("since") if isinstance(b, dict) else None
+    t = pa.parse_time(s) if isinstance(s, str) else None
+    if t is None or pa.iso_time(t) != s:
+        return None, "since {} is not a UTC time in the form YYYY-MM-DDTHH:MM:SSZ".format(pa_hooks.cut(repr(s), 60))
+    if t > (time.time() if now is None else now) + FUTURE_SLACK:
+        return None, "since {} is in the future".format(s)
+    return t, None
 
 
 def validate(data):
@@ -222,8 +251,56 @@ def allow_report(space=None):
         report["state"] = "not valid, so off: " + problem
     else:
         report["state"] = "on" if data["enabled"] else "off (enabled: false)"
-        report["repos"] = [dict(e, thisSpace=bool(space) and e["space"] == space) for e in data["repos"]]
+        report["repos"] = [dict(e, thisSpace=bool(space) and e["space"] == space,
+                                permission=permission_of(e.get("standing"), e["space"], "merge-push", entry_off(data, e)))
+                           for e in data["repos"]]
+    if space:
+        report["permission"] = space_permission([e["permission"] for e in report["repos"] if e["space"] == space])
     return report
+
+
+def permission_of(b, space, area, off=None):
+    """What show and the panel say of one standing value: {"state": on | off | stopped | old | not valid, ...}, since
+    and at as stored (UTC, Z), with the same checks the in-force read makes. off: why the file or entry that holds it
+    grants nothing (entry_off, pa_hooks.worktree_entry_of), or None. stopped comes from the written stop lines only; a
+    fresh cause (a hold, a card) is found and written by the next standing run."""
+    if b is None:
+        return {"state": "off"}
+    if off:
+        return {"state": "off", "since": b.get("since"), "why": off}
+    if standing_shape(b) == "legacy":
+        return {"state": "old", "rule": b["rule"]}
+    t, why = since_time(b)
+    if not why and not space_ok(space):
+        why = "{} is not a space of this PA home".format(space)
+    if why:
+        return {"state": "not valid", "since": b.get("since"), "why": why}
+    l = stop_line(os.path.join(pa.ROOT, "spaces", space), t, area)
+    if l:
+        return {"state": "stopped", "since": b["since"], "at": shown_time(l.get("at"))}
+    return {"state": "on", "since": b["since"]}
+
+
+def space_permission(states):
+    """One state for a space from its entries' states, the most limiting first: stopped, old, not valid, off, then on
+    (the earliest since); off when it has none."""
+    for want in ("stopped", "old", "not valid", "off", "on"):
+        hits = [p for p in states if p["state"] == want]
+        if hits:
+            return min(hits, key=lambda p: p.get("since") or "")
+    return {"state": "off"}
+
+
+def permission_words(p, tool):
+    if p["state"] == "on":
+        return "on since " + p["since"]
+    if p["state"] == "stopped":
+        return "stopped at {} (on since {})".format(p["at"], p["since"])
+    if p["state"] == "old":
+        return LEGACY_MSG.format(p["rule"], tool)
+    if p["state"] == "not valid" or p.get("why"):
+        return "off: " + p["why"]
+    return "off"
 
 
 # ---- git (every call goes through git_call) ------------------------------------------------------
@@ -372,13 +449,12 @@ def allow_parser():
     add.add_argument("--branch")
     add.add_argument("--note")
     add.add_argument("--pre-push", nargs="+", dest="pre_push")
-    add.add_argument("--standing", help="bind the person's standing rule to merge and push (its id in the space's rules.json)")
-    bind = sub.add_parser("set", help="bind or unbind the person's standing rule on an entry (the person's command)")
-    bind.add_argument("--path", required=True)
-    bind.add_argument("--space", required=True)
-    how = bind.add_mutually_exclusive_group(required=True)
-    how.add_argument("--standing", help="the rule's id in the space's rules.json; its text's SHA-256 is stored with it")
-    how.add_argument("--unbind", action="store_true", help="remove the binding")
+    standing = sub.add_parser("standing", help="turn the person's standing permission to merge and push on or off "
+                                               "(the person's command)")
+    standing.add_argument("onoff", choices=("on", "off"))
+    standing.add_argument("--space", required=True)
+    standing.add_argument("--path", help="only this entry of the space")
+    sub.add_parser("migrate", help="once: turn each entry bound to a rule (the old form) on or off (the person's command)")
     remove = sub.add_parser("remove", help="remove an entry (the person's command)")
     remove.add_argument("--path", required=True)
     remove.add_argument("--space", required=True)
@@ -387,6 +463,26 @@ def allow_parser():
         p.add_argument("--path")
         p.add_argument("--space")
     return parser
+
+
+def old_allow_form(argv):
+    """Why argv is the old binding to a rule (set --standing|--unbind, add --standing), or None. Nothing is changed."""
+    if argv[:1] == ["set"]:
+        return "set is gone: use {} (rules no longer grant)".format(
+            "standing off --space S [--path P]" if "--unbind" in argv else "standing on --space S [--path P]")
+    if argv[:1] == ["add"] and any(a == "--standing" or a.startswith("--standing=") for a in argv):
+        return "add --standing is gone: add the entry, then use standing on --space S [--path P]"
+    return None
+
+
+SPACE_ARG = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)?[A-Za-z0-9][A-Za-z0-9_-]*")  # machine/ and the id start alnum
+
+
+def space_arg(value):
+    """The space id a --space value names, its machine/ prefix dropped; None when it is not an id or machine/id."""
+    if not isinstance(value, str) or not SPACE_ARG.fullmatch(value):
+        return None
+    return pa.local_id(value)
 
 
 def cmd_allow_show(args):
@@ -402,6 +498,7 @@ def cmd_allow_show(args):
                                                         e["path"], e["url"], e["branch"], e["space"],
                                                         "  prePush: " + " ".join(e["prePush"]) if e.get("prePush") else "",
                                                         "  note: " + e["note"] if e.get("note") else ""))
+        print("      merge and push with no card: " + permission_words(e["permission"], "pa-push-allow"))
     return 0
 
 
@@ -411,9 +508,15 @@ def find_entries(data, path, space):
 
 
 def allow_change(args, env=None, ancestors=None):
-    """add, remove, on, off: the person's own changes. Refused for agents (C0.1-C0.2: a plain terminal of the
-    person's, which may be a Herdr terminal, is allowed). The result is validated before it is written; the
+    """add, remove, on, off, standing, migrate: the person's own changes. Refused for agents (C0.1-C0.2: a plain
+    terminal of the person's, which may be a Herdr terminal, is allowed). The result is validated before it is written; the
     old file is kept as push-allow.json.bak-pa-push-allow[-n]."""
+    given = getattr(args, "space", None)
+    space = space_arg(given) if given is not None else None
+    if given is not None and space is None:
+        print("pa-push-allow: not changed: --space {!r} is not a space id (an id, or machine/id)".format(given),
+              file=sys.stderr)
+        return 2
     env = os.environ if env is None else env
     why = caller_refusal(env, ancestors, strict=False)
     if why:
@@ -424,6 +527,10 @@ def allow_change(args, env=None, ancestors=None):
     if problem:
         print("pa-push-allow: the push allowlist is not valid: {}; fix it by hand".format(problem), file=sys.stderr)
         return 1
+    if args.action == "migrate":
+        return allow_migrate(data)
+    if args.action == "standing":
+        return allow_standing(data, args, space)
     data = data or {"version": 1, "enabled": True, "repos": []}
     if args.action in ("on", "off") and not (args.path or args.space):
         data["enabled"] = args.action == "on"
@@ -432,7 +539,6 @@ def allow_change(args, env=None, ancestors=None):
         if not (args.path and args.space):
             print("pa-push-allow: give both --path and --space, or neither (on/off for the whole file)", file=sys.stderr)
             return 1
-        space = pa.local_id(args.space)
         found = find_entries(data, args.path, space)
         if args.action == "add":
             if found:
@@ -445,31 +551,11 @@ def allow_change(args, env=None, ancestors=None):
                 entry["prePush"] = args.pre_push
             if args.note:
                 entry["note"] = args.note
-            if getattr(args, "standing", None):
-                binding, why = binding_for(space, args.standing)
-                if why:
-                    print("pa-push-allow: not changed: " + why, file=sys.stderr)
-                    return 1
-                entry["standing"] = binding
             data["repos"].append(entry)
             what = "added: " + json.dumps(entry)
         elif not found:
             print("pa-push-allow: no entry for {} in space {}".format(args.path, space), file=sys.stderr)
             return 1
-        elif args.action == "set":
-            if getattr(args, "unbind", False):
-                for e in found:
-                    e.pop("standing", None)
-                what = "the entry for {} in space {} has no standing rule".format(args.path, space)
-            else:
-                binding, why = binding_for(space, args.standing)
-                if why:
-                    print("pa-push-allow: not changed: " + why, file=sys.stderr)
-                    return 1
-                for e in found:
-                    e["standing"] = binding
-                what = "the entry for {} in space {} is bound to rule {} (text sha256 {})".format(
-                    args.path, space, binding["rule"], binding["textSha"])
         elif args.action == "remove":
             data["repos"] = [e for e in data["repos"] if e not in found]
             what = "removed the entry for {} in space {}".format(args.path, space)
@@ -477,6 +563,32 @@ def allow_change(args, env=None, ancestors=None):
             for e in found:
                 e["enabled"] = args.action == "on"
             what = "the entry for {} in space {} is {}".format(args.path, space, args.action)
+    return write_allow(data, what)
+
+
+def allow_standing(data, args, space):
+    """standing on|off --space S [--path P]: on writes since = now on every entry of S (or P's), so on again resumes
+    after a stop; off removes it. Never adds an entry: exit 2 when none matches, nothing written."""
+    found = [e for e in (data or {}).get("repos") or [] if e["space"] == space and
+             (not args.path or os.path.realpath(e["path"]) == os.path.realpath(os.path.expanduser(args.path)))]
+    if not found:
+        print("pa-push-allow: not changed: no entry {}in space {} (standing never adds one; add it first)".format(
+            "for {} ".format(args.path) if args.path else "", space), file=sys.stderr)
+        return 2
+    since = pa.now()
+    for e in found:
+        if args.onoff == "on":
+            e["standing"] = {"since": since}
+        else:
+            e.pop("standing", None)
+    names = ", ".join(e["path"] for e in found)
+    what = ("merge and push with no card is on since {} for {} in space {}; Turn off in the panel or pa-push-allow "
+            "standing off --space {} stops it".format(since, names, space, space) if args.onoff == "on" else
+            "merge and push with no card is off for {} in space {}".format(names, space))
+    return write_allow(data, what)
+
+
+def write_allow(data, what):
     problem = validate(data)
     if problem:
         print("pa-push-allow: not changed: the result would not be valid: {}".format(problem), file=sys.stderr)
@@ -487,19 +599,11 @@ def allow_change(args, env=None, ancestors=None):
     return 0
 
 
-def binding_for(space, rule_id):
-    """({rule, textSha}, None) for the rule of that id in the space's rules.json, or (None, why not): the person binds
-    the rule as its text stands now (t-140 R10 (1))."""
-    if not isinstance(rule_id, str) or not pa.ID.fullmatch(rule_id):
-        return None, "--standing needs a rule id"
-    directory = os.path.join(pa.ROOT, "spaces", space)
-    rules = space_rules(directory)
-    if rules is None:
-        return None, "space {} has no valid rules.json".format(space)
-    found = [r for r in rules if r.get("id") == rule_id]
-    if len(found) != 1 or not isinstance(found[0].get("text"), str):
-        return None, "space {} has {} rule(s) with the id {} (and a text); bind one".format(space, len(found), rule_id)
-    return {"rule": rule_id, "textSha": text_sha(found[0]["text"])}, None
+# ---- migrate: each old binding to a rule, once (the person's command) ------------------------------------------
+# These read the space's rules.json, only for migrate; nothing else calls them.
+
+PERSON_APPROVED = ("approved", "edited and approved")  # the panel's words (rules.js), exactly
+RESUMES = ("created", "approved", "edited and approved", "turned on")  # the person's changes that resumed a rule
 
 
 def text_sha(text):
@@ -510,6 +614,96 @@ def space_rules(directory):
     data = pa.read_json_safe(os.path.join(directory, "rules.json"))
     rules = data.get("rules") if isinstance(data, dict) else None
     return [r for r in rules if isinstance(r, dict)] if isinstance(rules, list) else None
+
+
+def not_persons(rule):
+    """None when the rule is the person's: source person and created by them, or source orchestrator and approved by
+    them; and every history entry after that is theirs. Else why not."""
+    history = [h for h in rule.get("history") or [] if isinstance(h, dict)]
+    if not history:
+        return "it has no history"
+    if rule.get("source") == "person":
+        if history[0].get("by") != "person" or history[0].get("change") != "created":
+            return "its first history entry is not its creation by the person"
+        start = 0
+    elif rule.get("source") == "orchestrator":
+        start = next((i for i, h in enumerate(history) if h.get("by") == "person" and h.get("change") in PERSON_APPROVED), None)
+        if start is None:
+            return "the person never approved it"
+    else:
+        return "its source is {}".format(rule.get("source"))
+    later = [h for h in history[start + 1:] if h.get("by") != "person"]
+    if later:
+        return "a later change by {} ({})".format(later[0].get("by"), later[0].get("change"))
+    return None
+
+
+def since_of(rule):
+    """When the person last created, approved or turned on the rule (exactly the panel's words, a time in pa.now()'s
+    form), or None (everything counts)."""
+    times = [pa.parse_time(str(h.get("at"))) if isinstance(h.get("at"), str) else None for h in rule.get("history") or []
+             if isinstance(h, dict) and h.get("by") == "person" and h.get("change") in RESUMES]
+    times = [t for t in times if t is not None]
+    return max(times) if times else None
+
+
+def legacy_why(space, binding, applies, area):
+    """None when the rule an old binding names passes the checks the tools made before (active, the person's, its
+    text unchanged, appliesTo one of applies, not stopped), read now from that space's rules.json; else why not."""
+    if not space_ok(space):
+        return "{} is not a space of this PA home".format(space)
+    directory = os.path.join(pa.ROOT, "spaces", space)
+    rules = space_rules(directory)
+    if rules is None:
+        return "the space has no valid rules.json"
+    rid = binding["rule"]
+    found = [r for r in rules if r.get("id") == rid]
+    if len(found) != 1:
+        return "{} rules have the id {}".format(len(found), rid)
+    rule = found[0]
+    if rule.get("status") != "active":
+        return "the rule is {}, not active".format(rule.get("status"))
+    if not isinstance(rule.get("text"), str) or text_sha(rule["text"]) != binding["textSha"]:
+        return "its text changed since the person bound it"
+    why = not_persons(rule)
+    if why:
+        return "it is not the person's: " + why
+    if rule.get("appliesTo") not in applies:
+        return "it applies to {}, not {}".format(rule.get("appliesTo"), " or ".join(applies))
+    since = since_of(rule)
+    lines, _doubt = journal_lines(directory)
+    for l in reversed(lines):
+        if l.get("standing") == "stopped" and l.get("rule") == rid and after_since(since, l.get("at")):
+            return "stopped at {}: {}".format(shown_time(l.get("at")), pa_hooks.cut(pa_hooks.clean(str(l.get("why"))), 200))
+    fresh = fresh_stop(directory, since, area)
+    return "stopped now: " + fresh[0] if fresh else None
+
+
+def allow_migrate(data):
+    """pa-push-allow migrate: each entry bound to a rule becomes {"since": now} when the rule passes legacy_why, else
+    loses standing; one line per entry. A second run changes nothing."""
+    if data is None:
+        print("pa-push-allow: no push allowlist ({}); nothing to migrate.".format(allow_path()))
+        return 0
+    now, changed = pa.now(), 0
+    for e in data["repos"]:
+        b, where = e.get("standing"), "{} in space {}".format(e["path"], e["space"])
+        if standing_shape(b) != "legacy":
+            print("{}: {} (unchanged)".format(where, "on since " + b["since"] if b else "off"))
+            continue
+        changed += 1
+        why = legacy_why(e["space"], b, ("all", "release"), "merge-push")
+        if why:
+            e.pop("standing")
+            print("{}: off: rule {}: {}; turn it on with pa-push-allow standing on --space {} when you mean it".format(
+                where, b["rule"], why, e["space"]))
+        else:
+            e["standing"] = {"since": now}
+            print("{}: on since {}: rule {} passed the checks it had".format(where, now, b["rule"]))
+    if not changed:
+        print("pa-push-allow: no entry is bound to a rule; nothing to migrate ({}).".format(allow_path()))
+        return 0
+    return write_allow(data, "migrated {} entr{}".format(changed, "y" if changed == 1 else "ies"))
 
 
 def default_url(path):
@@ -2050,88 +2244,52 @@ def queue_merge_and_push(s, Q, ctx, data, rec, directory, space, card, option, n
     return 0, outcome(True, result["state"] in ("pushed", "already"), label, result=result, message=message)
 
 
-# ---- t-140 Part B: the person's rule as their standing approval (R10, R13, R14) ----------------------------
+# ---- the person's standing permission to merge and push (push-allow.json) ---------------------------------------
 
-def standing_rule(directory, space, repo, rule_id):
-    """(rule, allowlist entry) when the person's standing rule rule_id is in force for the main checkout repo in this
-    space (R10 1-5), read now; else Refused("standing", why not). The binding is on the allowlist, which only the
-    person's command writes; rules.json alone never counts."""
+def space_ok(space):
+    """A space id that names a space folder of this PA home (fullmatch: a final newline is not an id)."""
+    return isinstance(space, str) and bool(pa.ID.fullmatch(space)) and os.path.isdir(os.path.join(pa.ROOT, "spaces", space))
+
+
+def standing_on(space, repo):
+    """(entry, since) when the person's standing permission to merge and push is on for the main checkout repo in this
+    space, read now from push-allow.json and nothing else: the file valid and enabled, its one entry for (realpath
+    repo, space) enabled, with standing {"since": <pa.now()'s form, at most FUTURE_SLACK s ahead>}. Else Refused
+    ("standing", why not). Only the person's command writes the file; nothing in the state folder grants or widens."""
     def no(why):
         raise Refused("standing", why)
-    if not isinstance(rule_id, str) or not pa.ID.fullmatch(rule_id):
-        no("--standing needs the rule's id")
+    if not space_ok(space):
+        no("{} is not a space of this PA home".format(pa_hooks.cut(repr(space), 60)))
     data, problem, _sha, _mtime = load_allow()
     if data is None and problem is None:
-        no("no push allowlist ({}): the rule is not bound".format(allow_path()))
+        no("no push allowlist ({})".format(allow_path()))
     if problem:
         no("the push allowlist is not valid: {}".format(problem))
-    if not data["enabled"]:
-        no("the push allowlist is turned off (enabled: false)")
-    real = os.path.realpath(repo)
-    bound = [e for e in data["repos"] if os.path.realpath(e["path"]) == real and e["space"] == space
-             and (e.get("standing") or {}).get("rule") == rule_id]
-    if len(bound) != 1:
-        no("no allowlist entry for {} in space {} is bound to rule {} (not bound): the person binds it with pa-push-allow "
-           "set --path {} --space {} --standing {}".format(repo, space, rule_id, repo, space, rule_id))
-    entry = bound[0]
-    if not entry["enabled"]:
-        no("the allowlist entry for {} is turned off".format(repo))
-    rules = space_rules(directory)
-    if rules is None:
-        no("this space has no valid rules.json")
-    found = [r for r in rules if r.get("id") == rule_id]
-    if not found:
-        no("no rule {} in this space's rules.json".format(rule_id))
-    if len(found) > 1:
-        no("{} rules have the id {}".format(len(found), rule_id))
-    rule = found[0]
-    if rule.get("status") != "active":
-        no("rule {} is {}, not active".format(rule_id, rule.get("status")))
-    if not isinstance(rule.get("text"), str) or text_sha(rule["text"]) != entry["standing"]["textSha"]:
-        no("the text of rule {} changed since the person bound it (text changed); they bind it again".format(rule_id))
-    why = not_persons(rule)
+    real = os.path.realpath(os.path.expanduser(repo)) if isinstance(repo, str) and repo else None
+    found = [e for e in data["repos"] if real and os.path.realpath(e["path"]) == real and e["space"] == space]
+    if len(found) != 1:
+        no("no allowlist entry for {} in space {}".format(repo, space))
+    entry = found[0]
+    if entry_off(data, entry):
+        no(entry_off(data, entry))
+    if "standing" not in entry:
+        no("the person has not turned it on for {} in space {} (Turn on in the panel or pa-push-allow standing on "
+           "--space {})".format(repo, space, space))
+    if standing_shape(entry["standing"]) == "legacy":
+        no(LEGACY_MSG.format(entry["standing"]["rule"], "pa-push-allow"))
+    since, why = since_time(entry["standing"])
     if why:
-        no("rule {} is not the person's: {}".format(rule_id, why))
-    if rule.get("appliesTo") not in ("all", "release"):
-        no("rule {} applies to {}, not all or release".format(rule_id, rule.get("appliesTo")))
-    return rule, entry
+        no(why)
+    return entry, since
 
 
-PERSON_APPROVED = ("approved", "edited and approved")  # t-163 R13: the panel's words (rules.js), exactly
-RESUMES = ("created", "approved", "edited and approved", "turned on")  # t-163 R6: the person's changes that resume the rule
-
-
-def not_persons(rule):
-    """None when the rule is the person's (R10 (4)): source person and created by them, or source orchestrator and
-    approved by them; and every history entry after that is theirs. Else why not."""
-    history = [h for h in rule.get("history") or [] if isinstance(h, dict)]
-    if not history:
-        return "it has no history"
-    if rule.get("source") == "person":
-        if history[0].get("by") != "person" or history[0].get("change") != "created":
-            return "its first history entry is not its creation by the person"
-        start = 0
-    elif rule.get("source") == "orchestrator":
-        start = next((i for i, h in enumerate(history) if h.get("by") == "person" and h.get("change") in PERSON_APPROVED), None)
-        if start is None:
-            return "the person never approved it"
-    else:
-        return "its source is {}".format(rule.get("source"))
-    later = [h for h in history[start + 1:] if h.get("by") != "person"]
-    if later:
-        return "a later change by {} ({})".format(later[0].get("by"), later[0].get("change"))
+def entry_off(data, entry):
+    """Why a valid allowlist grants nothing through this entry (the file or the entry turned off), or None."""
+    if not data["enabled"]:
+        return "the push allowlist is turned off (enabled: false)"
+    if not entry["enabled"]:
+        return "the allowlist entry for {} is turned off".format(entry["path"])
     return None
-
-
-def since_of(rule):
-    """When the person last created, approved or turned on the rule (R13: the Other/note window starts there; a stop
-    before it is resumed, Q4: off and on). t-163 R6: only those changes, spelled exactly as the panel writes them, by
-    the person, with a time in pa.now()'s form; an edit, a reorder or any other entry does not resume it. None when
-    there is none (everything counts)."""
-    times = [pa.parse_time(str(h.get("at"))) if isinstance(h.get("at"), str) else None for h in rule.get("history") or []
-             if isinstance(h, dict) and h.get("by") == "person" and h.get("change") in RESUMES]
-    times = [t for t in times if t is not None]
-    return max(times) if times else None
 
 
 def journal_lines(directory):
@@ -2189,26 +2347,47 @@ def hold_state(text):
 
 
 AREAS = ("merge-push", "worktree")  # t-197 R1: the caller's area; any other value counts every card (fail closed)
+RESUME = {"merge-push": "pa-push-allow standing on", "worktree": "pa-worktree-allow standing on"}
 
 
-def standing_stops(directory, rule, area):
-    """What stops the rule now (R13), as (why, fresh) or None. fresh is False for a stop already written (it stays until
-    the person changes the rule, Q4). t-197 R1: area is the caller's ("merge-push" for pa-queue merge and pa-push-main
-    run, "worktree" for pa-worktree remove); only the cards of that area, of the rule itself or that cannot be read
-    count (R3); a value that is not one of AREAS counts every card. No default: a caller must say it."""
-    since = since_of(rule)
+def after_since(since, at):
+    """At or after since; a time that is missing or not pa.now()'s form counts (fail closed). since None: all count."""
+    t = pa.parse_time(at) if isinstance(at, str) else None
+    return since is None or t is None or t >= since
 
-    def after(at):  # t-163 R5: at or after since; a time that is missing or not pa.now()'s form counts (fail closed)
-        t = pa.parse_time(at) if isinstance(at, str) else None
-        return since is None or t is None or t >= since
 
-    def when(at):
-        return at if isinstance(at, str) and pa.parse_time(at) is not None else "time unreadable"
+def shown_time(at):
+    return at if isinstance(at, str) and pa.parse_time(at) is not None else "time unreadable"
+
+
+def stop_line(directory, since, area):
+    """The last stop line that counts for area at or after since, or None. A line counts for its own permission; one
+    with no permission of AREAS (the old form named a rule) counts for both (fail closed)."""
     lines, _doubt = journal_lines(directory)
     for l in reversed(lines):
-        if l.get("standing") == "stopped" and l.get("rule") == rule.get("id") and after(l.get("at")):
-            return ("the rule stopped at {}: {}; the person resumes it by turning it off and on in the panel".format(
-                when(l.get("at")), pa_hooks.cut(pa_hooks.clean(str(l.get("why"))), 200)), False)
+        if l.get("standing") == "stopped" and (l.get("permission") == area or l.get("permission") not in AREAS) \
+                and after_since(since, l.get("at")):
+            return l
+    return None
+
+
+def standing_stops(directory, since, area):
+    """What stops the standing permission of area now, as (why, fresh) or None. since: the entry's since (epoch);
+    only what is at or after it counts. fresh is False for a stop already written (it stays until the person turns
+    the permission on again, which stamps a new since). Area is the caller's ("merge-push" for pa-queue
+    merge and pa-push-main run, "worktree" for pa-worktree remove); only the cards of that area or that cannot be read
+    count; a value that is not one of AREAS counts every card. No default: a caller must say it."""
+    l = stop_line(directory, since, area)
+    if l:
+        return ("stopped at {}: {}; the person resumes it with Turn on in the panel or {} --space {}".format(
+            shown_time(l.get("at")), pa_hooks.cut(pa_hooks.clean(str(l.get("why"))), 200), RESUME.get(area, "standing on"),
+            os.path.basename(directory)), False)
+    return fresh_stop(directory, since, area)
+
+
+def fresh_stop(directory, since, area):
+    """A cause seen now that stops the permission (a hold, a card's Other answer or note at or after since, of its area),
+    as (why, True), or None."""
     hold = journal_hold(directory)
     if hold != "off":
         return ("a hold is {} (the journal read as pa-places reads it)".format(hold), True)
@@ -2228,25 +2407,25 @@ def standing_stops(directory, rule, area):
                 continue
             cid = pa_hooks.cut(pa_hooks.clean(name[:-5]), 80)
             at = card.get("previousAnswered") or card.get("answered")
-            if previous_words(card) and after(at):
-                place = counts(card, area, rule.get("id"), pipeline_now, at)
+            if previous_words(card) and after_since(since, at):
+                place = counts(card, area, pipeline_now, at)
                 if place:
                     words = "a note the person wrote" if str(card.get("previousNote") or "").strip() else \
                         "an Other answer the person gave"
                     return ("card {} ({}) carries {} ({}), withdrawn or asked again before it was acted on".format(
-                        cid, place, words, when(at)), True)
-            if card.get("status") != "answered" or not after(card.get("answered")):
+                        cid, place, words, shown_time(at)), True)
+            if card.get("status") != "answered" or not after_since(since, card.get("answered")):
                 continue
             other = pa.is_other(card)
             note = str(card.get("note") or "").strip() and str(card.get("answeredBy") or "").startswith("person, in the panel")
             if not (other or note):
                 continue
-            place = counts(card, area, rule.get("id"), pipeline_now, card.get("answered"))
+            place = counts(card, area, pipeline_now, card.get("answered"))
             if not place:
                 continue
             if other:
-                return ("card {} ({}) was answered Other at {}".format(cid, place, when(card.get("answered"))), True)
-            return ("card {} ({}) has a note written in the panel ({})".format(cid, place, when(card.get("answered"))), True)
+                return ("card {} ({}) was answered Other at {}".format(cid, place, shown_time(card.get("answered"))), True)
+            return ("card {} ({}) has a note written in the panel ({})".format(cid, place, shown_time(card.get("answered"))), True)
     return None
 
 
@@ -2256,8 +2435,8 @@ KIND_AREAS = {"push": "merge-push", "queue": "merge-push", "worktrees": "worktre
 
 def card_area(card):
     """t-197 R2: a card's area from the fields cards carry today, first match wins: merge-push | worktree | none |
-    rule:<id> | plain | unknown (fail closed: counts for every rule). A worktree card's candidate letter (rule: "a") is
-    never read as a rule: the worktree field is read first."""
+    plain | unknown (fail closed: counts for both permissions). A card about a rule (an old proposal) is unknown. A
+    worktree card's candidate letter (rule: "a") never makes it one: the worktree field is read first."""
     if "kind" in card:
         kind = card["kind"]
         return KIND_AREAS.get(kind, "unknown") if isinstance(kind, str) else "unknown"
@@ -2271,8 +2450,7 @@ def card_area(card):
     if "items" in card:
         return "unknown"
     if "rule" in card:
-        rid = card["rule"]
-        return "rule:" + rid if isinstance(rid, str) and pa.ID.fullmatch(rid) and rid.lower().startswith("r-") else "unknown"
+        return "unknown"
     task = card.get("task")
     if task is None or (isinstance(task, str) and pa.ID.fullmatch(task)):  # fullmatch: $ alone lets "t-29\n" through
         return "plain"
@@ -2315,9 +2493,9 @@ def pipeline(directory, since):
     return out
 
 
-def counts(card, area, rule_id, pipeline_now, at):
-    """t-197 R3, R4: whether a card's words count for the rule checked in area, at the card's answer time at: the words
-    of its place (as the stop says it), or None. pipeline_now() reads queue.json (once per check)."""
+def counts(card, area, pipeline_now, at):
+    """Whether a card's words count for the permission checked in area, at the card's answer time at:
+    the words of its place (as the stop says it), or None. pipeline_now() reads queue.json (once per check)."""
     mine = card_area(card)
     if area not in AREAS:
         return "any card counts: the area {} is not one the tools know".format(pa_hooks.cut(repr(area), 40))
@@ -2328,13 +2506,8 @@ def counts(card, area, rule_id, pipeline_now, at):
             "its kind could not be read: {} {}".format(field, shown)
     if mine == area:
         return "a merge and push card" if area == "merge-push" else "a worktree card"
-    if mine.startswith("rule:"):
-        rid = mine[len("rule:"):]
-        if isinstance(rule_id, str) and rid.casefold() == rule_id.casefold():
-            return "a card about rule {}".format(pa_hooks.cut(pa_hooks.clean(rid), 80))
-        return None
     if mine != "plain" or area != "merge-push":
-        return None  # none, the other area, another rule's card; a plain card for the worktree rule (Q1 A)
+        return None  # none, the other area; a plain card for the worktree permission
     task = card.get("task")
     if task is None:
         return None
@@ -2363,17 +2536,18 @@ def previous_words(card):
     return bool(str(card.get("previousNote") or "").strip()) or str(card.get("previousAnswer") or "").strip().lower() == "other"
 
 
-def write_stop(directory, rule_id, why, task=None):
-    """R13: the stop line. Both standing commands refuse while it stands (until the person changes the rule)."""
-    line = {"by": "agent" if pa_hooks.by_an_agent() else "person", "trigger": "standing", "standing": "stopped", "rule": rule_id,
-            "why": pa_hooks.cut(pa_hooks.clean(str(why)), 300)}
+def write_stop(directory, area, why, task=None):
+    """The stop line of the permission of area. Its commands refuse while it stands (until the person turns the
+    permission on again, which stamps a later since)."""
+    line = {"by": "agent" if pa_hooks.by_an_agent() else "person", "trigger": "standing", "standing": "stopped",
+            "permission": area, "why": pa_hooks.cut(pa_hooks.clean(str(why)), 300)}
     if task:
         line["task"] = task
     pa_hooks.append_journal(directory, line)
 
 
-STANDING_MSG = ("pa-push-main run --standing is the Project Agent's, under the person's standing rule to merge and push in "
-                "its own space; without it, the person answers a card in the panel. ({})")
+STANDING_MSG = ("pa-push-main run --standing is the Project Agent's, under the person's standing permission to merge and "
+                "push in its own space (push-allow.json); without it, the person answers a card in the panel. ({})")
 
 
 def is_agent(env, ancs):
@@ -2414,10 +2588,11 @@ def standing_caller_refusal(env, ancs, cwd, directory):
     return None
 
 
-def run_standing(space, rule_id, repo, env, ancs, cwd=None, deadline=None):
-    """pa-push-main run --standing <rule> --repo <main checkout> --space S (R14), as (exit code, outcome): the push of
-    the queue's merges made on the person's rule, with every check of today's run but the card's (no seen token: the
-    binding stands in for it). A refusal after C0 writes the stop line (R13); the remote is never changed by one."""
+def run_standing(space, repo, env, ancs, cwd=None, deadline=None):
+    """pa-push-main run --standing --repo <main checkout> --space S, as (exit code, outcome): the push of the
+    queue's merges made on the person's standing permission, with every check of today's run but the card's (no seen
+    token: the permission stands in for it). A refusal after C0 writes the stop line; the remote is never
+    changed by one."""
     deadline = deadline or time.monotonic() + BUDGET
     if not space:
         return 1, refused(Refused("C1", "pa-push-main run --standing needs --space <id>"))
@@ -2434,14 +2609,14 @@ def run_standing(space, rule_id, repo, env, ancs, cwd=None, deadline=None):
     try:
         with push_lock(directory):
             try:
-                rule, binding = standing_rule(directory, space, repo, rule_id)
+                _entry, since = standing_on(space, repo)
             except Refused as r:
-                raise Refused("C0", STANDING_MSG.format("the rule is not in force: " + r.message))
-            stop = standing_stops(directory, rule, "merge-push")
+                raise Refused("C0", STANDING_MSG.format("the permission is not on: " + r.message))
+            stop = standing_stops(directory, since, "merge-push")
             if stop:
                 if stop[1]:
-                    write_stop(directory, rule_id, stop[0])
-                raise Refused("C0", STANDING_MSG.format("the rule stops here: " + stop[0]))
+                    write_stop(directory, "merge-push", stop[0])
+                raise Refused("C0", STANDING_MSG.format("the permission stops here: " + stop[0]))
             s = Session(deadline)
             facts, task = blank_facts(), None
             try:
@@ -2450,7 +2625,7 @@ def run_standing(space, rule_id, repo, env, ancs, cwd=None, deadline=None):
                 last = merged[-1] if merged else None
                 if not last:  # t-163 R12: nothing merged is nothing to push, not a stop
                     return 0, outcome(True, False, None, result={"state": "none"},
-                                      message="nothing merged on the rule; nothing to push ({})".format(repo))
+                                      message="nothing merged on the permission; nothing to push ({})".format(repo))
                 task = last.get("task")
                 push = {"version": 1, "space": space, "task": task, "path": repo, "job": last.get("job") or "main"}
                 try:
@@ -2460,18 +2635,18 @@ def run_standing(space, rule_id, repo, env, ancs, cwd=None, deadline=None):
                         return 0, outcome(True, True, None, result={"state": "already", "to": facts["commit"]},
                                           message="already on the remote: {} {} is at {}".format(facts["url"], facts["branch"], short(facts["commit"])))
                     raise
-                if last.get("standing") != rule_id:  # t-163 R12: after gather, so a merge already pushed is not a stop
-                    raise Refused("standing", "the last merge of {} was not made on rule {} (approved by {}): commits not "
-                                              "merged on the rule; a push card lists them".format(
-                                                  repo, rule_id, last.get("card") or last.get("by")))
+                if last.get("standing") != "merge-push":  # after gather, so a merge already pushed is not a stop
+                    raise Refused("standing", "the last merge of {} was not made on the standing permission (approved by "
+                                              "{}): commits not merged on the permission; a push card lists them".format(
+                                                  repo, last.get("card") or last.get("by")))
                 if facts.get("merge") or facts.get("localNow") != facts.get("commit"):
                     raise Refused("C10a", "local {} is at {}, not at the merged commit {}; nothing is pushed on this path".format(
                         facts["branch"], short(facts.get("localNow")), short(facts.get("commit"))))
                 labels, _batch = queue_labels(s, repo, facts["remoteNow"], facts["commit"],
-                                              [m for m in merged if m.get("standing") == rule_id])
+                                              [m for m in merged if m.get("standing") == "merge-push"])
                 foreign = [c["sha"] for c in facts["commits"] if c["sha"] not in labels]
                 if foreign or len(facts["commits"]) != facts["count"]:
-                    raise Refused("standing", "{} commit(s) of {}..{} not merged on the rule; a push card lists them".format(
+                    raise Refused("standing", "{} commit(s) of {}..{} not merged on the permission; a push card lists them".format(
                         len(foreign) or "some", short(facts["remoteNow"]), short(facts["commit"])))
                 entry = facts["allow"]["entry"]
                 if entry.get("prePush"):
@@ -2480,18 +2655,19 @@ def run_standing(space, rule_id, repo, env, ancs, cwd=None, deadline=None):
                     raise Refused("deadline", "ran out of time before pushing; nothing was pushed")
                 state, output, message = push_exact(s, facts)
                 jp = journal_push(dict(push, url=facts["url"], branch=facts["branch"], commit=facts["commit"]), facts["remoteNow"], False)
-                pa_hooks.append_journal(directory, {"by": "agent", "trigger": "standing", "task": task, "rule": rule_id,
-                                                    "textSha": binding["standing"]["textSha"], "why": message, "push": jp})
+                pa_hooks.append_journal(directory, {"by": "agent", "trigger": "standing", "standing": "merge-push", "task": task,
+                                                    "why": message, "push": jp})
                 if state != "pushed":
-                    write_stop(directory, rule_id, message, task)
+                    write_stop(directory, "merge-push", message, task)
                     return 1, outcome(False, False, None, refusal={"check": "verify", "message": message},
                                       result={"state": state}, message="pa-push-main: " + message)
                 refresh_tracking(s, facts)
                 return 0, outcome(True, True, None, result={"state": "pushed", "from": facts["remoteNow"], "to": facts["commit"],
                                                             "count": facts["count"], "output": tail(output)},
-                                  message="{} (rule {}); next: pa-install-all as r-pa-installs-2 says".format(message, rule_id))
+                                  message="{} (on the person's standing permission); "
+                                          "next: what the space's rules say after a push".format(message))
             except Refused as r:
-                write_stop(directory, rule_id, "{} ({})".format(r.message, r.check), task)
+                write_stop(directory, "merge-push", "{} ({})".format(r.message, r.check), task)
                 raise
             finally:
                 s.close()
@@ -2507,14 +2683,14 @@ def cmd_run(args):
         if args.card:
             print("pa-push-main: run --standing takes no card", file=sys.stderr)
             return 2
-        code, result = run_standing(args.space, args.standing, args.repo, os.environ, ancestors())
+        code, result = run_standing(args.space, args.repo, os.environ, ancestors())
         if args.json:
             print(json.dumps(result, indent=2))
         else:
             print(result["message"], file=sys.stdout if code == 0 else sys.stderr)
         return code
     if not args.card or not args.answer:
-        print("pa-push-main: run needs a card and --answer (or --standing <rule id> --repo <main checkout>)", file=sys.stderr)
+        print("pa-push-main: run needs a card and --answer (or --standing --repo <main checkout>)", file=sys.stderr)
         return 2
     code, result = run_push(args.space, args.card, args.answer, args.note, args.seen, os.environ, ancestors())
     if args.json:
@@ -2539,7 +2715,8 @@ def main_parser():
     run = sub.add_parser("run", help="the person's answer, from the panel: checks everything again, then pushes")
     run.add_argument("card", nargs="?")
     run.add_argument("--answer")
-    run.add_argument("--standing", help="t-140 R14: the Project Agent's push of the queue's merges under the person's rule")
+    run.add_argument("--standing", action="store_true", help="the Project Agent's push of the queue's merges under the "
+                                                             "person's standing permission (push-allow.json)")
     run.add_argument("--repo", help="with --standing: the repository's main checkout")
     run.add_argument("--space")
     run.add_argument("--note")
@@ -2555,6 +2732,10 @@ def main():
     if kind in ("pa_push.py", "pa_push") and len(sys.argv) > 1 and sys.argv[1] in ("allow", "main"):
         kind, sys.argv = "pa-push-" + sys.argv[1], [sys.argv[0]] + sys.argv[2:]
     if kind == "pa-push-allow":
+        why = old_allow_form(sys.argv[1:])
+        if why:
+            print("pa-push-allow: " + why, file=sys.stderr)
+            return 2
         args = allow_parser().parse_args()
         if args.action == "show":
             return cmd_allow_show(args)

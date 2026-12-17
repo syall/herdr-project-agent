@@ -1,5 +1,5 @@
-"""t-140: a queue card that also pushes (spec Part A, R1-R9), and the person's rule as their standing approval to merge
-and push (Part B, R10-R14).
+"""t-140: a queue card that also pushes (spec Part A, R1-R9), and the person's standing permission to merge and push
+in push-allow.json (Part B, R10-R14; t-211: no rule grants it).
 
 Run: python3 -m unittest -v tests/test_pa_merge_push.py
 Every case runs in scratch repositories under a mkdtemp folder and a fake space (tests/queue_fixtures.py, MBase of
@@ -12,6 +12,7 @@ import json
 import os
 import stat
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -30,7 +31,8 @@ PANEL_TREE = [{"pid": 31, "comm": "/Users/p/.local/bin/herdr-core", "args": "/Us
 PA_ENV = {"HOME": TEST_ENV["HOME"], "PATH": "/usr/bin:/bin", "CLAUDECODE": "1", "HC_TERMINAL_ID": "t0"}
 PA_TREE = [{"pid": 21, "comm": "claude", "args": "claude"}, {"pid": 31, "comm": "/Users/p/.local/bin/herdr-core", "args": "herdr-core"},
            {"pid": 1, "comm": "/sbin/launchd", "args": "/sbin/launchd"}]
-RULE = "r-standing-approval-to-merge-and-push-in-t"
+RULE = "r-standing-approval-to-merge-and-push-in-t"  # the old rule: a stop line or card that names it counts for both
+ON = "merge-push"  # what a merge on the permission records (merged[] and journal), and its stop lines' permission
 RULE_TEXT = ("In this space, the person's standing approval stands in for the merge card and the push card. When a "
              "merge-queue entry has passed pa-gate and its checks, the Project Agent merges it with pa-queue merge, pushes "
              "it with pa-push-main, then runs pa-install-all. If entries are stacked, a short review must first find "
@@ -44,7 +46,7 @@ LATER = "2999-01-01T00:00:00Z"
 
 def args_of(**kw):
     base = {"action": None, "path": None, "space": None, "url": None, "branch": None, "note": None, "pre_push": None,
-            "standing": None, "unbind": False}
+            "onoff": None}
     base.update(kw)
     return type("Args", (), base)()
 
@@ -534,7 +536,7 @@ class A8Decide(Base):
         self.assertEqual(self.card("d-queue-1")["status"], "open")
 
 
-# ---- Part B: the person's rule (R10-R14) -----------------------------------------------------------------
+# ---- Part B: the person's standing permission (R10-R14) ---------------------------------------------------
 
 def person_rule(**over):
     r = {"id": RULE, "title": "Standing approval to merge and push", "text": RULE_TEXT, "why": "the person's", "appliesTo": "all",
@@ -545,28 +547,33 @@ def person_rule(**over):
     return r
 
 
+PERSON_SHELL = [{"pid": 11, "comm": "/bin/zsh", "args": "-zsh"}, {"pid": 1, "comm": "/sbin/launchd", "args": "launchd"}]
+
+
 class Standing(Base):
     def setUp(self):
         super().setUp()
         self.allow()
-        self.rules([person_rule()])
-        self.bind()
+        self.turn("on", at=EARLY)
 
     def rules(self, rules, directory=None):
         dump({"version": 1, "rules": rules}, os.path.join(directory or self.dir, "rules.json"))
 
-    def bind(self, rule=RULE, env=None, tree=None):
-        args = args_of(action="set", path=self.proj, space=SPACE, standing=rule)
-        with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
-            return pa_push.allow_change(args, PERSON_ENV if env is None else env,
-                                        [{"pid": 11, "comm": "/bin/zsh", "args": "-zsh"}, {"pid": 1, "comm": "/sbin/launchd", "args": "launchd"}]
-                                        if tree is None else tree)
+    def turn(self, onoff, at=None, env=None, tree=None, path=None):
+        """The person's pa-push-allow standing on|off --space SPACE [--path P], since = at (pa.now() patched) when given."""
+        args = args_of(action="standing", onoff=onoff, space=SPACE, path=path)
+        with mock.patch("sys.stdout"), mock.patch("sys.stderr"), mock.patch.object(pa, "now", return_value=at or pa.now()):
+            return pa_push.allow_change(args, PERSON_ENV if env is None else env, PERSON_SHELL if tree is None else tree)
+
+    def resume(self):
+        """The person turns it on again: a later since (ahead of every line the case wrote, within the 300 s allowed)."""
+        self.turn("on", at=pa.iso_time(int(time.time()) + 200))
 
     def entry_of_allow(self):
         return pa.read_json(os.path.join(pa.ROOT, "push-allow.json"))["repos"][0]
 
-    def in_force(self, rule=RULE):
-        return pa_push.standing_rule(self.dir, SPACE, self.proj, rule)
+    def in_force(self):
+        return pa_push.standing_on(SPACE, self.proj)
 
     def not_in_force(self, words):
         with self.assertRaises(pa_push.Refused) as e:
@@ -574,14 +581,14 @@ class Standing(Base):
         self.assertIn(words, e.exception.message)
 
     def smerge(self):
-        return self.queue("merge", "--repo", self.proj, "--standing", RULE)
+        return self.queue("merge", "--repo", self.proj, "--standing")
 
     def spush(self, env=None, tree=None, cwd=None):
-        return pa_push.run_standing(SPACE, RULE, self.proj, PA_ENV if env is None else env, PA_TREE if tree is None else tree,
+        return pa_push.run_standing(SPACE, self.proj, PA_ENV if env is None else env, PA_TREE if tree is None else tree,
                                     cwd=cwd or self.tmp)
 
     def standing_merged(self):
-        return [m["task"] for m in self.qrepo().get("merged") or [] if m.get("standing") == RULE]
+        return [m["task"] for m in self.qrepo().get("merged") or [] if m.get("standing") == ON]
 
     def stops(self):
         return [l for l in self.all_journal() if l.get("standing") == "stopped"]
@@ -600,93 +607,49 @@ class Standing(Base):
         self.assertEqual(code, 0, out + err)
 
 
-class A10Binding(Standing):
-    def test_a10_1_the_persons_rule_bound(self):
-        e = self.entry_of_allow()
-        import hashlib
-        self.assertEqual(e["standing"], {"rule": RULE, "textSha": hashlib.sha256(RULE_TEXT.encode("utf-8")).hexdigest()})
-        rule, entry = self.in_force()
-        self.assertEqual(rule["id"], RULE)
-        self.assertEqual(os.path.realpath(entry["path"]), self.proj)
+class A10Permission(Standing):
+    def test_a10_1_on_since_the_persons_command(self):
+        self.assertEqual(self.entry_of_allow()["standing"], {"since": EARLY})
+        entry, since = self.in_force()
+        self.assertEqual((os.path.realpath(entry["path"]), since), (self.proj, pa.parse_time(EARLY)))
 
-    def test_a10_2_status_off(self):
-        self.rules([person_rule(status="off")])
-        self.not_in_force("not active")
-
-    def test_a10_2_text_edited_after_binding(self):
-        self.rules([person_rule(text=RULE_TEXT + " Also on Sundays.")])
-        self.not_in_force("text changed")
-
-    def test_a10_2_binding_missing(self):
-        args = args_of(action="set", path=self.proj, space=SPACE, unbind=True)
-        with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
-            self.assertEqual(pa_push.allow_change(args, PERSON_ENV, [{"pid": 11, "comm": "/bin/zsh", "args": "-zsh"},
-                                                                     {"pid": 1, "comm": "launchd", "args": "launchd"}]), 0)
+    def test_a10_2_off(self):
+        self.assertEqual(self.turn("off"), 0)
         self.assertNotIn("standing", self.entry_of_allow())
-        self.not_in_force("not bound")
+        self.not_in_force("has not turned it on")
 
-    def test_a10_2_binding_names_another_id(self):
-        self.rules([person_rule(), person_rule(id="r-other")])
-        self.assertEqual(self.bind("r-other"), 0)
-        self.not_in_force("not bound")
+    def test_a10_2_no_rule_is_read(self):  # a rule that is off, edited or another's changes nothing
+        for rules in ([person_rule(status="off")], [person_rule(text=RULE_TEXT + " Also on Sundays.")],
+                      [person_rule(source="orchestrator", history=[{"at": EARLY, "by": "orchestrator", "change": "proposed"}])], []):
+            with self.subTest(rules=rules):
+                self.rules(rules)
+                self.in_force()
 
-    def test_a10_2_orchestrator_without_approval(self):
-        self.rules([person_rule(source="orchestrator", history=[{"at": EARLY, "by": "orchestrator", "change": "proposed"}])])
-        self.bind()
-        self.not_in_force("not the person's")
-
-    def test_a10_2_orchestrator_approved_by_the_person(self):
-        self.rules([person_rule(source="orchestrator", history=[{"at": EARLY, "by": "orchestrator", "change": "proposed"},
-                                                                {"at": EARLY, "by": "person", "change": "approved"}])])
-        self.bind()
-        self.in_force()
-
-    def test_a10_2_a_later_entry_by_another_writer(self):
-        self.rules([person_rule(history=person_rule()["history"] + [{"at": EARLY, "by": "orchestrator", "change": "edited"}])])
-        self.not_in_force("not the person's")
-
-    def test_a10_2_the_rule_in_another_space(self):
-        other = os.path.join(pa.ROOT, "spaces", "sp2")
-        self.rules([person_rule()], other)
-        self.rules([])
-        self.not_in_force("no rule")
-
-    def test_a10_2_a_repo_without_the_binding(self):
+    def test_a10_2_a_repo_without_an_entry(self):
         with self.assertRaises(pa_push.Refused) as e:
-            pa_push.standing_rule(self.dir, SPACE, self.tmp, RULE)
-        self.assertIn("not bound", e.exception.message)
+            pa_push.standing_on(SPACE, self.tmp)
+        self.assertIn("no allowlist entry", e.exception.message)
 
-    def test_a10_2_two_rules_with_the_id(self):
-        self.rules([person_rule(), person_rule()])
-        self.not_in_force("2 rules")
+    def test_a10_2_the_old_binding_is_never_in_force(self):
+        allow = os.path.join(pa.ROOT, "push-allow.json")
+        data = pa.read_json(allow)
+        data["repos"][0]["standing"] = {"rule": RULE, "textSha": pa_push.text_sha(RULE_TEXT)}
+        dump(data, allow)
+        self.assertIsNone(pa_push.validate(data))
+        self.not_in_force("rules are gone; the person runs pa-push-allow migrate")
 
-    def test_a10_2_applies_to_a_role(self):
-        self.rules([person_rule(appliesTo="reviewer")])
-        self.not_in_force("applies to")
-
-    def test_a10_3_binding_from_an_agent_shell(self):
+    def test_a10_3_turning_it_on_from_an_agent_shell(self):
         before = snapshot(os.path.join(pa.ROOT, "push-allow.json"))
-        self.assertEqual(self.bind(env=dict(PERSON_ENV, CLAUDECODE="1")), 1)
-        self.assertEqual(self.bind(tree=PA_TREE), 1)
+        self.assertEqual(self.turn("on", env=dict(PERSON_ENV, CLAUDECODE="1")), 1)
+        self.assertEqual(self.turn("on", tree=PA_TREE), 1)
         self.assertEqual(snapshot(os.path.join(pa.ROOT, "push-allow.json")), before)
 
-    def test_a10_3b_binding_needs_the_rule(self):
-        self.assertEqual(self.bind("r-missing"), 1)
-
-    def test_a10_4_needs_attention_has_no_effect(self):
-        r = person_rule()
-        r.pop("needsAttention")
-        self.rules([r])
-        self.in_force()
-        self.rules([person_rule(needsAttention="something else")])
-        self.in_force()
-
-    def test_a10_5_the_allowlist_validates_the_binding(self):
+    def test_a10_5_the_allowlist_validates_the_permission(self):
         allow = os.path.join(pa.ROOT, "push-allow.json")
         data = pa.read_json(allow)
         data["repos"][0]["standing"] = {"rule": RULE}
         self.assertIn("standing", pa_push.validate(data))
-        data["repos"][0]["standing"] = {"rule": RULE, "textSha": "x", "more": 1}
+        data["repos"][0]["standing"] = {"since": EARLY, "more": 1}
         self.assertIn("standing", pa_push.validate(data))
 
 
@@ -707,11 +670,13 @@ class A11Merge(Standing):
         lines = self.journal("merge")
         self.assertEqual([l["task"] for l in lines], ["t-A", "t-B"])
         for l in lines:
-            self.assertEqual(l["rule"], RULE)
-            self.assertEqual(len(l["textSha"]), 64)
+            self.assertEqual(l["standing"], ON)
+            self.assertNotIn("textSha", l)
+            self.assertNotIn("rule", l)
         m = self.qrepo()["merged"]
-        self.assertEqual([(x.get("card"), x.get("standing")) for x in m], [(None, RULE), (None, RULE)])
-        self.assertIn("--standing " + RULE, out)
+        self.assertEqual([(x.get("card"), x.get("standing")) for x in m], [(None, ON), (None, ON)])
+        self.assertNotIn("textSha", m[0])
+        self.assertIn("next: pa-push-main run --standing --repo", out)
 
     def test_a11_1b_the_independence_review_sees_what_it_is_stacked_on(self):  # fix round 2, REVIEW-2 MF-1
         a, b = self.two()
@@ -730,13 +695,13 @@ class A11Merge(Standing):
         self.assertIn("stacked on", question[0])
         self.assertNotIn("since its passing suite", question[0])
 
-    def test_a11_2_rule_not_in_force(self):
+    def test_a11_2_permission_off(self):
         self.two()
-        self.rules([person_rule(status="off")])
+        self.turn("off")
         before, refs = snapshot(self.qfile()), self.refs()
         code, out, err = self.smerge()
         self.assertEqual(code, 1, out + err)
-        self.assertIn("not active", err)
+        self.assertIn("has not turned it on", err)
         self.assertEqual(snapshot(self.qfile()), before)
         self.assertEqual(self.refs(), refs)
 
@@ -748,14 +713,14 @@ class A11Merge(Standing):
         self.assertIsNone(self.approval("t-B"))
         self.assertEqual(self.stops(), [])
 
-    def test_a11_4_refresh_never_merges_on_the_rule(self):
+    def test_a11_4_refresh_never_merges_on_the_permission(self):
         self.joined("t-A", "fa.txt")
         self.passed("t-A")
         code, out, err = self.refresh()
         self.assertEqual(self.merged(), [], out + err)
         # a standing approval left over (a crash) is void at the next refresh
         self.set_entries(lambda r: r["entries"][0].update(approval={
-            "standing": RULE, "textSha": "0" * 64, "answeredAt": pa.now(), "commit": r["entries"][0]["checked"]["commit"],
+            "standing": ON, "answeredAt": pa.now(), "commit": r["entries"][0]["checked"]["commit"],
             "change": r["entries"][0]["checked"]["change"], "sequence": r["entries"][0]["checked"]["sequence"],
             "added": r["entries"][0]["added"], "instance": r["entries"][0]["instance"], "void": None}))
         code, out, err = self.refresh()
@@ -771,7 +736,7 @@ class A11Merge(Standing):
         self.assertEqual(self.merged(), [])
         s = self.stops()
         self.assertEqual(len(s), 1)
-        self.assertEqual(s[0]["rule"], RULE)
+        self.assertEqual((s[0]["permission"], s[0].get("rule")), (ON, None))
         self.assertIn("a commit after the check", s[0]["why"])
         code, out, err = self.smerge()
         self.assertEqual(code, 1, out + err)
@@ -1038,7 +1003,7 @@ class A11StackedOrder(Standing):
         self.set_entries(lambda r: r["entries"][0].update(approval=None))
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
-        self.assertEqual([(m["task"], m.get("standing")) for m in self.qrepo()["merged"]], [("t-A", RULE), ("t-B", None)])
+        self.assertEqual([(m["task"], m.get("standing")) for m in self.qrepo()["merged"]], [("t-A", ON), ("t-B", None)])
         self.assertEqual(self.ref("main"), b)
         self.assertNotIn("push card not opened", out)
         cards = self.push_cards()
@@ -1109,16 +1074,14 @@ class A13Stops(Standing):
     def test_a13_4_cards_before_since_do_not_stop(self):
         dump({"id": "d-8", "task": "t-Z", "kind": "queue", "status": "answered", "answer": "Other", "other": True, "note": "wait",
               "answered": EARLY, "question": "Q?", "options": []}, os.path.join(self.dir, "decisions", "d-8.json"))
-        self.rules([person_rule(history=[{"at": EARLY, "by": "person", "change": "created"},
-                                          {"at": "2000-06-01T00:00:00Z", "by": "person", "change": "turned on"}])])  # t-163 R6
+        self.turn("on", at="2000-06-01T00:00:00Z")
         code, out, err = self.smerge()
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
 
-    def test_a13_5_resume_when_the_person_turns_it_off_and_on(self):
-        pa_hooks.append_journal(self.dir, {"by": "agent", "trigger": "standing", "standing": "stopped", "rule": RULE, "why": "x"})
+    def test_a13_5_resume_when_the_person_turns_it_on_again(self):
+        pa_hooks.append_journal(self.dir, {"by": "agent", "trigger": "standing", "standing": "stopped", "permission": ON, "why": "x"})
         self.refused("stopped")
-        self.rules([person_rule(history=person_rule()["history"] + [{"at": LATER, "by": "person", "change": "turned off"},
-                                                                    {"at": LATER, "by": "person", "change": "turned on"}])])
+        self.resume()
         code, out, err = self.smerge()
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
 
@@ -1132,14 +1095,16 @@ class A14Push(Standing):
         self.assertEqual(self.standing_merged(), ["t-A", "t-B"], out + err)
         return a, b
 
-    def test_a14_1_one_push_of_the_rule_merges(self):
+    def test_a14_1_one_push_of_the_permissions_merges(self):
         a, b = self.merged_two()
         code, out = self.spush()
         self.assertEqual(code, 0, out)
         self.assertEqual(self.remote(), "refs/heads/main " + b)
         lines = [l for l in self.all_journal() if l.get("trigger") == "standing" and l.get("push")]
         self.assertEqual(len(lines), 1)
-        self.assertEqual((lines[0]["by"], lines[0]["rule"], lines[0]["push"]["from"], lines[0]["push"]["to"]), ("agent", RULE, self.m0, b))
+        self.assertEqual((lines[0]["by"], lines[0]["standing"], lines[0]["push"]["from"], lines[0]["push"]["to"]), ("agent", ON, self.m0, b))
+        self.assertNotIn("textSha", lines[0])
+        self.assertIn("next: what the space's rules say after a push", out["message"])
         self.assertEqual(self.push_cards(), [])
         self.assertEqual(self.stops(), [])
 
@@ -1168,14 +1133,14 @@ class A14Push(Standing):
         self.assertIn("not an agent", out["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
-    def test_a14_3_rule_not_in_force_or_stopped(self):
+    def test_a14_3_permission_off_or_stopped(self):
         self.merged_two()
-        self.rules([person_rule(status="off")])
+        self.turn("off")
         code, out = self.spush()
         self.assertEqual((code, out["refusal"]["check"]), (1, "C0"), out)
-        self.assertIn("not active", out["refusal"]["message"])
-        self.rules([person_rule()])
-        pa_hooks.append_journal(self.dir, {"by": "agent", "trigger": "standing", "standing": "stopped", "rule": RULE, "why": "x"})
+        self.assertIn("has not turned it on", out["refusal"]["message"])
+        self.turn("on", at=EARLY)
+        pa_hooks.append_journal(self.dir, {"by": "agent", "trigger": "standing", "standing": "stopped", "permission": ON, "why": "x"})
         code, out = self.spush()
         self.assertEqual((code, out["refusal"]["check"]), (1, "C0"), out)
         self.assertIn("stopped", out["refusal"]["message"])
@@ -1230,7 +1195,7 @@ class A14Push(Standing):
         self.assertIn(out["refusal"]["check"], ("C0", "C6c"))
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
-    def test_a14_6_commits_not_merged_on_the_rule(self):
+    def test_a14_6_commits_not_merged_on_the_permission(self):
         self.joined("t-A", "fa.txt")
         self.passed("t-A")
         self.approve(cid="d-queue-1")
@@ -1238,7 +1203,7 @@ class A14Push(Standing):
         self.assertEqual(self.merged(), ["t-A"], out + err)
         code, out = self.spush()
         self.assertEqual(code, 1, out)
-        self.assertIn("not merged on the rule", out["refusal"]["message"])
+        self.assertIn("not merged on the permission", out["refusal"]["message"])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
 
@@ -1402,7 +1367,7 @@ class A14PushJob(Standing):
     def merged_job(self, job, f):
         wt = self.job_tree("t-J", job, f)
         code, out, err = self.smerge()
-        self.assertEqual([(m["task"], m.get("job")) for m in self.qrepo().get("merged") or [] if m.get("standing") == RULE][-1:],
+        self.assertEqual([(m["task"], m.get("job")) for m in self.qrepo().get("merged") or [] if m.get("standing") == ON][-1:],
                          [("t-J", job)], out + err)
         return wt
 
@@ -1484,7 +1449,7 @@ class A14PushJob(Standing):
         sh(wt, "git", "commit", "-q", "-m", "{} round 2".format(job))
         self.job_round("t-J", job, wt)
         code, out, err = self.smerge()
-        self.assertEqual([(m["task"], m.get("job")) for m in self.qrepo().get("merged") or [] if m.get("standing") == RULE],
+        self.assertEqual([(m["task"], m.get("job")) for m in self.qrepo().get("merged") or [] if m.get("standing") == ON],
                          [("t-J", job), ("t-J", job)], out + err)
         return wt
 
@@ -1537,7 +1502,7 @@ class A14PushJob(Standing):
     def main_entry_card(self):
         self.add("t-J")
         self.passed("t-J")
-        self.rules([])
+        self.turn("off")
         self.tool_on_path()
         code, out, err = self.make_card("Recorded limits: t-J none")
         self.assertEqual(code, 0, out + err)
@@ -1546,7 +1511,7 @@ class A14PushJob(Standing):
     def test_r2_queue_card_check_of_a_job_entry_gates_that_job(self):
         wt = self.job_tree("t-J", "j2", "fj2.txt")
         self.main_job_mid_fix()
-        self.rules([])
+        self.turn("off")
         self.tool_on_path()
         code, out, err = self.make_card("Recorded limits: t-J none")
         self.assertEqual(code, 0, out + err)

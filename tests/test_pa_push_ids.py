@@ -95,14 +95,16 @@ class Ids(unittest.TestCase):
                 why = pa_push.entry_problem(entry(standing={"rule": "r-x" + end, "textSha": SHA}))
                 self.assertIn("standing must be", why or "")
 
-    # ---- line 493: binding a rule ----
-    def test_binding_a_rule_id_with_a_line_end_refuses(self):
+    # ---- the standing permission's since ----
+    def test_a_since_with_a_line_end_is_off(self):
+        since = "2026-12-15T10:00:00Z"
+        self.assertEqual(pa_push.since_time({"since": since}), (pa.parse_time(since), None), "control")
         for end in self.ends():
             with self.subTest(end=end):
-                dump({"rules": [{"id": "r-x" + end, "text": "t"}, {"id": "r-x", "text": "t"}]},
-                     os.path.join(self.dir, "rules.json"))
-                self.assertEqual(pa_push.binding_for("sp1", "r-x" + end), (None, "--standing needs a rule id"))
-        self.assertEqual(pa_push.binding_for("sp1", "r-x")[0]["rule"], "r-x", "control")
+                self.assertIsNone(pa_push.entry_problem(entry(standing={"since": since + end})), "a string: valid shape")
+                t, why = pa_push.since_time({"since": since + end})
+                self.assertIsNone(t)
+                self.assertIn("is not a UTC time", why)
 
     # ---- line 954 and 956: the queue's merged records ----
     def labels(self, merged):
@@ -157,13 +159,18 @@ class Ids(unittest.TestCase):
                 dump({"id": "d-q", "kind": "queue"}, os.path.join(self.dir, "decisions", "d-q" + end + ".json"))
                 self.assertFalse(pa_push.is_queue_card(self.dir, "d-q" + end))
 
-    # ---- line 1924: the standing rule of a run ----
-    def test_a_standing_rule_id_with_a_line_end_refuses_first(self):
+    # ---- the space of a standing permission ----
+    def test_a_standing_space_with_a_line_end_refuses_first(self):
+        dump({"version": 1, "enabled": True, "repos": [entry(standing={"since": "2026-12-15T10:00:00Z"})]},
+             os.path.join(self.root, "push-allow.json"))
+        self.assertEqual(pa_push.standing_on("sp1", "/repo")[1], pa.parse_time("2026-12-15T10:00:00Z"), "control")
         for end in self.ends():
             with self.subTest(end=end):
+                os.makedirs(os.path.join(self.root, "spaces", "sp1" + end), exist_ok=True)  # a folder of that very name
                 with self.assertRaises(pa_push.Refused) as cm:
-                    pa_push.standing_rule(self.dir, "sp1", "/repo", "r-x" + end)
-                self.assertEqual((cm.exception.check, cm.exception.message), ("standing", "--standing needs the rule's id"))
+                    pa_push.standing_on("sp1" + end, "/repo")
+                self.assertEqual(cm.exception.check, "standing")
+                self.assertIn("is not a space of this PA home", cm.exception.message)
 
     # ---- line 1350 and 2288: the space of a run ----
     def spaces(self, end):
@@ -186,7 +193,7 @@ class Ids(unittest.TestCase):
             for end in self.ends():
                 with self.subTest(end=end):
                     self.spaces(end)
-                    code, out = pa_push.run_standing("sp1" + end, "r-x", "/repo", {}, [])
+                    code, out = pa_push.run_standing("sp1" + end, "/repo", {}, [])
                     self.assertEqual(code, 1)
                     self.assertEqual(out["refusal"]["check"], "C1", out)
                     self.assertIn("no Project Agent state for space", out["refusal"]["message"])
