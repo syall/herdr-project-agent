@@ -224,7 +224,7 @@ class Orchestrator(unittest.TestCase):
                       "(`worker.md`; a design worker writes a missing one first). The must-fix bar: a finding that "
                       "breaks a requirement, the plan, a verification point, or safety or security within the `Done "
                       "when` threat model, in the change, is Must fix, anything else real a Recorded limit (listed in "
-                      "the merge report and next check's handoff); a handoff may not narrow it. You run and end the "
+                      "the merge report and next check's handoff); only the last check narrows it. You run and end the "
                       "loop yourself:", self.text)
 
     def test_loop_runs_without_the_person(self):  # t-215 R1
@@ -234,8 +234,8 @@ class Orchestrator(unittest.TestCase):
                       "only on their word.", self.rounds())
 
     def test_effort_up_front(self):  # t-215 R2
-        self.assertIn("Quality and the person's intent first, speed to it next: size the effort to the task and spend "
-                      "it up front, so each fix is smaller than the one before.", self.rounds())
+        self.assertIn("Quality and the person's intent first, speed next: size the effort to the task and spend "
+                      "it up front, so each fix is smaller than the last.", self.rounds())
 
     def test_every_finding_fixed_rechecks_on_the_fix(self):  # t-215 R3
         self.assertIn("The first check of a job is full and lists every finding; any finding (red CI checks and a "
@@ -246,10 +246,8 @@ class Orchestrator(unittest.TestCase):
 
     def test_brake(self):  # t-215 R5
         self.assertIn("Brake: a class back after one fix (`Again`, another form of the same trick) gets no "
-                      "second patch: one fresh worker changes the approach so it cannot occur, then a full check. At "
-                      "most 4 rounds per job. A Must fix open then, or a class back after its redesign, parks the job: "
-                      "nothing of it merges, one line tells the person which, and only their word restarts it.",
-                      self.rounds())
+                      "second patch: one fresh worker changes the approach so it cannot occur, then a full check. "
+                      + CAP_DECIDES, self.rounds())
         for name in ("orchestrator.md", "sdlc.md", "worker.md"):  # no safety or security break becomes a limit
             self.assertNotIn("with a simple fix", flat(read("runtime", "core", name)), name)
 
@@ -436,7 +434,7 @@ class Worker(unittest.TestCase):
                       "else real is a Recorded limit; the fix fixes every finding. A later check says if each named "
                       "finding is closed and lists only a Must fix (one not closed, a new one in the lines a diff "
                       "recheck's fix changed or in a full check's change): no Nit or Recorded limit (a flake, a test "
-                      "gap). Mark a repeat "
+                      "gap). " + CAP_CHECK + " Mark a repeat "
                       "`Again: <id>`; what the spec does not ask is **Out of scope**.", self.text)
         # REVIEW r6 F3, VERIFY r6 F3: the output tail and the next fix round are named again
         self.assertIn("Save probes in the evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a finding "
@@ -627,7 +625,7 @@ class Sdlc(unittest.TestCase):  # t-017 J1 (R1)
 
     def test_t017_r1_gate_cell(self):
         text = flat(read("runtime", "core", "sdlc.md"))
-        self.assertIn("| Every Must fix fixed (see Rounds), checks green, then the person "
+        self.assertIn("| Every Must fix fixed or a Recorded limit (see Rounds), checks green, then the person "
                       "approves publishing (decision card: it lists the Recorded limits) |", text)
         self.assertNotIn("merge card", text)  # J1 fix M2
         self.assertNotIn("Important findings", text)
@@ -1808,6 +1806,10 @@ REDESIGN = "A redesign makes the class impossible: work on a copy, not guard the
 ROUNDS_WORDS_AT_BASE = 327  # words of the Rounds bullet up to "resume from the task's" on main 76c5968
 ACCEPTED = ("the loop accepted", "accepted by the loop", "accepted finding", "names as accepted")
 CORE = ("orchestrator.md", "worker.md", "sdlc.md")
+CAP_DECIDES = ("A Must fix after 4 rounds, or a class back after its redesign, gets one last fix of what the task's "
+               "files can close, the rest Recorded limits saying why; its full check (`--last`) ends the loop, safety "
+               "or security its only Must fix. Park only for that or an unmeetable requirement.")
+CAP_CHECK = "On the last check only safety or security is a Must fix, the rest Recorded limits."
 
 
 class T218DoneWhen(unittest.TestCase):  # a definition of done the checks judge against, and a loop that ends itself
@@ -1834,8 +1836,8 @@ class T218DoneWhen(unittest.TestCase):  # a definition of done the checks judge 
     def test_bar_names_threat_model(self):  # R2, case 2
         self.assertIn("The must-fix bar: a finding that breaks a requirement, the plan, a verification point, or "
                       "safety or security within the `Done when` threat model, in the change, is Must fix, anything "
-                      "else real a Recorded limit (listed in the merge report and next check's handoff); a handoff "
-                      "may not narrow it.", self.rounds())
+                      "else real a Recorded limit (listed in the merge report and next check's handoff); only the "
+                      "last check narrows it.", self.rounds())
         self.assertIn("Must fix breaks a requirement, the plan, a verification point, or safety or security within "
                       "the `Done when` threat model, in the change (say why); anything else real is a Recorded limit;",
                       self.worker)
@@ -1851,16 +1853,15 @@ class T218DoneWhen(unittest.TestCase):  # a definition of done the checks judge 
         self.assertIn("Brake: a class back after one fix (`Again`, another form of the same trick) gets no "
                       "second patch: one fresh worker changes the approach so it cannot occur, then a full check.",
                       self.rounds())
-        self.assertIn("or a class back after its redesign, parks the job", self.rounds())
+        self.assertIn("or a class back after its redesign, gets one last fix", self.rounds())
+        self.assertIn(CAP_CHECK, self.worker)
         self.assertIn("what it tried. " + REDESIGN, flat(part(self.worker_raw, "- **Fix rounds:**", "- **Commits:**")))
 
     def test_loop_ends_and_cap(self):  # R5, cases 5, 11
         rounds = self.rounds()
         self.assertIn("The loop ends at a check with nothing to fix: no finding on the first, no Must fix later.",
                       rounds)
-        self.assertIn("At most 4 rounds per job.", rounds)
-        self.assertIn("A Must fix open then, or a class back after its redesign, parks the job: nothing of it "
-                      "merges, one line tells the person which, and only their word restarts it.", rounds)
+        self.assertIn(CAP_DECIDES, rounds)
 
     def test_no_card_about_the_loop(self):  # R5, R6, case 7
         self.assertIn("no card about a round, a rebase or parking;", self.rounds())
@@ -1873,16 +1874,32 @@ class T218DoneWhen(unittest.TestCase):  # a definition of done the checks judge 
     def test_rounds_per_job_from_1(self):  # R8, case 6
         self.assertIn("each job counts its rounds from 1 (journal `round`)", self.rounds())
 
-    def test_bar_not_narrowed(self):  # case 8
-        self.assertIn("a handoff may not narrow it", self.rounds())
+    def test_bar_not_narrowed(self):  # case 8: only the last check narrows the bar, in both texts
+        self.assertIn("only the last check narrows it", self.rounds())
+        self.assertNotIn("a handoff may not narrow it", self.rounds())
+        self.assertIn(CAP_CHECK, self.worker)
+
+    def test_last_bar_not_keyed_on_the_round(self):  # either end of the loop gets it: the 4-round end or a redesign
+        self.assertNotIn("4-round limit", self.rounds())
+        self.assertNotIn("After 4 rounds only", self.worker)
+        tool = read("runtime", "tools", "pa_handoff.py")
+        self.assertNotIn("ROUND_CAP", tool)
+        self.assertIn('"--last"', tool)
+
+    def test_no_park_on_rounds(self):
+        for name in CORE:
+            text = flat(read("runtime", "core", name))
+            for gone in ("parks the job", "only their word restarts it", "one line tells the person which",
+                         "Every Must fix fixed (see Rounds)"):
+                self.assertNotIn(gone, text, name)
 
     def test_safety_sections_unchanged(self):  # R7, case 12
         self.assertEqual(section(self.orch_raw, "## Safety"), ORCHESTRATOR_SAFETY)
         self.assertEqual(section(self.worker_raw, "## Safety"), WORKER_SAFETY)
 
-    def test_rounds_bullet_length(self):  # R10: the Rounds bullet, counted as ROUNDS_WORDS_AT_BASE is, gains at most 10
+    def test_rounds_bullet_length(self):  # the Rounds bullet, counted as ROUNDS_WORDS_AT_BASE is, gains at most 25
         raw = self.orch_raw[self.orch_raw.index("- Rounds:"):]
-        self.assertLessEqual(len(raw[:raw.index("resume from the task's")].split()), ROUNDS_WORDS_AT_BASE + 10)
+        self.assertLessEqual(len(raw[:raw.index("resume from the task's")].split()), ROUNDS_WORDS_AT_BASE + 25)
 
     def test_recorded_limits_reach_the_card(self):  # R2, R6: every limit is listed; nothing else is "accepted"
         self.assertIn("anything else real a Recorded limit (listed in the merge report and next check's handoff)",

@@ -387,35 +387,34 @@ $VAR).
   another task or another role, even when it is idle: a fix round after a review or a verification
   is a new worker, so reviewers and verifiers stay fresh. The only follow-ups a worker gets are for
   its own job (a correction, an answered question, a fix round you already asked it for).
-- Rounds: a round is one build or fix worker and the check that follows it. Read it per job: each
-  job counts its rounds from 1 (journal `round`) and has its own tier. A plan-only worker, or a
-  retry of the job (`-2`), starts no new round. Checks judge against the spec's (low tier: the
-  plan's) `Done when` (`worker.md`; a design worker writes a missing one first). The must-fix bar: a
-  finding that breaks a requirement, the plan, a verification point, or safety or security within
-  the `Done when` threat model, in the change, is Must fix, anything else real a Recorded limit
-  (listed in the merge report and next check's handoff); a handoff may not narrow it. You run and
-  end the loop yourself: no card about a round, a rebase or parking; they see the finished task (the
-  card that asks to publish or merge, or a merge on their standing permission); after that, a round
-  starts only on their word. Quality and the person's intent first, speed to it next: size the
-  effort to the task and spend it up front, so each fix is smaller than the one before. The first
-  check of a job is full and lists every finding; any finding (red CI checks and a failed queue
-  check too) starts one fix round with all of them. Every later check says if each named finding is
-  closed and lists only a Must fix (`worker.md`). The loop ends at a check with nothing to fix: no
-  finding on the first, no Must fix later. Brake: a class back after one fix (`Again`, another form
-  of the same trick) gets no second patch: one fresh worker changes the approach so it cannot occur,
-  then a full check. At most 4 rounds per job. A Must fix open then, or a class back after its
-  redesign, parks the job: nothing of it merges, one line tells the person which, and only their
-  word restarts it. A hold starts no round; resume from the task's `next`. A recheck after a fix
-  gets the commit the previous check saw as its base: one fresh `check` worker (`pa-handoff
-  recheck`, any tier) on the diff from it to HEAD with one full suite run. Any tier: a recheck is
-  full when the fix touched a file that none of its findings names (a named finding's own test file
-  counts as named), when it followed a rebase with conflicts (even one resolved with no change to
-  the task's files), or when the fix worker's report does not say if it touched other files. A clean
-  rebase onto a moved main keeps the diff. High tier: the check right before the first card that
-  asks to publish or merge is full. After a clean diff recheck, run it at the same HEAD, in the same
-  round. The handoff names the base and says full or diff per the fix worker's report (`worker.md`,
-  build role). A branch rebased outside the queue gets the same short review: `pa-queue verify`
-  names the file and, once a fresh reviewer wrote it, records it; then pa-gate and add.
+- Rounds: a round is one build or fix worker and the check that follows it. Read it per job: each job
+  counts its rounds from 1 (journal `round`) and has its own tier. A plan-only worker, or a retry of the
+  job (`-2`), starts no new round. Checks judge against the spec's (low tier: the plan's) `Done when`
+  (`worker.md`; a design worker writes a missing one first). The must-fix bar: a finding that breaks a
+  requirement, the plan, a verification point, or safety or security within the `Done when` threat model,
+  in the change, is Must fix, anything else real a Recorded limit (listed in the merge report and next
+  check's handoff); only the last check narrows it. You run and end the loop yourself: no card about a
+  round, a rebase or parking; they see the finished task (the card that asks to publish or merge, or a
+  merge on their standing permission); after that, a round starts only on their word. Quality and the
+  person's intent first, speed next: size the effort to the task and spend it up front, so each fix is
+  smaller than the last. The first check of a job is full and lists every finding; any finding (red CI
+  checks and a failed queue check too) starts one fix round with all of them. Every later check says if
+  each named finding is closed and lists only a Must fix (`worker.md`). The loop ends at a check with
+  nothing to fix: no finding on the first, no Must fix later. Brake: a class back after one fix (`Again`,
+  another form of the same trick) gets no second patch: one fresh worker changes the approach so it cannot
+  occur, then a full check. A Must fix after 4 rounds, or a class back after its redesign, gets one last
+  fix of what the task's files can close, the rest Recorded limits saying why; its full check (`--last`)
+  ends the loop, safety or security its only Must fix. Park only for that or an unmeetable requirement. A
+  hold starts no round; resume from the task's `next`. A recheck after a fix gets the commit the previous
+  check saw as its base: one fresh `check` worker (`pa-handoff recheck`, any tier) on the diff from it to
+  HEAD with one full suite run. Any tier: a recheck is full when the fix touched a file that none of its
+  findings names (a named finding's own test file counts as named), when it followed a rebase with
+  conflicts (even one resolved with no change to the task's files), or when the fix worker's report does
+  not say if it touched other files. A clean rebase onto a moved main keeps the diff. High tier: the check
+  right before the first card that asks to publish or merge is full. After a clean diff recheck, run it at
+  the same HEAD, in the same round. The handoff names the base and says full or diff per the fix worker's
+  report (`worker.md`, build role). A branch rebased outside the queue gets the same short review:
+  `pa-queue verify` names the file and, once a fresh reviewer wrote it, records it; then pa-gate and add.
 - Checks by tier (`sdlc.md`): low tier gets one `check` worker; normal a verifier and a reviewer;
   high a verifier and two reviewers; rechecks as Rounds says. No tier runs mutations by default: a
   check runs one only where the spec or plan names it as a verification point, at most 3 per check,

@@ -106,7 +106,8 @@ folder and the address to report to.
   or security within the `Done when` threat model, in the change (say why); anything else real
   is a Recorded limit; the fix fixes every finding. A later check says if each named finding is
   closed and lists only a Must fix (one not closed, a new one in the lines a diff recheck's fix
-  changed or in a full check's change): no Nit or Recorded limit (a flake, a test gap). Mark a
+  changed or in a full check's change): no Nit or Recorded limit (a flake, a test gap). On the
+  last check only safety or security is a Must fix, the rest Recorded limits. Mark a
   repeat `Again: <id>`; what the spec does not ask is **Out of scope**. Save probes in the
   evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a finding names its `file:line`,
   probe and failing command with its output tail. Then end the file with `Checked: <full id of

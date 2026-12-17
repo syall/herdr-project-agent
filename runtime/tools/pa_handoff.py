@@ -2,9 +2,9 @@
 """pa-handoff: write a worker's handoff from the ledger, git, the active rules and the known-flake list (t-169).
 Python standard library only (3.7+).
 
-  pa-handoff check|recheck|fix|verify|review|queue <task> [--job J] [--base B] [--round N] [--diff] [--logic]
-             [--no-mutations] [--mutation TEXT ...] [--public] [--items TEXT | --items-file PATH] [--repo R] [--space S]
-             [--force]
+  pa-handoff check|recheck|fix|verify|review|queue <task> [--job J] [--base B] [--round N] [--diff] [--last]
+             [--logic] [--no-mutations] [--mutation TEXT ...] [--public] [--items TEXT | --items-file PATH] [--repo R]
+             [--space S] [--force]
   pa-handoff rules <task> --role design|build|verifier|reviewer|check [--space S]
 
 It writes <space>/evidence/<task>/handoff-<kind>[-<job>][-r<round>].md and prints its path; the Project Agent adds
@@ -29,7 +29,8 @@ queue wraps `pa-queue brief <task> --repo <main checkout>` from the task's queue
 falls back to --repo, else the ledger worktree's main checkout (pa-queue brief then says why it refuses).
 It never starts a worker and never writes the ledger or any file but the handoff; an existing handoff is kept
 unless --force. check is the low tier's (a normal or high tier task gets verify and review); recheck is any tier's.
-A round 1 check lists every finding; a later one (recheck, --diff or round > 1) lists only a Must fix.
+A round 1 check lists every finding; a later one (recheck, --diff or round > 1) lists only a Must fix; a --last check
+(the check after the loop's last fix) counts only a safety or security break as a Must fix, the rest Recorded limits.
 Every handoff ends with the space's rules for its job (t-190 R3), before its last line: each active rule that
 applies, highest order first, with its id and title, and the full text of those aimed at the job's role.
 `pa-handoff rules` prints that block alone, for the handoffs the Project Agent writes itself; it writes no file.
@@ -58,7 +59,7 @@ DIFF_MAX = 100000  # characters of diff text copied into a handoff; over it, the
 FINDINGS_MAX = 20000  # characters copied from each previous check file
 fenced_rows, last_round = pa_hooks.fenced_rows, pa_hooks.last_round  # shared with pa_queue
 PROBE_NAME = r"probe-r{}-[A-Za-z0-9][A-Za-z0-9._-]*\.(sh|py)"  # a check's saved probe, by the check's round
-FILE_OPTIONS = ("job", "base", "round", "diff", "logic", "no_mutations", "mutation", "public", "items", "items_file",
+FILE_OPTIONS = ("job", "base", "round", "diff", "last", "logic", "no_mutations", "mutation", "public", "items", "items_file",
                 "repo", "force")
 MUTATION_KINDS = ("check", "recheck", "verify")  # t-198 R4: the kinds with a mutation step
 MUTATION_MAX, MUTATION_CHARS = 3, 240
@@ -83,6 +84,7 @@ FIX_ALL = "Else Recorded limit or Nit: the fix that follows fixes every finding.
 LATER = ("A later check lists only a Must fix (a named finding not closed, or a new one {}), no Nit and no Recorded "
          "limit (a flake, a test gap, or one this handoff names).")
 THREAT = "or safety or security within the `Done when` threat model"
+LAST = "This is the last check: list every other finding, a named one not closed too, as a Recorded limit."
 BREAKS_BUILD = "a requirement, the plan, a verification point, " + THREAT
 MUST_COUNT = r"must fix\s*\((\d+)\)"  # a verdict's count, read in any case
 ENDING = "'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'"
@@ -633,6 +635,8 @@ def later(f):
 def bar_line(f, breaks):
     """The must-fix bar, and what the check lists: every finding on a first check, only a Must fix on a later one
     (in the lines the fix changed on a diff check, in the whole change on a full one)."""
+    if f.last:  # the check after the loop's last fix: only safety or security stays a Must fix
+        return "Must-fix bar: breaks {}. {}".format(THREAT[len("or "):], LAST)
     if not later(f):
         return "Must-fix bar: breaks {}. {}".format(breaks, FIX_ALL)
     where = "in the lines the fix changed" if f.kind == "recheck" or f.diff else "in the change"
@@ -773,7 +777,7 @@ def file_name(f):
 def cmd_write(args, named):
     directory, agent = pa.space_for_command(args.space)
     f = gather(args, directory, agent)
-    f.public, f.logic, f.no_mutations, f.named = args.public, args.logic, args.no_mutations, named
+    f.public, f.logic, f.no_mutations, f.named, f.last = args.public, args.logic, args.no_mutations, named, args.last
     builders = {"check": text_check, "recheck": text_recheck, "fix": text_fix, "verify": text_verify,
                 "review": text_review}
     lines = text_queue(f, args.repo) if f.kind == "queue" else builders[f.kind](f)
@@ -820,6 +824,7 @@ def parser():
     p.add_argument("--base", help="the base commit (a fix: the checked commit)")
     p.add_argument("--round", type=int, help="default: the task's highest build round (a fix: one more)")
     p.add_argument("--diff", action="store_true", help="verify or review: a diff check from the checked commit")
+    p.add_argument("--last", action="store_true", help="a check after the loop's last fix: only safety is a Must fix")
     p.add_argument("--logic", action="store_true",
                    help="accepted for older commands; changes nothing (name a mutation with --mutation)")
     p.add_argument("--no-mutations", action="store_true", help="no mutations (a docs-only or test-only change)")
@@ -849,6 +854,8 @@ def main(argv=None):
             return cmd_rules(args)
         if args.role is not None:
             raise pa.Problem("--role is for pa-handoff rules")
+        if args.last and args.command not in BRIEF_KINDS:
+            raise pa.Problem("--last is for check, recheck, verify and review")
         if args.job:
             pa.ident(args.job, "job")
         return cmd_write(args, named)

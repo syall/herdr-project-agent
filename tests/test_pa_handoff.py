@@ -544,6 +544,9 @@ LATER_DIFF = ("A later check lists only a Must fix (a named finding not closed, 
 LATER_FULL = ("A later check lists only a Must fix (a named finding not closed, or a new one in the change), no Nit and "
               "no Recorded limit (a flake, a test gap, or one this handoff names).")
 
+CAP_BAR = ("Must-fix bar: breaks safety or security within the `Done when` threat model. This is the last check: "
+           "list every other finding, a named one not closed too, as a Recorded limit.")
+
 
 class FixEveryFinding(Base):
     """The fix round fixes every finding; no handoff asks for a follow-up task or sorts findings for later."""
@@ -602,6 +605,31 @@ class FixEveryFinding(Base):
             with self.subTest(argv=argv):
                 _p, text, _ = self.ok(*argv, "--force")
                 self.assertIn("Open spec.md, plan.md or a source file", text)
+
+    def test_last_check_only_safety_is_must_fix(self):  # --last, whatever ended the loop; never the round alone
+        full = git(self.wt, "rev-parse", "HEAD")
+        for t in ("t-1", "t-2"):
+            write(os.path.join(self.ev(t), "REVIEW.md"), "## Must fix\n\nF1\n\nChecked: {}\nVerdict: must fix (1)\n".format(full))
+        kinds = (("check", "t-1"), ("recheck", "t-1"), ("verify", "t-2"), ("review", "t-2", "--diff"))
+        for rnd in ("3", "4", "5"):  # a class back after its redesign (3, 4) or the 4-round end (5)
+            for argv in kinds:
+                with self.subTest(argv=argv, round=rnd, last=True):
+                    _p, text, _ = self.ok(*argv, "--round", rnd, "--last", "--force")
+                    self.assertIn("\n" + CAP_BAR + "\n", text)
+                    self.assertNotIn("A later check lists only", text)
+                with self.subTest(argv=argv, round=rnd, last=False):
+                    _p, text, _ = self.ok(*argv, "--round", rnd, "--force")
+                    self.assertNotIn(CAP_BAR, text)
+                    self.assertNotIn("This is the last check", text)
+                    self.assertIn(LATER_DIFF if argv[0] == "recheck" or "--diff" in argv else LATER_FULL, text)
+
+    def test_last_is_for_checks_only(self):
+        for argv in (("fix", "t-1", "--last"), ("queue", "t-1", "--last"), ("rules", "t-1", "--role", "check", "--last")):
+            with self.subTest(argv=argv):
+                code, out, err = self.run_tool(*argv)
+                self.assertNotEqual(code, 0, out)
+                self.assertEqual(out, "")
+                self.assertIn("--last", err)
 
     def test_later_full_check_lists_must_fix_only(self):  # t-215 R3: a full check after the first, anywhere in the change
         _p, text, _ = self.ok("verify", "t-2", "--round", "2")
