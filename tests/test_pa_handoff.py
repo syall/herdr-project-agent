@@ -73,6 +73,7 @@ RULES = {"version": 1, "rules": [
 NO_FEW = {"version": 1, "rules": [RULES["rules"][1]]}  # t-198: r-test-runs only
 DEFAULT_LINE = ("3. No mutations: this handoff names none (the default). A test gap you find is a Recorded limit, "
                 "never a Must fix, unless the spec or plan names it.")
+LATER_MUTATIONS = "3. No mutations: this handoff names none (the default)."  # a later check lists no test gap
 FEW_NOTE = ("r-few-mutations is active but no longer read: a check names no mutations unless --mutation names one "
             "(the default); retire the rule in rules.json")
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
@@ -325,7 +326,7 @@ class Numbers(Base):
     def test_n4_recheck_without_logic(self):
         self.round2()
         _p, text, err = self.ok("recheck", "t-1", "--round", "2")
-        self.assertIn("\n" + DEFAULT_LINE + "\n", text)
+        self.assertIn("\n" + LATER_MUTATIONS + "\n", text)
         self.assertNotIn("check-mut-r2.log", text)
         self.assertIn(FEW_NOTE, err)
 
@@ -351,7 +352,8 @@ class Numbers(Base):
         shutil.copy(os.path.join(self.ev("t-1"), "REVIEW.md"), os.path.join(self.ev("t-2"), "REVIEW.md"))
         _p, text, _ = self.ok("verify", "t-2", "--diff", "--round", "2", "--logic")
         self.assertIn("Diff: {}..{}.".format(self.c["C2"], self.c["C4"]), text)
-        self.assertIn("\n" + DEFAULT_LINE + "\n", text)
+        self.assertIn("\n" + LATER_MUTATIONS + "\n", text)
+        self.assertNotIn("A test gap you find is a Recorded limit", text)
         self.assertIn("Append a section headed exactly '## Round 2 verify' to VERIFY.md;", text)
         self.assertTrue(_p.endswith("handoff-verify-r2.md"), _p)
 
@@ -386,7 +388,47 @@ class Refusals(Base):
 
     def test_r4_check_is_low_tier_only(self):
         self.assertIn("low tier", self.refused("check", "t-2"))
-        self.assertIn("low tier", self.refused("recheck", "t-2", "--base", self.c["C1"]))
+
+    def test_r4_recheck_is_any_tiers(self):  # t-215 R4: a diff recheck is one check worker at any tier
+        for tier in ("normal", "high"):
+            with self.subTest(tier=tier):
+                self.task("t-2")["tier"] = tier
+                self.write_ledger()
+                _p, text, _ = self.ok("recheck", "t-2", "--base", self.c["C1"], "--round", "2", "--force")
+                self.assertIn("recheck (check role, {} tier, round 2, check: diff)".format(tier), text)
+
+    def test_r4_recheck_reads_the_tiers_spec(self):  # a normal or high tier task has spec.md; low has intent.md only
+        for tier, first in (("low", "intent.md"), ("normal", "spec.md"), ("high", "spec.md")):
+            with self.subTest(tier=tier):
+                self.task("t-1")["tier"] = tier
+                self.write_ledger()
+                write(os.path.join(self.ev("t-1"), "REVIEW.md"), "Checked: {}\nVerdict: pass\n".format(self.c["C1"]))
+                _p, text, _ = self.ok("recheck", "t-1", "--round", "2", "--force")
+                self.assertIn("Open {}, plan.md".format(first), text)
+
+    def test_r4_recheck_and_fix_read_both_verdicts(self):  # VERIFY.md's must fix counts when REVIEW.md passed
+        full = git(self.wt, "rev-parse", "HEAD")
+        write(os.path.join(self.ev("t-1"), "REVIEW.md"), "Checked: {}\nVerdict: pass\n".format(full))
+        write(os.path.join(self.ev("t-1"), "VERIFY.md"), "Checked: {}\nVerdict: must fix (2)\n".format(full))
+        _p, text, _ = self.ok("recheck", "t-1", "--round", "2")
+        self.assertIn(" found 2 Must fix; round 2 fixed it", text)
+        self.assertNotIn("passed with findings to fix", text)
+        _p, text, _ = self.ok("fix", "t-1")
+        self.assertIn("found 2 Must fix: read", text)
+        write(os.path.join(self.ev("t-1"), "VERIFY.md"), "Checked: {}\nVerdict: must fix (2)\n".format(self.c["C1"]))
+        _p, text, _ = self.ok("recheck", "t-1", "--round", "2", "--force")  # a VERIFY.md of an older commit is not read
+        self.assertIn("passed with findings to fix", text)
+
+    def test_r4_verdict_read_in_any_case(self):  # 'Must fix (2)' keeps its count
+        full = git(self.wt, "rev-parse", "HEAD")
+        write(os.path.join(self.ev("t-1"), "REVIEW.md"), "Checked: {}\nVerdict: pass\n".format(full))
+        for verdict in ("Must fix (2)", "MUST FIX (2)", "Must Fix(2)"):
+            with self.subTest(verdict=verdict):
+                write(os.path.join(self.ev("t-1"), "VERIFY.md"), "Checked: {}\nVerdict: {}\n".format(full, verdict))
+                _p, text, _ = self.ok("recheck", "t-1", "--round", "2", "--force")
+                self.assertIn(" found 2 Must fix; round 2 fixed it", text)
+                _p, text, _ = self.ok("fix", "t-1", "--force")
+                self.assertIn("found 2 Must fix: read", text)
 
     def test_r5_recheck_needs_a_checked_commit(self):
         self.assertIn("--base", self.refused("recheck", "t-1"))
@@ -489,9 +531,19 @@ class Round2(Base):
         _p, text, _ = self.ok("recheck", "t-1", "--round", "2", "--logic")
         self.assertIn("The round 1 check at {} passed with findings to fix; round 2 fixed them: "
                       "read FINDINGS.md".format(self.c["C2"]), text)
-        self.assertIn("4. Review: each finding to fix is closed and nothing else changed;", text)
-        self.assertIn("Must-fix bar: breaks a fix, a verification point, safety or security.", text)
+        self.assertIn("4. Review: say whether each finding of round 1 is closed.", text)
+        self.assertIn("Must-fix bar: breaks a requirement, the plan, a verification point, safety or security. " + LATER_DIFF,
+                      text)
         self.assertNotIn("'## Must fix'", text)
+
+
+FIX_ALL = "Else Recorded limit or Nit: the fix that follows fixes every finding."
+LATER_DIFF = ("A later check lists only a Must fix (a named finding not closed, or a new one in the lines the fix "
+              "changed, and a safety or security break anywhere, even one this handoff names as accepted), no Nit, no "
+              "Recorded limit (a flake, a test gap) and no other finding this handoff names as accepted.")
+LATER_FULL = ("A later check lists only a Must fix (a named finding not closed, or a new one in the change, and a safety "
+              "or security break anywhere, even one this handoff names as accepted), no Nit, no Recorded limit (a flake, "
+              "a test gap) and no other finding this handoff names as accepted.")
 
 
 class FixEveryFinding(Base):
@@ -515,8 +567,20 @@ class FixEveryFinding(Base):
                 _p, text, _ = self.ok(*argv, "--force")
                 for gone in ("follow-up", "fixed before merge", "(no follow-up task)"):
                     self.assertNotIn(gone, text)
-                if argv[0] != "fix":
-                    self.assertIn("Else Recorded limit or Nit: the next fix round fixes every finding.", text)
+                self.assertNotIn("the next fix round", text)
+                if argv[0] == "fix":
+                    continue
+                if "--round" in argv:  # a later check lists Must fix only (t-215 R3)
+                    self.assertIn(LATER_DIFF, text)
+                    self.assertNotIn(FIX_ALL, text)
+                else:
+                    self.assertIn(FIX_ALL, text)
+                    self.assertNotIn("A later check lists only", text)
+
+    def test_later_full_check_lists_must_fix_only(self):  # t-215 R3: a full check after the first, anywhere in the change
+        _p, text, _ = self.ok("verify", "t-2", "--round", "2")
+        self.assertIn(LATER_FULL, text)
+        self.assertNotIn(FIX_ALL, text)
 
 
 class RightFirstTime(Base):
@@ -534,11 +598,16 @@ class RightFirstTime(Base):
         full = git(self.wt, "rev-parse", "HEAD")
         write(os.path.join(self.ev("t-1"), "REVIEW.md"), "## Must fix\n\nF1\n\nChecked: {}\nVerdict: must fix (1)\n".format(full))
         for argv, line in ((("check", "t-1"), "4. Review against each intent item; " + self.LINE + "."),
-                           (("recheck", "t-1", "--round", "2"), "nothing else changed; " + self.LINE + "."),
                            (("review", "t-2"), "single tests only if you need them. Also " + self.LINE + ".")):
             with self.subTest(argv=argv):
                 _p, text, _ = self.ok(*argv)
                 self.assertIn(line, text)
+        # A later check lists no Nit, so it does not ask for these (t-215 R3).
+        write(os.path.join(self.ev("t-2"), "REVIEW.md"), "## Must fix\n\nF1\n\nChecked: {}\nVerdict: must fix (1)\n".format(full))
+        for argv in (("recheck", "t-1", "--round", "2"), ("review", "t-2", "--diff", "--round", "2")):
+            with self.subTest(argv=argv):
+                _p, text, _ = self.ok(*argv)
+                self.assertNotIn(self.LINE, text)
 
 
 def outside_fences(text):
@@ -764,7 +833,7 @@ class Brief(Base):
     def test_recheck_after_must_fix_asks_every_finding_closed(self):
         self.recheck_files("# Review\nF1 x\n")
         _p, text, _ = self.ok("recheck", "t-1", "--round", "2")
-        self.assertIn("4. Review: each finding (Must fix, Recorded limit or Nit) is closed and nothing else changed;", text)
+        self.assertIn("4. Review: say whether each finding of round 1 is closed.", text)
         self.assertNotIn("each Must fix is closed", text)
 
     def recheck_files(self, review):
@@ -1154,7 +1223,8 @@ class Default(Base):
 
     def clean(self, *argv):
         _p, text, err = self.ok(*argv)
-        self.assertIn("\n" + DEFAULT_LINE + "\n", text)
+        later = argv[0] == "recheck" or "--round" in argv or "--diff" in argv
+        self.assertIn("\n" + (LATER_MUTATIONS if later else DEFAULT_LINE) + "\n", text)
         self.assertEqual(err, "")
         return text
 

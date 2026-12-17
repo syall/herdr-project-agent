@@ -12,8 +12,8 @@ them and names the task.
 | design | Numbered requirements and a design, concerns flagged with owners | A design worker | `spec.md` | The person accepts it (decision card); high tier also needs a technical lead |
 | plan | No edits. Files that change, order, risks, proof, citing R-numbers | A build worker, planning only | `plan.md` | The person for high tier (or by rule); otherwise the orchestrator |
 | build | Implement in an isolated worktree, usually one pass | Build workers | Code and tests, `FINDINGS.md`, `DECISIONS.md` | Hooks pass and the build is clean |
-| test | Affected tests until green; the full suite once per round (the verifier's run; high tier, the builder's too) | Build workers, then a verifier, or for low tier a `check` worker (from the second round, on the fix's diff unless Rounds asks for a full check) | `build.log`, test output, `VERIFY.md` | All verification points pass, full suite passed once, verifier finds no mismatch with `plan.md` |
-| review | A different worker reviews; then the change request's CI checks | A reviewer, never the author | `REVIEW.md`, the draft change request link and its check results | Every finding fixed (or accepted on a stall card), checks green, then the person approves publishing (decision card: it lists the findings the person accepted) |
+| test | Affected tests until green; the full suite once per round (the verifier's run; high tier, the builder's too) | Build workers, then a verifier, or for low tier a `check` worker; from the second round, at any tier, one `check` worker on the fix's diff unless Rounds asks for a full check | `build.log`, test output, `VERIFY.md` | All verification points pass, full suite passed once, verifier finds no mismatch with `plan.md` |
+| review | A different worker reviews; then the change request's CI checks | A reviewer, never the author | `REVIEW.md`, the draft change request link and its check results | Every finding fixed (or accepted by the loop, see Rounds), checks green, then the person approves publishing (decision card: it lists the accepted findings) |
 | release | Merge and deploy through the release pipeline | The person | Change request, merge and pipeline links | Always the person's. Agents prepare it and stop. For a repository on the person's push allowlist, the person's Push answer on a push card performs the push (`pa-push-main`), or, under the person's standing permission to merge and push in `push-allow.json`, the Project Agent through the push tool's `--standing` run |
 | maintain | (Later) a detector watches the metrics the intent named | A script, then the orchestrator | A new `intent.md` | The person triages |
 
@@ -22,8 +22,8 @@ them and names the task.
 | Tier | Example | Plan approval | Human reviewers before publishing | Agent checks |
 |---|---|---|---|---|
 | low | Docs, copy, comments | Orchestrator | None beyond green checks; still a publish decision card | One `check` worker; rechecks on the diff unless Rounds asks for a full check |
-| normal | Ordinary product change | Orchestrator, or the person by rule | One | A verifier and a reviewer; rechecks on the diff unless Rounds asks for a full check |
-| high | Auth, data, infrastructure, migrations, anything hard to undo | The person | Two | A verifier and two reviewers (one on a diff review); the check before the first card that asks to publish or merge is full |
+| normal | Ordinary product change | Orchestrator, or the person by rule | One | A verifier and a reviewer; rechecks: one `check` worker on the diff unless Rounds asks for a full check |
+| high | Auth, data, infrastructure, migrations, anything hard to undo | The person | Two | A verifier and two reviewers; rechecks: one `check` worker on the diff; the check before the first card that asks to publish or merge is full |
 
 Low-tier tasks skip design and the person's plan approval. Any other skip needs a rule.
 
@@ -45,7 +45,7 @@ worktree and reads `VERIFY-<job>.md` and `REVIEW-<job>.md`.
 - If a mistake cannot be taken back, it is a deny rule, not a prompt.
 - Separation of duties: the worker that wrote the code never reviews or approves it.
 - An agent fixing code cannot weaken the test for it.
-- Simplest build that meets the spec; comments describe code; the why goes in the commit and the change request.
+- Quality and the person's intent are the bar, speed to it comes next: high effort up front, right the first time, then small fixes. Simplest build that meets the spec (KISS, YAGNI); comments describe code; the why goes in the commit and the change request.
 - Every worker's output ends as a change request with the same CI checks.
 - Add workers only while review keeps up.
 - Worker places and their limits are the space's settings (`space.json`); the person's start order only says which ready job starts first.

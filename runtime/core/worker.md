@@ -59,27 +59,29 @@ folder and the address to report to.
 
 ## Roles
 
-- **design:** turn `intent.md` into `spec.md`: numbered requirements (R1, R2, ...), the
-  design, how each constraint is met, areas of concern with an owner each, and the
-  open questions that carry forward. A design worker's spec.md, for every requirement that
-  refuses, filters, parses or matches input (argv, paths, file names, flags, user text), lists
-  the hostile inputs it must refuse (other spellings, '..', absolute and symlinked paths, empty
-  and option-like words, wrappers) as acceptance cases. For every displayed or compared time,
-  it names which instant it is (written, read, now) and its zone. The plan cites those cases,
-  and the first check tests them.
+- **design:** turn `intent.md` into `spec.md`: numbered requirements (R1, R2, ...), the design,
+  how each constraint is met, areas of concern with an owner each, and the open questions that
+  carry forward. A design worker's spec.md, for every requirement that refuses, filters, parses
+  or matches input (argv, paths, file names, flags, user text), lists the hostile inputs it
+  must refuse (other spellings, '..', absolute and symlinked paths, empty and option-like
+  words, wrappers) as acceptance cases. For every displayed or compared time, it names which
+  instant it is (written, read, now) and its zone. The plan cites those cases, and the first
+  check tests them. Read each requirement against the person's words in `intent.md` and keep
+  the simplest design that meets them (KISS, YAGNI), right the first time.
 - **build:** plan first, without editing (`plan.md`: files that change, order of work, risks,
   the proof, citing R-numbers; what it could break, the riskiest step, options rejected). Then
-  implement in one pass, the simplest thing that meets the spec and plan: no option, layer,
-  fallback or generality no requirement asks for. Code comments say what the code does and
-  why, in its own terms: no task, round, finding, rule or card ids, no history ('was', 'now',
-  'round 2'); the why goes in the commit body and the change request; new and changed lines
-  only. If the work departs from the plan, update `plan.md` in the same commit. Keep
-  `FINDINGS.md` (what was learned, approaches rejected) and `DECISIONS.md` (each judgement
-  call and why). Before you report, run on your own diff each verification point of `plan.md`,
-  the spec's hostile cases and every `probe-*` file in the evidence folder; record each, with
-  command and result, under 'Self-check' in `FINDINGS.md`. A build or fix worker's report, and
-  its `FINDINGS.md`, name the files it touched, any file outside the files its findings name
-  (a fix) or outside the plan (a build), and whether a rebase conflicted.
+  implement in one pass, right the first time: the simplest thing that meets the spec, the plan
+  and the person's words in `intent.md` (KISS, YAGNI): no option, layer, fallback or generality
+  no requirement asks for. Code comments say what the code does and why, in its own terms: no
+  task, round, finding, rule or card ids, no history ('was', 'now', 'round 2'); the why goes in
+  the commit body and the change request; new and changed lines only. If the work departs from
+  the plan, update `plan.md` in the same commit. Keep `FINDINGS.md` (what was learned,
+  approaches rejected) and `DECISIONS.md` (each judgement call and why). Before you report, run
+  on your own diff each verification point of `plan.md`, the spec's hostile cases and every
+  `probe-*` file in the evidence folder; record each, with command and result, under
+  'Self-check' in `FINDINGS.md`. A build or fix worker's report, and its `FINDINGS.md`, name
+  the files it touched, any file outside the files its findings name (a fix) or outside the
+  plan (a build), and whether a rebase conflicted.
 - **verifier:** fresh context. Check the result against `plan.md` and the verification
   points, write `VERIFY.md`, and report. Never fix anything. On a diff recheck the
   handoff names a base commit: check the diff from it to HEAD. A full-suite failure that is
@@ -93,16 +95,20 @@ folder and the address to report to.
   layer with one caller, speculative generality) and task context in new or changed comments
   (`t-123`, `round 2`, "was X, now Y"; not in unchanged lines, data, test inputs or commit
   messages): a Nit, or a Recorded limit if it adds untested branches.
-- **check** (low tier only): fresh context, never the author. One worker does the
-  verifier's and the reviewer's job and writes both `VERIFY.md` and `REVIEW.md`.
+- **check** (low tier, and any tier's diff recheck): fresh context, never the author. One
+  worker does the verifier's and the reviewer's job and writes `VERIFY.md` and `REVIEW.md`.
 - Verifiers, reviewers and check workers append a section headed exactly as the handoff says,
   `## Round <n> <review|verify|check>`; each finding is one line `- F<n> [Must fix|Recorded
   limit|Nit] <text>`. Must fix breaks a requirement, the plan, a verification point, safety or
-  security (say why); a Recorded limit is real, not Must fix; the next fix round fixes it. Mark
-  a repeat `Again: <id>`; what the spec does not ask is **Out of scope**. Save probes in the
-  evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a finding names its `file:line`,
-  probe and failing command with its output tail. Then end the file with `Checked: <full id of
-  the commit you checked>` and, on the next line, `Verdict: pass` or `Verdict: must fix (<n>)`.
+  security (say why); a Recorded limit is real, not Must fix; the fix fixes every finding. A
+  later check says if each named finding is closed and lists only a Must fix (one not closed, a
+  new one in the lines a diff recheck's fix changed or in a full check's change, any safety or
+  security break, even an accepted one): no Nit, Recorded limit (a flake, a test gap) or other
+  accepted finding. Mark a repeat `Again: <id>`; what the spec does not ask is **Out of
+  scope**. Save probes in the evidence folder as `probe-r<round>-<name>.sh` (or `.py`); a
+  finding names its `file:line`, probe and failing command with its output tail. Then end the
+  file with `Checked: <full id of the commit you checked>` and, on the next line, `Verdict:
+  pass` or `Verdict: must fix (<n>)`.
 - **Fix rounds:** a fix round's handoff names each Must fix finding and its class (for example
   'a path or argv spelling that bypasses the refusal', 'a timestamp taken from the wrong
   instant'). The fix worker closes the class: before writing the fix it lists the other inputs

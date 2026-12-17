@@ -2616,7 +2616,7 @@ def limit_line(line):
 def recorded_limits(directory, tid, names=None):
     """The Recorded limit finding lines (pa_hooks.FINDING in a round in the form, else LIMIT_LINE) of the last round of
     the task's REVIEW.md and VERIFY.md (Q3: the one-line report lists them; an earlier round's were fixed since; the PA
-    adds findings accepted on a stall card); names (t-192 R2): a job's (verify, review, ...) file names (entry_files)."""
+    adds the findings its check/fix loop accepted); names (t-192 R2): a job's (verify, review, ...) file names (entry_files)."""
     out = []
     for name in ((names[1], names[0]) if names else ("REVIEW.md", "VERIFY.md")):
         whole = pa.read_text(os.path.join(directory, "evidence", tid, name)) or ""

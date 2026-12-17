@@ -28,7 +28,8 @@ queue wraps `pa-queue brief <task> --repo <main checkout>` from the task's queue
 --job and --repo choose among several); it reads no git and needs no ledger worktree. A task not in queue.json
 falls back to --repo, else the ledger worktree's main checkout (pa-queue brief then says why it refuses).
 It never starts a worker and never writes the ledger or any file but the handoff; an existing handoff is kept
-unless --force. check and recheck are the low tier's (a normal or high tier task gets verify and review).
+unless --force. check is the low tier's (a normal or high tier task gets verify and review); recheck is any tier's.
+A round 1 check lists every finding; a later one (recheck, --diff or round > 1) lists only a Must fix.
 Every handoff ends with the space's rules for its job (t-190 R3), before its last line: each active rule that
 applies, highest order first, with its id and title, and the full text of those aimed at the job's role.
 `pa-handoff rules` prints that block alone, for the handoffs the Project Agent writes itself; it writes no file.
@@ -62,8 +63,9 @@ FILE_OPTIONS = ("job", "base", "round", "diff", "logic", "no_mutations", "mutati
 MUTATION_KINDS = ("check", "recheck", "verify")  # t-198 R4: the kinds with a mutation step
 MUTATION_MAX, MUTATION_CHARS = 3, 240
 MINUS_SIGNS = "\u2212\u207b\u208b\u02d7\u2796"  # minus signs (Sm, Sk, So) that read as a dash; Pd is the rest
-DEFAULT_MUTATIONS = ("No mutations: this handoff names none (the default). A test gap you find is a Recorded limit, "
-                     "never a Must fix, unless the spec or plan names it.")
+NO_MUTATIONS = "No mutations: this handoff names none (the default)."
+DEFAULT_MUTATIONS = NO_MUTATIONS + (" A test gap you find is a Recorded limit, never a Must fix, unless the spec or "
+                                    "plan names it.")
 FEW_NOTE = ("r-few-mutations is active but no longer read: a check names no mutations unless --mutation names one "
             "(the default); retire the rule in rules.json")
 TIERS = ("low", "normal", "high")
@@ -77,8 +79,12 @@ CHECKS_SUFFIX = ("Scripts in a file under $T, run with sh \"$T\"/x.sh. No rm of 
                  "command with the tail of its output.")
 HOME_RULES = ("no tool against the real ~/.config/herdr-pa or a real space{}; open no file under ~/.claude, ~/.codex "
               "or ~/.config/herdr-app; start no Claude session; do not reload Herdr; no push, merge or install; ")
-FIX_ALL = "Else Recorded limit or Nit: the next fix round fixes every finding."
-BAR_BUILD = "Must-fix bar: breaks a requirement, the plan, a verification point, safety or security. " + FIX_ALL
+FIX_ALL = "Else Recorded limit or Nit: the fix that follows fixes every finding."
+LATER = ("A later check lists only a Must fix (a named finding not closed, or a new one {}, and a safety or security "
+         "break anywhere, even one this handoff names as accepted), no Nit, no Recorded limit (a flake, a test gap) "
+         "and no other finding this handoff names as accepted.")
+BREAKS_BUILD = "a requirement, the plan, a verification point, safety or security"
+MUST_COUNT = r"must fix\s*\((\d+)\)"  # a verdict's count, read in any case
 ENDING = "'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'"
 REVIEWER = "'Reviewer:' your own address (echo $HC_TERMINAL_ID)"
 SIMPLE = "flag needless complexity and task context in new comments (worker.md reviewer role)"
@@ -180,8 +186,24 @@ def passed(verdict):
     return (verdict or "").strip().lower().startswith("pass")
 
 
+def round_verdict(f):
+    """The checked commit's verdict over both check files: each one whose last 'Checked:' is that commit counts, so a
+    must fix in VERIFY.md is not hidden by a pass in REVIEW.md. Several must fix verdicts add their counts."""
+    musts = []
+    for name in (f.vname, f.rname):
+        text = read_text(os.path.join(f.ev, name)) or ""
+        ids, verdicts = (re.findall(r"^{}:\s*(.+?)\s*$".format(k), text, re.M) for k in ("Checked", "Verdict"))
+        same = ids and f.checked and (ids[-1].startswith(f.checked) or f.checked.startswith(ids[-1]))
+        if same and verdicts and not passed(verdicts[-1]):
+            musts.append(verdicts[-1])
+    if not musts:
+        return f.verdict
+    counts = [re.match(MUST_COUNT, v, re.I) for v in musts]
+    return "must fix ({})".format(sum(int(m.group(1)) for m in counts)) if all(counts) else musts[0]
+
+
 def must_count(verdict):
-    m = re.match(r"must fix \((\d+)\)", verdict or "")
+    m = re.match(MUST_COUNT, verdict or "", re.I)
     return "{} Must fix".format(m.group(1)) if m else "Must fix findings"
 
 
@@ -298,8 +320,9 @@ def gather(args, directory, agent):
     f.entry = task
     if f.tier not in TIERS:
         raise Refused("{} has no tier in the ledger (low, normal or high)".format(args.task))
-    if f.kind in ("check", "recheck") and f.tier != "low":
-        raise Refused("{} is {} tier: check and recheck are the low tier's; use verify and review".format(args.task, f.tier))
+    if f.kind == "check" and f.tier != "low":
+        raise Refused("{} is {} tier: check is the low tier's; use verify and review (recheck is any tier's)".format(
+            args.task, f.tier))
     f.queue_repo = f.queue_job = None
     if f.kind == "queue":
         key, qe = queue_entry(directory, args.task, args.job, args.repo)
@@ -525,7 +548,7 @@ def brief_reads(f):
     """The reading line of a handoff that carries the brief."""
     held = "the diff, the plan's verification points and the previous findings" if f.prior else \
         "the diff and the plan's verification points"
-    first = "intent.md" if f.kind in ("check", "recheck") else "spec.md"
+    first = "intent.md" if f.tier == "low" else "spec.md"  # low tier has no spec.md
     return ("This file holds {}. Open {}, plan.md or a source file (evidence in {}) only where you need "
             "more.".format(held, first, f.ev))
 
@@ -569,7 +592,7 @@ def mutations_line(f, out):
         return ("Only the mutations the spec or plan names, each running only the tests that cover it, never the suite "
                 "-> {}: {}{} A named one that survives fails its verification point (Must fix). Run no others.".format(
                     out, named, "" if named.endswith(".") else "."))
-    return DEFAULT_MUTATIONS
+    return NO_MUTATIONS if later(f) else DEFAULT_MUTATIONS  # a later check lists no test gap
 
 
 def report_sentence(f, done):
@@ -602,6 +625,20 @@ def r(f):
     return "-r{}".format(f.round) if f.round > 1 else ""
 
 
+def later(f):
+    """A check after the job's first: it stays on the fix and lists only a Must fix."""
+    return f.kind == "recheck" or f.diff or f.round > 1
+
+
+def bar_line(f, breaks):
+    """The must-fix bar, and what the check lists: every finding on a first check, only a Must fix on a later one
+    (in the lines the fix changed on a diff check, anywhere in the change on a full one)."""
+    if not later(f):
+        return "Must-fix bar: breaks {}. {}".format(breaks, FIX_ALL)
+    where = "in the lines the fix changed" if f.kind == "recheck" or f.diff else "in the change"
+    return "Must-fix bar: breaks {}. {}".format(breaks, LATER.format(where))
+
+
 def write_line(f, kind, names, who=""):
     """The one form a check writes (pa_hooks.ROUND_FORM, pa_hooks.FINDING): its section heading and finding lines."""
     shared = f.job != MAIN and not getattr(f, "fjob", None)  # a job on the task's worktree writes main's files
@@ -620,20 +657,19 @@ def text_check(f):
         "1. pa-full-suite once at HEAD (never under a timeout), output to full-suite-check{}.out.{}".format(rr, flakes_sentence(f)),
         "2. {} -> check-failing-first{}.out.".format(failing_first(f), rr),
         "3. " + mutations_line(f, "check-mut{}.log".format(rr)),
-        with_items("4. Review against each intent item; {}.".format(SIMPLE), f.items),
-        "Must-fix bar: breaks an intent item, a verification point, safety or security. " + FIX_ALL,
+        with_items("4. Review against each intent item{}.".format("" if later(f) else "; " + SIMPLE), f.items),
+        bar_line(f, "an intent item, a verification point, safety or security"),
         write_line(f, "check", (f.vname, f.rname), " ({} has {})".format(f.rname, REVIEWER)),
         "Evidence folder: {}.".format(f.ev), rules_line(f, report=check_report(f, f.rname))]
 
 
 def text_recheck(f):
     rr, prev = r(f), max(f.round - 1, 1)
-    if passed(f.verdict):
+    verdict = round_verdict(f)
+    if passed(verdict):
         found, closed = "passed with findings to fix", "fixed them"
-        each, bar = "each finding to fix", "a fix"
     else:
-        found, closed = "found " + must_count(f.verdict), "fixed it"
-        each, bar = "each finding (Must fix, Recorded limit or Nit)", "a Must fix's fix"
+        found, closed = "found " + must_count(verdict), "fixed it"
     return [
         "# {} recheck (check role, {} tier, round {}, check: diff)".format(f.label, f.tier, f.round), "",
         "Fresh context; you are not an author of {0}. Task {0}: {1}. The round {2} check at {3} {4}; round {5} {6}: "
@@ -644,8 +680,8 @@ def text_recheck(f):
         "1. pa-full-suite once at HEAD (never under a timeout), output to full-suite-check{}.out.{}".format(rr, flakes_sentence(f)),
         "2. {} -> check-failing-first{}.out.".format(failing_first(f), rr),
         "3. " + mutations_line(f, "check-mut{}.log".format(rr)),
-        with_items("4. Review: {} is closed and nothing else changed; {}.".format(each, SIMPLE), f.items),
-        "Must-fix bar: breaks " + bar + ", a verification point, safety or security. " + FIX_ALL,
+        with_items("4. Review: say whether each finding of round {} is closed.".format(prev), f.items),
+        bar_line(f, BREAKS_BUILD),
         write_line(f, "check", (f.vname, f.rname), " ({}'s has {})".format(f.rname, REVIEWER)),
         "Evidence folder: {}.".format(f.ev), rules_line(f, report=check_report(f, f.rname))]
 
@@ -657,11 +693,12 @@ def text_fix(f):
              else "No pa-full-suite.")
     src = f.checked_in or f.rname
     other = f.vname if src == f.rname else f.rname
-    if f.checked_in and passed(f.verdict):
+    verdict = round_verdict(f)
+    if f.checked_in and passed(verdict):
         found = "passed with findings to fix: read {}/{} (and {})".format(f.ev, src, other)
     else:
         found = "found {}: read {}/{} (and {})".format(
-            must_count(f.verdict) if f.checked_in else "Must fix findings", f.ev, src, other)
+            must_count(verdict) if f.checked_in else "Must fix findings", f.ev, src, other)
     only = "Fix every finding listed below: Must fix, Recorded limits and Nits."
     return [
         "# {} fix (build role, {} tier, round {})".format(f.label, f.tier, f.round), "",
@@ -689,7 +726,7 @@ def text_verify(f):
         "2. {} -> verify{}-failing-first.out.".format(failing_first(f), sfx),
         "3. " + mutations_line(f, "verify{}-mut.log".format(sfx)),
         with_items("4. Each verification point in plan.md: met or not, with the proof.", f.items),
-        BAR_BUILD, write,
+        bar_line(f, BREAKS_BUILD), write,
         "Evidence folder: {}.".format(f.ev), rules_line(f, report=check_report(f, f.vname))]
 
 
@@ -702,8 +739,9 @@ def text_review(f):
         "# {} reviewer (reviewer role, {} tier, round {}, check: {})".format(f.label, f.tier, f.round, "diff" if f.diff else "full"), "",
         "Fresh context; you are not an author of {0}. Task {0}: {1}. {2}".format(f.label, f.title, brief_reads(f)),
         with_items("{} {}".format(where_line(f), scope), f.items),
-        "Run no suite (the verifier runs it); single tests only if you need them. Also {}.".format(SIMPLE),
-        BAR_BUILD, write,
+        "Run no suite (the verifier runs it); single tests only if you need them." +
+        ("" if later(f) else " Also {}.".format(SIMPLE)),
+        bar_line(f, BREAKS_BUILD), write,
         "Evidence folder: {}.".format(f.ev), rules_line(f, reviewer=True, report=check_report(f, f.rname))]
 
 

@@ -300,7 +300,7 @@ push it yourself with one click in the panel.
   [--branch B] [--pre-push ARG...]`, `remove --path P --space S`, `on` and `off`, `standing on|off
   --space S [--path P]` and `migrate` (you only: it refuses agent shells).
 - **The push card.** Once a task for a listed repository has passed its gate, you have approved
-  the card that asks to publish or merge it (the one that lists the findings you accepted), and
+  the card that asks to publish or merge it (the one that lists the accepted findings), and
   nothing was committed after the gate, the Project Agent may open a push card with `pa-push-main
   plan <task-id> --repo <main checkout>`. The panel shows facts the tool works out when the card
   is shown (`pa-push-main check`): the repository, the URL from your allowlist, the remote and
@@ -906,8 +906,8 @@ come from the space's state, not from an older handoff's text:
 ```sh
 pa-handoff check t-12 --public --items "Judge D2."    # low tier: full check of the merge-base with main..HEAD
 pa-handoff fix t-12 --items "M1 only"                 # the next round, from REVIEW.md's last Checked: and Verdict:
-pa-handoff recheck t-12 --logic                       # low tier: the diff from the checked commit to HEAD
-pa-handoff verify t-30 --job j2                       # normal or high tier (review is the same; --diff for a recheck)
+pa-handoff recheck t-12 --logic                       # any tier: the diff from the checked commit to HEAD
+pa-handoff verify t-30 --job j2                       # normal or high tier (review is the same; --diff for a diff check)
 pa-handoff verify t-30 --mutation "plan V4: drop the lock re-read"   # a mutation the plan names (up to 3)
 pa-handoff queue t-12                                 # wraps `pa-queue brief` with the reviewer's lines
 pa-handoff rules t-12 --role build                    # only the rules block below, printed; writes nothing
@@ -920,7 +920,8 @@ mutations unless `--mutation` names one; an active `r-few-mutations` is not read
 it). It writes `evidence/<task>/handoff-<kind>[-<job>][-r<round>].md`, prints its path, keeps an existing one
 unless `--force`, and writes nothing else: no ledger change, no worker started. `--items` (or `--items-file`) adds
 the judgement lines; `--public` adds the public-repository rule; `--mutation TEXT` (up to 3) names a mutation the
-spec or plan asks for; `--no-mutations` asks for none.
+spec or plan asks for; `--no-mutations` asks for none. A round 1 check lists every finding (the fix that follows
+fixes them all); a recheck, a `--diff` check or any check after round 1 lists only a Must fix.
 
 **The space's rules in every handoff.** Each handoff ends, before its last line, with the rules for that job:
 every active rule in `rules.json` whose `appliesTo` is all, one of the job role's names (a build job also takes
