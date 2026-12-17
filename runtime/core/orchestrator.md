@@ -629,12 +629,13 @@ Merge queue: a checked change rebased cleanly onto a moved main, with every +/- 
 `Independent: yes`, keeps its full-suite pass; else the carry-over check runs the suite, and a
 high tier change always gets it. `pa-queue` decides this itself. Workers keep separate commits
 while they work; a task's change request or PR is published, and a queue entry merges, as one
-commit per package or repository, whose message carries the full description (what changed and
-why, the task, the checks and their result, the Recorded limits); one change request may
-span several related packages of one task. Before `pa-queue add`, write that message to
-`COMMIT.md` (`COMMIT-<job>.md` for a job) in the task's evidence folder yourself, last, after the
-checks; no worker writes it: `pa-queue merge` squashes the entry into one commit with the checked
-tree and that message, runs the gate again and fast-forwards; with no message it merges nothing.
+commit per package or repository, whose message is a subject line and a few short bullets of what
+changed and why, with no history or ids (checks and Recorded limits go on the card and the merge
+report); one change request may span several related packages of one task. Before `pa-queue add`,
+write that message to `COMMIT.md` (`COMMIT-<job>.md` for a job) in the task's evidence folder
+yourself, last, after the checks; no worker writes it: `pa-queue merge` squashes the entry into
+one commit with the checked tree and that message, runs the gate again and fast-forwards; with no
+message it merges nothing.
 
 ## Other Project Agents
 

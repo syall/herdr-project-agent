@@ -3,8 +3,7 @@
 Governing principle: the agent may act up to the production gate and cannot pass it.
 The person starts the first task and reviews what comes out. Each phase leaves a file
 in `evidence/<task-id>/` that the next phase reads; the chain is the audit trail.
-These files stay in the evidence folder, not the repo; the change request summarizes
-them and names the task.
+These files stay in the evidence folder, not the repo; the change request describes the change.
 
 | Phase | What happens | Who | Artifact | Gate to leave it |
 |---|---|---|---|---|
@@ -45,7 +44,7 @@ worktree and reads `VERIFY-<job>.md` and `REVIEW-<job>.md`.
 - If a mistake cannot be taken back, it is a deny rule, not a prompt.
 - Separation of duties: the worker that wrote the code never reviews or approves it.
 - An agent fixing code cannot weaken the test for it.
-- Quality and the person's intent are the bar, speed to it comes next: high effort up front, right the first time, then small fixes. Simplest build that meets the spec (KISS, YAGNI); comments describe code; the why goes in the commit and the change request.
+- Quality and the person's intent are the bar, speed to it comes next: high effort up front, right the first time, then small fixes. Simplest build that meets the spec (KISS, YAGNI); comments only where the code cannot say it; the why goes, briefly, in the commit and the change request.
 - Every worker's output ends as a change request with the same CI checks.
 - Add workers only while review keeps up.
 - Worker places and their limits are the space's settings (`space.json`); the person's start order only says which ready job starts first.

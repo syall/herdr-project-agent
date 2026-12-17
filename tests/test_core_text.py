@@ -477,9 +477,9 @@ class Worker(unittest.TestCase):
         for sentence in ("Then implement in one pass, right the first time: the simplest thing that meets the spec, "
                          "the plan and the person's words in `intent.md` (KISS, YAGNI): no option, layer, fallback or "
                          "generality no requirement asks for.",
-                         "Code comments say what the code does and why, in its own terms: no task, round, finding, "
-                         "rule or card ids, no history ('was', 'now', 'round 2'); the why goes in the commit body and "
-                         "the change request; new and changed lines only.",
+                         "Comment only what the code cannot say (a non-obvious constraint, a safety invariant), with "
+                         "no ids or history (`t-123`, 'was', 'round 2'); the why goes, briefly, in the commit; new and "
+                         "changed lines only.",
                          "Before you report, run on your own diff each verification point of `plan.md`, the spec's "
                          "hostile cases and every `probe-*` file in the evidence folder; record each, with command and "
                          "result, under 'Self-check' in `FINDINGS.md`."):
@@ -498,9 +498,9 @@ class Worker(unittest.TestCase):
         roles = flat(self.raw[self.raw.index("## Roles"):self.raw.index("## Verification")])
         reviewer = roles[roles.index("- **reviewer:**"):roles.index("- **check**")]
         self.assertIn("Flag needless complexity (code no requirement needs, a layer with one caller, speculative "
-                      "generality) and task context in new or changed comments (`t-123`, `round 2`, \"was X, now Y\"; "
-                      "not in unchanged lines, data, test inputs or commit messages): a Nit, or a Recorded limit if it "
-                      "adds untested branches.", reviewer)
+                      "generality) and new or changed comments that restate the code, narrate a fix or carry task "
+                      "context (`t-123`, \"was X, now Y\"; not in unchanged lines, data or test inputs): a Nit, or a "
+                      "Recorded limit if it adds untested branches.", reviewer)
 
     def test_t017_j2fix_m2_handoff_tier(self):  # REVIEW J2 M2, AC6.2
         self.assertIn("Your handoff names the task id, the goal, the tier, your role, the scope, the evidence folder "
@@ -621,7 +621,8 @@ class Sdlc(unittest.TestCase):  # t-017 J1 (R1)
         text = flat(read("runtime", "core", "sdlc.md"))
         self.assertIn("- Quality and the person's intent are the bar, speed to it comes next: high effort up front, "
                       "right the first time, then small fixes. Simplest build that meets the spec (KISS, YAGNI); "
-                      "comments describe code; the why goes in the commit and the change request.", text)
+                      "comments only where the code cannot say it; the why goes, briefly, in the commit and the change "
+                      "request.", text)
 
     def test_t017_r1_gate_cell(self):
         text = flat(read("runtime", "core", "sdlc.md"))
@@ -1733,9 +1734,8 @@ SHELL = "Run commands directly or from an array; never from a string variable (z
 RUNS = "Runs go through pa-run without --local; use `pa-run --local` only when a test needs this Mac, and say why."
 COMMITS = ("keep separate commits while you work (failing tests first, then the fix): the checks prove failing-first "
            "with them. A change request or PR is prepared as one commit per package or repository, with the checked "
-           "tree, whose message carries the full description: what changed and why, the task, the checks and their "
-           "result, the Recorded limits. One change request may span several related packages of one "
-           "task.")
+           "tree, whose message is a subject line and a few short bullets of what changed and why: no history, ids, "
+           "checks or Recorded limits. One change request may span several related packages of one task.")
 PREFLIGHT = ("Before starting a verifier, reviewer or check, or `pa-queue add`, run pa-gate for the phases done so far "
              "and get any missing artifact from its owner first; a miss at the review gate is yours, journaled.")
 CARRY = ("Merge queue: a checked change rebased cleanly onto a moved main, with every +/- line the same (range-diff), "
@@ -1743,11 +1743,11 @@ CARRY = ("Merge queue: a checked change rebased cleanly onto a moved main, with 
          "its full-suite pass; else the carry-over check runs the suite, and a high tier change always gets it. "
          "`pa-queue` decides this itself.")
 PUBLISH = ("Workers keep separate commits while they work; a task's change request or PR is published, and a queue "
-           "entry merges, as one commit per package or repository, whose message carries the full description (what "
-           "changed and why, the task, the checks and their result, the Recorded limits); one change request "
-           "may span several related packages of one task. Before `pa-queue add`, write that message to `COMMIT.md` "
-           "(`COMMIT-<job>.md` for a job) in the task's evidence folder yourself, last, after the checks; no worker "
-           "writes it: `pa-queue merge` squashes the entry into one "
+           "entry merges, as one commit per package or repository, whose message is a subject line and a few short "
+           "bullets of what changed and why, with no history or ids (checks and Recorded limits go on the card and "
+           "the merge report); one change request may span several related packages of one task. Before "
+           "`pa-queue add`, write that message to `COMMIT.md` (`COMMIT-<job>.md` for a job) in the task's evidence "
+           "folder yourself, last, after the checks; no worker writes it: `pa-queue merge` squashes the entry into one "
            "commit with the checked tree and that message, runs the gate again and fast-forwards; with no message it "
            "merges nothing.")
 CONSOLIDATE = ("When open or parked tasks overlap, you may consolidate them: one carries all requirements, the others "
@@ -1938,6 +1938,43 @@ class T218DoneWhen(unittest.TestCase):  # a definition of done the checks judge 
         self.assertIn("at any time:\n  - `hc send <t> \"<update>\"`: new information", update)
         self.assertIn("\n  - One prompt is an exception: Claude Code's folder trust prompt.", update)
         self.assertIn("\n  Journal every update you send, with the task and the reason.\n", update)
+
+class CommitAndCommentText(unittest.TestCase):
+    """Commit and change request text is a short description of the change; comments only where the code cannot
+    say it."""
+    CORE = ("orchestrator.md", "worker.md", "sdlc.md")
+
+    def setUp(self):
+        self.raw = {name: read("runtime", "core", name) for name in self.CORE}
+        self.text = {name: flat(raw) for name, raw in self.raw.items()}
+
+    def test_no_history_asked_in_messages(self):
+        for name, text in self.text.items():
+            for old in ("full description", "the task, the checks and their result", "and names the task", "commit body"):
+                with self.subTest(name=name, old=old):
+                    self.assertNotIn(old, text)
+
+    def test_message_shape_and_where_limits_go(self):
+        orch = self.raw["orchestrator.md"]
+        start = orch.index("Merge queue:")
+        merge = flat(orch[start:orch.index("\n\n", start)])
+        self.assertIn("a subject line and a few short bullets of what changed and why, with no history or ids (checks "
+                      "and Recorded limits go on the card and the merge report)", merge)
+        worker = self.text["worker.md"]
+        self.assertIn("a subject line and a few short bullets of what changed and why: no history, ids, checks or "
+                      "Recorded limits.", worker[worker.index("- **Commits:**"):])
+        for name, text in self.text.items():
+            with self.subTest(name=name):
+                self.assertIsNone(re.search(r"\b1,?200\b", text))
+
+    def test_comments_only_where_code_cannot_say(self):
+        worker = self.text["worker.md"]
+        build = worker[worker.index("- **build:**"):worker.index("- **verifier:**")]
+        self.assertIn("Comment only what the code cannot say (a non-obvious constraint, a safety invariant)", build)
+        reviewer = worker[worker.index("- **reviewer:**"):worker.index("- **check**")]
+        self.assertIn("comments that restate the code, narrate a fix or carry task context", reviewer)
+        self.assertIn("comments only where the code cannot say it; the why goes, briefly, in the commit and the change "
+                      "request.", self.text["sdlc.md"])
 
 
 if __name__ == "__main__":

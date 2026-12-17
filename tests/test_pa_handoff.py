@@ -638,9 +638,9 @@ class FixEveryFinding(Base):
 
 
 class RightFirstTime(Base):
-    """The fix handoff asks for the builder's self-check; every review step flags needless complexity and task
-    context in new comments."""
-    LINE = "flag needless complexity and task context in new comments (worker.md reviewer role)"
+    """The fix handoff asks for the builder's self-check; every review step flags needless complexity and comments
+    that restate the code, narrate a fix or carry task context."""
+    LINE = "flag needless complexity and comments that restate the code, narrate a fix or carry task context (worker.md reviewer role)"
 
     def test_fix_has_self_check(self):
         full = git(self.wt, "rev-parse", "HEAD")

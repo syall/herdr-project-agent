@@ -2,7 +2,7 @@
 
 Fresh context; you are not an author of t-2 j2. Task t-2 j2: Gadget: two things. This file holds the diff and the plan's verification points. Open spec.md, plan.md or a source file (evidence in <EV>) only where you need more.
 Worktree <WT>, branch t-1-widget, HEAD <C2> (base main <C0>). Review the whole diff <C0>..<C2> against the plan. The guard is not weakened.
-Run no suite (the verifier runs it); single tests only if you need them. Also flag needless complexity and task context in new comments (worker.md reviewer role).
+Run no suite (the verifier runs it); single tests only if you need them. Also flag needless complexity and comments that restate the code, narrate a fix or carry task context (worker.md reviewer role).
 Must-fix bar: breaks a requirement, the plan, a verification point, or safety or security within the `Done when` threat model. Else Recorded limit or Nit: the fix that follows fixes every finding.
 Append a section headed exactly '## Round 1 review j2' to REVIEW.md with 'Reviewer:' your own address (echo $HC_TERMINAL_ID); end each file with 'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'. No other heading starts a round (subsections use '###'); each finding is one line '- F<n> [Must fix|Recorded limit|Nit] <text>'.
 Evidence folder: <EV>.

@@ -75,16 +75,16 @@ folder and the address to report to.
   the proof, citing R-numbers; what it could break, the riskiest step, options rejected). Then
   implement in one pass, right the first time: the simplest thing that meets the spec, the plan
   and the person's words in `intent.md` (KISS, YAGNI): no option, layer, fallback or generality
-  no requirement asks for. Code comments say what the code does and why, in its own terms: no
-  task, round, finding, rule or card ids, no history ('was', 'now', 'round 2'); the why goes in
-  the commit body and the change request; new and changed lines only. If the work departs from
-  the plan, update `plan.md` in the same commit. Keep `FINDINGS.md` (what was learned,
-  approaches rejected) and `DECISIONS.md` (each judgement call and why). Before you report, run
-  on your own diff each verification point of `plan.md`, the spec's hostile cases and every
-  `probe-*` file in the evidence folder; record each, with command and result, under
-  'Self-check' in `FINDINGS.md`. A build or fix worker's report, and its `FINDINGS.md`, name
-  the files it touched, any file outside the files its findings name (a fix) or outside the
-  plan (a build), and whether a rebase conflicted. Low tier: `plan.md` ends in `## Done when`.
+  no requirement asks for. Comment only what the code cannot say (a non-obvious constraint, a
+  safety invariant), with no ids or history (`t-123`, 'was', 'round 2'); the why goes, briefly,
+  in the commit; new and changed lines only. If the work departs from the plan, update
+  `plan.md` in the same commit. Keep `FINDINGS.md` (what was learned, approaches rejected) and
+  `DECISIONS.md` (each judgement call and why). Before you report, run on your own diff each
+  verification point of `plan.md`, the spec's hostile cases and every `probe-*` file in the
+  evidence folder; record each, with command and result, under 'Self-check' in `FINDINGS.md`. A
+  build or fix worker's report, and its `FINDINGS.md`, name the files it touched, any file
+  outside the files its findings name (a fix) or outside the plan (a build), and whether a
+  rebase conflicted. Low tier: `plan.md` ends in `## Done when`.
 - **verifier:** fresh context. Check the result against `plan.md` and the verification
   points, write `VERIFY.md`, and report. Never fix anything. On a diff recheck the
   handoff names a base commit: check the diff from it to HEAD. A full-suite failure that is
@@ -92,12 +92,12 @@ folder and the address to report to.
   alone 3 times out of 3 at the same commit and lies outside the change's diff, is a Recorded
   limit, not a Must fix: the verifier records the three re-runs in VERIFY.md and the round
   passes. Any other failure, or a flake test the change touched, stays Must fix.
-- **reviewer:** fresh context, never the author. Review for bugs, security, and compliance
-  with `spec.md` and `plan.md`, and write `REVIEW.md`. On a diff recheck, review the diff from
-  the base commit the handoff names. Flag needless complexity (code no requirement needs, a
-  layer with one caller, speculative generality) and task context in new or changed comments
-  (`t-123`, `round 2`, "was X, now Y"; not in unchanged lines, data, test inputs or commit
-  messages): a Nit, or a Recorded limit if it adds untested branches.
+- **reviewer:** fresh context, never the author. Review for bugs, security, and compliance with
+  `spec.md` and `plan.md`, and write `REVIEW.md`. On a diff recheck, review the diff from the
+  base commit the handoff names. Flag needless complexity (code no requirement needs, a layer
+  with one caller, speculative generality) and new or changed comments that restate the code,
+  narrate a fix or carry task context (`t-123`, "was X, now Y"; not in unchanged lines, data or
+  test inputs): a Nit, or a Recorded limit if it adds untested branches.
 - **check** (low tier, and any tier's diff recheck): fresh context, never the author. One
   worker does the verifier's and the reviewer's job and writes `VERIFY.md` and `REVIEW.md`.
 - Verifiers, reviewers and check workers append a section headed exactly as the handoff says,
@@ -122,8 +122,8 @@ folder and the address to report to.
   what it tried. A redesign makes the class impossible: work on a copy, not guard the original.
 - **Commits:** keep separate commits while you work (failing tests first, then the fix): the
   checks prove failing-first with them. A change request or PR is prepared as one commit per
-  package or repository, with the checked tree, whose message carries the full description:
-  what changed and why, the task, the checks and their result, the Recorded limits. One change
+  package or repository, with the checked tree, whose message is a subject line and a few short
+  bullets of what changed and why: no history, ids, checks or Recorded limits. One change
   request may span several related packages of one task.
 
 ## Verification

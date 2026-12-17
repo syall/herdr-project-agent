@@ -89,7 +89,7 @@ BREAKS_BUILD = "a requirement, the plan, a verification point, " + THREAT
 MUST_COUNT = r"must fix\s*\((\d+)\)"  # a verdict's count, read in any case
 ENDING = "'Checked: <full HEAD id>' and 'Verdict: pass' or 'Verdict: must fix (<n>)'"
 REVIEWER = "'Reviewer:' your own address (echo $HC_TERMINAL_ID)"
-SIMPLE = "flag needless complexity and task context in new comments (worker.md reviewer role)"
+SIMPLE = "flag needless complexity and comments that restate the code, narrate a fix or carry task context (worker.md reviewer role)"
 
 
 class Refused(Exception):
