@@ -1905,7 +1905,8 @@ export default class ProjectAgent extends View {
           ];
         }))))
       .when(view === "queue", (el) => el.child(renderQueue(t, queue, { top: renderReviews(t, reviews, { run: this.reviewsRun[space.id], platform: window()?.platform,
-          onRefresh: (cx) => { this.reviewsRefresh(space, cx); cx.notify(); }, onOpen: (url, cx) => this.openLink(url, cx), onTask: (task, cx) => this.costs.openTask(space, task, cx) }),
+          onRefresh: (cx) => { this.reviewsRefresh(space, cx); cx.notify(); }, onOpen: (url, cx) => this.openLink(url, cx), onTask: (task, cx) => this.costs.openTask(space, task, cx),
+          cards: this.cardsFor === space.id ? this.cards.filter((c) => c.card?.status === "open" && !this.mark(space, c)) : null, onCard: (id, cx) => this.showCard(id, cx) }),
         isLive: (a) => terminals().some((x) => x.address === onMachine(a) && x.state === "live"), onWorker: (a) => this.showAgent(onMachine(a)),
         statusOf: (a) => terminals().find((x) => x.address === onMachine(a) && x.state === "live")?.status ?? null, onTask: (task, cx) => this.costs.openTask(space, task, cx), // t-154: the worker dot; a task link (Costs's "project-agent.show")
         evidence: data.evidence, onFile: (task, file) => this.showEvidence(space, task, file), // t-084: worker and evidence links

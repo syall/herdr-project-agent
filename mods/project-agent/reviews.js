@@ -19,8 +19,10 @@ export const RUN_SCRIPT = 'exec pa-reviews refresh "$HOME/$1"';
 
 const obj = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
 const list = (x) => (Array.isArray(x) ? x : []);
+// The first n code units, less a high surrogate left at the end, so no character is cut in half.
+const cut = (s, n) => s.slice(0, n).replace(/[\ud800-\udbff]$/, "");
 // Shown text: store.js unformat, cut to n.
-const clean = (s, n) => unformat(s).slice(0, n);
+const clean = (s, n) => cut(unformat(s), n);
 const count = (x) => (Number.isInteger(x) && x >= 0 ? x : null);
 const when = (s) => (typeof s === "string" && Number.isFinite(Date.parse(s)) ? s : null);
 
@@ -149,9 +151,27 @@ export function reviewRows(r, tasks, cr = null) {
 // The reviews of one task, for its card: [{ key, row }] (row null: not read yet). Pure.
 export const reviewsOf = (rows, taskId) => (rows?.byTask?.get(taskId) ?? []).map((key) => ({ key, row: rows.all.get(key) ?? null }));
 
+export const CARDS_SHOWN = 5;
+// The open decision cards of a row's linked tasks (reviews.json-only task ids bring none), from the panel's open,
+// unanswered card entries [{ id, card }]: { items: [{ id, text }] (at most CARDS_SHOWN, in input order), more }. Pure.
+export function cardsOfRow(row, cards) {
+  const ids = new Set(list(row?.tasks).filter((x) => x?.linked).map((x) => x.id));
+  const named = (c) => [c.task, ...list(c.tasks), ...(c.kind === "queue" && obj(c.queue) ? list(c.queue.entries).map((x) => (obj(x) ? x.task : null)) : [])]
+    .some((x) => typeof x === "string" && ids.has(x));
+  const hits = list(cards).filter((e) => obj(e?.card) && e.card.status === "open" && named(e.card));
+  // NEL and U+001C-U+001F part lines or fields (as store.js firstLine) but are not \s; collapsing again after unformat
+  // keeps one space where a dropped character sat between two.
+  const words = (q) => unformat(q.replace(/[\s\u0085\x1c-\x1f]+/g, " ")).replace(/\s+/g, " ").trim();
+  const text = (e) => {
+    const q = typeof e.card.question === "string" ? cut(words(e.card.question), TITLE_MAX).trimEnd() : "";
+    return `Needs your decision: ${q || `a card with no question (${clean(String(e.id), 64)})`} →`;
+  };
+  return { items: hits.slice(0, CARDS_SHOWN).map((e) => ({ id: e.id, text: text(e) })), more: Math.max(0, hits.length - CARDS_SHOWN) };
+}
+
 export const reviewsNotInstalled = (machine) => (machine ? `pa-reviews is not installed on ${machine}; run pa-sync --on ${machine}.` : "pa-reviews is not installed here; run ./install.sh.");
 // The first line that is not blank once cleaned, trimmed and cut to ERROR_MAX (store.js firstLine splits and cleans the lines).
-export const firstLine = (s) => lineOf(s).slice(0, ERROR_MAX).trimEnd();
+export const firstLine = (s) => cut(lineOf(s), ERROR_MAX).trimEnd();
 
 // `pa-reviews refresh <state folder>` on the space's machine (the folder given relative to that machine's home),
 // capped with key reviews:<machine>:<space>. { ok } | { error, missing }: every give-up says so.
@@ -185,7 +205,8 @@ export function reviewLine(t, id, key, row) {
 }
 
 // Draws the section. o: { run: { busy, error } (this space's last pa-reviews run), onRefresh(cx), onOpen(url, cx),
-// onTask(task, cx), platform }. A click opens a link, a task, or starts a run; nothing else.
+// onTask(task, cx), platform, cards (cardsOfRow's input; null: not read yet, no card drawn), onCard(id, cx) }.
+// A click opens a link, a task, a card, or starts a run; nothing else.
 export function renderReviews(t, rows, o = {}) {
   const line = (text, color) => div().text_size(11.5).text_color(color ?? t.muted).child(text);
   const button = (id, label, fn) => div().id(id).flex_none().px(8).h(22).flex().items_center().rounded(6).border(1).border_color(t.border)
@@ -214,7 +235,11 @@ export function renderReviews(t, rows, o = {}) {
       .when(o.platform !== "windows", (b) => b.child(button(`reviews-open-${r.key}`, "Open ↗", (cx) => o.onOpen?.(r.url, cx)))))
     .child(h_flex().gap(6).flex_wrap().items_center().children(r.tasks.map((x, k) => taskLink(t, { id: `reviews-task-${r.key}-${k}`, task: x.id, linked: x.linked, onTask: o.onTask }))))
     .when(Boolean(r.facts), (b) => b.child(line(r.facts ?? "")))
-    .when(Boolean(r.error), (b) => b.child(line(r.error ?? "", t.blocked)).child(line(r.asOf, t.dim)));
+    .when(Boolean(r.error), (b) => b.child(line(r.error ?? "", t.blocked)).child(line(r.asOf, t.dim)))
+    .when(Array.isArray(o.cards), (b) => { const c = cardsOfRow(r, o.cards); return b
+      .children(c.items.map((x, k) => div().id(`reviews-card-${r.key}-${k}`).min_w(0).truncate().text_size(11.5).text_color(t.foreground).cursor_pointer()
+        .px(8).py(2).rounded(6).border(1).border_color(t.blocked).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { cx?.stop_propagation?.(); o.onCard?.(x.id, cx); }).child(x.text)))
+      .when(c.more > 0, (e) => e.child(line(`and ${c.more} more open decisions`, t.dim))); });
   return box.children(rows.open.map(row)).children(rows.closed.map(row))
     .when(rows.closedMore > 0, (b) => b.child(line(`and ${rows.closedMore} earlier`, t.dim)))
     .when(rows.more > 0, (b) => b.child(line(`and ${rows.more} more not read`, t.dim)));

@@ -7591,7 +7591,7 @@ const rvRuns = () => g.__execs.filter(([c, a]) => c === "sh" && /pa-reviews refr
 const rvTool = (reply = { code: 0, stdout: "", stderr: "" }) => (command, args) =>
   (command === "sh" && /pa-reviews refresh/.test(String(args?.[1] ?? "")) ? (typeof reply === "function" ? reply(args) : reply) : undefined);
 // A world with reviews.json (text, or undefined: none), the ledger's tasks, ledger-archive.json's tasks, queue.json (null: none); the Queue view drawn.
-async function reviewsWorld({ reviews, tasks = rvTasks(), archive, queue = twoRepos(), platform, tool = rvTool(), open = true, machine = null } = {}) {
+async function reviewsWorld({ reviews, tasks = rvTasks(), archive, queue = twoRepos(), platform, tool = rvTool(), open = true, machine = null, files = {} } = {}) {
   world({ machine });
   g.__files[`${machine ? `${machine}:.config/herdr-pa` : ":/home/u/.config/herdr-pa"}/profiles/test/profile.json`] = JSON.stringify({ name: "test", reviewLinks: RVLINKS });
   g.__platform = platform;
@@ -7601,6 +7601,11 @@ async function reviewsWorld({ reviews, tasks = rvTasks(), archive, queue = twoRe
   g.__files[`${dir}/ledger.json`] = JSON.stringify({ tasks });
   if (archive) g.__files[`${dir}/ledger-archive.json`] = JSON.stringify({ tasks: archive });
   if (queue !== null) g.__files[`${dir}/queue.json`] = queue; // null: no queue.json
+  for (const [rel, text] of Object.entries(files)) { // files: { "<folder>/<name>": text }, each listed in its folder
+    g.__files[`${dir}/${rel}`] = text;
+    const at = rel.lastIndexOf("/"), folder = `${dir}/${rel.slice(0, at)}`;
+    (g.__ls[folder] ??= []).push(rel.slice(at + 1));
+  }
   const v = await mount(); await settle();
   if (open) { await click(v, "view-queue"); look(v); await settle(); }
   return v;
@@ -8115,6 +8120,155 @@ cases["RV213-23-unformat-spacing"] = async () => { // a tool's shown line: a tab
   const title = "Fix \u{1F468}\u200d\u{1F4BB} flow";
   const rows = RV.reviewRows({ doc: { version: 1, items: [rvCR("CR-123456", { title: `${title}\t2` })] } }, rvTasks(), RV.reviewMatcher({ reviewLinks: RVLINKS }));
   check(rows.all.get("CR-123456")?.title === `${title}2`, `the row's title (got ${JSON.stringify(rows.all.get("CR-123456")?.title)})`);
+};
+
+// ---- t-232: the open decision cards of each Reviews row ----
+const rvCard = (id, extra = {}) => JSON.stringify({ id, status: "open", question: `Q ${id}?`, options: [{ label: "A" }, { label: "B" }], created: "2026-11-16T10:00:00Z", ...extra });
+const rvCards = (list) => Object.fromEntries(list.map(([id, extra, folder = "decisions"]) => [`${folder}/${id}.json`, typeof extra === "string" ? extra : rvCard(id, extra)]));
+const cardItems = (v, key) => Object.keys(look(v).clicks).filter((k) => k.startsWith(`reviews-card-${key}-`));
+
+cases["RV232-1-pure"] = async () => { // R1-R3; H1, H2, H3, H5, H7, H8, H9 on cardsOfRow
+  const RV = await RVM();
+  const row = { key: "CR-1", tasks: [{ id: "t-1", linked: true }, { id: "t-x", linked: false }] };
+  const e = (id, card) => ({ id, card });
+  const ids = (r) => r.items.map((x) => x.id);
+  const has = (card) => ids(RV.cardsOfRow(row, [e("d", { status: "open", question: "Q", ...card })])).length === 1;
+  check(has({ task: "t-1" }) && has({ tasks: ["t-9", "t-1"] }) && has({ kind: "queue", queue: { entries: [{ task: "t-9" }, { task: "t-1" }] } }), "R2: task, tasks and a queue card's later entry match");
+  for (const status of ["Open", "OPEN", " open", "open ", "opened", true, null, undefined])
+    check(!has({ task: "t-1", status }), `H1: status ${JSON.stringify(status)} brings no item`);
+  for (const near of ["t-10", "t-1 ", "T-1", "t-", "", 1, ["t-1"], null]) {
+    check(!has({ task: near }), `H2: task ${JSON.stringify(near)} brings no item`);
+    check(!has({ tasks: [near] }), `H2: tasks entry ${JSON.stringify(near)} brings no item`);
+    check(!has({ kind: "queue", queue: { entries: [{ task: near }] } }), `H2: queue entry task ${JSON.stringify(near)} brings no item`);
+  }
+  check(!has({ tasks: "t-1" }) && !has({ tasks: { 0: "t-1" } }), "H2: tasks not an array brings no item");
+  check(!has({ queue: { entries: [{ task: "t-1" }] } }) && !has({ kind: "queue", queue: { entries: { task: "t-1" } } }) && !has({ kind: "queue", queue: "t-1" }), "H2: not a queue card, or entries not a list, brings no item");
+  check(!has({ task: "t-x" }) && !has({ tasks: ["t-x"] }), "H3: a reviews.json-only task (linked false) brings no card");
+  check(RV.cardsOfRow(row, [e("bad", null), e("bad2", undefined), e("bad3", "x"), { id: "bad4" }]).items.length === 0, "H5: an unreadable entry brings no item, no throw");
+  check(RV.cardsOfRow({ key: "CR-1", tasks: [] }, [e("d", { status: "open", task: "t-1" })]).items.length === 0, "a row with no tasks has no item");
+  // R3 / H7: the words.
+  const text = (question, id = "d-7") => RV.cardsOfRow(row, [e(id, { status: "open", task: "t-1", question })]).items[0]?.text;
+  check(text("Merge now?") === "Needs your decision: Merge now? →", `R3 wording (got ${text("Merge now?")})`);
+  check(text("Merge\nnow") === "Needs your decision: Merge now →" && text("a\tb") === "Needs your decision: a b →" && text("  a \r\n\n b  ") === "Needs your decision: a b →", `H7: line breaks and tabs part words (got ${text("Merge\nnow")}, ${text("a\tb")})`);
+  for (const q of [42, { a: 1 }, ["x"], null, undefined, "", "   ", "\n\n", "\u202e\u200b", "\u0007\u001b"])
+    check(text(q) === "Needs your decision: a card with no question (d-7) →", `H7: question ${JSON.stringify(q)} reads as no question (got ${text(q)})`);
+  const long = text("x".repeat(5000));
+  check(long === `Needs your decision: ${"x".repeat(120)} →`, `H7: a 5000-character question cut to 120 (got ${long?.length})`);
+  check(text("a\u001b[31mred\u202eb\u0000c") === "Needs your decision: a[31mredbc →", `H7: ESC, control and format characters dropped (got ${JSON.stringify(text("a\u001b[31mred\u202eb\u0000c"))})`);
+  check(!/[\p{Cc}\p{Cf}]/u.test(text("a\u001b\u202e\u2066b\u00ad")), "H7: nothing drawn for control or format characters");
+  // H8: odd ids are kept as the entry's id; the no-question line shows the id cleaned and cut.
+  const odd = RV.cardsOfRow(row, [e("../x y", { status: "open", task: "t-1", question: "" })]).items[0];
+  check(odd.id === "../x y" && odd.text === "Needs your decision: a card with no question (../x y) →", `H8: the entry's own id (got ${JSON.stringify(odd)})`);
+  const longId = RV.cardsOfRow(row, [e(`d${"z".repeat(500)}\u202e`, { status: "open", task: "t-1" })]).items[0];
+  check(longId.text.length < 140 && !longId.text.includes("\u202e"), `H8: a long id is cut and cleaned in the words (got ${longId.text.length})`);
+  // H9: once per card; at most 5, then the rest counted, in input order.
+  const twice = RV.cardsOfRow({ key: "CR-1", tasks: [{ id: "t-1", linked: true }, { id: "t-2", linked: true }] },
+    [e("d-a", { status: "open", task: "t-1", tasks: ["t-2"] }), e("d-b", { status: "open", kind: "queue", queue: { entries: [{ task: "t-1" }, { task: "t-2" }] } })]);
+  check(JSON.stringify(ids(twice)) === JSON.stringify(["d-a", "d-b"]) && twice.more === 0, `H9: a card naming two of the row's tasks once (got ${JSON.stringify(twice)})`);
+  const seven = RV.cardsOfRow(row, Array.from({ length: 7 }, (_, i) => e(`d-${i}`, { status: "open", task: "t-1" })));
+  check(JSON.stringify(ids(seven)) === JSON.stringify(["d-0", "d-1", "d-2", "d-3", "d-4"]) && seven.more === 2, `H9: seven cards: five items and 2 more (got ${JSON.stringify(ids(seven))}, ${seven.more})`);
+};
+
+cases["RV232-2-row"] = async () => { // R1, R2, R3, R6: the row shows its open cards; H3, H4, H5, H9 in the panel
+  const archive = [{ id: "t-9", title: "Nine", state: "done", updated: "2027-01-01T00:00:00Z", changeRequest: { id: "CR-999999" } }];
+  const reviews = rvDoc([rvCR("CR-123456", { tasks: ["t-1", "t-x"] }), rvPR("Owner", "Repo", 12), rvCR("CR-999999", { tasks: ["t-9"], state: "merged" })]);
+  const files = rvCards([
+    ["d-1", { task: "t-1", question: "Merge\nCR-123456 now?" }],
+    ["d-2", { kind: "queue", task: "t-5", queue: { entries: [{ task: "t-5" }, { task: "t-1" }] }, question: "Push the queue?" }],
+    ["d-3", { task: "t-1", status: "answered", answer: "A", question: "Answered one?" }],
+    ["d-4", "{not json"],
+    ["d-5", { task: "t-x", question: "Only reviews.json names t-x?" }],
+    ["d-6", { task: "t-9", question: "About the archived task?" }],
+    ["d-7", { task: "t-1", question: "Archived folder?" }, "decisions-archive"],
+    ["d-8", { task: "t-1", tasks: ["t-1"], question: "Twice named?" }],
+  ]);
+  const v = await reviewsWorld({ reviews, archive, files });
+  const { text, clicks } = look(v);
+  check(text.includes("Needs your decision: Merge CR-123456 now? →") && text.includes("Needs your decision: Push the queue? →") && text.includes("Needs your decision: Twice named? →"),
+    `R1/R3: the row's open cards in plain words (got ${text.slice(0, 1500)})`);
+  check(JSON.stringify(cardItems(v, "CR-123456")) === JSON.stringify(["reviews-card-CR-123456-0", "reviews-card-CR-123456-1", "reviews-card-CR-123456-2"]), `three items on the CR row, the twice-named card once (H9) (got ${cardItems(v, "CR-123456")})`);
+  check(!text.includes("Answered one?") && !text.includes("Only reviews.json names t-x?") && !text.includes("Archived folder?"), "an answered card, a reviews.json-only task (H3) and decisions-archive/ (H4) bring no item");
+  check(v.cards.some((c) => c.id === "d-4" && !c.card), "H5: the unreadable card is loaded as unreadable, and brings no item (counted above)");
+  check(text.includes("Needs your decision: About the archived task? →") && cardItems(v, "CR-999999").length === 1, `R1: a closed row of an archived task shows its card (got ${cardItems(v, "CR-999999")})`);
+  check(cardItems(v, "owner/repo#12").length === 0, "a row with no open card shows none");
+  // R6: the rest of the row as before.
+  check(Boolean(clicks["reviews-open-CR-123456"]) && Boolean(clicks["reviews-task-CR-123456-0"]) && text.includes("Review CR-123456") && text.includes("approvals 1/2"), "R6: Open, task links and facts unchanged");
+  const at = text.indexOf("Needs your decision: Merge CR-123456 now? →");
+  check(at > text.indexOf("Review CR-123456") && at < text.indexOf("Pull 12"), "the cards drawn in their own row");
+  // H9 in the panel: seven cards, five items and the line.
+  const many = rvCards(Array.from({ length: 7 }, (_, i) => [`d-${i}`, { task: "t-1", question: `Card ${i}?` }]));
+  const w = await reviewsWorld({ reviews, archive, files: many });
+  const order = w.cards.map((c) => c.card?.question), shownQs = order.filter((q) => textOf(w).includes(`Needs your decision: ${q} →`));
+  check(cardItems(w, "CR-123456").length === 5 && textOf(w).includes("and 2 more open decisions") && JSON.stringify(shownQs) === JSON.stringify(order.slice(0, 5)),
+    `H9: the first five in this.cards order and "and 2 more open decisions" (got ${cardItems(w, "CR-123456")}; ${textOf(w).slice(0, 900)})`);
+  const firstAt = (q) => textOf(w).indexOf(`Needs your decision: ${q} →`);
+  check(shownQs.every((q, i) => i === 0 || firstAt(shownQs[i - 1]) < firstAt(q)), "drawn in this.cards order");
+};
+
+cases["RV232-3-click"] = async () => { // R4, H8, H11: a click opens the card in Decisions, and nothing else
+  const files = rvCards([["d-0", { task: "t-1", question: "First?" }], ["d..x_odd", { task: "t-1", question: "Odd id?" }]]); // the loader takes [A-Za-z0-9_.-] names only
+  const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), files });
+  check(JSON.stringify(cardItems(v, "CR-123456")) === JSON.stringify(["reviews-card-CR-123456-0", "reviews-card-CR-123456-1"]), `H8: element ids are the row key and index (got ${cardItems(v, "CR-123456")})`);
+  const execs = g.__execs.length, writes = g.__writes.length, hcs = g.__hcs.length, shown = JSON.stringify(g.__shared["project-agent.show"] ?? null);
+  const calls = []; const real = v.showCard.bind(v); v.showCard = (id, c) => { calls.push(id); return real(id, c); };
+  let stopped = 0; const ccx = stubs.makeCx({ stop_propagation() { stopped++; } });
+  const k = v.cards.filter((c) => c.card?.status === "open").findIndex((c) => c.id === "d..x_odd");
+  check(k >= 0, "the odd id is loaded");
+  look(v).clicks[`reviews-card-CR-123456-${k}`](null, ccx); await settle();
+  check(JSON.stringify(calls) === JSON.stringify(["d..x_odd"]), `H11: exactly one showCard with the entry's id (got ${JSON.stringify(calls)})`);
+  check(stopped >= 1, "R4: the click stops at the item");
+  check(v.view === "decisions" && v.spotlight === "d..x_odd", `R4: the Decisions view with the card spotlighted (got ${v.view}, ${v.spotlight})`);
+  check(g.__execs.length === execs && g.__writes.length === writes && g.__hcs.length === hcs, `H11: no exec, write or hc (execs ${JSON.stringify(g.__execs.slice(execs))}, writes ${JSON.stringify(g.__writes.slice(writes))})`);
+  check(JSON.stringify(g.__shared["project-agent.show"] ?? null) === shown, "H11: the row's task link not triggered");
+  check(JSON.parse(g.__files[`:${DIR}/decisions/d-0.json`]).status === "open", "the card file untouched");
+};
+
+cases["RV232-4-marked"] = async () => { // H6: a card answered here or in another window, still open on disk, is off the row
+  const files = rvCards([["d-0", { task: "t-1", question: "Mine?" }], ["d-1", { task: "t-1", question: "Theirs?" }], ["d-2", { task: "t-1", question: "Still open?" }]]);
+  const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), files });
+  check(cardItems(v, "CR-123456").length === 3, "three before any answer");
+  v.sent[`${S}\0d-0`] = { label: "A", note: null, at: g.__now, state: "saving" };
+  g.__shared["project-agent.answering"] = { [`${S}\0d-1`]: { by: "other-window", label: "B", at: g.__now } };
+  const text = textOf(v);
+  check(!text.includes("Mine?") && !text.includes("Theirs?") && text.includes("Needs your decision: Still open? →") && cardItems(v, "CR-123456").length === 1,
+    `H6: marked here and elsewhere are off the row (got ${text.slice(0, 1200)})`);
+  check(JSON.parse(g.__files[`:${DIR}/decisions/d-0.json`]).status === "open" && JSON.parse(g.__files[`:${DIR}/decisions/d-1.json`]).status === "open", "both still open on disk");
+};
+
+cases["RV232-5-unread"] = async () => { // R5, H10: before this space's cards are read, the rows draw with no card items
+  const RV = await RVM(), th = stubs.theme();
+  const rows = RV.reviewRows({ doc: JSON.parse(rvDoc([rvCR("CR-123456")])) }, rvTasks(), RV.reviewMatcher({ reviewLinks: RVLINKS }));
+  const entry = { id: "d-0", card: { status: "open", task: "t-1", question: "Read?" } };
+  const unread = stubs.inspect(RV.renderReviews(th, rows, { cards: null })), read = stubs.inspect(RV.renderReviews(th, rows, { cards: [entry] }));
+  check(unread.text.includes("Review CR-123456") && !unread.text.includes("Needs your decision") && !unread.text.includes("more open decisions"), `R5: cards null: the row, no card item (got ${unread.text})`);
+  check(read.text.includes("Needs your decision: Read? →"), `cards read: the item (got ${read.text})`);
+  check(stubs.inspect(RV.renderReviews(th, rows, {})).text === unread.text, "no cards option: as today");
+  const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), files: rvCards([["d-0", { task: "t-1", question: "Mine?" }]]) });
+  check(cardItems(v, "CR-123456").length === 1, "read: one item");
+  v.cardsFor = null;
+  check(cardItems(v, "CR-123456").length === 0 && textOf(v).includes("Review CR-123456"), "H10: cards not read (cardsFor null): the row and no item");
+  v.cardsFor = "another-space";
+  check(cardItems(v, "CR-123456").length === 0, "H10: another space's cards never drawn on this space's rows");
+};
+
+cases["RV232-6-words"] = async () => { // R3, H7: every separator parts words, one space between them, no character cut in half
+  const RV = await RVM();
+  const row = { key: "CR-1", tasks: [{ id: "t-1", linked: true }] };
+  const text = (question, id = "d-7") => RV.cardsOfRow(row, [{ id, card: { status: "open", task: "t-1", question } }]).items[0]?.text;
+  const say = (q) => `Needs your decision: ${q} →`;
+  for (const sep of ["\u0085", "\x1c", "\x1d", "\x1e", "\x1f", "\v", "\f", "\u2028", "\u2029", "\u00a0", "\u3000", "\r\u0085\x1f"])
+    check(text(`Merge${sep}now`) === say("Merge now"), `H7: separator ${JSON.stringify(sep)} parts the words (got ${JSON.stringify(text(`Merge${sep}now`))})`);
+  for (const mid of ["\u202e", "\u200b", "\u0007", "\u001b", "\u00ad", "\u2066\u2069", "\u202e \u0085 \u200b"])
+    check(text(`a ${mid} b`) === say("a b"), `H7: a dropped character between spaces leaves one space (got ${JSON.stringify(text(`a ${mid} b`))})`);
+  const lone = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+  const emoji = "\u{1F600}";
+  check(text("x".repeat(119) + emoji) === say("x".repeat(119)), `cut at 120: an astral character is not cut in half (got ${JSON.stringify(text("x".repeat(119) + emoji).slice(-6))})`);
+  check(text("x".repeat(118) + emoji + "y") === say("x".repeat(118) + emoji), "cut at 120: a whole astral character that fits is kept");
+  check(!lone.test(text("", `d${"z".repeat(62)}${emoji}`)), "the no-question id cut at 64 keeps no half character");
+  const rows = RV.reviewRows({ doc: { version: 1, items: [rvCR("CR-123456", { title: "x".repeat(119) + emoji, error: "e".repeat(159) + emoji })] } }, rvTasks(), RV.reviewMatcher({ reviewLinks: RVLINKS }));
+  const r = rows.all.get("CR-123456");
+  check(r.title === "x".repeat(119) && r.error === "e".repeat(159), `clean: a title or error cut keeps no half character (got ${JSON.stringify(r.title?.slice(-4))}, ${JSON.stringify(r.error?.slice(-4))})`);
+  check(RV.firstLine("f".repeat(159) + emoji) === "f".repeat(159), "firstLine cut at 160 keeps no half character");
 };
 
 // ---- t-097 J2: the person's task order and the category moves in the Tasks tab ----
