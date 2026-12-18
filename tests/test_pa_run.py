@@ -775,8 +775,8 @@ class R13Docs(unittest.TestCase):
         for name in ("worker.md", "sdlc.md"):
             text = self.read("runtime", "core", name)
             self.assertIn("pa-run -- ", text, name)
-            self.assertIn("--commit <base> --overlay", text, name)
             self.assertIn("pa-run --local", text, name)
+        self.assertIn("--commit <base> --overlay", self.read("runtime", "core", "worker.md"))
 
     def test_r13b_readme_names_suite_fallback(self):
         text = self.read("README.md")

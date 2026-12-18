@@ -760,7 +760,7 @@ class X18Docs(unittest.TestCase):
         for name in ("worker.md", "sdlc.md"):
             text = self.read("runtime", "core", name)
             self.assertIn("another machine", text, name)
-            self.assertIn("pa-full-suite --local", text, name)
+            self.assertIn("pa-full-suite", text, name)  # its flags, --local too, are its --help (x18c)
 
     def test_x18b_readme_names_the_key_with_an_invented_machine(self):
         text = self.read("README.md")

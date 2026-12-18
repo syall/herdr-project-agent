@@ -204,6 +204,7 @@ class Plan(Planned):
         code, out, err = self.plan()
         self.assertEqual(code, 0, err)
         self.assertIn(CARD, out)
+        self.assertIn(os.path.join("core", "reference", "push.md") + " before you act on this card or its answer.", out)  # the procedure the core points to
         c = self.card()
         for key in ("id", "task", "kind", "question", "context", "options", "evidence", "recommendation", "status", "answer",
                     "note", "created", "answered", "push"):

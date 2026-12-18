@@ -114,6 +114,11 @@ ARCHIVE = "decisions-archive"
 ARCHIVE_DAYS = 14
 
 
+def reference_line(name):
+    """The line a tool prints with a card: the core reference file to read before acting on it."""
+    return "Read {} before you act on this card or its answer.".format(os.path.join(ROOT, "core", "reference", name))
+
+
 def card_file(directory, card_id):
     """Where card `card_id` is: decisions/<id>.json, else decisions-archive/<id>.json if only that exists."""
     live = os.path.join(directory, "decisions", card_id + ".json")
@@ -382,7 +387,8 @@ def layered(p, role, directory=None, agent=None):
     context = read_text(os.path.join(p["_folder"], "context.md")).strip()
     facts = ["# This setup",
              "- Profile: {}. Its data: {}".format(p["name"], os.path.join(p["_folder"], "profile.json")),
-             "- Core files: {} (orchestrator.md, worker.md, sdlc.md)".format(os.path.join(ROOT, "core")),
+             "- Core files: {} (orchestrator.md, worker.md, sdlc.md; reference/ read when the core names a file)".format(
+                 os.path.join(ROOT, "core")),
              "- " + worker_commands(p)]
     for role_name, model in sorted((p.get("models") or {}).items()):
         facts.append("- Default {} model: {}".format(role_name, model))
@@ -1318,8 +1324,9 @@ def compact_instructions():
 
 START_PACK_BODY = ("Your state is on disk. This is not a new space. Do as orchestrator.md says under 'After a restart "
                    "or a compaction': run `pa-doctor`, read ledger.json, rules.json (every active rule's text), "
-                   "`standing.md`, the last 30 journal lines, the open decisions and `hc ls`; read the reports that came in; take the next step the ledger's `next` "
-                   "sets; start nothing else until asked. If the last hold or resume line in the journal is a hold, "
+                   "`standing.md`, the recent journal, the open decisions and `hc ls`; read the reports that came in; take "
+                   "the next step the ledger's `next` sets, then run the pass as usual. If the last hold or resume line "
+                   "in the journal is a hold, "
                    "start nothing. Your standing notes follow, the person's words in quotes; they stand as said.")
 
 
@@ -2959,11 +2966,10 @@ def launch_command(p, agent, resume, directory, snapshot=False, version=None, pr
         line = active_rules_line(directory) if directory else None  # t-190 R1
         rules = " " + line if line else ""
         argv += ["Your session was restarted. Read your state folder (ledger.json, journal.jsonl, decisions/, "
-                 "rules.json), then say in one line where things stand. Continue where you left off without "
-                 "asking, as orchestrator.md defines it under \"After a restart or a compaction\": read the "
-                 "reports that came in, take the next planned step, and start a fresh worker for a job whose "
-                 "worker stopped. Start nothing else until asked: no new task, no move to a phase that needs "
-                 "the person, no worker for a task with an open card. If the last hold or resume line in the "
+                 "rules.json), then say in one line where things stand. Then continue without asking, as "
+                 "orchestrator.md defines it under \"After a restart or a compaction\": read the reports that "
+                 "came in, take each task's next step, start a fresh worker for a job whose worker stopped, and "
+                 "run the pass as usual. If the last hold or resume line in the "
                  "journal is a hold, start nothing at all until the person says go. `paused` in "
                  "`schedule.json` stops timed passes only; it is not a hold." + rules]
     elif prompt:  # t-041 J4: the fresh context's start prompt, where the resume prompt sits

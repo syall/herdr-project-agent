@@ -1504,7 +1504,7 @@ class J4Prompt(J4Base):  # R10, AC10.1
 
     def test_p2_names_every_file_and_the_hold_rule(self):
         text = pa.fresh_prompt(self.dir, 1, "task-cap", SID)
-        for word in ("`pa-doctor`", "ledger.json", "`standing.md`", "the last 30 journal lines", "the open decisions", "`hc ls`"):
+        for word in ("`pa-doctor`", "ledger.json", "`standing.md`", "the recent journal", "the open decisions", "`hc ls`"):
             self.assertIn(word, text)
         hold = "If the last hold or resume line in the journal is a hold, start nothing"
         self.assertIn(hold, text)
@@ -1512,7 +1512,9 @@ class J4Prompt(J4Base):  # R10, AC10.1
         self.assertIn(hold, " ".join(argv))
         core = " ".join(load_text(os.path.join(HERE, "..", "runtime", "core", "orchestrator.md")).split())
         self.assertIn("is a hold, start nothing", core)
-        self.assertIn("A fresh context counts as a restart: continue without asking exactly as after a restart", core)
+        self.assertIn("or started in a fresh context by the launcher", core)
+        self.assertIn("Then continue without asking", core)
+        self.assertNotIn("start nothing else until asked", pa.START_PACK_BODY)
 
     def test_p3_head(self):
         today = time.strftime("%Y-%m-%d", time.gmtime())

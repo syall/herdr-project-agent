@@ -1954,6 +1954,7 @@ def cmd_card(args):
         ctx.event("card", chosen[0][0], card=cid, entries=[{"task": e["task"], "job": e.get("job")} for e, _n in chosen])
         save(ctx, data, rec)
     print("{} opened: {} ({})".format(cid, card["question"], ", ".join(tasks)))
+    print(pa.reference_line("push.md"))
     return 0
 
 

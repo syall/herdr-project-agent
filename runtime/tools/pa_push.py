@@ -1723,6 +1723,7 @@ def cmd_plan(args):
         return 1
     print("{} opened: {}.{} The person answers it in the panel.".format(
         card["id"], card["question"], " It replaces {}, now withdrawn.".format(replaced) if replaced else ""))
+    print(pa.reference_line("push.md"))
     return 0
 
 

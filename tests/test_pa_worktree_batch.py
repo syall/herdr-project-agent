@@ -116,6 +116,7 @@ class CheckSide(Batch):
         self.assertEqual((card["kind"], card["task"], card["status"]), ("worktrees", None, "open"))
         self.assertEqual([(i["task"], i["rule"]) for i in card["items"]], [("t-003", "a"), ("t-004", "a"), ("t-005", "b")])
         self.assertIn("opened card d-wt-batch-1", out)
+        self.assertIn(os.path.join("core", "reference", "worktrees.md") + " before you act on this card or its answer.", out)  # the procedure the core points to
 
     def test_v1_2_one_candidate_single_card(self):
         self.done("t-003")

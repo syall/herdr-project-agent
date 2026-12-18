@@ -432,11 +432,10 @@ class Round3Addition(Round3):
         if argv[-2] == "--settings":  # t-040: the Project Agent's --settings (promptCacheTtl) comes after the prompt
             argv = argv[:-2]
         self.assertEqual(argv[-1], "Your session was restarted. Read your state folder (ledger.json, journal.jsonl, "
-                         "decisions/, rules.json), then say in one line where things stand. Continue where you left "
-                         "off without asking, as orchestrator.md defines it under \"After a restart or a "
-                         "compaction\": read the reports that came in, take the next planned step, and start a fresh "
-                         "worker for a job whose worker stopped. Start nothing else until asked: no new task, no move "
-                         "to a phase that needs the person, no worker for a task with an open card. If the last hold "
+                         "decisions/, rules.json), then say in one line where things stand. Then continue without "
+                         "asking, as orchestrator.md defines it under \"After a restart or a "
+                         "compaction\": read the reports that came in, take each task's next step, start a fresh "
+                         "worker for a job whose worker stopped, and run the pass as usual. If the last hold "
                          "or resume line in the journal is a hold, start nothing at all until the person says go. "
                          "`paused` in `schedule.json` stops timed passes only; it is not a hold.")  # t-034
         self.assertNotIn("Do not start new work until asked.", argv[-1])
@@ -446,10 +445,10 @@ class Round3Addition(Round3):
         here = os.path.dirname(os.path.abspath(__file__))
         with open(os.path.join(here, "..", "runtime", "core", "orchestrator.md"), encoding="utf-8") as f:
             core = " ".join(f.read().split())
-        for clause in ("where you left off without asking",
-                       "Start nothing else until asked: no new task, no move to a phase that needs the person, no "
-                       "worker for a task with an open card.",
-                       "is a hold, start nothing at all until the person says go.",
+        self.assertNotIn("Start nothing else until asked", argv[-1])  # a restart runs the normal pass
+        for clause in ("continue without asking",
+                       "and run the pass as usual.",
+                       "is a hold, start nothing at all until the person says go",
                        "`paused` in `schedule.json` stops timed passes only; it is not a hold."):
             self.assertIn(clause, argv[-1])
             self.assertIn(clause, core)

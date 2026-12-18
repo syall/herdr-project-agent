@@ -7,24 +7,24 @@ These files stay in the evidence folder, not the repo; the change request descri
 
 | Phase | What happens | Who | Artifact | Gate to leave it |
 |---|---|---|---|---|
-| intent | Make the idea concrete and write it down | The person; the orchestrator drafts and asks questions | `intent.md`: problem, outcome, affected users and systems, constraints, open questions | The person accepts it (decision card) |
-| design | Numbered requirements and a design, concerns flagged with owners | A design worker | `spec.md`, ending in `## Done when` | The person accepts it (decision card); high tier also needs a technical lead |
-| plan | No edits. Files that change, order, risks, proof, citing R-numbers | A build worker, planning only | `plan.md` (low tier: with `## Done when`) | The person for high tier (or by rule); otherwise the orchestrator |
+| intent | Make the idea concrete and write it down | The person; the orchestrator drafts and asks questions | `intent.md`: problem, outcome, affected users and systems, constraints, open questions | The orchestrator accepts it; a decision card only when the person's words leave the outcome open |
+| design | Numbered requirements and a design, concerns flagged with owners | A design worker | `spec.md`, ending in `## Done when` | The orchestrator accepts it (or the person, by rule) |
+| plan | No edits. Files that change, order, risks, proof, citing R-numbers | A build worker, planning only | `plan.md` (low tier: with `## Done when`) | The orchestrator (or the person, by rule) |
 | build | Implement in an isolated worktree, usually one pass | Build workers | Code and tests, `FINDINGS.md`, `DECISIONS.md` | Hooks pass and the build is clean |
 | test | Affected tests until green; the full suite once per round (the verifier's run; high tier, the builder's too) | Build workers, then a verifier, or for low tier a `check` worker; from the second round, at any tier, one `check` worker on the fix's diff unless Rounds asks for a full check | `build.log`, test output, `VERIFY.md` | All verification points pass, full suite passed once, verifier finds no mismatch with `plan.md` |
-| review | A different worker reviews; then the change request's CI checks | A reviewer, never the author | `REVIEW.md`, the draft change request link and its check results | Every Must fix fixed or a Recorded limit (see Rounds), checks green, then the person approves publishing (decision card: it lists the Recorded limits) |
-| release | Merge and deploy through the release pipeline | The person | Change request, merge and pipeline links | Always the person's. Agents prepare it and stop. For a repository on the person's push allowlist, the person's Push answer on a push card performs the push (`pa-push-main`), or, under the person's standing permission to merge and push in `push-allow.json`, the Project Agent through the push tool's `--standing` run |
+| review | A different worker reviews; then the change request's CI checks | A reviewer, never the author | `REVIEW.md`, the draft change request link and its check results | Every Must fix fixed or a Recorded limit (see Rounds), checks green, then the person approves publishing (decision card: it lists the Recorded limits), or, for a merge-queue entry, the person's standing permission to merge and push covers it |
+| release | Merge and deploy through the release pipeline | The person | Change request, merge and pipeline links | Always the person's. Agents prepare it and stop, except a merge and push that the person's Push answer on a push card or their standing permission covers (`orchestrator.md`, Push cards) |
 | maintain | (Later) a detector watches the metrics the intent named | A script, then the orchestrator | A new `intent.md` | The person triages |
 
 ## Risk tiers (set at intake; the person can change it on a decision card)
 
 | Tier | Example | Plan approval | Human reviewers before publishing | Agent checks |
 |---|---|---|---|---|
-| low | Docs, copy, comments | Orchestrator | None beyond green checks; still a publish decision card | One `check` worker; rechecks on the diff unless Rounds asks for a full check |
+| low | Docs, copy, comments | Orchestrator | None beyond green checks; a publish decision card, as the review row says | One `check` worker; rechecks on the diff unless Rounds asks for a full check |
 | normal | Ordinary product change | Orchestrator, or the person by rule | One | A verifier and a reviewer; rechecks: one `check` worker on the diff unless Rounds asks for a full check |
-| high | Auth, data, infrastructure, migrations, anything hard to undo | The person | Two | A verifier and two reviewers; rechecks: one `check` worker on the diff; the check before the first card that asks to publish or merge is full |
+| high | Auth, data, infrastructure, migrations, anything hard to undo | Orchestrator, or the person by rule | Two | A verifier and two reviewers; rechecks: one `check` worker on the diff; the check before the first card that asks to publish or merge is full |
 
-Low-tier tasks skip design and the person's plan approval. Any other skip needs a rule.
+Low-tier tasks skip design. Any other skip needs a rule.
 
 ## Evidence the gate checks (`pa-gate <task-id>`)
 
@@ -45,8 +45,6 @@ worktree and reads `VERIFY-<job>.md` and `REVIEW-<job>.md`.
 - Separation of duties: the worker that wrote the code never reviews or approves it.
 - An agent fixing code cannot weaken the test for it.
 - Quality and the person's intent are the bar, speed to it comes next: high effort up front, right the first time, then small fixes. Simplest build that meets the spec (KISS, YAGNI); comments only where the code cannot say it; the why goes, briefly, in the commit and the change request.
-- Every worker's output ends as a change request with the same CI checks.
-- Add workers only while review keeps up.
+- Every worker's output ends as one commit per repository, through the merge queue or a change request, with the same CI checks.
 - Worker places and their limits are the space's settings (`space.json`); the person's start order only says which ready job starts first.
-- The full suite may run on another machine the person configured; a pass there counts, and `pa-full-suite --local` runs it on this Mac (for a macOS-only check).
-- Other test commands run as `pa-run -- <command>` (failing-first: `pa-run --commit <base> --overlay <test file> -- <command>`), on such a machine with the worktree's changes; `pa-run --local` runs on this Mac only when a test needs this Mac (say why).
+- Tests run as `worker.md` Verification says: the full suite with `pa-full-suite` (a pass on another machine the person configured counts), other runs with `pa-run -- <command>`; `pa-run --local` runs on this Mac only when a test needs this Mac (say why).

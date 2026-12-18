@@ -549,8 +549,8 @@ class AC10Unchanged(unittest.TestCase):
             text = f.read()
         rules = text.split("## Rules of the job", 1)[1].split("\n## ", 1)[0]
         flat = re.sub(r"\s+", " ", rules)
-        self.assertIn("- The guard refuses a few commands that the Safety rules below keep for the person: `git push` "
-                      "in any form,", flat)
+        self.assertIn("- The guard (a fence, not a wall) refuses what the Safety rules below keep for the person: a "
+                      "push,", flat)
 
 
 GUARD_UNAVAILABLE_WORDS = ["guard unavailable", "report", "Project Agent", "There is no override",

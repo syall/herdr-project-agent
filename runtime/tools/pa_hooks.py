@@ -3222,6 +3222,7 @@ def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=N
         "snapshot": card_snapshot(facts, desc),
         "created": pa.now(), "answered": None}))
     print("{}: opened card {} (recommends {})".format(task, cid, "Keep" if dirty else "Delete"))
+    print(pa.reference_line("worktrees.md"))
 
 
 CARRIED = ("previousAnswer", "previousNote", "previousAnswered")
@@ -3496,6 +3497,7 @@ def open_worktrees_card(directory, candidates, profile, old=None, listing=None):
             withdraw_card(directory, spath, scard, c["owner"][0], "moved to card " + cid)
     more = len(ordered) - n
     print("opened card {} ({} worktrees{})".format(cid, n, "; {} more wait for the next card".format(more) if more else ""))
+    print(pa.reference_line("worktrees.md"))
     return cid
 
 
@@ -3858,6 +3860,7 @@ def check_unrecorded(directory, agent, profile, rows, open_cards):
         cid = UNRECORDED + str(1 + max([number(c) for c in cards] or [0]))
     pa.write_card(directory, pa.card_file(directory, cid), unrecorded_card(cid, describe_unrecorded(scan, agent, profile), old))
     print("{} card {} ({})".format("updated" if old else "opened", cid, count))
+    print(pa.reference_line("worktrees.md"))
 
 
 def cmd_worktree(args):
@@ -6005,18 +6008,21 @@ def close_leftovers(directory, agent, profile, dry_run):
     """pa-worker close --leftovers [--dry-run], as the person decided on card d-031: put the recorded workers
     from before one-worker-per-job that are idle and not finished on a decision card, one card at a time, and
     close nothing; `pa-worker close --card` does that after the person answers it in the panel. The first run
-    sets workerPolicy. A later run opens the next card only when the last one is answered and some workers did
-    not fit on it, or when it was withdrawn (a note); else it says it already ran."""
+    sets workerPolicy. A later run prints the last card's step first (leftovers_next) and opens the next card
+    only once that card needs nothing more; else it says it already ran."""
     ledger = read_ledger(directory)
     policy = ledger.get("workerPolicy")
     if policy:
         last_id = policy.get("card")
         last = pa.read_json(pa.card_file(directory, last_id)) if last_id else None
-        again = last and (last.get("status") == "withdrawn" or (last.get("status") == "answered" and last.get("more")))
-        if not again:
+        step, open_next = leftovers_next(last_id, last)
+        if not open_next:
             print("--leftovers already ran (workerPolicy since {}; card {}{}); nothing was done.".format(
                 policy.get("since"), last_id or "none",
                 " is open: the person answers it first" if last and last.get("status") == "open" else ""))
+        if step:
+            print(step)
+        if not open_next:
             return
     seen = shown_before(directory, policy)
     listed, held = leftover_list(directory, agent, profile, ledger)
@@ -6069,8 +6075,45 @@ def close_leftovers(directory, agent, profile, dry_run):
         print("No old-style workers to list; no card opened. workerPolicy is set (per-job).")
     elif opened:
         print("opened card {} for the person; nothing was closed. workerPolicy is set (per-job).".format(card_id))
+        print("Tell the person it is there; they answer it in the panel only. " + leftovers_steps(card_id))
     else:
         print("card {} exists already; nothing was closed.".format(card_id))
+        print(leftovers_steps(card_id))
+
+
+def leftovers_steps(card_id):
+    return ('Answered Close all listed: run pa-worker close --card {} (it skips a worker marked keep or changed since); a note '
+            'or an Other answer closes nothing and withdraws it: ask the person to say "keep tNN" for the ones to keep; Close '
+            'none: close each later, once read. Then run pa-worker close --leftovers again.'.format(card_id))
+
+
+def leftovers_next(card_id, card):
+    """(the step to print for the latest leftovers card, or None; whether to open the next card). The next card
+    opens only once this one needs nothing more from the agent, so its own step is never skipped."""
+    status = (card or {}).get("status")
+    if status == "withdrawn":
+        return None, True
+    if status == "open":
+        return leftovers_steps(card_id), False
+    if status != "answered":
+        return None, False
+    more = bool(card.get("more"))
+    if card.get("closedByCard"):
+        return None, more
+    acts = "in conversation" not in str(card.get("answeredBy") or "") and (pa.is_other(card) or card.get("answer") == CLOSE_ALL)
+    return answered_step(card_id, card), more and not acts
+
+
+def answered_step(card_id, card):
+    """The one step left on an answered leftovers card; none of them sends the agent back to --leftovers."""
+    # Mirrors leftovers_card: name close --card only for an answer it acts on (closes, or withdraws for a new card).
+    if "in conversation" in str(card.get("answeredBy") or ""):
+        return "Card {} was answered in conversation, not in the panel: close each worker later, once read.".format(card_id)
+    if pa.is_other(card) or (card.get("answer") == CLOSE_ALL and str(card.get("note") or "").strip()):
+        return "Answered with a note or Other: run pa-worker close --card {}; it closes nothing and withdraws the card.".format(card_id)
+    if card.get("answer") == CLOSE_ALL:
+        return "Answered Close all listed: run pa-worker close --card {} (it skips a worker marked keep or changed since).".format(card_id)
+    return "Answered {}: close each worker later, once read.".format(card.get("answer"))
 
 
 def leftovers_card(directory, card_id):
@@ -6137,6 +6180,8 @@ def close_by_card(directory, agent, profile, card_id):
                 print(line)
         except pa.Problem as e:
             print("skipped {} ({}, {}): {}".format(w.get("address"), w.get("name") or "unnamed", w.get("task"), e))
+    path = pa.card_file(directory, card_id)
+    pa.write_card(directory, path, dict(pa.read_json(path) or card, closedByCard=pa.now()))
 
 
 def mark_removed(task, path, when):

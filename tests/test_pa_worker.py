@@ -292,6 +292,7 @@ class WorktreeRule(Base):
         self.ledger(led)
         code, out, _ = self.check()
         self.assertIn("opened card d-wt-t-003", out)
+        self.assertIn(os.path.join("core", "reference", "worktrees.md") + " before you act on this card or its answer.", out)  # the procedure the core points to
         self.assertIsNotNone(self.card())
 
     def test_c2b_parked_counts_as_over(self):
@@ -1167,6 +1168,9 @@ class Leftovers(Base):
         self.assertIn("listed t31 (t-001-build, t-001)", out)
         self.assertIn("not listed t34 (t-002-build, t-002): working", out)
         self.assertIn("opened card d-leftovers", out)
+        self.assertIn("Answered Close all listed: run pa-worker close --card d-leftovers", out)  # the answer steps
+        self.assertIn('a note or an Other answer closes nothing and withdraws it: ask the person to say "keep tNN"', out)
+        self.assertIn("Then run pa-worker close --leftovers again.", out)
         policy = self.ledger()["workerPolicy"]
         self.assertEqual((policy["style"], policy["card"]), ("per-job", "d-leftovers"))
         self.assertEqual(self.journal()[-1]["trigger"], "leftovers")
@@ -1198,6 +1202,170 @@ class Leftovers(Base):
         self.assertIn("--leftovers already ran (workerPolicy since", out)
         self.assertIn("card d-leftovers", out)
         self.assertEqual(self.snapshot(), before)
+
+    def test_n4b_answer_steps_on_every_later_run(self):
+        self.add("t-001", "t31", "t-001-build")
+        self.sweep()
+        steps = "Answered Close all listed: run pa-worker close --card d-leftovers"
+        code, out, err = self.sweep()  # card still open
+        self.assertEqual(code, 0, err)
+        self.assertIn(steps, out)
+        self.answer("Close all listed")
+        code, out, err = self.sweep()  # answered, nothing more to list: the steps say what to do with the answer
+        self.assertEqual(code, 0, err)
+        self.assertIn("--leftovers already ran", out)
+        self.assertIn(steps, out)
+
+    def test_n4c_answer_steps_when_the_card_exists_already(self):
+        self.add("t-001", "t31", "t-001-build")
+        dump({"id": "d-leftovers", "kind": "leftovers", "status": "open"}, os.path.join(self.dir, "decisions", "d-leftovers.json"))
+        code, out, err = self.sweep()
+        self.assertEqual(code, 0, err)
+        self.assertIn("card d-leftovers exists already; nothing was closed.", out)
+        self.assertIn("Answered Close all listed: run pa-worker close --card d-leftovers", out)
+
+    def test_n4d_answered_steps_end(self):
+        self.add("t-001", "t31", "t-001-build")
+        self.sweep()
+        self.answer("Close all listed")
+        code, out, err = self.sweep()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.count("run pa-worker close --card d-leftovers"), 1, out)
+        self.assertNotIn("again", out)
+        self.assertEqual(self.worker("close", "--card", "d-leftovers")[0], 0)
+        code, out, err = self.sweep()
+        self.assertEqual(code, 0, err)
+        self.assertIn("--leftovers already ran", out)
+        self.assertNotIn("again", out)
+        self.assertNotIn("close --card", out)
+
+    def test_n4e_close_none_sends_nowhere(self):
+        self.add("t-001", "t31", "t-001-build")
+        self.sweep()
+        self.answer("Close none")
+        code, out, err = self.sweep()
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("again", out)
+        self.assertNotIn("close --card", out)
+        self.assertIn("Close none", out)
+
+    def test_n4f_a_note_still_leads_to_a_new_card(self):
+        self.add("t-001", "t31", "t-001-build")
+        self.sweep()
+        self.answer("Close all listed", note="keep t31")
+        out = self.sweep()[1]
+        self.assertIn("run pa-worker close --card d-leftovers", out)
+        self.assertNotIn("again", out)
+        code, _out, err = self.worker("close", "--card", "d-leftovers")
+        self.assertIn("run pa-worker close --leftovers to ask again on a new card", err)
+        self.assertIn("opened card d-leftovers-2", self.sweep()[1])
+
+    def test_n4g_no_step_close_card_refuses(self):
+        # close --card refuses these and leaves the card answered: a close --card step would come back every pass
+        for label, note, by in (("Close none", "later", None), ("Close all listed", None, "agent (in conversation)")):
+            with self.subTest(label=label, by=by):
+                self.add("t-001", "t31", "t-001-build")
+                self.sweep()
+                self.answer(label, note=note, by=by)
+                self.assertNotEqual(self.worker("close", "--card", "d-leftovers")[0], 0)
+                self.assertEqual(self.card()["status"], "answered")
+                out = self.sweep()[1]
+                self.assertNotIn("close --card", out)
+                self.assertNotIn("again", out)
+                self.tearDown()
+                self.setUp()
+
+    # ---- one next action for each state of the latest card, with and without workers for the next card ----
+    STATES = {"open": None, "close-all": ("Close all listed", None, None), "acted": ("Close all listed", None, None),
+              "close-none": ("Close none", None, None), "conversation": ("Close all listed", None, "person, in conversation"),
+              "note": ("Close all listed", "keep t31", None), "other": ("Other", "keep t31", None),
+              "withdrawn": ("Close all listed", "keep t31", None)}
+
+    def in_state(self, state, more):
+        if more:
+            for i in range(12):
+                self.add("t-{:03d}".format(i), "t{}".format(100 + i), "t-{:03d}-job{}".format(i, i))
+                self.note(trigger="message", task="t-{:03d}".format(i), why="t{} handed a long job: ".format(100 + i) + "y" * 150)
+        else:
+            self.add("t-001", "t31", "t-001-build")
+        self.sweep()
+        self.assertEqual(bool(self.card()["more"]), more)
+        if self.STATES[state]:
+            label, note, by = self.STATES[state]
+            self.answer(label, note=note, by=by)
+        if state in ("acted", "withdrawn"):
+            self.worker("close", "--card", "d-leftovers")
+            self.assertEqual(self.card()["status"], "answered" if state == "acted" else "withdrawn")
+
+    @staticmethod
+    def names_card(out, card_id):
+        return re.search(r"run pa-worker close --card {}(?![-\w])".format(re.escape(card_id)), out) is not None
+
+    def each_state(self, check):
+        for state in self.STATES:
+            for more in (False, True):
+                with self.subTest(state=state, more=more):
+                    self.in_state(state, more)
+                    check(state, more)
+                self.tearDown()
+                self.setUp()
+
+    def test_n4h_one_next_action_per_state(self):
+        # (prints close --card d-leftovers, a line it must print, opens d-leftovers-2 when more wait, when none wait)
+        expect = {"open": (True, "card d-leftovers is open: the person answers it first", False, False),
+                  "close-all": (True, "Answered Close all listed: run pa-worker close --card d-leftovers (", False, False),
+                  "acted": (False, None, True, False),
+                  "close-none": (False, "Answered Close none: close each worker later, once read.", True, False),
+                  "conversation": (False, "answered in conversation, not in the panel", True, False),
+                  "note": (True, "it closes nothing and withdraws the card", False, False),
+                  "other": (True, "it closes nothing and withdraws the card", False, False),
+                  "withdrawn": (False, None, True, True)}
+        def check(state, more):
+            code, out, err = self.sweep()
+            self.assertEqual(code, 0, err)
+            names, line, opens_more, opens_none = expect[state]
+            self.assertEqual(self.names_card(out, "d-leftovers"), names, out)
+            if line:
+                self.assertIn(line, out)
+            self.assertEqual("opened card d-leftovers-2" in out, opens_more if more else opens_none, out)
+            if not ("opened card d-leftovers-2" in out or line):
+                self.assertIn("--leftovers already ran", out)
+                self.assertIn("nothing was done", out)
+        self.each_state(check)
+
+    def test_n4i_repeat_runs_never_loop_nor_drop_a_step(self):
+        # The agent runs --leftovers and does what it prints, until the person must answer an open card or nothing is left.
+        def check(state, more):
+            done, outs = [], []
+            for _ in range(5):
+                code, out, err = self.sweep()
+                self.assertEqual(code, 0, err)
+                outs.append(out)
+                latest = self.ledger()["workerPolicy"]["card"]
+                card = load(os.path.join(self.dir, "decisions", latest + ".json"))
+                if card["status"] == "open":
+                    break
+                step = latest if self.names_card(out, latest) else None
+                self.assertNotIn(step, done, "a step it already ran comes back: {}".format(outs))
+                if not step:
+                    break
+                self.worker("close", "--card", step)
+                done.append(step)
+            if state in ("close-all", "note", "other"):
+                self.assertEqual(done[:1], ["d-leftovers"], "the answered card's step was dropped: {}".format(outs))
+                first = load(os.path.join(self.dir, "decisions", "d-leftovers.json"))
+                self.assertEqual(bool(first.get("closedByCard")), state == "close-all")
+                self.assertEqual(first["status"], "answered" if state == "close-all" else "withdrawn")
+            else:
+                self.assertNotIn("d-leftovers", done, outs)
+            opened = os.path.exists(os.path.join(self.dir, "decisions", "d-leftovers-2.json"))
+            self.assertEqual(opened, state in ("note", "other", "withdrawn") or (more and state != "open"), outs)
+            # the same run again prints the same thing and changes nothing: it waits for the person
+            again = self.sweep()[1]
+            before = self.snapshot()
+            self.assertEqual(self.sweep()[1], again)
+            self.assertEqual(self.snapshot(), before)
+        self.each_state(check)
 
     def test_n5_the_journal_line_is_quoted_only(self):
         self.add("t-001", "t31", "t-001-build")
@@ -4217,6 +4385,7 @@ class Unrecorded(Base):
         code, out, err = self.check("--open-cards")
         self.assertEqual(code, 0, err)
         self.assertIn("opened card d-wt-unrecorded-1 (1 worktree no task records)", out)
+        self.assertIn(os.path.join("core", "reference", "worktrees.md") + " before you act on this card or its answer.", out)  # the procedure the core points to
         card = self.card()
         self.assertEqual((card["id"], card["task"], card["kind"], card["status"], card["paths"]),
                          ("d-wt-unrecorded-1", None, "unrecorded-worktrees", "open", [timing]))

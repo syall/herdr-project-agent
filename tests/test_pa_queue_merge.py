@@ -193,6 +193,7 @@ class M1Card(MBase):
             self.assertEqual(self.queue_cards(), [])
         code, out, err = self.queue("card", "--repo", self.proj, "--limits", "Recorded limits: t-A none", "--max", "1")
         self.assertEqual(code, 0, out + err)
+        self.assertIn(os.path.join("core", "reference", "push.md") + " before you act on this card or its answer.", out)  # the procedure the core points to
         c = self.card("d-queue-1")
         self.assertEqual([x["task"] for x in c["queue"]["entries"]], ["t-A"])
         self.assertEqual([o["label"] for o in c["options"]], [ALL, "Not now"])

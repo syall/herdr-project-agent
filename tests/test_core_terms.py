@@ -69,6 +69,17 @@ class CoreTerms(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("x.py:1: 'Usage Type'", r.stderr)
 
+    def test_check_scans_the_reference_folder(self):  # core/reference/ is walked like the rest of the core
+        root = os.path.join(self.tmp, "planted-ref")
+        os.makedirs(os.path.join(root, "core", "reference"))
+        os.makedirs(os.path.join(root, "tools"))
+        with open(os.path.join(root, "core", "reference", "push.md"), "w", encoding="utf-8") as f:
+            f.write("# Push\nread the usage type first\n")
+        write_json(os.path.join(root, "profiles", "fixture-work", "profile.json"), {"coreCheck": FIXTURE_TERMS})
+        r = self.core_check(root)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("push.md:2: 'usage type'", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
