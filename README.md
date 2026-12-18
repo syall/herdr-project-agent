@@ -493,6 +493,11 @@ Rotate the tokens every 90 days: regenerate the app-level token under Socket Mod
 token, run `pa-slack-live setup` again (it replaces the file) and restart the listener. From day 80 it reminds you
 once a day.
 
+After an install the running listener loads the new code by itself within about 2 minutes, once it is idle (nothing
+being answered, no Other box open), and logs `code-changed`; new code that is not yours alone, a link, or does not
+import is not loaded (`code-refused`). An outbox file of a kind it does not know yet is kept for that newer code. A
+listener started before this change needs one restart by you (`pa-slack-live stop`, then `start`).
+
 Limits:
 - No second step: one click or one `answer` message decides any card, push, merge and delete included. Whoever holds
   your unlocked Slack (desktop or phone) can do it with one tap, and a mis-tap is an answer (Slack shows no confirm),

@@ -78,6 +78,8 @@ BOX_LIFE = 600  # seconds an Other box's token is good (monotonic)
 BOX_TIMEOUT = 2.5  # seconds for views.open: Slack's trigger_id lives about 3 s
 MAX_BUTTONS = 24  # option buttons on one card message: an actions block holds 25 elements, one is Other
 OUTBOX_CAP = 30  # files waiting per space
+CODE_EVERY = 30  # seconds between reads of the code set (monotonic)
+CODE_SETTLE = 60  # seconds a changed code id must stay the same before a reload (monotonic)
 CARDS_SHOWN = 5  # card messages one cards command posts
 THREADS_KEPT, QUOTE_MAX = 500, 300  # messages a thread reply can answer, and the characters of each kept
 POST_GAP = 1.1  # seconds between Slack writes
@@ -599,6 +601,72 @@ def running(row):
     return row.get("status") not in (None, "stopped", "unknown", "unreadable")
 
 
+# ---- the code it runs: a reload onto the installed tools, when idle ---------------------------------------------
+
+def code_set(code):
+    """The real path of code and of every loaded module beside it (same folder), sorted."""
+    real = os.path.realpath(code)
+    tools = os.path.dirname(real)
+    files = {real}
+    for m in list(sys.modules.values()):
+        f = getattr(m, "__file__", None)
+        if isinstance(f, str) and os.path.dirname(os.path.realpath(f)) == tools:
+            files.add(os.path.realpath(f))
+    return sorted(files)
+
+
+def code_id(files):
+    h = hashlib.sha256()
+    for p in files:
+        try:
+            with open(p, "rb") as f:
+                data = f.read()
+        except OSError:
+            data = None
+        h.update(p.encode("utf-8", "surrogateescape") + b"\0")
+        h.update(b"-\0" if data is None else str(len(data)).encode() + b"\0" + data)
+    return h.hexdigest()
+
+
+def tool_refusal(p, want_dir):
+    """Why p is not a file (or folder) of this user's that only this user may write; lstat, no link followed."""
+    name = os.path.basename(p)
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return "{} is missing".format(name)
+    if stat.S_ISLNK(st.st_mode):
+        return "{} is a symbolic link".format(name)
+    if not (stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)):
+        return "{} is not a {}".format(name, "folder" if want_dir else "file")
+    if st.st_uid != os.getuid():
+        return "{} is owned by another user".format(name)
+    if st.st_mode & 0o022:
+        return "{} is writable by group or others".format(name)
+    return None
+
+
+def folder_refusal(tools):
+    """tool_refusal of every folder and file under tools (what an import may load), links not followed."""
+    unread = []
+    for top, dirs, files in os.walk(tools, onerror=unread.append):
+        for n in dirs + files:
+            why = tool_refusal(os.path.join(top, n), n in dirs)
+            if why:
+                return why
+    return "{} is unreadable".format(os.path.basename(unread[0].filename or tools)) if unread else None
+
+
+def import_check(folder):
+    """True when pa_slack_live imports from folder in a fresh, isolated interpreter."""
+    try:
+        return subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import pa_slack_live",
+                               folder], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=30).returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
 class Listener:
     """Events in, posts out. api(method, token, body[, timeout]) is call_api; now is the wall clock (UTC epoch), mono
     the monotonic clock; push_tool(argv, timeout) runs pa-push-main with stdin /dev/null. Two threads: the reader
@@ -606,8 +674,15 @@ class Listener:
     envelope ids the reader reads."""
 
     def __init__(self, config, tokens, api=call_api, now=time.time, mono=time.monotonic, sleep=time.sleep,
-                 push_tool=None, state=None):
+                 push_tool=None, state=None, execv=os.execv, imports=import_check, code=__file__):
         self.config, self.tokens, self.api = config, tokens, api
+        self.execv, self.imports = execv, imports
+        self.code = os.path.realpath(code)
+        self.code_files = code_set(code)  # fixed for the process: what a later install is compared with
+        self.code_id = code_id(self.code_files)
+        self.code_at = self.pending = self.pending_at = None
+        self.code_refused = set()
+        self.code_deferred = None  # the id whose state write failed, logged once; tried again on the next check
         self.now, self.mono, self.sleep = now, mono, sleep
         self.push_tool = push_tool or run_push_tool
         self.state = state or read_state()
@@ -620,6 +695,7 @@ class Listener:
         self.last_edit_reply, self.warned_split, self.rotation_day, self.last_scan = {}, False, None, None
         self.answering = False  # a message or click of the person's is being handled
         self.skipped = set()  # outbox names that cannot be deleted
+        self.unknown = set()  # outbox names of a kind this code does not know: kept for newer code
         self.refused = {}  # key -> what the DM is told: cards whose channel refused their post for good
         self.used = []  # Other tokens already submitted (a repeat is dropped)
         self.here = None  # the conversation being answered; None: the saved DM
@@ -627,6 +703,7 @@ class Listener:
         self.event_ts = None  # the ts of the person's message being answered
         self.kept = False  # a thread was kept since state.json was last written
         self.stop, self.events = threading.Event(), queue.Queue()
+        self.intake = threading.Lock()  # the reader holds it from an ack until the envelope is queued or done
         self.status = {"pid": os.getpid(), "host": config.get("host"), "connectedSince": None, "lastEvent": None,
                        "lastError": None}
 
@@ -1610,8 +1687,14 @@ class Listener:
                         item = json.load(f)
                 except (OSError, ValueError):
                     item = None
+            m = OUTBOX_NAME.fullmatch(n)
+            if isinstance(item, dict) and "text" not in item and "card" not in item and m \
+                    and item.get("space") == m.group(1):
+                if n not in self.unknown:  # a kind newer than this code: kept for the code that knows it
+                    self.unknown.add(n)
+                    log("outbox-unknown", n[:120])
+                continue
             if isinstance(item, dict) and "card" in item:
-                m = OUTBOX_NAME.fullmatch(n)
                 if not (isinstance(item["card"], str) and pa.CARD_ID.match(item["card"]) and m
                         and item.get("space") == m.group(1)):
                     self.discard(box, n, bad=True)
@@ -1718,20 +1801,21 @@ class Listener:
             if not isinstance(env, dict):
                 continue
             eid = env.get("envelope_id")
-            if isinstance(eid, str) and eid:
-                ws.send_text(json.dumps({"envelope_id": eid}))
-            if env.get("type") == "disconnect":
-                reason = str(env.get("reason") or "")[:40]
-                if reason == "link_disabled":
-                    raise Fatal("link_disabled")
-                return "disconnect " + reason
-            try:
-                keep = self.first_look(env)
-            except Exception as e:  # noqa: BLE001 - one bad click never ends the connection
-                log("error", type(e).__name__)
-                keep = False
-            if keep:
-                self.events.put(env)
+            with self.intake:  # a reload waits: an acknowledged envelope is never lost
+                if isinstance(eid, str) and eid:
+                    ws.send_text(json.dumps({"envelope_id": eid}))
+                if env.get("type") == "disconnect":
+                    reason = str(env.get("reason") or "")[:40]
+                    if reason == "link_disabled":
+                        raise Fatal("link_disabled")
+                    return "disconnect " + reason
+                try:
+                    keep = self.first_look(env)
+                except Exception as e:  # noqa: BLE001 - one bad click never ends the connection
+                    log("error", type(e).__name__)
+                    keep = False
+                if keep:
+                    self.events.put(env)
         return "stopped"
 
     def worker(self):
@@ -1762,6 +1846,60 @@ class Listener:
             self.here = self.thread = None
         self.save_kept()  # also what a step that raised had kept
         self.save_status()
+        try:
+            self.reload_due()
+        except Exception as e:  # noqa: BLE001 - a failed reload check leaves the running code as it is
+            log("error", type(e).__name__)
+
+    def reload_due(self):
+        """Every CODE_EVERY s: when the installed code set has stood changed for CODE_SETTLE s, passes the checks and
+        the listener is idle, state is written and the process execs itself onto it (a fresh `run`)."""
+        now = self.mono()
+        if self.code_at is not None and now - self.code_at < CODE_EVERY:
+            return
+        self.code_at = now
+        new = code_id(self.code_files)
+        if new == self.code_id:
+            self.pending = self.pending_at = None
+            return
+        if new != self.pending:
+            self.pending, self.pending_at = new, now
+        if new in self.code_refused or now - self.pending_at < CODE_SETTLE or not self.idle(now):
+            return
+        exe, tools = sys.executable, os.path.dirname(self.code)
+        why = None
+        if not exe or re.search(r"\s", exe + self.code) or not re.fullmatch(r"python(3(\.\d+)?)?", os.path.basename(exe)):
+            why = "interpreter or path refused"  # the push tool knows the listener by exactly this argv
+        why = (why or tool_refusal(tools, True) or next(filter(None, (tool_refusal(p, False) for p in self.code_files)), None)
+               or folder_refusal(tools))
+        if not why and not self.imports(tools):
+            why = "import failed"
+        with self.intake:  # the import check ran outside it: acks are never held for it
+            if not why:
+                if not self.idle(now):
+                    return
+                try:
+                    self.save_state()
+                    self.save_status()
+                except (OSError, Refused):
+                    if self.code_deferred != new:
+                        self.code_deferred = new
+                        log("code-deferred", "{} state not written".format(new[:12]))
+                    return
+                log("code-changed", "{} {}".format(self.code_id[:12], new[:12]))
+                try:
+                    self.execv(exe, [exe, self.code, "run"])
+                    return
+                except OSError:
+                    why = "exec OSError"
+            self.code_refused.add(new)
+            log("code-refused", "{} {}".format(new[:12], why))
+
+    def idle(self, now):
+        """Nothing queued, nothing being answered, no Other box open."""
+        with self.lock:
+            box_open = any(now - b["issued"] < BOX_LIFE for b in self.boxes.values())
+        return self.events.empty() and not self.answering and not box_open
 
     def connect(self):
         reply = self.api("apps.connections.open", self.tokens["app"], {})

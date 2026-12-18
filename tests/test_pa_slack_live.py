@@ -16,14 +16,18 @@ import importlib.util
 import io
 import json
 import os
+import queue
+import re
 import shutil
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -3042,6 +3046,624 @@ class JournalHelper(Base):
             line = json.loads(f.read().splitlines()[-1])
         self.assertEqual(sorted(line), ["at", "by", "decision", "task", "trigger", "why"])
         self.assertEqual((line["by"], line["trigger"], line["why"]), ("orchestrator", "conversation", "answered Alpha: the person said Alpha"))
+
+
+# ---- the listener runs the installed code: a reload onto it when idle (R1-R9; H1-H9) ----------------------------
+
+EVERY, SETTLE = 30, 60  # seconds: how often the code id is computed again, how long a new one must stay the same
+HEX12 = "[0-9a-f]{12}"
+
+
+class Execed(BaseException):
+    """The exec stand-in's way out of work(): a real exec never returns."""
+
+
+def log_lines(kind):
+    try:
+        with open(sl.path("listener.log")) as f:
+            return [l.rstrip("\n") for l in f if re.match(r"\S+ {}( |$)".format(re.escape(kind)), l)]
+    except OSError:
+        return []
+
+
+def write_tool(p, text):
+    """A tool file as install.sh leaves it: mode 644, and an mtime hours old (cp -p keeps the repo's)."""
+    with open(p, "w") as f:
+        f.write(text)
+    os.chmod(p, 0o644)
+    old = time.time() - 3600
+    os.utime(p, (old, old))
+
+
+def make_tools(d):
+    os.makedirs(d, 0o700)
+    write_tool(os.path.join(d, "pa_slack_live.py"), "# listener v1\n")
+    write_tool(os.path.join(d, "pa.py"), "# pa v1\n")
+    return d
+
+
+class Reload(Live):
+    """A listener whose code set is a temp tools folder (pa_slack_live.py, and pa.py as a module in sys.modules when
+    it is built); exec and the import check are stand-ins; work(None) is driven on the fake monotonic clock."""
+
+    def setUp(self):
+        super().setUp()
+        make_space()
+        self.root = tempfile.mkdtemp(prefix="reload-", dir=TMP)
+        self.tools = make_tools(os.path.join(self.root, "tools"))
+        self.execs, self.exec_error, self.imported, self.imports_ok = [], None, [], True
+        p = mock.patch.object(sys, "executable", "/usr/bin/python3")
+        p.start()
+        self.addCleanup(p.stop)
+        self.lst = self.build()
+        self.first()
+        self.assertIsNone(self.drive(40))  # unchanged: never
+
+    def build(self, code=None, folder=None, state=None, beside=None):
+        folder = folder or self.tools
+        mods = {}
+        for name, f in dict({"pa_t229_beside": os.path.join(folder, "pa.py")}, **(beside or {})).items():
+            mods[name] = types.ModuleType(name)
+            mods[name].__file__ = f
+        with mock.patch.dict(sys.modules, mods):
+            try:
+                return sl.Listener(dict(CONFIG, aliases={}), dict(TOKENS), api=self.api, now=self.clock.now,
+                                   mono=self.clock.mono, sleep=self.clock.sleep, push_tool=self.push,
+                                   state=state or {"dm": None, "highWater": {}, "seen": [], "cards": {}},
+                                   execv=self.execv, imports=self.imports,
+                                   code=code or os.path.join(folder, "pa_slack_live.py"))
+            except TypeError as e:
+                self.fail("Listener has no execv/imports/code seams (R1, R5, R7): {}".format(e))
+
+    def execv(self, path, argv):
+        def read(name):
+            try:
+                with open(sl.path(name)) as f:
+                    return f.read() if name.endswith(".log") else json.load(f)
+            except (OSError, ValueError):
+                return None
+        self.execs.append({"path": path, "argv": list(argv), "at": self.clock.m, "state": read("state.json"),
+                           "status": read("status.json"), "log": read("listener.log")})
+        if self.exec_error is not None:
+            raise self.exec_error
+        raise Execed()
+
+    def imports(self, folder):
+        self.imported.append(folder)
+        return self.imports_ok
+
+    def drive(self, seconds, step=5, each=None):
+        """work(None) every step seconds of the monotonic clock, for seconds: the clock at the exec, else None."""
+        end = self.clock.m + seconds
+        while self.clock.m < end:
+            self.clock.m += step
+            if each:
+                each()
+            try:
+                self.lst.work(None)
+            except Execed:
+                return self.execs[-1]["at"]
+        return None
+
+    def change(self, name="pa.py", text="# pa v2\n"):
+        write_tool(os.path.join(self.tools, name), text)
+        return self.clock.m
+
+    def settles(self, since):
+        """Exactly one exec, not before the last change has stood SETTLE seconds, and within two checks after."""
+        at = self.drive(SETTLE + 2 * EVERY + 10)
+        self.assertIsNotNone(at, "no exec after the change settled")
+        self.assertGreaterEqual(at, since + SETTLE)
+        self.assertEqual(len(self.execs), 1)
+        return self.execs[0]
+
+    def refused_once(self, word=None):
+        self.assertIsNone(self.drive(SETTLE + 4 * EVERY))
+        self.assertEqual(self.execs, [])
+        lines = log_lines("code-refused")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r" code-refused {} \S".format(HEX12))
+        if word:
+            self.assertIn(word, lines[0].split(" ", 3)[3])
+        return lines[0]
+
+    def test_r2_r3_intervals(self):
+        self.assertEqual((sl.CODE_EVERY, sl.CODE_SETTLE), (EVERY, SETTLE))
+
+    def test_r3_reloads_onto_a_changed_module_once_settled(self):
+        e = self.settles(self.change())
+        real = os.path.join(self.tools, "pa_slack_live.py")
+        self.assertEqual((e["path"], e["argv"]), ("/usr/bin/python3", ["/usr/bin/python3", real, "run"]))
+        self.assertTrue(self.imported)
+        self.assertEqual(set(self.imported), {self.tools})
+        changed = log_lines("code-changed")
+        self.assertEqual(len(changed), 1, changed)
+        m = re.search(r" code-changed ({0}) ({0})$".format(HEX12), changed[0])
+        self.assertTrue(m, changed[0])
+        self.assertNotEqual(m.group(1), m.group(2))
+        self.assertIn(changed[0], e["log"])  # logged before the exec
+        self.assertEqual(log_lines("code-refused"), [])
+
+    def test_r1_reloads_onto_its_own_changed_file(self):
+        self.settles(self.change("pa_slack_live.py", "# listener v2\n"))
+
+    def test_r1_what_is_watched_is_fixed_at_start(self):
+        other = os.path.join(self.root, "elsewhere")
+        os.makedirs(other)
+        write_tool(os.path.join(other, "pa_phone.py"), "# elsewhere v1\n")
+        write_tool(os.path.join(self.tools, "loose.py"), "# not a module v1\n")
+        self.lst = self.build(state=self.lst.state, beside={"pa_t229_other": os.path.join(other, "pa_phone.py")})
+        late = types.ModuleType("pa_t229_late")
+        late.__file__ = os.path.join(self.tools, "late.py")
+        write_tool(late.__file__, "# late v1\n")
+        with mock.patch.dict(sys.modules, {"pa_t229_late": late}):
+            self.assertIsNone(self.drive(40))
+            write_tool(os.path.join(other, "pa_phone.py"), "# elsewhere v2\n")  # a module in another folder
+            write_tool(os.path.join(self.tools, "loose.py"), "# not a module v2\n")  # a file that is no module
+            write_tool(late.__file__, "# late v2\n")  # a module imported after the start
+            self.assertIsNone(self.drive(SETTLE + 4 * EVERY))
+            self.assertEqual(log_lines("code-changed") + log_lines("code-refused"), [])
+            self.settles(self.change())
+
+    def test_h1_half_written_file_waits_for_the_last_change(self):
+        for k in range(9):  # still copying: a new version every 20 s for 3 minutes, mtimes hours old
+            self.change("pa_slack_live.py", "# listener v2 part {}\n".format(k))
+            self.assertIsNone(self.drive(20), "exec while the file still changed (part {})".format(k))
+        self.settles(self.change("pa_slack_live.py", "# listener v2 whole\n"))
+
+    def test_h3_a_file_that_changes_back_never_reloads(self):
+        self.change()
+        self.assertIsNone(self.drive(35))
+        self.change(text="# pa v1\n")  # the bytes the listener started with
+        self.assertIsNone(self.drive(SETTLE + 6 * EVERY))
+        self.assertEqual(self.execs, [])
+        self.assertEqual(log_lines("code-changed") + log_lines("code-refused"), [])
+        self.assertEqual(self.imported, [])
+
+    def test_h4_a_file_replaced_by_a_link(self):
+        good = os.path.join(self.root, "good-pa.py")
+        write_tool(good, "# pa v2\n")
+        os.unlink(os.path.join(self.tools, "pa.py"))
+        os.symlink(good, os.path.join(self.tools, "pa.py"))
+        self.refused_once("pa.py")
+
+    def test_h4_the_tools_folder_replaced_by_a_link(self):
+        other = make_tools(os.path.join(self.root, "tools2"))
+        write_tool(os.path.join(other, "pa.py"), "# pa v2\n")
+        os.rename(self.tools, os.path.join(self.root, "tools.old"))
+        os.symlink(other, self.tools)
+        self.refused_once("tools")
+
+    def test_h4_a_file_of_another_user(self):
+        self.change()
+        with mock.patch("os.getuid", return_value=os.getuid() + 1):
+            self.refused_once()
+
+    def test_h4_a_file_others_may_write(self):
+        self.change()
+        os.chmod(os.path.join(self.tools, "pa.py"), 0o666)
+        self.refused_once("pa.py")
+
+    def test_h4_a_folder_others_may_write(self):
+        self.change()
+        os.chmod(self.tools, 0o777)
+        self.addCleanup(os.chmod, self.tools, 0o700)
+        self.refused_once("tools")
+
+    def test_h4_a_file_of_the_set_deleted(self):
+        os.unlink(os.path.join(self.tools, "pa.py"))
+        self.refused_once("pa.py")
+
+    def test_h2_new_code_that_does_not_import(self):
+        self.imports_ok = False
+        self.change("pa_slack_live.py", "def broken(:\n")
+        line = self.refused_once()
+        self.assertRegex(line, r" code-refused {} import failed$".format(HEX12))
+        self.assertEqual(set(self.imported), {self.tools})
+        sl.say(SPACE, "the old code still posts")
+        self.lst.work(None)
+        self.assertIn("[Proj] the old code still posts", self.api.posts())
+
+    def settle_while(self, block, clear):
+        block()
+        self.change()
+        self.assertIsNone(self.drive(SETTLE + 3 * EVERY))
+        self.assertEqual(self.execs, [])
+        self.assertEqual(log_lines("code-changed") + log_lines("code-refused"), [])  # not idle: nothing logged
+        clear()
+        self.assertIsNotNone(self.drive(EVERY + 10), "no exec once idle")
+        self.assertEqual(len(self.execs), 1)
+
+    def test_h5a_not_while_an_event_is_queued(self):
+        self.settle_while(lambda: self.lst.events.put(self.envelope("help")), self.lst.events.get_nowait)
+
+    def test_h5b_not_while_answering(self):
+        self.settle_while(lambda: setattr(self.lst, "answering", True), lambda: setattr(self.lst, "answering", False))
+
+    def test_h5c_not_while_an_other_box_is_open(self):
+        def block():
+            box = {"key": SPACE + "/d-1", "channel": DM, "ts": "1797500000.000100", "sha12": "a" * 12}
+            self.lst.boxes["open"] = dict(box, issued=self.clock.m - 10)
+            self.lst.boxes["expired"] = dict(box, issued=self.clock.m - sl.BOX_LIFE - 1)  # never blocks
+        self.settle_while(block, lambda: self.lst.boxes.pop("open"))
+
+    def test_h5d_not_while_the_reader_holds_intake(self):
+        self.assertIsInstance(self.lst.intake, type(threading.Lock()))
+        self.lst.answering = True  # the change settles while not idle
+        self.change()
+        self.assertIsNone(self.drive(SETTLE + 2 * EVERY))
+        self.lst.answering = False
+        held, go, out = threading.Event(), threading.Event(), []
+
+        def reader():  # an envelope read and acknowledged, not yet queued
+            with self.lst.intake:
+                held.set()
+                go.wait(5)
+                self.lst.events.put(self.envelope("help"))
+
+        def one():
+            try:
+                self.lst.work(None)
+            except Execed:
+                out.append("exec")
+
+        r = threading.Thread(target=reader)
+        r.start()
+        self.assertTrue(held.wait(5))
+        self.clock.m += EVERY + 1  # a check is due
+        w = threading.Thread(target=one)
+        w.start()
+        w.join(0.5)
+        self.assertEqual(self.execs, [])
+        go.set()
+        r.join(5)
+        w.join(5)
+        self.assertFalse(w.is_alive())
+        self.assertEqual((self.execs, out), ([], []))  # after the lock: an event is queued
+        self.lst.events.get_nowait()
+        self.assertIsNotNone(self.drive(EVERY + 10))
+        self.assertEqual(len(self.execs), 1)
+
+    def test_r6_reader_holds_intake_from_ack_to_queue(self):
+        lst, seen = self.lst, []
+
+        class WS:
+            def __init__(self, frames):
+                self.frames = frames
+
+            def recv(self):
+                return self.frames.pop(0)
+
+            def send_text(self, text):
+                seen.append(("ack", json.loads(text)["envelope_id"], lst.intake.locked()))
+
+        class Q(queue.Queue):
+            def put(self, item, *a, **kw):
+                seen.append(("put", item.get("envelope_id"), lst.intake.locked()))
+                super().put(item, *a, **kw)
+
+        lst.events = Q()
+        click = {"envelope_id": "env-i", "type": "interactive", "payload": {"type": "view_closed"}}
+        frames = [("text", json.dumps(self.envelope("help"))), ("text", json.dumps(click)), ("text", json.dumps(click)),
+                  ("close", 1000)]
+        lst.read_loop(WS(frames))
+        eid = "env-{}".format(self.n)
+        self.assertEqual(seen, [("ack", eid, True), ("put", eid, True), ("ack", "env-i", True), ("put", "env-i", True),
+                                ("ack", "env-i", True)])  # the repeat is done in first_look: acked, not queued
+        self.assertFalse(lst.intake.locked())
+
+    def test_h6_started_through_the_bin_link(self):
+        link = os.path.join(self.root, "bin", "pa-slack-live")
+        os.makedirs(os.path.dirname(link))
+        os.symlink(os.path.join(self.tools, "pa_slack_live.py"), link)
+        self.lst = self.build(code=link, state=self.lst.state)
+        self.assertIsNone(self.drive(40))
+        e = self.settles(self.change("pa_slack_live.py", "# listener v2\n"))
+        real = os.path.join(self.tools, "pa_slack_live.py")
+        self.assertEqual(e["argv"], ["/usr/bin/python3", real, "run"])
+        with mock.patch.object(pa_push, "__file__", os.path.join(self.tools, "pa_push.py")):
+            self.assertTrue(pa_push.slack_parent([{"args": " ".join(e["argv"])}]))  # push cards still run
+
+    def test_h7_no_token_in_the_argv_or_the_log(self):
+        e = self.settles(self.change())
+        for word in (APP_TOKEN, BOT_TOKEN, "xapp-", "xoxb-"):
+            self.assertNotIn(word, " ".join(e["argv"]))
+        with open(sl.path("listener.log")) as f:
+            lines = [l.rstrip("\n") for l in f if " code-" in l]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"^\S+ code-changed {0} {0}$".format(HEX12))
+
+    def test_h7_no_exec_with_an_unknown_interpreter(self):
+        for k, exe in enumerate(("", "/usr/bin/py thon3", "/usr/bin/pythonw", "/usr/local/bin/node")):
+            with self.subTest(exe=exe), mock.patch.object(sys, "executable", exe):
+                self.change(text="# pa v{}\n".format(k + 2))
+                self.assertIsNone(self.drive(SETTLE + 3 * EVERY))
+                self.assertEqual(self.execs, [])
+                self.assertEqual(len(log_lines("code-refused")), k + 1)
+
+    def test_h7_no_exec_from_a_tools_path_with_a_space(self):
+        self.tools = make_tools(os.path.join(self.root, "to ols"))
+        self.lst = self.build(state=self.lst.state)
+        self.assertIsNone(self.drive(40))
+        self.change()
+        self.refused_once()
+
+    def test_h8_exec_fails_once_then_a_newer_id_is_tried(self):
+        self.exec_error = OSError(8, "Exec format error")
+        self.change()
+        self.assertIsNone(self.drive(SETTLE + 2 * EVERY + 10))
+        self.assertEqual(len(self.execs), 1)
+        self.assertIsNone(self.drive(SETTLE + 4 * EVERY))
+        self.assertEqual(len(self.execs), 1)  # the same id is not tried again
+        lines = log_lines("code-refused")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r" code-refused {} exec OSError$".format(HEX12))
+        sl.say(SPACE, "still running")
+        self.lst.work(None)
+        self.assertIn("[Proj] still running", self.api.posts())
+        self.change(text="# pa v3\n")
+        self.assertIsNone(self.drive(SETTLE + 2 * EVERY + 10))
+        self.assertEqual(len(self.execs), 2)
+        lines = log_lines("code-refused")
+        self.assertEqual(len(lines), 2)
+        self.assertNotEqual(lines[0].split()[2], lines[1].split()[2])
+
+    def test_h9_a_card_and_a_thread_of_the_last_pass_are_written_before_the_exec(self):
+        k = [0]
+
+        def each():  # every pass posts a new card and keeps a new thread
+            k[0] += 1
+            pa.write_json(os.path.join(space_dir(), "decisions", "d-{}.json".format(k[0])), card("d-{}".format(k[0])))
+            sl.say(SPACE, "m{}".format(k[0]))
+
+        t = self.change()
+        at = self.drive(SETTLE + 2 * EVERY + 10, each=each)
+        self.assertIsNotNone(at)
+        self.assertGreaterEqual(at, t + SETTLE)
+        snap = self.execs[0]
+        key = "{}/d-{}".format(SPACE, k[0])
+        self.assertIn(key, self.lst.state["cards"])  # the last pass posted it
+        self.assertEqual(snap["state"]["cards"][key], self.lst.state["cards"][key])
+        self.assertIn("m{}".format(k[0]), [r["text"] for r in snap["state"]["threads"].values()])
+        self.assertEqual(snap["status"]["pid"], os.getpid())
+
+    def test_r7_state_is_written_before_the_exec(self):
+        def each():  # in memory only: nothing else in the pass writes state.json
+            self.lst.state["highWater"][DM] = float(self.clock.m)
+
+        self.change()
+        self.assertIsNotNone(self.drive(SETTLE + 2 * EVERY + 10, each=each))
+        self.assertEqual(self.execs[0]["state"]["highWater"][DM], self.lst.state["highWater"][DM])
+
+    def test_r8_the_new_process_does_not_reload_onto_itself(self):
+        self.change()
+        self.lst = self.build(state=self.lst.state)  # started after the install: its code id is the new one
+        self.assertIsNone(self.drive(SETTLE + 4 * EVERY))
+        self.assertEqual(log_lines("code-changed") + log_lines("code-refused"), [])
+
+    def flaky_state(self, failures):
+        real, left = self.lst.save_state, [failures]
+
+        def save_state():
+            if left[0]:
+                left[0] -= 1
+                raise OSError(28, "No space left on device")
+            return real()
+        p = mock.patch.object(self.lst, "save_state", save_state)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_state_write_that_fails_once_is_tried_again(self):
+        self.flaky_state(1)
+        self.change()
+        self.assertIsNotNone(self.drive(SETTLE + 4 * EVERY), "the id was not tried again after one failed state write")
+        self.assertEqual(len(self.execs), 1)
+        self.assertEqual(log_lines("code-refused"), [])
+        self.assertEqual(len(log_lines("code-deferred")), 1)
+
+    def test_a_state_write_that_keeps_failing_never_execs_and_logs_once(self):
+        self.flaky_state(10 ** 6)
+        self.change()
+        self.assertIsNone(self.drive(SETTLE + 8 * EVERY))
+        self.assertEqual(self.execs, [])
+        self.assertEqual(log_lines("code-refused"), [])
+        lines = log_lines("code-deferred")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r" code-deferred {} state not written$".format(HEX12))
+
+    def test_r4_new_files_of_the_tools_folder_are_checked(self):
+        def link(p):
+            write_tool(os.path.join(self.root, "target.py"), "X = 1\n")
+            os.symlink(os.path.join(self.root, "target.py"), p)
+
+        def writable(p):
+            write_tool(p, "X = 1\n")
+            os.chmod(p, 0o664)
+
+        def package_writable(p):
+            os.makedirs(p, 0o700)
+            write_tool(os.path.join(p, "__init__.py"), "X = 1\n")
+            os.chmod(p, 0o777)
+
+        def package_link_inside(p):
+            os.makedirs(p, 0o700)
+            link(os.path.join(p, "__init__.py"))
+
+        def folder_link(p):
+            os.makedirs(os.path.join(self.root, "pkg"), 0o700)
+            os.symlink(os.path.join(self.root, "pkg"), p)
+
+        def fifo(p):
+            os.mkfifo(p, 0o600)
+
+        def compiled_writable(p):
+            writable(p + "c")
+
+        for name, make in (("pa_new.py", link), ("pa_new2.py", writable), ("pa_pkg", package_writable),
+                           ("pa_pkg2", package_link_inside), ("pa_pkg3", folder_link), ("pa_fifo.py", fifo),
+                           ("pa_old.py", compiled_writable)):
+            with self.subTest(name):
+                self.setUp()
+                make(os.path.join(self.tools, name))
+                self.change()
+                self.refused_once()
+                self.assertEqual(self.imported, [], "the import check ran before the new file was checked")
+
+    def test_r4_a_clean_new_file_and_package_still_reload(self):
+        write_tool(os.path.join(self.tools, "pa_new.py"), "X = 1\n")
+        os.makedirs(os.path.join(self.tools, "pa_pkg"), 0o755)
+        write_tool(os.path.join(self.tools, "pa_pkg", "__init__.py"), "X = 1\n")
+        self.settles(self.change())
+
+    def test_an_exec_that_returns_logs_no_refusal(self):
+        self.lst.execv = lambda path, argv: self.execs.append(argv)
+        self.change()
+        self.drive(SETTLE + 2 * EVERY + 10)
+        self.assertTrue(self.execs)
+        self.assertEqual(log_lines("code-refused"), [])
+
+    def test_an_error_in_the_reload_check_does_not_stop_the_worker(self):
+        self.change()
+        with mock.patch.object(sl, "code_id", side_effect=ValueError("boom")):
+            self.assertIsNone(self.drive(SETTLE + 2 * EVERY))
+        self.assertTrue(log_lines("error"))
+        self.settles(self.change(text="# pa v3\n"))
+
+
+class ImportCheck(Base):
+    """R5: the default import check, with the real interpreter (no exec)."""
+
+    def test_h2_a_file_that_does_not_import(self):
+        root = tempfile.mkdtemp(prefix="imports-", dir=TMP)
+        beside = os.path.join(root, "beside")
+        os.makedirs(beside)
+        write_tool(os.path.join(beside, "pa_t229_cwd_only.py"), "X = 1\n")
+        old = os.getcwd()
+        os.chdir(beside)
+        self.addCleanup(os.chdir, old)
+        for name, text, ok in (("good", "import os\nX = 1\n", True), ("truncated", "def f(a,\n", False),
+                               ("syntax", "x = = 1\n", False), ("missing", "import pa_t229_not_installed\n", False),
+                               ("cwd", "import pa_t229_cwd_only\n", False)):
+            with self.subTest(name), mock.patch.dict(os.environ, {"PYTHONPATH": beside}):
+                d = os.path.join(root, name)
+                os.makedirs(d)
+                write_tool(os.path.join(d, "pa_slack_live.py"), text)
+                self.assertIs(sl.import_check(d), ok)
+
+    def test_h7_its_argv_and_timeout(self):
+        calls, results = [], [subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 1),
+                              subprocess.TimeoutExpired("python3", 30), OSError(2, "gone")]
+
+        def run(argv, **kw):
+            calls.append((argv, kw))
+            r = results.pop(0)
+            if isinstance(r, BaseException):
+                raise r
+            return r
+
+        with mock.patch.object(sl.subprocess, "run", run):
+            got = [sl.import_check("/x/tools") for _ in range(4)]
+        self.assertEqual(got, [True, False, False, False])
+        want = ([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import pa_slack_live", "/x/tools"],
+                {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "timeout": 30})
+        self.assertEqual(calls, [want] * 4)
+
+
+# ---- an outbox entry the listener does not understand is kept (R12-R14; H11-H16) ---------------------------------
+
+class OutboxUnknown(Live):
+    def setUp(self):
+        super().setUp()
+        make_space()
+        self.first()
+        self.box = sl.path("outbox")
+        os.makedirs(self.box, 0o700, exist_ok=True)
+        self.k = 0
+
+    def entry(self, value=None, name=None, raw=None):
+        """A file in the outbox, named for SPACE and older than any pa-slack-say file unless named."""
+        self.k += 1
+        name = name or "{:019d}-{}-{:08x}.json".format(1000000000000000000 + self.k, SPACE, self.k)
+        with open(os.path.join(self.box, name), "w") as f:
+            f.write(raw if raw is not None else json.dumps(value))
+        return name
+
+    def bad(self, name):
+        self.assertFalse(os.path.lexists(os.path.join(self.box, name)), name)
+        self.assertTrue(any(l.endswith(" outbox-skipped " + name) for l in log_lines("outbox-skipped")), name)
+
+    def test_h11_an_entry_of_a_newer_kind_is_kept(self):
+        n = self.entry({"space": SPACE, "future": 1})
+        before = len(self.api.calls)
+        self.lst.flush_outbox()
+        self.lst.flush_outbox()
+        self.assertTrue(os.path.isfile(os.path.join(self.box, n)))
+        self.assertEqual(self.api.calls[before:], [])
+        lines = log_lines("outbox-unknown")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].endswith(" outbox-unknown " + n), lines[0])
+        self.assertEqual(log_lines("outbox-skipped"), [])
+
+    def test_h15_a_flood_of_unknown_entries_stays_under_the_cap(self):
+        names = [self.entry({"space": SPACE, "future": k}) for k in range(sl.OUTBOX_CAP + 5)]
+        before = len(self.api.bodies())
+        self.lst.flush_outbox()
+        self.assertEqual(sorted(os.listdir(self.box)), names[5:])
+        self.assertEqual([b["text"] for b in self.api.bodies()[before:]], ["[Proj] 5 older messages were dropped."])
+        self.assertEqual(sorted(l.rsplit(" ", 1)[1] for l in log_lines("outbox-unknown")), names[5:])
+        self.lst.flush_outbox()
+        self.assertEqual(len(self.api.bodies()), before + 1)
+        self.assertEqual(len(log_lines("outbox-unknown")), sl.OUTBOX_CAP)
+        self.assertEqual(sorted(os.listdir(self.box)), names[5:])
+
+    def test_h16_a_text_after_an_unknown_entry_is_posted(self):
+        u = self.entry({"space": SPACE, "future": 1})
+        sl.say(SPACE, "after the unknown one")
+        self.lst.flush_outbox()
+        self.assertIn("[Proj] after the unknown one", self.api.posts())
+        self.assertEqual(os.listdir(self.box), [u])
+
+    def test_h12_a_name_or_space_that_does_not_match_is_deleted(self):
+        names = [self.entry({"future": 1}), self.entry({"space": 5, "future": 1}),
+                 self.entry({"space": "sp9otherxxxxxxx", "future": 1}), self.entry({"space": "", "future": 1}),
+                 self.entry({"space": SPACE, "future": 1}, name="x.json"),
+                 self.entry({"space": SPACE, "future": 1}, name="1-{}-zz.json".format(SPACE))]
+        self.lst.flush_outbox()
+        for n in names:
+            self.bad(n)
+        self.assertEqual(log_lines("outbox-unknown"), [])
+
+    def test_h13_bad_shapes_links_folders_and_dot_names_are_never_kept(self):
+        names = [self.entry(raw="not json"), self.entry(raw="[1, 2]"), self.entry(raw="null")]
+        target = os.path.join(TMP, "unknown-target.json")
+        with open(target, "w") as f:
+            json.dump({"space": SPACE, "future": 1}, f)
+        link = "{:019d}-{}-0000aaaa.json".format(1000000000000000099, SPACE)
+        os.symlink(target, os.path.join(self.box, link))
+        folder = "{:019d}-{}-0000bbbb.json".format(1000000000000000098, SPACE)
+        os.mkdir(os.path.join(self.box, folder))
+        dot = self.entry({"space": SPACE, "future": 1}, name=".{:019d}-{}-0000cccc.json".format(1000000000000000097, SPACE))
+        self.lst.flush_outbox()
+        self.lst.flush_outbox()
+        for n in names + [link]:
+            self.bad(n)
+        self.assertTrue(os.path.isfile(target))
+        self.assertTrue(os.path.isdir(os.path.join(self.box, folder)))  # cannot be deleted: skipped, logged once
+        self.assertEqual(len([l for l in log_lines("outbox-skipped") if l.endswith(" " + folder)]), 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.box, dot)))  # not listed
+        self.assertFalse([l for l in log_lines("outbox-skipped") + log_lines("outbox-unknown") if dot in l])
+        self.assertEqual(log_lines("outbox-unknown"), [])
+
+    def test_h14_a_known_key_with_a_bad_value_is_deleted(self):
+        names = [self.entry({"space": SPACE, "text": None}), self.entry({"space": SPACE, "text": 5}),
+                 self.entry({"space": SPACE, "card": "../x"}), self.entry({"space": SPACE, "card": "-x"}),
+                 self.entry({"space": SPACE, "card": "/abs"}), self.entry({"space": SPACE, "card": 7})]
+        before = len(self.api.calls)
+        self.lst.flush_outbox()
+        for n in names:
+            self.bad(n)
+        self.assertEqual(self.api.calls[before:], [])
+        self.assertEqual(log_lines("outbox-unknown"), [])
 
 
 class Docs(unittest.TestCase):
