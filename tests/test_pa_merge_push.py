@@ -31,7 +31,7 @@ PANEL_TREE = [{"pid": 31, "comm": "/Users/p/.local/bin/herdr-core", "args": "/Us
 PA_ENV = {"HOME": TEST_ENV["HOME"], "PATH": "/usr/bin:/bin", "CLAUDECODE": "1", "HC_TERMINAL_ID": "t0"}
 PA_TREE = [{"pid": 21, "comm": "claude", "args": "claude"}, {"pid": 31, "comm": "/Users/p/.local/bin/herdr-core", "args": "herdr-core"},
            {"pid": 1, "comm": "/sbin/launchd", "args": "/sbin/launchd"}]
-RULE = "r-standing-approval-to-merge-and-push-in-t"  # the old rule: a stop line or card that names it counts for both
+RULE = "r-standing-approval-to-merge-and-push-in-t"  # the old rule: a stop line that names it counts for both
 ON = "merge-push"  # what a merge on the permission records (merged[] and journal), and its stop lines' permission
 RULE_TEXT = ("In this space, the person's standing approval stands in for the merge card and the push card. When a "
              "merge-queue entry has passed pa-gate and its checks, the Project Agent merges it with pa-queue merge, pushes "

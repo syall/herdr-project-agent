@@ -348,10 +348,17 @@ class P4Stops(Files):
                 self.line(**fields)
                 self.assertEqual((self.stopped("merge-push"), self.stopped("worktree")), (mp_stops, wt_stops))
 
-    def test_p4_a_rule_card_counts_for_both(self):
+    def test_p4_a_rule_card_counts_for_neither(self):
         answered = pa.iso_time(self.SINCE + 60)
         dump({"id": "d-1", "status": "answered", "answered": answered, "question": "Q?", "options": [], "answer": "Other",
               "other": True, "note": "wait", "rule": RULE}, os.path.join(self.dir, "decisions", "d-1.json"))
+        self.assertFalse(self.stopped("merge-push"))
+        self.assertFalse(self.stopped("worktree"))
+
+    def test_p4_a_card_with_a_rule_that_is_not_an_id_counts_for_both(self):
+        answered = pa.iso_time(self.SINCE + 60)
+        dump({"id": "d-1", "status": "answered", "answered": answered, "question": "Q?", "options": [], "answer": "Other",
+              "other": True, "note": "wait", "rule": RULE.upper()}, os.path.join(self.dir, "decisions", "d-1.json"))
         self.assertTrue(self.stopped("merge-push"))
         self.assertTrue(self.stopped("worktree"))
 

@@ -192,20 +192,70 @@ class Areas(Scope):
         self.assertCounts(WT, "worktree")
         self.assertNot(MP, "merge-push")
 
-    def test_h8_a_card_about_a_rule_counts_for_both(self):  # rules grant nothing: its area cannot be told
-        for r in ("R-Standing-Worktree-Delete", MP, WT):
+    def test_h8_a_rule_proposal_card_counts_for_neither(self):
+        for r in (MP, WT, "r-automated-review-before-publish", "r-pa-installs-2"):
+            for how in ("other", "note"):
+                with self.subTest(rule=r, how=how):
+                    self.reset()
+                    for null in (True, False):
+                        self.reset()
+                        c = self.card(how=how, rule=r,
+                                      options=[{"label": "Approve", "detail": "on"}, {"label": "Decline", "detail": "off"}])
+                        if null:
+                            self.null_task(c)
+                        self.both(False, (r, null))
+
+    def test_h8_an_approve_decline_proposal_answered_in_conversation_counts_for_neither(self):
+        c = self.card(rule="r-automated-review-before-publish", note="This should be part of the core rules.",
+                      options=[{"label": "Approve", "detail": "a"}, {"label": "Decline", "detail": "b"}],
+                      recommendation="Approve", answeredBy="person, in conversation", evidence=[])
+        self.null_task(c)
+        self.queue(entries=[{"task": "t-29", "added": QUEUED}])
+        self.both(False)
+
+    def null_task(self, c):
+        """Write the card again with "task": null, as real cards with no task carry it (card() drops None keys)."""
+        c["task"] = None
+        dump(c, os.path.join(self.dir, "decisions", c["id"] + ".json"))
+
+    def test_h9_a_rule_field_that_is_not_an_id_counts_for_both(self):
+        for r in (" r-x", "r-x/../r-y", "../r-x", "", "-r", "--standing", "x", ["r-x"], "R-Standing-Worktree-Delete",
+                  "r-", "r--x", "r-x-", "r-X", "r-x_y", "r-x.y", "r-\uff58", "r-x y", "r-" + "x" * 100 + "/", 1, None, {}):
             with self.subTest(rule=r):
                 self.reset()
-                self.card(rule=r)
+                c = self.card()
+                c["rule"] = r  # present, even when null
+                dump(c, os.path.join(self.dir, "decisions", "d-1.json"))
                 self.both(True, r)
                 self.assertIn("its kind could not be read: rule", self.stop(WT, "worktree")[0])
 
-    def test_h9_a_rule_field_that_is_not_an_id_counts_for_both(self):
-        for r in (" r-x", "r-x/../r-y", "../r-x", "", "-r", "--standing", "x", ["r-x"]):
-            with self.subTest(rule=r):
+    def test_a_rule_card_of_a_task_is_read_by_its_task(self):
+        self.card(cid="d-r1", rule="r-sweep-place", task="t-29")
+        self.both(False, "not in the merge queue")
+        self.queue(entries=[{"task": "t-29", "added": QUEUED}])
+        self.assertCounts(MP, "merge-push")
+        self.assertIn("task t-29, in the merge queue since", self.stop(MP, "merge-push")[0])
+        self.assertNot(WT, "worktree")
+        self.queue(entries=[{"task": "t-29", "added": AFTER}])
+        self.both(False, "queued after the answer")
+
+    def test_a_rule_card_with_a_task_that_is_not_an_id_counts_for_both(self):
+        for task in ("t-29\n", "", " t-29", ["t-29"], 29):
+            with self.subTest(task=task):
                 self.reset()
-                self.card(rule=r)
-                self.both(True, r)
+                self.card(rule="r-x", task=task)
+                self.both(True, task)
+
+    def test_a_rule_card_with_another_cards_field_keeps_that_fields_area(self):
+        for fields, wt, mp in (({"kind": "queue"}, False, True), ({"push": {"task": "t-1"}}, False, True),
+                               ({"queue": {}}, True, True), ({"items": []}, True, True),
+                               ({"worktree": "/w/t-1/proj", "task": "t-1"}, True, False), ({"kind": "Push"}, True, True),
+                               ({"push": "x"}, True, True), ({"worktree": ""}, True, True)):
+            with self.subTest(fields=fields):
+                self.reset()
+                self.card(rule="r-x", **fields)
+                (self.assertCounts if wt else self.assertNot)(WT, "worktree")
+                (self.assertCounts if mp else self.assertNot)(MP, "merge-push")
 
     def test_h9_a_rule_with_a_line_end_counts_for_both(self):  # t-197 round 2: Python's $ matches before a final \n
         for r in ("r-x\n", WT + "\n", MP + "\n", "R-Other\n", "r-x\r\n", "r-x\r", "r-x\n\n", "\nr-x", "\n",
@@ -215,9 +265,9 @@ class Areas(Scope):
                 self.card(rule=r)
                 self.both(True, r)
 
-    def test_h10_any_rules_card_counts_for_both(self):
+    def test_h10_any_rules_card_counts_for_neither(self):
         self.card(rule="r-other")
-        self.both(True)
+        self.both(False)
 
 
 # ---- R4: plain cards (Q1 A, Q2 A) -------------------------------------------------------------------------------
@@ -494,7 +544,7 @@ class Words(Scope):
                                          ({"kind": "queue"}, "merge-push", MP, "(a merge and push card)"),
                                          ({"worktree": "/w"}, "worktree", WT, "(a worktree card)"),
                                          ({"kind": "worktrees"}, "worktree", WT, "(a worktree card)"),
-                                         ({"rule": WT}, "worktree", WT, "(its kind could not be read: rule '" + WT + "')"),
+                                         ({"rule": "R-Bad"}, "worktree", WT, "(its kind could not be read: rule 'R-Bad')"),
                                          ({"kind": "Push"}, "worktree", WT, "(its kind could not be read: 'Push')")):
             with self.subTest(fields=fields):
                 self.reset()

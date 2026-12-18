@@ -2653,11 +2653,14 @@ def fresh_stop(directory, since, area):
 
 KIND_AREAS = {"push": "merge-push", "queue": "merge-push", "worktrees": "worktree", "unrecorded-worktrees": "worktree",
               "leftovers": "none"}
+# Narrower than pa.RULE_ID, whose \w takes capitals, other scripts' letters and words like "x" or "--standing".
+RULE_CARD_ID = re.compile(r"r-[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
 def card_area(card):
     """t-197 R2: a card's area from the fields cards carry today, first match wins: merge-push | worktree | none |
-    plain | unknown (fail closed: counts for both permissions). A card about a rule (an old proposal) is unknown. A
+    plain | unknown (fail closed: counts for both permissions). A rule proposal card (rule: a rule id) is read like a
+    plain card, so with no task it counts for neither; a rule that is not a rule id is unknown. A
     worktree card's candidate letter (rule: "a") never makes it one: the worktree field is read first."""
     if "kind" in card:
         kind = card["kind"]
@@ -2672,7 +2675,9 @@ def card_area(card):
     if "items" in card:
         return "unknown"
     if "rule" in card:
-        return "unknown"
+        rule = card["rule"]
+        if not (isinstance(rule, str) and RULE_CARD_ID.fullmatch(rule)):
+            return "unknown"
     task = card.get("task")
     if task is None or (isinstance(task, str) and pa.ID.fullmatch(task)):  # fullmatch: $ alone lets "t-29\n" through
         return "plain"
