@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""pa-slack-live: the person's Slack DM with their own Slack app, live, for the Project Agents on this machine.
-pa-slack-say: a Project Agent's message to the person in that DM. Python standard library only (3.7+).
+"""pa-slack-live: the person's Slack DM and private channels with their own Slack app, live, for the Project Agents
+on this machine. pa-slack-say: a Project Agent's message to the person there. Python standard library only (3.7+).
 
   pa-slack-live setup                    the person, in their own SSH login: tokens (no echo), member id; checks them
   pa-slack-live start | stop             the person: the listener in a kept Herdr terminal named pa-slack-live
   pa-slack-live status                   running or stopped, connected since, last event, last error (anyone)
   pa-slack-live run                      the listener itself (what start runs)
   pa-slack-live alias <alias> --space ID a Project Agent names its own space for the DM
-  pa-slack-say --space ID [--copy]       text from stdin, posted by the listener to the DM ([<name>] text, or the
-                                         text alone with --copy)
+  pa-slack-say --space ID [--copy]       text from stdin, posted by the listener to the space's channel, else the
+                                         DM ([<name>] text, or the text alone with --copy)
 
 The listener holds one outbound Socket Mode WebSocket to Slack (no listening socket), acknowledges each envelope as
-soon as it is read, and acts only on plain messages the saved member wrote in the saved DM of the saved workspace.
-It relays `<agent>: <text>` with hc send, shows and answers cards itself (pa.answer_card; push cards through
-pa-push-main, which accepts it as its parent), and asks for a 6-digit code in the DM before a push, worktree or
-worker-close answer. Tokens live in slack-live/tokens.json (mode 600, folder 700), read only by setup and run; they
-are never printed, logged, put in argv or in the environment. Every time shown is UTC.
+soon as it is read, and acts only on what the saved member does in the saved workspace: plain messages in the saved
+DM (`<agent>: <text>` and commands) or in a private channel the person linked to a space (relayed to that space's
+agent), and clicks on the card messages it posted. It posts every open card once, with a button per option and
+Other, and keeps the message in step with the card file. A click answers the card as the panel does
+(pa.answer_card; push cards through pa-push-main, which accepts it as its parent). Tokens live in
+slack-live/tokens.json (mode 600, folder 700), read only by setup and run; they are never printed, logged, put in
+argv or in the environment. Every time shown is UTC.
 """
 import argparse
 import base64
@@ -54,22 +56,31 @@ PREFIX = {"app": "xapp-", "bot": "xoxb-"}
 TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", re.ASCII)
 ALIAS = re.compile(r"[a-z][a-z0-9-]{1,31}", re.ASCII)
 DM_ID = re.compile(r"D[A-Z0-9]{2,20}", re.ASCII)
+CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{8,11}", re.ASCII)
 SLACK_ERROR = re.compile(r"[a-z_]{1,64}", re.ASCII)
-WORDS = ("help", "agents", "cards", "card", "answer", "other", "alias", "cancel")
+WORDS = ("help", "agents", "cards", "card", "answer", "other", "alias", "link", "unlink")
 CARD_WORDS = ("card", "answer", "other")
+SHA12 = re.compile(r"[0-9a-f]{12}", re.ASCII)
+OPTION_ACTION = re.compile(r"opt-(0|[1-9][0-9]?)", re.ASCII)
+OPTION_VALUE = re.compile(r"([0-9a-f]{12}):(0|[1-9][0-9]?)", re.ASCII)
+# Slack errors that may pass on the next try; any other refusal of a post or an update is for good
+TRANSIENT = ("network", "bad_response", "internal_error", "fatal_error", "service_unavailable", "request_timeout")
 TEXT_MAX = 4000  # characters of a message from the person
 SAY_MAX = 3900  # characters of a pa-slack-say text
 CHUNK = 3900  # characters of one posted message
-RELAY_AGE, CARD_AGE = 600, 120  # seconds: older messages are not relayed, older card commands not acted on
-CODE_LIFE = 300  # seconds a code may be answered in (monotonic)
-FRESH = pa_phone.FRESH  # seconds a passed push check stays good
+SECTION_MAX = 3000  # characters of a Block Kit section's text
+RELAY_AGE, CARD_AGE = 600, 120  # seconds: older messages are not relayed, older card commands and clicks not acted on
 SEEN_KEPT = 1000
+SCAN_EVERY = 5  # seconds between reads of every space's decisions/ (monotonic)
+BOX_LIFE = 600  # seconds an Other box's token is good (monotonic)
+BOX_TIMEOUT = 2.5  # seconds for views.open: Slack's trigger_id lives about 3 s
+MAX_BUTTONS = 24  # option buttons on one card message: an actions block holds 25 elements, one is Other
 OUTBOX_CAP = 30  # files waiting per space
-POST_GAP = 1.1  # seconds between posts
+POST_GAP = 1.1  # seconds between Slack writes
 IDLE = 120  # seconds with no frame before the connection is dropped
 MAX_MESSAGE = 1 << 20  # bytes of one WebSocket message
 ROTATE_DAYS, ROTATE_LIMIT = 80, 90
-EDIT_REPLY = 600  # seconds between replies to edits
+EDIT_REPLY = 600  # seconds between replies to edits, per conversation
 OUTBOX_NAME = re.compile(r"\d+-(.+)-[0-9a-f]{8}\.json")  # <ns epoch>-<space>-<random>.json
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -198,7 +209,24 @@ def read_config():
             raise Refused("config.json has no {}".format(k))
     if not isinstance(c.get("aliases"), dict):
         c["aliases"] = {}
+    if not isinstance(c.get("channels"), dict):
+        c["channels"] = {}
     return c
+
+
+def linked_channels(config, dm=None):
+    """({space: channel} in use, [channels under two spaces]): entries whose key is a space on this machine and
+    whose value is a channel id other than the DM; a channel under two spaces is used for neither."""
+    good = {s: ch for s, ch in (config.get("channels") or {}).items()
+            if pa_phone.space_folder(s) and isinstance(ch, str) and CHANNEL_ID.fullmatch(ch)
+            and ch != dm}
+    values = list(good.values())
+    twice = sorted({ch for ch in values if values.count(ch) > 1})
+    return {s: ch for s, ch in good.items() if ch not in twice}, twice
+
+
+def is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
 def read_state():
@@ -208,8 +236,17 @@ def read_state():
         s = {}
     seen = [e for e in s.get("seen") or [] if isinstance(e, str)][-SEEN_KEPT:]
     dm = s.get("dm") if isinstance(s.get("dm"), str) and DM_ID.fullmatch(s["dm"]) else None
-    high = s.get("highWater") if isinstance(s.get("highWater"), (int, float)) and not isinstance(s.get("highWater"), bool) else 0.0
-    return {"dm": dm, "highWater": float(high), "seen": seen}
+    raw = s.get("highWater")
+    if is_number(raw):  # a single number is the DM's high water
+        raw = {dm: raw} if dm else {}
+    high = {k: float(v) for k, v in raw.items() if isinstance(k, str) and is_number(v)} if isinstance(raw, dict) else {}
+    cards = {}
+    for key, e in s["cards"].items() if isinstance(s.get("cards"), dict) else ():
+        if isinstance(e, dict) and isinstance(e.get("channel"), str) and isinstance(e.get("ts"), str) \
+                and isinstance(e.get("sha"), str) and (e.get("seen") is None or isinstance(e.get("seen"), str)):
+            cards[key] = {"channel": e["channel"], "ts": e["ts"], "sha": e["sha"], "seen": e.get("seen"),
+                          "gone": e.get("gone") is True}
+    return {"dm": dm, "highWater": high, "seen": seen, "cards": cards}
 
 
 def log(kind, detail=""):
@@ -261,14 +298,14 @@ def error_code(reply):
     return code if isinstance(code, str) and SLACK_ERROR.fullmatch(code) else "unknown_error"
 
 
-def call_api(method, token, body=None):
+def call_api(method, token, body=None, timeout=30):
     """Slack's reply to POST <method> as a dict; {"ok": false, "error": ...} for HTTP errors, 429 (with
     retry_after), a redirect (never followed) and any failure to get a reply (error "network")."""
     req = urllib.request.Request(API + method, data=json.dumps(body or {}).encode("utf-8"), method="POST",
                                  headers={"Authorization": "Bearer " + token,
                                           "Content-Type": "application/json; charset=utf-8"})
     try:
-        status, headers, raw = OPENER(req, 30)
+        status, headers, raw = OPENER(req, timeout)
     except Exception:  # noqa: BLE001 - OSError, http.client's errors, anything: Slack did not answer
         return {"ok": False, "error": "network"}
     if 300 <= status < 400:
@@ -506,15 +543,38 @@ def first_word(text):
     return w[:-1] if w.endswith((".", ":")) else w
 
 
+def sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def cut(text, limit):
+    text = str(text)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def one_line(text):
+    return " ".join(pa_phone.clean(text).split())
+
+
+def button_text(label):
+    return cut(one_line(label), 72)
+
+
 # ---- the listener ------------------------------------------------------------------------------------------------
 
 def by_text(config):
     return "person, in Slack ({})".format(config.get("app"))
 
 
+def running(row):
+    return row.get("status") not in (None, "stopped", "unknown", "unreadable")
+
+
 class Listener:
-    """Events in, posts out. api(method, token, body) is call_api; now is the wall clock (UTC epoch), mono the
-    monotonic clock; push_tool(argv, timeout) runs pa-push-main with stdin /dev/null."""
+    """Events in, posts out. api(method, token, body[, timeout]) is call_api; now is the wall clock (UTC epoch), mono
+    the monotonic clock; push_tool(argv, timeout) runs pa-push-main with stdin /dev/null. Two threads: the reader
+    (read_loop: acks, and the Other box) and the worker (everything else); self.lock guards cards, boxes and the
+    envelope ids the reader reads."""
 
     def __init__(self, config, tokens, api=call_api, now=time.time, mono=time.monotonic, sleep=time.sleep,
                  push_tool=None, state=None):
@@ -522,33 +582,32 @@ class Listener:
         self.now, self.mono, self.sleep = now, mono, sleep
         self.push_tool = push_tool or run_push_tool
         self.state = state or read_state()
+        self.state.setdefault("cards", {})
         self.seen = set(self.state["seen"])
-        self.shown = {}  # (space, card) -> the card file's text the person was shown
-        self.pending = None
-        self.post_lock, self.last_post = threading.Lock(), None
-        self.last_edit_reply, self.warned_split, self.rotation_day = None, False, None
-        self.answering, self.skipped = False, set()  # a message of the person's is being handled; outbox names logged
+        self.shown = {}  # (space, card) -> (the card file's text the person was shown, the push check's seen)
+        self.post_lock, self.last_post, self.last_code = threading.Lock(), None, None
+        self.lock, self.boxes, self.envelopes = threading.Lock(), {}, []
+        self.last_edit_reply, self.warned_split, self.rotation_day, self.last_scan = {}, False, None, None
+        self.answering = False  # a message or click of the person's is being handled
+        self.skipped = set()  # outbox names that cannot be deleted
+        self.refused = {}  # key -> what the DM is told: cards whose channel refused their post for good
+        self.used = []  # Other tokens already submitted (a repeat is dropped)
+        self.here = None  # the conversation being answered; None: the saved DM
         self.stop, self.events = threading.Event(), queue.Queue()
         self.status = {"pid": os.getpid(), "host": config.get("host"), "connectedSince": None, "lastEvent": None,
                        "lastError": None}
 
-    # -- posting --
+    # -- posting: every chat.postMessage and chat.update goes through call() --
 
-    def post(self, text, copy=False):
-        """One message to the saved DM; Slack's ts of it (float), or None. Posts are POST_GAP apart; a 429 waits."""
-        dm = self.state.get("dm")
-        if not dm:
-            return None
-        body = {"channel": dm, "text": escape(text)}
-        if copy:
-            body["mrkdwn"] = False
+    def call(self, method, body):
+        """Slack's reply to one write, POST_GAP after the one before (one lock for every conversation); a 429 waits."""
         with self.post_lock:
             while True:
                 if self.last_post is not None:
                     wait = self.last_post + POST_GAP - self.mono()
                     if wait > 0:
                         self.sleep(wait)
-                reply = self.api("chat.postMessage", self.tokens["bot"], body)
+                reply = self.api(method, self.tokens["bot"], body)
                 self.last_post = self.mono()
                 if reply.get("error") == "ratelimited":
                     log("ratelimited", str(reply.get("retry_after")))
@@ -557,21 +616,52 @@ class Listener:
                 break
         if not reply.get("ok"):
             self.status["lastError"] = error_code(reply)
-            log("post-failed", error_code(reply))
-            return None
-        return parse_ts(reply.get("ts"))
+            log(method + "-failed", error_code(reply))
+        return reply
 
-    def reply(self, text):
+    def post(self, text, copy=False, channel=None, blocks=None):
+        """One message to channel (default: the conversation being answered, else the saved DM); its ts (a
+        string), or None with Slack's error in last_code."""
+        channel = channel or self.here or self.state.get("dm")
+        if not channel:
+            self.last_code = "no_conversation"
+            return None
+        body = {"channel": channel, "text": escape(text)}
+        if copy:
+            body["mrkdwn"] = False
+        if blocks is not None:
+            body["blocks"] = blocks
+        reply = self.call("chat.postMessage", body)
+        self.last_code = None if reply.get("ok") else error_code(reply)
+        return reply.get("ts") if reply.get("ok") and parse_ts(reply.get("ts")) is not None else None
+
+    def update(self, channel, ts, text, blocks):
+        return self.call("chat.update", {"channel": channel, "ts": ts, "text": escape(text), "blocks": blocks})
+
+    def reply(self, text, channel=None):
         """The listener's own words, cut into messages of at most CHUNK characters; the last one's ts."""
         ts = None
         for k in range(0, max(len(text), 1), CHUNK):
-            ts = self.post(text[k:k + CHUNK])
+            ts = self.post(text[k:k + CHUNK], channel=channel)
         return ts
+
+    def save_state(self):
+        write_private(path("state.json"), self.state)
+
+    def linked(self):
+        return linked_channels(self.config, self.state.get("dm"))[0]
 
     # -- envelopes and events --
 
     def drop(self, why):
         log("dropped", why)
+
+    def handle_item(self, item):
+        """A queued envelope, or the reader thread's ("tell", conversation, text)."""
+        self.here = None
+        if isinstance(item, tuple):
+            return self.reply(item[2], item[1])
+        return self.handle_envelope(item)
 
     def handle_envelope(self, env):
         kind = env.get("type") if isinstance(env, dict) else None
@@ -581,6 +671,8 @@ class Listener:
                 self.warned_split = True
                 self.reply("Another listener is connected to this app; events are split between them.")
             return
+        if kind == "interactive":
+            return self.interactive(env.get("payload"))
         if kind != "events_api":
             return self.drop("envelope " + str(kind)[:40])
         p = env.get("payload")
@@ -591,63 +683,86 @@ class Listener:
         event_id, ev = p.get("event_id"), p.get("event")
         if not isinstance(event_id, str) or not event_id or event_id in self.seen:
             return self.drop("event id")
-        if not isinstance(ev, dict) or ev.get("type") != "message" or ev.get("channel_type") != "im":
-            return self.drop("not a DM message")
-        channel, dm = ev.get("channel"), self.state.get("dm")
-        in_dm = channel == dm if dm else isinstance(channel, str) and DM_ID.fullmatch(channel) is not None
+        if not isinstance(ev, dict) or ev.get("type") != "message":
+            return self.drop("not a message")
+        channel, dm, space = ev.get("channel"), self.state.get("dm"), None
+        if ev.get("channel_type") == "im":
+            here = channel == dm if dm else isinstance(channel, str) and DM_ID.fullmatch(channel) is not None
+        elif ev.get("channel_type") == "group":
+            space = next((s for s, ch in self.linked().items() if ch == channel), None)
+            here = space is not None
+        else:
+            return self.drop("conversation")
         by_bot = any(k in ev for k in ("bot_id", "bot_profile", "app_id", "hidden"))
         if "subtype" in ev:
             m = ev.get("message") if isinstance(ev.get("message"), dict) else {}
-            if ev.get("subtype") == "message_changed" and in_dm and dm and not by_bot and m.get("user") == self.config["user"] \
-                    and not any(k in m for k in ("bot_id", "bot_profile", "app_id")):
+            if ev.get("subtype") == "message_changed" and here and (dm or space) and not by_bot \
+                    and m.get("user") == self.config["user"] and not any(k in m for k in ("bot_id", "bot_profile", "app_id")):
                 self.remember(event_id, None)
-                if self.last_edit_reply is None or self.mono() - self.last_edit_reply > EDIT_REPLY:
-                    self.last_edit_reply = self.mono()
-                    self.reply("Edits are not read; send a new message.")
+                last = self.last_edit_reply.get(channel)
+                if last is None or self.mono() - last > EDIT_REPLY:
+                    self.last_edit_reply[channel] = self.mono()
+                    self.reply("Edits are not read; send a new message.", channel)
                 return
             return self.drop("subtype")
-        if by_bot or ev.get("user") != self.config["user"] or not in_dm or not isinstance(ev.get("text"), str):
+        if by_bot or ev.get("user") != self.config["user"] or not here or not isinstance(ev.get("text"), str):
             return self.drop("sender")
-        ts = parse_ts(ev.get("ts"))
-        if ts is not None and ts < self.state["highWater"]:
+        ts, high = parse_ts(ev.get("ts")), self.state["highWater"].get(channel, 0.0)
+        if ts is not None and ts < high:
             self.remember(event_id, None)
             return self.reply("Not acted on: your message sent {} arrived after a later message; send it again.".format(
-                shown_time(ts, self.now())))
-        if ts is None or ts <= self.state["highWater"]:
+                shown_time(ts, self.now())), channel)
+        if ts is None or ts <= high:
             return self.drop("replay")
-        new_dm = not dm
+        new_dm = space is None and not dm
         if new_dm:
             self.state["dm"] = channel
-        self.remember(event_id, ts)
+        self.remember(event_id, ts, channel)
         self.status["lastEvent"] = pa.now()
         if new_dm:
             self.reply("This DM is {} (saved).".format(channel))
-        self.answering = True
-        self.message(ev, ts)
-        self.answering = False
+        self.answering, self.here = True, channel
+        if space is None:
+            self.message(ev, ts)
+        else:
+            self.channel_message(space, ev, ts)
+        self.answering, self.here = False, None
 
-    def remember(self, event_id, ts):
+    def remember(self, event_id, ts, conversation=None):
         self.seen.add(event_id)
         self.state["seen"] = (self.state["seen"] + [event_id])[-SEEN_KEPT:]
         self.seen = set(self.state["seen"])
         if ts is not None:
-            self.state["highWater"] = ts
-        write_private(path("state.json"), self.state)
+            self.state["highWater"][conversation] = ts
+        self.save_state()
 
     def message(self, ev, ts):
         now = self.now()
         if ev.get("files") or ev.get("attachments"):
-            self.pending = None
             return self.reply("Files are not relayed.")
         text = render(ev["text"])
         why = text_refusal(text)
-        if self.pending is not None:
-            return self.code_reply(text, ts, why)
         if why:
             return self.reply("Not delivered: {}.".format(why))
         if now - ts > RELAY_AGE:
             return self.reply("Not delivered (sent {}, older than 10 min): resend it.".format(shown_time(ts, now)))
         self.dispatch(text, ts, now)
+
+    def channel_message(self, space, ev, ts):
+        """A message in a linked channel: all of it to that space's agent; only a failure is answered."""
+        now = self.now()
+        if ev.get("files") or ev.get("attachments"):
+            return self.reply("Files are not relayed.")
+        text = render(ev["text"])
+        why = text_refusal(text)
+        if why:
+            return self.reply("Not delivered: {}.".format(why))
+        if now - ts > RELAY_AGE:
+            return self.reply("Not delivered (sent {}, older than 10 min): resend it.".format(shown_time(ts, now)))
+        row = next((r for r in self.rows() if r["space"] == space), None)
+        why = self.hand(row, text, ts, now) if row else "Not sent: this channel's agent is not on this machine."
+        if why:
+            self.reply(why)
 
     def dispatch(self, text, ts, now):
         word, words = first_word(text), text.split()
@@ -656,7 +771,7 @@ class Listener:
         if word == "help":
             return self.reply(HELP)
         if word == "agents":
-            return self.cmd_agents()
+            return self.cmd_agents(len(words) > 1 and first_word(words[1]) == "all")
         if word == "cards":
             return self.cmd_cards(words[1:])
         if word == "card":
@@ -667,8 +782,10 @@ class Listener:
             return self.cmd_other(text)
         if word == "alias":
             return self.cmd_alias(words[1:])
-        if word == "cancel":
-            return self.reply("Nothing is waiting for a code.")
+        if word == "link":
+            return self.cmd_link(words[1:])
+        if word == "unlink":
+            return self.cmd_unlink(words[1:])
         return self.relay(text, ts, now)
 
     # -- agents and targets --
@@ -677,12 +794,14 @@ class Listener:
         return pa_phone.agents()
 
     def agent_list(self, rows):
+        """The running agents, with their aliases: the hint after a refusal."""
         aliases = self.config.get("aliases") or {}
         out = []
         for r in rows:
-            mine = sorted(a for a, s in aliases.items() if s == r["space"])
-            out.append(r["name"] + (" ({})".format(", ".join(mine)) if mine else ""))
-        return ", ".join(out) or "none on this machine"
+            if running(r):
+                mine = sorted(a for a, s in aliases.items() if s == r["space"])
+                out.append(r["name"] + (" ({})".format(", ".join(mine)) if mine else ""))
+        return ", ".join(out) or "none running"
 
     def resolve(self, target, rows):
         """(row, why): the one agent whose registry name or saved alias is target (any case)."""
@@ -698,19 +817,31 @@ class Listener:
             return found[0], None
         return None, ("{} names more than one agent".format(target) if len(found) > 1 else "no agent is named {}".format(target))
 
-    def cmd_agents(self):
+    def cmd_agents(self, every):
         rows = self.rows()
         if not rows:
             return self.reply("No Project Agents on this machine.")
         aliases = self.config.get("aliases") or {}
+        linked, twice = linked_channels(self.config, self.state.get("dm"))
         lines = []
-        for r in rows:
+        for r in rows if every else [r for r in rows if running(r)]:
             mine = sorted(a for a, s in aliases.items() if s == r["space"])
-            lines.append("{}{}: {}, {} open card{}".format(r["name"], " ({})".format(", ".join(mine)) if mine else "",
-                                                           r["status"], len(r["cards"]), "" if len(r["cards"]) == 1 else "s"))
-        self.reply("\n".join(lines))
+            lines.append("{}{}: {}, {} open card{}{}".format(
+                r["name"], " ({})".format(", ".join(mine)) if mine else "", r["status"], len(r["cards"]),
+                "" if len(r["cards"]) == 1 else "s", ", channel " + linked[r["space"]] if r["space"] in linked else ""))
+        lines = lines or ["No running agents. agents all lists every one."]
+        self.reply("\n".join(lines + ["channel {} is linked to two agents: unlink one".format(ch) for ch in twice]))
 
     # -- relay --
+
+    def hand(self, row, body, ts, now):
+        """hc send of the person's words to an agent: None when sent, else the reply that says why not."""
+        if not running(row) or not row["terminal"]:
+            return "Not sent: {} is {}.".format(row["name"], row["status"])
+        if row["status"] == "blocked":
+            return "Not sent: {} is waiting on a prompt.".format(row["name"])
+        ok, said = pa_phone.send(row["terminal"], "[Slack] (sent {}) {}".format(shown_time(ts, now), body))
+        return None if ok else "Not sent: {}: {}.".format(row["name"], said[:300])
 
     def relay(self, text, ts, now):
         rows = self.rows()
@@ -721,23 +852,73 @@ class Listener:
         body = m.group(2).strip()
         if row is None or not body:
             return self.reply("Not delivered: {}. Agents: {}.".format(why or "no text after the :", self.agent_list(rows)))
-        if row["status"] in ("stopped", "unknown", "unreadable") or not row["terminal"]:
-            return self.reply("Not sent: {} is {}.".format(row["name"], row["status"]))
-        if row["status"] == "blocked":
-            return self.reply("Not sent: {} is waiting on a prompt.".format(row["name"]))
-        ok, said = pa_phone.send(row["terminal"], "[Slack] (sent {}) {}".format(shown_time(ts, now), body))
+        why = self.hand(row, body, ts, now)
         warn = " Note: " + pa_phone.WARN_COMMAND + "." if body[:1] in ("/", "!", "#") else ""
-        self.reply(("Sent to {}.{}" if ok else "Not sent: {}: " + said[:300] + ".").format(row["name"], warn if ok else ""))
+        self.reply(why or "Sent to {}.{}".format(row["name"], warn))
 
     def tell(self, row, notice):
         row = next((r for r in self.rows() if r["space"] == row["space"]), row)
-        if row["status"] in ("stopped", "unknown", "unreadable") or not row["terminal"]:
-            return self.reply("{} was not told ({}); it reads the card on its next pass.".format(row["name"], row["status"]))
+        if not running(row) or not row.get("terminal"):
+            return self.reply("{} was not told ({}); it reads the card on its next pass.".format(
+                row["name"], row.get("status") or "not in the registry"))
         ok, said = pa_phone.send(row["terminal"], notice)
         if not ok:
             self.reply("{} was not told ({}); it reads the card on its next pass.".format(row["name"], said[:200]))
 
-    # -- cards --
+    # -- channels (config.json under a lock) --
+
+    def cmd_link(self, args):
+        if len(args) != 2:
+            return self.reply("Write: link <agent> <channel-id>.")
+        rows = self.rows()
+        row, why = self.resolve(args[0], rows)
+        if row is None:
+            return self.reply("Not linked: {}. Agents: {}.".format(why, self.agent_list(rows)))
+        channel = args[1]
+        if not CHANNEL_ID.fullmatch(channel):
+            return self.reply("Not linked: {} is not a channel id (C or G and then 8 to 11 capital letters or digits: the "
+                              "channel's details, About, Channel ID).".format(channel[:80]))
+        if channel == self.state.get("dm"):
+            return self.reply("Not linked: {} is this DM.".format(channel))
+        other = next((s for s, ch in (self.config.get("channels") or {}).items() if ch == channel and s != row["space"]), None)
+        if other is not None:
+            name = space_name(other, rows)
+            return self.reply("Not linked: {} is linked to {}; unlink {} first.".format(channel, name, name))
+        if self.post("Linked: this channel talks to {}.".format(row["name"]), channel=channel) is None:
+            if self.last_code in ("not_in_channel", "channel_not_found"):
+                return self.reply("Not linked: invite the app first (/invite @{}) and check the id.".format(self.config.get("app")))
+            return self.reply("Not linked: {}.".format(self.last_code))
+        why = self.save_channel(row["space"], channel)
+        self.reply("Not linked: {}.".format(why) if why else "Linked {} to {}.".format(row["name"], channel))
+
+    def cmd_unlink(self, args):
+        if len(args) != 1:
+            return self.reply("Write: unlink <agent>.")
+        rows = self.rows()
+        row, why = self.resolve(args[0], rows)
+        if row is None:
+            return self.reply("Not unlinked: {}. Agents: {}.".format(why, self.agent_list(rows)))
+        old = (self.config.get("channels") or {}).get(row["space"])
+        if old is None:
+            return self.reply("Not unlinked: no channel is linked to {}.".format(row["name"]))
+        why = self.save_channel(row["space"], None)
+        if why:
+            return self.reply("Not unlinked: {}.".format(why))
+        if isinstance(old, str) and CHANNEL_ID.fullmatch(old):
+            self.post("Unlinked; messages for {} go to the DM.".format(row["name"]), channel=old)
+        self.reply("Unlinked {}.".format(row["name"]))
+
+    def save_channel(self, space, channel):
+        """set_channel, then the config read again; the refusal, or None."""
+        try:
+            why = set_channel(space, channel)
+            if not why:
+                self.config = read_config()
+        except Refused as e:
+            why = str(e)
+        return why
+
+    # -- cards in the DM --
 
     def cmd_cards(self, args):
         rows = self.rows()
@@ -774,7 +955,7 @@ class Listener:
         return row, entry, None
 
     def options(self, card):
-        """[(label, detail)] the person may answer with (Other is only the other command)."""
+        """[(label, detail)] the person may answer with: the buttons, in order (Other is its own button)."""
         if pa.is_push(card):
             return [(o["label"], o.get("detail")) for o in pa_phone.push_options(card)]
         out = []
@@ -794,15 +975,15 @@ class Listener:
                 lines.append("{}: {}".format(key.capitalize(), c[key] if isinstance(c[key], str) else json.dumps(c[key])))
         check = None
         if pa.is_push(c):
-            code, check, said = self.push_tool(pa_phone.check_argv(entry["id"], row["space"]), pa_phone.CHECK_TIMEOUT)
+            _code, check, said = self.push_tool(pa_phone.check_argv(entry["id"], row["space"]), pa_phone.CHECK_TIMEOUT)
             lines += pa_phone.check_lines(check, said)
         lines.append("Options:")
         lines += ["- {}{}".format(label, ": " + str(detail) if detail else "") for label, detail in self.options(c)]
         lines.append("Answer: answer {} {} <option> [-- <note>], or other {} {} <your words>.".format(
             row["name"], entry["id"], row["name"], entry["id"]))
-        self.shown[(row["space"], entry["id"])] = entry["text"]
+        seen = check.get("seen") if isinstance(check, dict) and isinstance(check.get("seen"), str) else None
+        self.shown[(row["space"], entry["id"])] = (entry["text"], seen)
         self.reply(pa_phone.clean("\n".join(lines)))
-        return check
 
     def cmd_card(self, args):
         if len(args) != 2:
@@ -813,16 +994,17 @@ class Listener:
         self.show(row, entry)
 
     def seen_card(self, row, entry):
-        """True when the person was shown this card file as it is now; else shows it again and says why."""
+        """(text, seen) the person was shown when it is the card file as it is now; else None, after showing it
+        again or saying to read it first."""
         shown = self.shown.get((row["space"], entry["id"]))
         if shown is None:
             self.reply("Read it first: card {} {}.".format(row["name"], entry["id"]))
-            return False
-        if shown != entry["text"]:
+            return None
+        if shown[0] != entry["text"]:
             self.reply("The card changed; here it is again.")
             self.show(row, entry)
-            return False
-        return True
+            return None
+        return shown
 
     def cmd_answer(self, text):
         head, sep, note = text.partition(" -- ")
@@ -835,7 +1017,8 @@ class Listener:
         row, entry, why = self.find_card(words[1], words[2])
         if why:
             return self.reply(why)
-        if not self.seen_card(row, entry):
+        shown = self.seen_card(row, entry)
+        if shown is None:
             return None
         options = self.options(entry["card"])
         found = [l for l, _d in options if l.strip().lower() == label.strip().lower()]
@@ -845,7 +1028,7 @@ class Listener:
         note = note.strip() if sep else None
         if note and len(note) > pa.OTHER_MAX:
             return self.reply(pa.OTHER_TOO_LONG)
-        self.decide(row, entry, found[0], note or None)
+        self.answer(row, entry, found[0], note or None, shown[1])
 
     def cmd_other(self, text):
         words = text.split(None, 3)
@@ -854,66 +1037,61 @@ class Listener:
         row, entry, why = self.find_card(words[1], words[2])
         if why:
             return self.reply(why)
-        if not self.seen_card(row, entry):
+        shown = self.seen_card(row, entry)
+        if shown is None:
             return None
         note = words[3].strip()
         if len(note) > pa.OTHER_MAX:
             return self.reply(pa.OTHER_TOO_LONG)
-        self.decide(row, entry, pa.OTHER, note)
+        self.answer(row, entry, pa.OTHER, note, shown[1])
 
-    def decide(self, row, entry, label, note):
-        c = entry["card"]
-        decisive = pa.is_push(c) or bool(c.get("worktree")) or c.get("kind") in ("worktrees", "leftovers")
-        if not decisive:
-            return self.write_answer(row, entry, label, note, entry["text"])
-        seen, checked = None, None
-        if pa.is_push(c) and pa_phone.runs_label(c, label):
-            _code, check, said = self.push_tool(pa_phone.check_argv(entry["id"], row["space"]), pa_phone.CHECK_TIMEOUT)
-            checked = self.mono()
-            if not pa_phone.check_ready(check):
-                return self.reply("\n".join(["Not answered: the check did not pass, so {} cannot run now.".format(label)]
-                                            + pa_phone.check_lines(check, said)))
-            seen = check["seen"]
-            self.reply("\n".join(pa_phone.check_lines(check, said)))
-        if self.pending is not None:
-            self.reply("The earlier code for {} is cancelled.".format(self.pending["card"]))
-            self.pending = None
-        code = "{:06d}".format(secrets.randbelow(1000000))
-        posted = self.reply("Code for {} {} in {}: {}. Send it as your next message within 5 min.".format(
-            entry["id"], label, row["name"], code))
-        if posted is None:
-            return log("code-not-posted", entry["id"])
-        self.pending = {"space": row["space"], "card": entry["id"], "label": label, "note": note, "text": entry["text"],
-                        "seen": seen, "checked": checked, "code": code, "ts": posted, "issued": self.mono()}
+    # -- answers: one path for the DM's commands, the buttons and the Other box --
 
-    def code_reply(self, text, ts, why):
-        p, self.pending = self.pending, None
-        if first_word(text) in ("answer", "other") and why is None:
-            self.reply("The earlier code for {} is cancelled.".format(p["card"]))
-            return self.dispatch(text, ts, self.now())
-        typed = text.strip()
-        typed = typed[:-1].strip() if typed.endswith(".") else typed
-        if why or not re.fullmatch(r"[0-9]{6}", typed, re.ASCII) or not secrets.compare_digest(typed, p["code"]) \
-                or ts <= p["ts"] or self.mono() - p["issued"] > CODE_LIFE:
-            return self.reply("Cancelled; nothing answered.")
-        rows = self.rows()
-        row = next((r for r in rows if r["space"] == p["space"]), None)
-        entry = next((e for e in (row or {}).get("cards") or [] if e["id"] == p["card"]), None)
-        if row is None or entry is None or entry["text"] != p["text"]:
-            self.reply("The card changed or was answered; nothing answered.")
-            if row is not None and entry is not None and not entry["why"]:
-                self.show(row, entry)
+    def answer(self, row, entry, label, note, shown_seen, click=False):
+        """Answers the card as the panel does, from entry["text"] (the text the person was shown): pa.answer_card
+        under the card's lock, or pa-push-main for a push card, its pushing labels only when its check still gives
+        the seen the person was shown. Then the card's message, if it has one, follows the file."""
+        c, cid, space = entry["card"], entry["id"], row["space"]
+        key = "{}/{}".format(space, cid)
+        if pa.is_push(c):
+            seen = None
+            if pa_phone.runs_label(c, label):
+                _code, check, _said = self.push_tool(pa_phone.check_argv(cid, space), pa_phone.CHECK_TIMEOUT)
+                if not pa_phone.check_ready(check) or check.get("seen") != shown_seen:
+                    if not click:
+                        self.reply("The push facts changed; they are shown again.")
+                        return self.show(row, entry)
+                    return self.show_again(key, row["name"], "The push facts changed", "they are shown again")
+                seen = shown_seen
+            code, out, said = self.push_tool(pa_phone.run_argv(cid, label, space, seen, note), pa_phone.RUN_TIMEOUT)
+            notice, _unknown = pa_phone.push_notice(cid, c, label, note, code, out, said)
+            self.reply(notice)
+            self.tell(row, notice)
+        elif not self.write_answer(row, entry, label, note, entry["text"], quiet=click and not self.gone(key)):
             return None
-        if pa.is_push(entry["card"]):
-            return self.push(row, entry, p)
-        self.write_answer(row, entry, p["label"], p["note"], p["text"])
+        self.sync(key)
 
-    def write_answer(self, row, entry, label, note, shown):
+    def gone(self, key):
+        with self.lock:
+            return (self.state["cards"].get(key) or {}).get("gone") is True
+
+    def show_again(self, key, name, what, again):
+        """After a refused click: the message re-rendered with the card as it is now, or, when Slack cannot update
+        it, where the card can still be answered."""
+        if self.gone(key):
+            return self.reply("{}, and its message cannot be updated; answer it with card {} {} or in the panel.".format(
+                what, name, key.partition("/")[2]))
+        self.reply("{}; {}.".format(what, again))
+        self.sync(key, force=True)
+
+    def write_answer(self, row, entry, label, note, shown, quiet=False):
+        """pa.answer_card, the rule, the journal line and the notice to the agent; True when it was written."""
         c = entry["card"]
         try:
             saved = pa.answer_card(row["directory"], entry["id"], label, note, shown, by=by_text(self.config))
         except pa.Problem as e:
-            return self.reply("Not answered: {}.".format(e))
+            self.reply("Not answered: {}.".format(e))
+            return False
         lower = "" if pa.is_other(saved) else label.lower()
         decided = "active" if lower.startswith("approve") else "declined" if lower.startswith("decline") else None
         if c.get("rule") and decided:
@@ -925,23 +1103,355 @@ class Listener:
         what = "answered Other" if pa.is_other(saved) else "answered {}".format(saved["answer"])
         pa.journal_decision(row["directory"], saved.get("answered") or pa.now(), by_text(self.config), "slack",
                             c.get("task"), entry["id"], "{}: {}".format(what, saved.get("note")) if saved.get("note") else what)
-        self.reply("{} {}.".format(entry["id"], what))
+        if not quiet:
+            self.reply("{} {}.".format(entry["id"], what))
         self.tell(row, pa.panel_notice(entry["id"], saved))
+        return True
 
-    def push(self, row, entry, p):
-        c, label = entry["card"], p["label"]
-        seen = p["seen"]
-        if pa_phone.runs_label(c, label) and (p["checked"] is None or self.mono() - p["checked"] > FRESH):
-            _code, check, said = self.push_tool(pa_phone.check_argv(entry["id"], row["space"]), pa_phone.CHECK_TIMEOUT)
-            if not pa_phone.check_ready(check) or check.get("seen") != seen:
-                return self.reply("\n".join(["The push facts changed since the code; nothing was answered:"]
-                                            + pa_phone.check_lines(check, said)))
-        code, out, said = self.push_tool(pa_phone.run_argv(entry["id"], label, row["space"],
-                                                           seen if pa_phone.runs_label(c, label) else None, p["note"]),
-                                         pa_phone.RUN_TIMEOUT)
-        notice, _unknown = pa_phone.push_notice(entry["id"], c, label, p["note"], code, out, said)
-        self.reply(notice)
-        self.tell(row, notice)
+    # -- card messages: posted once, then kept in step with the card file --
+
+    def spaces(self):
+        """[(space, name, directory)] of the registry's spaces that have a folder here (no hc calls)."""
+        reg = pa.read_json_safe(os.path.join(pa.ROOT, "registry.json"))
+        listed = reg.get("agents") if isinstance(reg, dict) else None
+        out, had = [], set()
+        for a in listed if isinstance(listed, list) else []:
+            d = pa_phone.space_folder(a.get("space")) if isinstance(a, dict) else None
+            if d and a["space"] not in had:
+                had.add(a["space"])
+                out.append((a["space"], str(a.get("name") or "?"), d))
+        return out
+
+    def open_entry(self, space, cid):
+        """(name, directory, open_cards entry or None) of one card."""
+        name, d = next(((n, d) for s, n, d in self.spaces() if s == space), (space, pa_phone.space_folder(space)))
+        entry = next((e for e in pa_phone.open_cards(d) if e["id"] == cid), None) if d else None
+        return name, d, entry
+
+    def scan_due(self):
+        if self.last_scan is not None and self.mono() - self.last_scan < SCAN_EVERY:
+            return
+        self.last_scan = self.mono()
+        self.scan_cards()
+
+    def scan_cards(self):
+        """Posts each open card that has no message yet (to its space's channel, else the DM), re-renders a message
+        whose card file changed, and closes the message of a card that is no longer open."""
+        dm, linked, changed, live = self.state.get("dm"), self.linked(), False, set()
+        for space, name, d in self.spaces():
+            for entry in pa_phone.open_cards(d):
+                if entry["card"] is None:
+                    continue  # not a card (a link, a bad name, not a JSON object): never posted
+                key = "{}/{}".format(space, entry["id"])
+                live.add(key)
+                with self.lock:
+                    tracked = self.state["cards"].get(key)
+                if tracked is None:
+                    note = self.refused.get(key)
+                    channel = dm if note else linked.get(space) or dm
+                    changed = bool(channel) and self.post_card(key, space, name, entry, channel, note) or changed
+                elif not tracked["gone"] and sha(entry["text"]) != tracked["sha"]:
+                    changed = self.rerender(key, name, entry) or changed
+        for key in [k for k in list(self.state["cards"]) if k not in live]:
+            changed = self.close_message(key) or changed
+        if changed:
+            self.save_state()
+
+    def sync(self, key, force=False):
+        """One card's message brought in step with its file at once (after an answer or a refused click)."""
+        with self.lock:
+            tracked = self.state["cards"].get(key)
+        if tracked is None:
+            return
+        space, _, cid = key.partition("/")
+        name, _d, entry = self.open_entry(space, cid)
+        if entry is not None and entry["card"] is not None:
+            changed = not tracked["gone"] and (force or sha(entry["text"]) != tracked["sha"]) and self.rerender(key, name, entry)
+        else:
+            changed = self.close_message(key)
+        if changed:
+            self.save_state()
+
+    def post_card(self, key, space, name, entry, channel, note=None):
+        """Posts the card's message to channel. A channel that refuses it for good sends it to the DM; when the DM
+        refuses it too, the person is told once and the card is not posted again (gone). note: said in the DM after
+        the post. True when the state changed."""
+        dm, cid = self.state.get("dm"), entry["id"]
+        text, blocks, seen = self.render_card(space, name, entry, channel == dm)
+        ts = self.post(text, channel=channel, blocks=blocks)
+        if ts is None:
+            code = self.last_code
+            if code in TRANSIENT:
+                return False
+            if channel != dm:
+                self.refused[key] = "Card {} of {}: channel {} refused it ({}); it is posted here.".format(cid, name, channel, code)
+                return bool(dm) and self.post_card(key, space, name, entry, dm, self.refused[key])
+            ts, seen, note = "", None, "Card {0} of {1} could not be posted ({2}); answer it with card {1} {0} or in the " \
+                                       "panel.".format(cid, name, code)
+        with self.lock:
+            self.state["cards"][key] = {"channel": channel, "ts": ts, "sha": sha(entry["text"]), "seen": seen,
+                                        "gone": not ts}
+        if note:
+            self.reply(note, dm)
+        return True
+
+    def rerender(self, key, name, entry):
+        """chat.update with the card as it is now. A channel message Slack cannot update is replaced by a new message
+        in the DM; a DM message that cannot be updated (or one the person deleted) is left alone from then on (gone)
+        and the person told once. True when the state changed."""
+        tracked, dm, space, cid = self.state["cards"][key], self.state.get("dm"), key.partition("/")[0], entry["id"]
+        text, blocks, seen = self.render_card(space, name, entry, tracked["channel"] == dm)
+        reply = self.update(tracked["channel"], tracked["ts"], text, blocks)
+        code = None if reply.get("ok") else error_code(reply)
+        if code in TRANSIENT:
+            return False
+        if code and dm and tracked["channel"] != dm and code != "message_not_found":
+            return self.post_card(key, space, name, entry, dm, "Card {} of {}: its message in {} cannot be updated ({}); "
+                                  "it is posted here.".format(cid, name, tracked["channel"], code))
+        with self.lock:
+            if code:
+                tracked["gone"] = True
+            else:
+                tracked.update(sha=sha(entry["text"]), seen=seen)
+        if code:
+            self.reply("Card {0} of {1}: its message cannot be updated ({2}); answer it with card {1} {0} or in the "
+                       "panel.".format(cid, name, code), dm)
+        return True
+
+    def close_message(self, key):
+        """The message of a card no longer open says how it ended, without buttons; the entry is removed (kept for
+        the next scan on a transient error). When Slack refuses the update for good, the person is told in the DM
+        how the card ended. True when the state changed."""
+        space, _, cid = key.partition("/")
+        d = pa_phone.space_folder(space)
+        p = os.path.join(d, "decisions", cid + ".json") if d and pa.CARD_ID.match(cid) else None
+        card = None
+        if p and not os.path.islink(p) and os.path.isfile(p):
+            card = pa.read_json_safe(p)
+        if isinstance(card, dict) and card.get("status") == "open":
+            return False  # open, but its space left the registry: left as it is
+        tracked = self.state["cards"][key]
+        if not tracked["gone"]:
+            closed = self.closed_text(cid, card)
+            reply = self.update(tracked["channel"], tracked["ts"], closed, [])
+            code = None if reply.get("ok") else error_code(reply)
+            if code in TRANSIENT:
+                return False
+            if code and code != "message_not_found":
+                name = next((n for s, n, _d in self.spaces() if s == space), space)
+                self.reply("Card {} of {}: its message cannot be updated ({}): {}".format(cid, name, code, closed),
+                           self.state.get("dm"))
+        with self.lock:
+            self.state["cards"].pop(key, None)
+        return True
+
+    def closed_text(self, cid, card):
+        now = self.now()
+        if isinstance(card, dict) and card.get("status") == "answered":
+            what = 'answered Other: "{}"'.format(cut(one_line(card.get("note") or ""), 300)) if pa.is_other(card) \
+                else "answered {}".format(one_line(card.get("answer") or ""))
+            return "Card {} · {} ({}, {})".format(cid, what, one_line(card.get("answeredBy") or "unknown"),
+                                                  shown_time(pa.parse_stamp(card.get("answered")), now))
+        if isinstance(card, dict) and card.get("status") == "withdrawn":
+            note = one_line(card.get("note") or "")
+            return "Card {} · withdrawn ({}){}".format(cid, shown_time(pa.parse_stamp(card.get("withdrawnAt")), now),
+                                                       ": " + cut(note, 300) if note else "")
+        return "Card {} · no longer open.".format(cid)
+
+    def render_card(self, space, name, entry, in_dm):
+        """(notification text, blocks, the push check's seen or None) of one card message. All card text is escaped
+        and cut so no mention fires and no Block Kit limit is passed."""
+        c, cid = entry["card"], entry["id"]
+        seen, facts = None, []
+        if pa.is_push(c) and not entry["why"]:
+            _code, check, said = self.push_tool(pa_phone.check_argv(cid, space), pa_phone.CHECK_TIMEOUT)
+            facts = pa_phone.check_lines(check, said)[:8]
+            seen = check.get("seen") if isinstance(check, dict) and isinstance(check.get("seen"), str) else None
+        head = ["Card {}{}".format(cid, " in " + name if in_dm else "")]
+        if c.get("task"):
+            head.append(one_line(c["task"]))
+        head.append(shown_time(pa.parse_stamp(c.get("created")), self.now()))
+        lines = [" · ".join(head), cut(c.get("question") or "", 600)]
+        options = [] if entry["why"] else self.options(c)
+        lines += ["• {}{}".format(label, ": " + cut(detail, 160) if detail else "") for label, detail in options]
+        if isinstance(c.get("recommendation"), str) and c["recommendation"].strip():
+            lines.append("Recommended: " + cut(c["recommendation"], 200))
+        lines += facts
+        why = entry["why"] or ("too many options" if len(options) > MAX_BUTTONS else None)
+        tail = escape("\nAnswer it in the panel: {}.".format(why)) if why else ""
+        body = escape(pa_phone.clean("\n".join(lines)))
+        room = SECTION_MAX - len(tail)
+        if len(body) > room:
+            body = re.sub(r"&[a-z]*\Z", "", body[:room - 1]) + "…"  # never half an entity
+        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": body + tail}}]
+        if not why:
+            h = sha(entry["text"])[:12]
+            buttons = [{"type": "button", "action_id": "opt-{}".format(i), "text": {"type": "plain_text", "text": button_text(label)},
+                        "value": "{}:{}".format(h, i)} for i, (label, _d) in enumerate(options)]
+            buttons.append({"type": "button", "action_id": "other", "text": {"type": "plain_text", "text": "Other…"}, "value": h})
+            blocks.append({"type": "actions", "block_id": "card", "elements": buttons})
+        first = one_line(str(c.get("question") or "").split("\n")[0])[:150]
+        return "Card {} · {}: {}".format(cid, name, first), blocks, seen
+
+    # -- clicks --
+
+    def first_look(self, env):
+        """The reader thread's part of an envelope, right after its ack: False when it is done here (an interactive
+        envelope already seen, or an Other click whose box this opened); True when the worker takes it."""
+        if env.get("type") != "interactive":
+            return True
+        eid = env.get("envelope_id")
+        with self.lock:
+            if isinstance(eid, str) and eid in self.envelopes:
+                return False
+            if isinstance(eid, str):
+                self.envelopes = (self.envelopes + [eid])[-SEEN_KEPT:]
+        p = env.get("payload")
+        if not isinstance(p, dict) or p.get("type") != "block_actions":
+            return True
+        got = self.click_check(p)
+        if got[0] != "other":
+            return True
+        self.open_box(*got[1:])
+        return False
+
+    def click_check(self, p):
+        """What an interactive payload is, after every check: ("drop", why), ("tell", conversation, text), ("opt",
+        key, conversation, index, sha12), ("other", key, conversation, sha12, trigger_id) or ("submit", box, view).
+        The card is found only from the message the click was on, never from the button's value."""
+        if not isinstance(p, dict):
+            return ("drop", "payload")
+        kind = p.get("type")
+        if kind not in ("block_actions", "view_submission"):
+            return ("drop", "interactive " + str(kind)[:40])
+        user = p.get("user") if isinstance(p.get("user"), dict) else {}
+        team = p.get("team")
+        team_id = team.get("id") if isinstance(team, dict) else user.get("team_id") if team is None else None
+        ent = p.get("enterprise")
+        ent_id = None if ent is None else ent.get("id") if isinstance(ent, dict) else False
+        if team_id != self.config.get("team") or ent_id != self.config.get("enterprise"):
+            return ("drop", "workspace")
+        if user.get("id") != self.config["user"]:
+            return ("drop", "sender")
+        if kind == "view_submission":
+            view = p.get("view") if isinstance(p.get("view"), dict) else {}
+            if view.get("callback_id") != "pa-other":
+                return ("drop", "view")
+            token = view.get("private_metadata")
+            with self.lock:
+                if token in self.used:
+                    return ("drop", "used token")
+                box = self.boxes.pop(token, None) if isinstance(token, str) else None
+                if box is not None:
+                    self.used = (self.used + [token])[-SEEN_KEPT:]
+            if box is None or self.mono() - box["issued"] > BOX_LIFE:
+                return ("tell", None, "The box expired; click Other again.")
+            return ("submit", box, view)
+        actions = p.get("actions")
+        if not isinstance(actions, list) or len(actions) != 1 or not isinstance(actions[0], dict):
+            return ("drop", "actions")
+        a = actions[0]
+        aid, value = a.get("action_id"), a.get("value")
+        if not isinstance(aid, str) or not isinstance(value, str):
+            return ("drop", "action")
+        m = OPTION_ACTION.fullmatch(aid)
+        v = OPTION_VALUE.fullmatch(value) if m else None
+        if m and v and v.group(2) == m.group(1):
+            sha12, index = v.group(1), int(m.group(1))
+        elif aid == "other" and SHA12.fullmatch(value):
+            sha12, index = value, None
+        else:
+            return ("drop", "action")
+        container = p.get("container") if isinstance(p.get("container"), dict) else {}
+        channel, ts = container.get("channel_id"), container.get("message_ts")
+        if isinstance(p.get("channel"), dict) and p["channel"].get("id") != channel:
+            return ("drop", "channel")
+        with self.lock:
+            key = next((k for k, e in self.state["cards"].items() if e["channel"] == channel and e["ts"] == ts), None) \
+                if isinstance(channel, str) and isinstance(ts, str) and ts else None
+        if key is None:
+            return ("drop", "not a card message")
+        at, now = parse_ts(a.get("action_ts")), self.now()
+        if at is None:
+            return ("drop", "action_ts")
+        if now - at > CARD_AGE:
+            return ("tell", channel, "Not acted on: the click is from {}; click again.".format(shown_time(at, now)))
+        if index is None:
+            return ("other", key, channel, sha12, p.get("trigger_id"))
+        return ("opt", key, channel, index, sha12)
+
+    def open_box(self, key, channel, sha12, trigger):
+        """views.open for an Other click (the reader thread, after the ack): a box whose token, kept in memory for
+        BOX_LIFE and used once, names the card's message. A failure is told in the card's conversation."""
+        space, _, cid = key.partition("/")
+        name = next((n for s, n, _d in self.spaces() if s == space), space)
+        token, now = secrets.token_hex(16), self.mono()
+        with self.lock:
+            self.boxes = {t: b for t, b in self.boxes.items() if now - b["issued"] <= BOX_LIFE}
+            self.boxes[token] = {"key": key, "channel": channel, "sha12": sha12, "issued": now}
+        view = {"type": "modal", "callback_id": "pa-other", "private_metadata": token,
+                "title": {"type": "plain_text", "text": "Your answer"}, "submit": {"type": "plain_text", "text": "Answer"},
+                "close": {"type": "plain_text", "text": "Cancel"},
+                "blocks": [{"type": "context", "elements": [{"type": "mrkdwn", "text": escape("Card {} · {}".format(cid, name))}]},
+                           {"type": "input", "block_id": "words", "label": {"type": "plain_text", "text": "In your own words"},
+                            "element": {"type": "plain_text_input", "action_id": "w", "multiline": True,
+                                        "max_length": pa.OTHER_MAX}}]}
+        reply = self.api("views.open", self.tokens["bot"], {"trigger_id": trigger, "view": view}, timeout=BOX_TIMEOUT) \
+            if isinstance(trigger, str) and trigger else {"ok": False, "error": "invalid_trigger_id"}
+        if not reply.get("ok"):
+            with self.lock:
+                self.boxes.pop(token, None)
+            log("views.open-failed", error_code(reply))
+            self.events.put(("tell", channel, "Could not open the box ({}); click Other again.".format(error_code(reply))))
+
+    def interactive(self, p):
+        got = self.click_check(p)
+        if got[0] == "drop":
+            return self.drop(got[1])
+        if got[0] == "tell":
+            return self.reply(got[2], got[1])
+        if got[0] == "other":
+            return self.drop("other click")  # its box is opened by the reader thread
+        self.status["lastEvent"] = pa.now()
+        self.answering = True
+        if got[0] == "opt":
+            _kind, key, self.here, index, sha12 = got
+            self.click(key, sha12, index, None)
+        else:
+            box, view = got[1], got[2]
+            self.here = box["channel"]
+            state = view.get("state") if isinstance(view.get("state"), dict) else {}
+            values = state.get("values") if isinstance(state.get("values"), dict) else {}
+            block = values.get("words") if isinstance(values.get("words"), dict) else {}
+            field = block.get("w") if isinstance(block.get("w"), dict) else {}
+            words = field.get("value").strip() if isinstance(field.get("value"), str) else ""
+            why = text_refusal(words, pa.OTHER_MAX) if words else "no words were given"
+            if why:
+                self.reply("Not answered: your words: {}; click Other again.".format(why))
+            else:
+                self.click(box["key"], box["sha12"], None, words)
+        self.answering, self.here = False, None
+
+    def click(self, key, sha12, index, words):
+        """A button (index) or the Other box (words) on a card's message: answered only when the card is open, its
+        file is the one the message shows, and the index is one of its options."""
+        space, _, cid = key.partition("/")
+        with self.lock:
+            tracked = dict(self.state["cards"].get(key) or {})
+        name, d, entry = self.open_entry(space, cid)
+        if not tracked or entry is None or entry["card"] is None:
+            self.reply("Not answered: card {} is no longer open.".format(cid))
+            return self.sync(key)
+        if entry["why"]:
+            return self.reply("Not answered: card {} cannot be answered here: {}.".format(cid, entry["why"]))
+        h = sha(entry["text"])
+        if h[:12] != sha12 or h != tracked["sha"]:
+            return self.show_again(key, name, "Card {} changed".format(cid), "it is shown again")
+        options = self.options(entry["card"])
+        if index is not None and index >= len(options):
+            return self.reply("Not answered: card {} has no option {}.".format(cid, index))
+        label = pa.OTHER if index is None else options[index][0]
+        self.answer({"space": space, "name": name, "directory": d}, entry, label, words, tracked.get("seen"), click=True)
 
     # -- aliases --
 
@@ -965,24 +1475,25 @@ class Listener:
     # -- the outbox --
 
     def flush_outbox(self):
-        """Posts waiting pa-slack-say files in name order (at most OUTBOX_CAP per space), each deleted once posted."""
-        if not self.state.get("dm"):
-            return
+        """Posts waiting pa-slack-say files in name order (at most OUTBOX_CAP per space), each to its space's channel,
+        else the DM, and deletes each once posted; a space with neither keeps its files."""
         box = path("outbox")
         if os.path.islink(box) or not os.path.isdir(box):
             return
+        dm, linked = self.state.get("dm"), self.linked()
         names = sorted(n for n in os.listdir(box) if n.endswith(".json") and not n.startswith(".") and n not in self.skipped)
         by_space = {}
         for n in names:
             m = OUTBOX_NAME.fullmatch(n)
             by_space.setdefault(m.group(1) if m else "", []).append(n)
+        by_space = {s: files for s, files in by_space.items() if linked.get(s) or dm}
         rows = None
         for space, files in by_space.items():
             if len(files) > OUTBOX_CAP:
                 for n in files[:-OUTBOX_CAP]:
                     self.discard(box, n)
                 rows = rows if rows is not None else self.rows()
-                self.post("[{}] {} older messages were dropped.".format(space_name(space, rows), len(files) - OUTBOX_CAP))
+                self.say_item(space, "{} older messages were dropped.".format(len(files) - OUTBOX_CAP), False, rows)
         for n in sorted(n for files in by_space.values() for n in files[-OUTBOX_CAP:] if n not in self.skipped):
             p = os.path.join(box, n)
             item = None
@@ -997,15 +1508,33 @@ class Listener:
                 self.discard(box, n, bad=True)
                 continue
             rows = rows if rows is not None else self.rows()
-            name = space_name(item["space"], rows)
-            if item.get("copy") is True:
-                self.post("[{}] to copy, the next message:".format(name))
-                posted = self.post(item["text"], copy=True)
-            else:
-                posted = self.post("[{}] {}".format(name, item["text"]))
-            if posted is None and self.status["lastError"] == "network":
+            posted = self.say_item(item["space"], item["text"], item.get("copy") is True, rows)
+            if posted is False:
+                continue  # nowhere to post it yet
+            if posted is None and self.last_code in TRANSIENT:
                 return  # kept: posted again once Slack answers
             self.discard(box, n)
+
+    def say_item(self, space, text, copy, rows):
+        """One outbox text: in the space's channel the text alone; in the DM `[<name>] text`, with the channel's
+        refusal when that channel refused it. The last ts, None when Slack refused, False when there is nowhere."""
+        channel, note = self.linked().get(space), ""
+        if channel:
+            head = self.post("To copy, the next message:", channel=channel) if copy else None
+            ts = self.post(text, copy=copy, channel=channel) if head or not copy else None
+            if ts is not None or self.last_code in TRANSIENT:
+                return ts
+            code = self.last_code
+            if head:
+                self.update(channel, head, "Not posted here ({}); it is in the DM.".format(code), [])
+            note = " (channel {} refused: {})".format(channel, code)
+        dm, name = self.state.get("dm"), space_name(space, rows)
+        if not dm:
+            return False
+        if copy:
+            return self.post("[{}] to copy, the next message:{}".format(name, note), channel=dm) and \
+                self.post(text, copy=True, channel=dm)
+        return self.post("[{}] {}{}".format(name, text, note), channel=dm)
 
     def discard(self, box, n, bad=False):
         """Deletes an outbox entry; one that is bad or cannot be deleted (a folder) is logged once and skipped."""
@@ -1063,25 +1592,32 @@ class Listener:
                 if reason == "link_disabled":
                     raise Fatal("link_disabled")
                 return "disconnect " + reason
-            self.events.put(env)
+            try:
+                keep = self.first_look(env)
+            except Exception as e:  # noqa: BLE001 - one bad click never ends the connection
+                log("error", type(e).__name__)
+                keep = False
+            if keep:
+                self.events.put(env)
         return "stopped"
 
     def worker(self):
         while not self.stop.is_set():
             try:
-                env = self.events.get(timeout=1)
+                item = self.events.get(timeout=1)
             except queue.Empty:
-                env = None
-            self.work(env)
+                item = None
+            self.work(item)
 
-    def work(self, env):
-        """One envelope (or None), then the outbox and the rotation reminder. An error is logged; when it stopped a
-        message of the person's, they are told (the error's kind only)."""
-        for step in ((lambda: self.handle_envelope(env)) if env is not None else None, self.flush_outbox, self.rotation):
+    def work(self, item):
+        """One queued item (or None), then the outbox, the card scan and the rotation reminder. An error is logged;
+        when it stopped a message or click of the person's, they are told (the error's kind only)."""
+        for step in ((lambda: self.handle_item(item)) if item is not None else None, self.flush_outbox, self.scan_due,
+                     self.rotation):
             try:
                 if step:
                     step()
-            except Exception as e:  # noqa: BLE001 - one bad event, outbox entry or reminder never stops the listener
+            except Exception as e:  # noqa: BLE001 - one bad event, outbox entry, card or reminder never stops the listener
                 log("error", type(e).__name__)
                 if self.answering:
                     self.answering = False
@@ -1090,6 +1626,7 @@ class Listener:
                                    "again.".format(type(e).__name__))
                     except Exception:  # noqa: BLE001 - the reply too may fail
                         pass
+            self.here = None
         self.save_status()
 
     def connect(self):
@@ -1156,18 +1693,21 @@ def run_push_tool(argv, timeout):
     return r.returncode, out if isinstance(out, dict) else None, (r.stderr or r.stdout or "").strip()[:600]
 
 
-HELP = """Commands (one per message):
+HELP = """Commands (one per message, in this DM):
 <agent>: <text>  send text to that agent
-agents  the agents on this machine
+agents  the running agents (agents all: every one)
 cards [<agent>]  open cards, newest first
 card <agent> <card-id>  one card in full
-answer <agent> <card-id> <option> [-- <note>]  answer it (push, worktree and worker cards ask for a code)
+answer <agent> <card-id> <option> [-- <note>]  answer a card you read with card
 other <agent> <card-id> <your words>  answer in your own words
 alias <alias> <agent>  a short name for an agent
-cancel  drop a waiting code"""
+link <agent> <channel-id>  that agent's private channel (invite the app to it first)
+unlink <agent>  its messages come to this DM again
+Each open card is posted with a button per option and Other…; one click answers it. In a linked channel every
+message goes to its agent."""
 
 
-# ---- aliases (config.json under a lock) --------------------------------------------------------------------------
+# ---- aliases and channels (config.json under a lock) -------------------------------------------------------------
 
 def set_alias(alias, space, rows=None):
     """Saves alias -> space in config.json; the refusal, or None."""
@@ -1186,6 +1726,23 @@ def set_alias(alias, space, rows=None):
         if aliases.get(alias) not in (None, space):
             return "{} is taken by another agent".format(alias)
         aliases[alias] = space
+        write_private(path("config.json"), config)
+    return None
+
+
+def set_channel(space, channel):
+    """Saves space -> channel in config.json (None: removes it); the refusal, or None. A channel is one space's."""
+    ensure_folder()
+    with open(path("config.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        config = read_config()
+        channels = config["channels"]
+        if channel is None:
+            channels.pop(space, None)
+        elif any(ch == channel and s != space for s, ch in channels.items()):
+            return "{} is linked to another agent; unlink it first".format(channel)
+        else:
+            channels[space] = channel
         write_private(path("config.json"), config)
     return None
 
@@ -1211,7 +1768,7 @@ def say(space, text, copy=False):
 
 def main_say(argv=None, stdin=None):
     p = argparse.ArgumentParser(prog="pa-slack-say", allow_abbrev=False,
-                                description="A message to the person's Slack DM, posted by pa-slack-live (text on stdin).")
+                                description="A message to the person in Slack, posted by pa-slack-live (text on stdin).")
     p.add_argument("--space", required=True)
     p.add_argument("--copy", action="store_true", help="the text alone, to copy (no [name], no formatting)")
     args = p.parse_args(argv)
@@ -1299,12 +1856,13 @@ def cmd_setup(ask=input, secret=getpass.getpass, api=call_api, out=print, fqdn=s
         re.fullmatch(r"E[A-Z0-9]{2,20}", who["enterprise_id"], re.ASCII) else None
     app_name = who.get("user") if isinstance(who.get("user"), str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", who["user"]) else "app"
     try:
-        old = read_config().get("aliases")
+        old = read_config()
     except Refused:
         old = {}
     write_tokens(app, bot)
     write_private(path("config.json"), {"user": user, "team": team, "enterprise": enterprise,
-                                        "host": fqdn().strip().lower(), "app": app_name, "aliases": old or {}})
+                                        "host": fqdn().strip().lower(), "app": app_name,
+                                        "aliases": old.get("aliases") or {}, "channels": old.get("channels") or {}})
     out("ok")
     return 0
 
@@ -1333,8 +1891,8 @@ def listener_running():
 
 
 def status_lines():
-    running = listener_running()
-    lines = ["running" if running else "stopped"]
+    running_now = listener_running()
+    lines = ["running" if running_now else "stopped"]
     try:
         s = read_private(path("status.json"))
     except Refused:

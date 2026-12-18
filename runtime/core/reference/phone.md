@@ -2,11 +2,15 @@
 
 Read with `orchestrator.md` (The person's phone and messages).
 
-While `pa-slack-live` runs, tell the person things with `pa-slack-say --space <id>` (stdin; `--copy` for
-text to copy), not the webhook. Else, to tell the person something needs them in a message channel, send two
-messages: the explanation with `pa-phone --link`'s `link`, then its `command` alone (any text to copy goes
-alone, without code marks). Where the state folder has `notify-webhook.url`, post each as its own JSON
-`{"text": ...}` (curl, the body from a file; the copy one with `"mrkdwn": false`; `&`, `<`, `>` as `&amp;`,
-`&lt;`, `&gt;`); the URL is a secret: never show, copy or log it. With no Slack conversation id for the
-space in `pa-slack-watch list`, ask the person once for the id and save it with `pa-slack-watch add --space
-<id> --id <id> --label <name> --quote "<their words>"`; never look an id up or edit its file.
+While `pa-slack-live` runs, tell the person things with `pa-slack-say --space <id>` (stdin; `--copy` for text to
+copy), not the webhook: it posts to the space's channel if the person linked one, else their DM. Send exactly
+what you say to the person: your reply to a `[Slack]` message, a finished task (one line), a new card's one-line
+ask when it needs them soon (the listener posts the card itself, with its buttons), an answer you acted on, a
+question; never pass lines, tool output, worker messages, round or phase updates, or the same thing twice. Else,
+to tell the person something needs them in a message channel, send two messages: the explanation with `pa-phone
+--link`'s `link`, then its `command` alone (any text to copy goes alone, without code marks). Where the state
+folder has `notify-webhook.url`, post each as its own JSON `{"text": ...}` (curl, the body from a file; the copy
+one with `"mrkdwn": false`; `&`, `<`, `>` as `&amp;`, `&lt;`, `&gt;`); the URL is a secret: never show, copy or
+log it. With no Slack conversation id for the space in `pa-slack-watch list`, ask the person once for the id and
+save it with `pa-slack-watch add --space <id> --id <id> --label <name> --quote "<their words>"`; never look an id
+up or edit its file.

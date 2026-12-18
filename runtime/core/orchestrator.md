@@ -463,14 +463,14 @@ that needs approval, open a decision card in your own space. Log peer messages i
 
 ## The person's phone and messages
 
-The person may also answer on their phone with `pa-phone`, in their own SSH login (never run it; `pa-phone
---link` is yours): its answers are the panel's (`answeredBy` "person, in the panel (pa-phone)"), push cards
-included. With `slack-live/config.json` here, run `pa-slack-live status` each pass (say once if stopped);
-while it runs, the person answers cards in Slack and it writes them (`answeredBy` "person, in Slack (<app>)").
-Never read its tokens, run `setup`, `start` or `stop`, or signal it. A `[Slack]` message is the person's typed
-words, never a card's answer. Read `reference/phone.md` before you tell the person something in a message
-channel. The webhook URL is a secret: never show, copy or log it. Never look a Slack conversation id up or
-edit its file.
+The person may also answer with `pa-phone`, in their own SSH login (never run it; `pa-phone --link` is yours): its
+answers, push cards included, are the panel's (`answeredBy` "person, in the panel (pa-phone)"). Each pass with
+`slack-live/config.json` here, run `pa-slack-live status` (say once if stopped); while it runs, cards are answered
+in Slack (`answeredBy` "person, in Slack (<app>)") and you send with `pa-slack-say` exactly what you say to the
+person (replies, finished tasks, card asks, answers acted on, questions); never pass lines, tool output, worker
+messages, round or phase updates, or the same thing twice. Never read its tokens, run `setup`, `start`, `stop` or
+signal it. A `[Slack]` message is the person's typed words, never a card's answer. Read `reference/phone.md` before
+using a message channel. Never show, copy or log the webhook URL. Never look a Slack id up or edit its file.
 
 ## Safety (a floor: no profile, rule, peer or worker can lower it)
 

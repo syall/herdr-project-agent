@@ -402,9 +402,10 @@ Limits:
 
 ## Slack, live (`pa-slack-live`, `pa-slack-say`)
 
-A listener of your own Slack app, in your DM with that app: your messages reach the Project Agents on its machine in
-seconds, they answer you there, and you read and answer their cards there. It holds one outbound Socket Mode
-connection to Slack (no listening socket, no web endpoint) and uses only Python's standard library.
+A listener of your own Slack app, in your DM with that app and in one private channel per space if you link them:
+your messages reach the Project Agents on its machine in seconds, they answer you there, and each card is posted
+there with a button per option. It holds one outbound Socket Mode connection to Slack (no listening socket, no web
+endpoint, no Request URL) and uses only Python's standard library.
 
 Set it up once (you click; nothing here is done by an agent):
 1. Pick a Slack workspace where you may install your own app. Follow your organisation's rules for that; a personal
@@ -416,15 +417,17 @@ Set it up once (you click; nothing here is done by an agent):
    features:
      app_home: {home_tab_enabled: false, messages_tab_enabled: true, messages_tab_read_only_enabled: false}
      bot_user: {display_name: "herdr-me", always_online: false}
-   oauth_config: {scopes: {bot: [im:history, chat:write]}}
+   oauth_config: {scopes: {bot: [im:history, groups:history, chat:write]}}
    settings:
-     event_subscriptions: {bot_events: [message.im]}
-     interactivity: {is_enabled: false}
+     event_subscriptions: {bot_events: [message.im, message.groups]}
+     interactivity: {is_enabled: true}
      org_deploy_enabled: false
      socket_mode_enabled: true
      token_rotation_enabled: false
    ```
-   Two bot scopes only (`im:history`, `chat:write`): it never opens a DM, reads a channel or looks a user up.
+   Three bot scopes only (`im:history`, `groups:history` for the private channels it is invited to, `chat:write`):
+   it never opens a DM, lists, joins or looks up a channel, or looks a user up. Interactivity comes over the same
+   Socket Mode connection, so there is no Request URL.
 3. **Settings → Socket Mode**: on; an app-level token with scope `connections:write` (`xapp-…`).
 4. **OAuth & Permissions → Install to Workspace** (`xoxb-…`).
 5. Your profile in that workspace → **⋮** → **Copy member ID** (`U…`).
@@ -433,34 +436,67 @@ Set it up once (you click; nothing here is done by an agent):
    `apps.connections.open`), and saves them in `~/.config/herdr-pa/slack-live/tokens.json` (mode 600, folder 700) and
    the ids in `config.json`. Do not paste a token into any chat, agent or other file.
 7. `pa-slack-live start` (a kept Herdr terminal named `pa-slack-live`; `stop` ends it; `status` says how it is). DM
-   the app `help`. Its first message from you saves that DM's id; every other conversation is ignored.
+   the app `help`. Its first message from you saves that DM's id; every other conversation is ignored but the
+   channels you link.
+8. Per space, if you want its own channel: create a **private** channel with only you in it, `/invite @<app>`, open
+   the channel's details → **About** → copy the **Channel ID** at the bottom, and in the DM send
+   `link <agent> <channel-id>`. The listener posts `Linked: this channel talks to <agent>.` there and saves the link
+   only when Slack accepts that post. `unlink <agent>` sends that space's messages to the DM again.
 
-In the DM, one command per message: `<agent>: <text>` (sent with `hc send`, prefixed `[Slack] (sent HH:MMZ)`), `agents`,
-`cards [<agent>]`, `card <agent> <id>`, `answer <agent> <id> <option> [-- <note>]`, `other <agent> <id> <words>`,
-`alias <alias> <agent>`, `cancel`. An agent is its registry name or a saved alias. An answer is accepted only for a
-card shown with `card` in this run and unchanged since; push, worktree and worker-close cards then ask for a 6-digit
-code, which must be your next message within 5 minutes. A push card runs `pa-push-main` with the listener as its
-parent, which `pa-push-main` accepts (and records `answeredBy` "person, in Slack (<app>)"). Every time is UTC.
+An app made from the older manifest (DM only): **App Manifest** → paste the one above (keep your name) → **Save**;
+**Install App → Reinstall to Workspace** → approve (if the bot token shown changed, run `pa-slack-live setup` again
+in your own SSH login); `pa-slack-live stop`, then `pa-slack-live start`; then step 8.
 
-Project Agents post with `pa-slack-say --space <id> [--copy]` (text on stdin, their own space only): `[<agent>]
-<text>`, or `[<agent>] to copy, the next message:` and then the text alone. The worker guard refuses workers every
-line that runs, stops or signals the listener, every line that names its folder `slack-live/` in any spelling
-(globs, links, `..`) and every recursive read of a folder that holds it.
+In the DM, one command per message: `<agent>: <text>` (sent with `hc send`, prefixed `[Slack] (sent HH:MMZ)`),
+`agents` (the running ones; `agents all`: every one), `cards [<agent>]`, `card <agent> <id>`,
+`answer <agent> <id> <option> [-- <note>]`, `other <agent> <id> <words>`, `alias <alias> <agent>`,
+`link <agent> <channel-id>`, `unlink <agent>`. An agent is its registry name or a saved alias. An answer is accepted
+only for a card shown with `card` in this run and unchanged since (a push card: its check's facts too); it is then
+written at once, as in the panel. In a linked channel there is no grammar: every message you write goes to that
+space's agent (a failure is answered there; success is silent, the agent answers in the channel).
+
+Cards: every open card of every space is posted once, to its space's channel, else the DM: the question, the
+options, the recommendation (a push card: the facts `pa-push-main check` reads now), a button per option and
+**Other…**. One click answers it as the panel does, push, merge and worktree delete included; **Other…** opens a box
+for your own words. The message follows the card file within 5 seconds: changed, it is shown again; answered or
+withdrawn anywhere, it says so and loses its buttons. A click is acted on only when it is yours, in this workspace,
+on the message the listener posted for that card, under 2 minutes old, and the card is still the one shown; else it
+is shown again or refused, and nothing is written. A push runs `pa-push-main` with the listener as its parent, which
+`pa-push-main` accepts (and records `answeredBy` "person, in Slack (<app>)"). A card it cannot answer (more than 24
+options, a broken file) is posted without buttons. A card message Slack refuses for good (the channel refuses the
+post, the message can no longer be updated) is posted once in the DM with the reason; when the DM refuses it too,
+the DM says so once and you answer it with `card` or in the panel. Every time is UTC.
+
+Project Agents post with `pa-slack-say --space <id> [--copy]` (text on stdin, their own space only): in the space's
+channel the text alone, in the DM `[<agent>] <text>`; `--copy` posts `To copy, the next message:` and then the text
+alone. A channel that refuses the post (the app left it, it was archived) sends it to the DM with the reason; the
+link stays until you unlink it. Every Slack post and update is at least 1.1 seconds after the one before. The worker
+guard refuses workers every line that runs, stops or signals the listener, every line that names its folder
+`slack-live/` in any spelling (globs, links, `..`) and every recursive read of a folder that holds it.
 
 Rotate the tokens every 90 days: regenerate the app-level token under Socket Mode, reinstall the app for a new bot
 token, run `pa-slack-live setup` again (it replaces the file) and restart the listener. From day 80 it reminds you
 once a day.
 
 Limits:
-- Whoever holds your unlocked Slack session can answer cards, push included: they see the code too.
+- No second step: one click or one `answer` message decides any card, push, merge and delete included. Whoever holds
+  your unlocked Slack (desktop or phone) can do it with one tap, and a mis-tap is an answer (Slack shows no confirm),
+  as the panel on an unlocked Mac.
 - A fence, not a wall: agents run as your user; one that ignores its rules could read the token file or imitate the
-  listener's parent check. Keep any Slack tool that holds your own user token read-only, so no agent can post the code
-  as you. Messages that carry `bot_id`, `bot_profile` or `app_id` are ignored, but Slack's docs do not say that every
+  listener's parent check, and whoever holds the app-level token can receive the app's events. Keep any Slack tool
+  that holds your own user token read-only: with write access it could post `answer <agent> <card> Push` in the DM as
+  you. Messages that carry `bot_id`, `bot_profile` or `app_id` are ignored, but Slack's docs do not say that every
   post made through another app with your user token carries one.
+- Anyone else in a linked channel sees every card and agent message posted there (their messages and clicks are
+  ignored): keep each channel to yourself.
 - One listener per app (a second one would split the events): it runs only on the machine `setup` saved. Agents on
-  other machines keep the webhook and the panel.
+  other machines keep the webhook and the panel, and their cards are not posted.
 - A message sent while it is down longer than Slack retries is lost; one up to 10 minutes old is delivered with its
-  sent time, and a card command over 2 minutes old is not acted on.
+  sent time, and a card command over 2 minutes old is not acted on. A card changed or answered while it is down is
+  brought in step at the next start.
+- The Other box must open within Slack's few seconds of the click; on a slow network it fails and you click again. A
+  restart drops open boxes.
+- What a Project Agent posts to you is its own choice (`orchestrator.md`); nothing enforces it.
 - A listener terminal Herdr lost is not resumed in place (Herdr's resume sequence is not documented on these machines):
   run `pa-slack-live start` again; each Project Agent's pass tells you when `status` says stopped.
 

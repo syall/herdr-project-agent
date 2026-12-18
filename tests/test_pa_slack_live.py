@@ -1,5 +1,6 @@
 """pa-slack-live and pa-slack-say (runtime/tools/pa_slack_live.py): setup and the token files, the WebSocket client,
-the event filter, the DM's grammar, card answers and codes, the outbox, and pa-push-main's slack caller mode
+the event filter, the DM's grammar, linked channels, card messages, clicks and the Other box, the outbox, and
+pa-push-main's slack caller mode
 (pa_push.caller_refusal mode "slack", slack_parent, answeredBy).
 
 Run: python3 -m unittest -v tests/test_pa_slack_live.py
@@ -150,15 +151,29 @@ class Api:
 
     def __init__(self, clock):
         self.calls, self.clock, self.n, self.replies = [], clock, 0, []
+        self.errors, self.times, self.timeouts = {}, [], []  # errors: {(method, channel): code}
 
-    def __call__(self, method, token, body=None):
+    def __call__(self, method, token, body=None, timeout=None):
         self.calls.append((method, token, body))
+        self.times.append((method, self.clock.m))
+        self.timeouts.append((method, timeout))
         if self.replies:
             return self.replies.pop(0)
+        code = self.errors.get((method, (body or {}).get("channel")))
+        if code:
+            return {"ok": False, "error": code}
         if method == "chat.postMessage":
             self.n += 1
             return {"ok": True, "ts": "{:.6f}".format(self.clock.t + self.n / 1000.0)}
         return {"ok": True}
+
+    def to(self, channel):
+        """Texts posted to one conversation (decoded)."""
+        return [b["text"].replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+                for m, _t, b in self.calls if m == "chat.postMessage" and b.get("channel") == channel]
+
+    def updates(self):
+        return [b for m, _t, b in self.calls if m == "chat.update"]
 
     def posts(self):
         return [b["text"].replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
@@ -218,7 +233,7 @@ class Live(Base):
     def listener(self, state=None, config=None):
         return sl.Listener(dict(config or CONFIG, aliases=dict((config or CONFIG)["aliases"])), dict(TOKENS), api=self.api,
                            now=self.clock.now, mono=self.clock.mono, sleep=self.clock.sleep, push_tool=self.push,
-                           state=state or {"dm": None, "highWater": 0.0, "seen": []})
+                           state=state or {"dm": None, "highWater": {}, "seen": [], "cards": {}})
 
     def envelope(self, text=None, user=OWNER, channel=DM, ts=None, eid=None, team=TEAM, ent=ENT, extra=None, **event):
         self.n += 1
@@ -440,7 +455,7 @@ class Setup(Base):
     def test_r6_run_writes_its_pid_at_once(self):
         clock = Clock()
         lst = sl.Listener(dict(CONFIG), dict(TOKENS), api=Api(clock), now=clock.now, mono=clock.mono, sleep=clock.sleep,
-                          push_tool=Push(), state={"dm": None, "highWater": 0.0, "seen": []})
+                          push_tool=Push(), state={"dm": None, "highWater": {}, "seen": [], "cards": {}})
 
         def connect():
             self.assertEqual(sl.read_private(sl.path("status.json"))["pid"], os.getpid())
@@ -611,7 +626,7 @@ class WebSocketClient(Base):
         the acks still arrive, in order, and the envelopes wait in the queue."""
         clock = Clock()
         lst = sl.Listener(dict(CONFIG), dict(TOKENS), api=Api(clock), now=clock.now, mono=clock.mono, sleep=clock.sleep,
-                          push_tool=Push(), state={"dm": None, "highWater": 0.0, "seen": []})
+                          push_tool=Push(), state={"dm": None, "highWater": {}, "seen": [], "cards": {}})
         order, put = [], lst.events.put
         lst.events.put = lambda env: (order.append(("put", env["envelope_id"])), time.sleep(0.3), put(env))  # a slow put
         ws, peer = self.pair()
@@ -642,7 +657,7 @@ class WebSocketClient(Base):
     def test_r7_reconnect_backoff_and_fatal(self):
         clock = Clock()
         lst = sl.Listener(dict(CONFIG), dict(TOKENS), api=Api(clock), now=clock.now, mono=clock.mono, sleep=clock.sleep,
-                          push_tool=Push(), state={"dm": None, "highWater": 0.0, "seen": []})
+                          push_tool=Push(), state={"dm": None, "highWater": {}, "seen": [], "cards": {}})
         tries = []
 
         def connect():
@@ -730,7 +745,7 @@ class Events(Live):
         ts = "{:.6f}".format(self.clock.t - 15 * 60 + 2)
         self.clock.t += 0
         # a 15-minute-old message (newer than highWater only if highWater is older): set highWater back to test age
-        self.lst.state["highWater"] = 0.0
+        self.lst.state["highWater"] = {}
         got = self.send("Proj: late", ts=ts)
         self.assertTrue(got[0].startswith("Not delivered (sent "), got)
         self.assertIn("older than 10 min", got[0])
@@ -738,7 +753,7 @@ class Events(Live):
 
     def test_r9_late_but_fresh_is_marked(self):
         self.first()
-        self.lst.state["highWater"] = 0.0
+        self.lst.state["highWater"] = {}
         ts = "{:.6f}".format(self.clock.t - 5 * 60)
         self.send("Proj: hi", ts=ts)
         self.assertRegex(self.hc.sends()[-1][3], r"^\[Slack\] \(sent \d\d:\d\dZ\) hi$")
@@ -921,87 +936,93 @@ class Cards(Live):
 
     def test_h7_old_card_command(self):
         self.send("card Proj d-1")
-        self.lst.state["highWater"] = 0.0
+        self.lst.state["highWater"] = {}
         got = self.send("answer Proj d-1 Alpha", ts="{:.6f}".format(self.clock.t - 180))
         self.assertIn("older than 2 min", got[0])
         self.assertEqual(card_json()["status"], "open")
 
-    def code_of(self, text):
-        import re
-        return re.search(r": (\d{6})\. Send it", text).group(1)
-
-    def test_v8_worktree_card_needs_the_code(self):
+    def test_h18_worktree_card_one_answer_no_code(self):
+        """U1: a worktree card is answered by one answer message once shown; pa-worktree accepts the answeredBy."""
         self.send("card Proj d-wt")
-        got = self.send("answer Proj d-wt Delete")
-        self.assertRegex(got[-1], r"^Code for d-wt Delete in Proj: \d{6}\. Send it as your next message within 5 min\.$")
-        self.assertEqual(card_json("d-wt")["status"], "open")
-        self.assertEqual(self.send(" {}. ".format(self.code_of(got[-1]))), ["d-wt answered Delete."])
+        self.assertEqual(self.send("answer Proj d-wt Delete"), ["d-wt answered Delete."])
         c = card_json("d-wt")
-        self.assertEqual((c["answer"], c["answeredBy"]), ("Delete", "person, in Slack (herdr-me)"))
-        self.assertNotIn("in conversation", c["answeredBy"])  # pa-worktree remove --card accepts it
+        self.assertEqual((c["status"], c["answer"], c["answeredBy"]), ("answered", "Delete", "person, in Slack (herdr-me)"))
+        self.assertNotIn("in conversation", c["answeredBy"])  # pa-worktree remove --card refuses only that
+        self.assertIsNone(getattr(self.lst, "pending", None))
 
-    def test_h13_codes(self):
-        cases = [lambda code: code[:3] + " " + code[3:], lambda code: "".join(chr(0xFF10 + int(ch)) for ch in code),
-                 lambda code: str((int(code) + 1) % 1000000).zfill(6), lambda code: "cancel", lambda code: code + "0"]
-        for wrong in cases:
-            self.send("card Proj d-wt")
-            code = self.code_of(self.send("answer Proj d-wt Delete")[-1])
-            self.assertEqual(self.send(wrong(code)), ["Cancelled; nothing answered."])
-            self.assertEqual(self.send(code)[0][:13], "Not delivered")  # one try: the right one later is no answer
-            self.assertEqual(card_json("d-wt")["status"], "open")
-        self.send("card Proj d-wt")
-        code = self.code_of(self.send("answer Proj d-wt Delete")[-1])
-        self.clock.m += 301
-        self.assertEqual(self.send(code), ["Cancelled; nothing answered."])  # after 5 min
-        self.send("card Proj d-wt")
-        code = self.code_of(self.send("answer Proj d-wt Delete")[-1])
-        self.lst.state["highWater"] = 0.0
-        self.assertEqual(self.send(code, ts="{:.6f}".format(self.lst.pending["ts"] - 1)), ["Cancelled; nothing answered."])
-        self.assertEqual(card_json("d-wt")["status"], "open")
+    def test_h18_leftovers_and_worktrees_cards(self):
+        make_space(cards=[card("d-l", kind="leftovers", options=[{"label": "Close all"}, {"label": "Keep"}]),
+                          card("d-ws", kind="worktrees", options=[{"label": "Delete all"}, {"label": "Keep"}])])
+        for cid, label in (("d-l", "Close all"), ("d-ws", "Delete all")):
+            self.send("card Proj " + cid)
+            self.assertEqual(self.send("answer Proj {} {}".format(cid, label)), ["{} answered {}.".format(cid, label)])
+            self.assertEqual(card_json(cid)["answer"], label)
 
-    def test_h13_new_answer_replaces_the_pending_code(self):
-        d = make_space(cards=[card("d-wt", worktree="/x/wt", options=[{"label": "Delete"}, {"label": "Keep"}]),
-                              card("d-wt2", kind="leftovers", options=[{"label": "Close all"}, {"label": "Keep"}])])
+    def test_h21_answer_without_card_first_and_changed(self):
+        self.assertIn("Read it first: card Proj d-wt.", self.send("answer Proj d-wt Delete")[0])
         self.send("card Proj d-wt")
-        self.send("card Proj d-wt2")
-        code_a = self.code_of(self.send("answer Proj d-wt Delete")[-1])
-        got = self.send("answer Proj d-wt2 Keep")
-        self.assertEqual(got[0], "The earlier code for d-wt is cancelled.")
-        code_b = self.code_of(got[-1])
-        if code_a != code_b:
-            self.assertEqual(self.send(code_a), ["Cancelled; nothing answered."])
-            self.assertEqual(card_json("d-wt")["status"], "open")
-        self.assertIsNone(self.lst.pending)
-        _ = d
-
-    def test_h13_restart_drops_the_code(self):
-        self.send("card Proj d-wt")
-        code = self.code_of(self.send("answer Proj d-wt Delete")[-1])
-        self.lst = self.listener(state=sl.read_state())
-        self.lst.config = dict(CONFIG)
-        got = self.send(code)
-        self.assertTrue(got[0].startswith("Not delivered"), got)
-        self.assertEqual(card_json("d-wt")["status"], "open")
-
-    def test_h13_code_from_someone_else_or_an_edit(self):
-        self.send("card Proj d-wt")
-        code = self.code_of(self.send("answer Proj d-wt Delete")[-1])
-        self.assertEqual(self.send(code, user=OTHER_USER), [])
-        self.assertEqual(self.send(code, bot_id="B1"), [])
-        self.assertEqual(self.send(None, user=None, subtype="message_changed", message={"user": OWNER, "text": code}),
-                         ["Edits are not read; send a new message."])
-        self.assertIsNotNone(self.lst.pending)
-        self.assertEqual(self.send(code), ["d-wt answered Delete."])
-
-    def test_h14_card_changed_before_the_code(self):
-        self.send("card Proj d-wt")
-        code = self.code_of(self.send("answer Proj d-wt Delete")[-1])
         c = card_json("d-wt")
         c["context"] = "new facts"
         pa.write_json(os.path.join(self.d, "decisions", "d-wt.json"), c)
-        got = self.send(code)
-        self.assertIn("changed", got[0])
+        got = self.send("answer Proj d-wt Delete")
+        self.assertEqual(got[0], "The card changed; here it is again.")
         self.assertEqual(card_json("d-wt")["status"], "open")
+
+    def test_h21_cancel_is_no_command(self):
+        got = self.send("cancel")
+        self.assertTrue(got[0].startswith("Not delivered: write <agent>: <text>"), got)
+        self.assertNotIn("cancel", sl.HELP)
+        self.assertNotIn("code", sl.HELP)
+        self.assertFalse(hasattr(sl, "CODE_LIFE"))
+
+    def test_h21_old_code_shaped_message_is_plain_text(self):
+        self.send("card Proj d-wt")
+        got = self.send("123456")
+        self.assertTrue(got[0].startswith("Not delivered"), got)
+        self.assertEqual(card_json("d-wt")["status"], "open")
+
+    def test_v8_push_card(self):
+        make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
+        got = self.send("card Proj d-p")
+        self.assertIn("Ready.", got[0])
+        self.assertIn("- Push", got[0])
+        self.assertEqual(self.push.calls[-1], ["check", "d-p", "--space", SPACE, "--json"])
+        got = self.send("answer Proj d-p push")
+        run = [c for c in self.push.calls if c[0] == "run"]
+        self.assertEqual(run, [["run", "d-p", "--answer", "Push", "--space", SPACE, "--seen", "S1", "--json"]])
+        self.assertEqual(self.push.calls[-2][0], "check")  # checked again just before the run
+        self.assertIn("decision d-p answered Push", got[0])
+        self.assertIn("decision d-p answered Push", self.hc.sends()[-1][3])
+
+    def test_h21_push_seen_changed_is_shown_again(self):
+        make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
+        self.send("card Proj d-p")
+        self.push.seen = "S2"
+        got = self.send("answer Proj d-p Push")
+        self.assertEqual(got[0], "The push facts changed; they are shown again.")
+        self.assertFalse(any(c[0] == "run" for c in self.push.calls))
+        self.assertEqual(self.send("answer Proj d-p Push")[0][:24], "decision d-p answered Pu")  # S2 was shown
+        self.assertEqual([c for c in self.push.calls if c[0] == "run"][-1][-3:], ["--seen", "S2", "--json"])
+
+    def test_h17_push_check_fails(self):
+        make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
+        self.send("card Proj d-p")
+        self.push.ok = False
+        got = self.send("answer Proj d-p Push")
+        self.assertIn("The push facts changed; they are shown again.", got[0])
+        self.assertFalse(any(c[0] == "run" for c in self.push.calls))
+
+    def test_v8_push_not_now_and_other(self):
+        make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
+        self.send("card Proj d-p")
+        self.send("other Proj d-p wait for Monday")
+        run = [c for c in self.push.calls if c[0] == "run"][-1]
+        self.assertEqual(run, ["run", "d-p", "--answer", "Other", "--space", SPACE, "--json", "--note", "wait for Monday"])
+        make_space(cards=[card("d-p2", kind="push", push={"commit": "abc"})])
+        self.send("card Proj d-p2")
+        self.send("answer Proj d-p2 not now")
+        run = [c for c in self.push.calls if c[0] == "run"][-1]
+        self.assertEqual(run, ["run", "d-p2", "--answer", "Not now", "--space", SPACE, "--json"])
 
     def test_h11_aliases(self):
         self.assertEqual(self.send("alias proj Proj"), ["Saved: proj is Proj."])
@@ -1022,46 +1043,6 @@ class Cards(Live):
         self.assertIn("Proj d-1 t-1 Which one?", got[0])
         self.assertIn("Not delivered" if False else "d-wt", got[0])
         self.assertEqual(self.send("cards Other"), ["No open cards."])
-
-    def test_v8_push_card(self):
-        d = make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
-        got = self.send("card Proj d-p")
-        self.assertIn("Ready.", got[0])
-        self.assertIn("- Push", got[0])
-        self.assertEqual(self.push.calls[-1], ["check", "d-p", "--space", SPACE, "--json"])
-        got = self.send("answer Proj d-p push")
-        code = self.code_of(got[-1])
-        self.assertFalse(any(c[0] == "run" for c in self.push.calls))
-        got = self.send(code)
-        run = [c for c in self.push.calls if c[0] == "run"]
-        self.assertEqual(run, [["run", "d-p", "--answer", "Push", "--space", SPACE, "--seen", "S1", "--json"]])
-        self.assertIn("decision d-p answered Push", got[0])
-        self.assertIn("decision d-p answered Push", self.hc.sends()[-1][3])
-        _ = d
-
-    def test_h14_push_check_failed_or_changed(self):
-        make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
-        self.send("card Proj d-p")
-        self.push.ok = False
-        got = self.send("answer Proj d-p Push")
-        self.assertIn("check did not pass", got[0])
-        self.assertIsNone(self.lst.pending)
-        self.push.ok = True
-        code = self.code_of(self.send("answer Proj d-p Push")[-1])
-        self.clock.m += sl.FRESH + 1
-        self.push.seen = "S2"
-        got = self.send(code)
-        self.assertIn("push facts changed", got[0])
-        self.assertFalse(any(c[0] == "run" for c in self.push.calls))
-
-    def test_v8_push_not_now_and_other(self):
-        make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
-        self.send("card Proj d-p")
-        code = self.code_of(self.send("other Proj d-p wait for Monday")[-1])
-        self.send(code)
-        run = [c for c in self.push.calls if c[0] == "run"][-1]
-        self.assertEqual(run, ["run", "d-p", "--answer", "Other", "--space", SPACE, "--json", "--note", "wait for Monday"])
-        self.assertNotIn("--seen", run)
 
 
 # ---- V10: the outbox (R19; H16) ----------------------------------------------------------------------------------
@@ -1198,7 +1179,7 @@ class Robust(Live):
 
     def test_a_message_that_arrives_after_a_later_one_is_answered(self):
         self.send("Proj: b")
-        later = self.lst.state["highWater"]
+        later = self.lst.state["highWater"][DM]
         env = self.envelope("Proj: a", ts="{:.6f}".format(later - 5))
         before = len(self.api.posts())
         self.lst.handle_envelope(env)
@@ -1208,7 +1189,7 @@ class Robust(Live):
         self.assertEqual(len(self.hc.sends()), 1)  # not relayed
         self.lst.handle_envelope(env)  # Slack's retry of it: dropped
         self.assertEqual(len(self.api.posts()), before + 1)
-        self.assertEqual(self.lst.state["highWater"], later)
+        self.assertEqual(self.lst.state["highWater"][DM], later)
 
     def test_any_error_while_connecting_reconnects(self):
         import http.client
@@ -1282,6 +1263,1079 @@ class Robust(Live):
                 self.assertEqual(sl.main_say(["--space", SPACE], io.BytesIO(b"hi")), 1)
             self.assertIn("only the Project Agent of space", err.getvalue())
         self.assertFalse(os.path.isdir(sl.path("outbox")) and os.listdir(sl.path("outbox")))
+
+
+# ---- channels (R3..R6; H1..H9) -----------------------------------------------------------------------------------
+
+CH, CH2, CH3 = "C0CHAN0001", "C0CHAN0002", "G0GROUP001"
+
+
+def sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def card_text(cid="d-1", space=SPACE):
+    with open(os.path.join(space_dir(space), "decisions", cid + ".json"), encoding="utf-8") as f:
+        return f.read()
+
+
+def today(hhmm):
+    """A stamp at hhmm (UTC) on the test clock's day."""
+    return time.strftime("%Y-%m-%dT", time.gmtime(NOW)) + hhmm + ":00Z"
+
+
+class Inbox(Live):
+    """A listener whose DM is saved, Proj (SPACE) and Other (SPACE2) on this machine."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = make_space(cards=self.cards())
+        self.d2 = make_space(SPACE2, name="Other", terminal="t8")
+        self.first()
+
+    def cards(self):
+        return ()
+
+    def link(self, space=SPACE, channel=CH):
+        config = sl.read_config()
+        config.setdefault("channels", {})[space] = channel
+        sl.write_private(sl.path("config.json"), config)
+        self.lst.config = sl.read_config()
+
+    def chan(self, text, channel=CH, **kw):
+        kw.setdefault("channel_type", "group")
+        return self.send(text, channel=channel, **kw)
+
+    def config_bytes(self):
+        with open(sl.path("config.json"), "rb") as f:
+            return f.read()
+
+    def non_dm_posts(self):
+        return [b for b in self.api.bodies() if b.get("channel") != DM]
+
+
+class Channels(Inbox):
+    def test_h1_channel_ids_refused(self):
+        before = self.config_bytes()
+        bad = ["c0123abcd", "C0123ABC", "C0123ABCD1234", "D0123ABCD", DM, "U0123ABCD", "#general", "<#C0123ABCD|x>",
+               "https://x.slack.com/archives/C0123ABCD", "\uff230123ABCD", "C0123ABCD.", "C0123ABCD x", "", "-x",
+               "--help", "../C0123ABCD", "C0123\x07ABCD"]
+        for value in bad:
+            with self.subTest(value=value):
+                got = self.send("link Proj " + value)
+                self.assertTrue(got and got[0].startswith(("Not linked", "Write:", "Not delivered")), got)
+        self.assertEqual(self.config_bytes(), before)
+        self.assertEqual(self.non_dm_posts(), [])
+
+    def test_r3_link_and_unlink(self):
+        got = self.send("link proj " + CH)
+        self.assertEqual(got, ["Linked: this channel talks to Proj.", "Linked Proj to {}.".format(CH)])
+        self.assertEqual(self.api.to(CH), ["Linked: this channel talks to Proj."])
+        self.assertEqual(sl.read_config()["channels"], {SPACE: CH})
+        self.assertEqual(self.send("link Proj " + CH)[-1], "Linked Proj to {}.".format(CH))  # the same again
+        self.assertIn("unlink Proj first", self.send("link Other " + CH)[-1])  # one channel, one space
+        self.assertEqual(sl.read_config()["channels"], {SPACE: CH})
+        self.assertEqual(self.send("link Proj " + CH2)[-1], "Linked Proj to {}.".format(CH2))  # replaces
+        self.assertEqual(sl.read_config()["channels"], {SPACE: CH2})
+        self.assertEqual(self.api.to(CH), ["Linked: this channel talks to Proj."] * 2)  # the old one told nothing
+        got = self.send("unlink Proj")
+        self.assertEqual(self.api.to(CH2)[-1], "Unlinked; messages for Proj go to the DM.")
+        self.assertEqual(got[-1], "Unlinked Proj.")
+        self.assertEqual(sl.read_config()["channels"], {})
+        self.assertEqual(sl.read_config()["aliases"], {})
+
+    def test_h2_link_refusals(self):
+        before = self.config_bytes()
+        for code in ("not_in_channel", "channel_not_found"):
+            self.api.errors[("chat.postMessage", CH)] = code
+            self.assertEqual(self.send("link Proj " + CH)[-1],
+                             "Not linked: invite the app first (/invite @herdr-me) and check the id.")
+        self.api.errors[("chat.postMessage", CH)] = "is_archived"
+        self.assertEqual(self.send("link Proj " + CH)[-1], "Not linked: is_archived.")
+        self.assertEqual(self.config_bytes(), before)
+        for text in ("link nobody " + CH, "link Proj", "link", "unlink", "unlink nobody"):
+            with self.subTest(text=text):
+                got = self.send(text)
+                self.assertTrue(got[0].startswith(("Write:", "Not linked", "Not unlinked")), got)
+        self.assertEqual(self.config_bytes(), before)
+
+    def test_h3_hand_edited_channels(self):
+        config = sl.read_config()
+        config["channels"] = {SPACE: CH, SPACE2: CH, "../x": CH2, "sp9zzzzzzzzzzzz": "#general", "5": CH3}
+        sl.write_private(sl.path("config.json"), config)
+        self.lst.config = sl.read_config()
+        self.assertEqual(self.lst.linked(), {})
+        got = self.send("agents")
+        self.assertIn("channel {} is linked to two agents: unlink one".format(CH), got[0])
+        self.assertEqual(self.chan("hello", channel=CH), [])
+        self.assertEqual(self.chan("hello", channel=CH2), [])
+        self.assertEqual(self.hc.sends(), [])
+        sl.say(SPACE, "to the DM")
+        self.lst.flush_outbox()
+        self.assertEqual(self.api.to(DM)[-1], "[Proj] to the DM")
+        config["channels"] = "not a map"
+        sl.write_private(sl.path("config.json"), config)
+        self.assertEqual(sl.read_config()["channels"], {})
+
+    def test_h4_link_in_a_channel_is_text(self):
+        self.link()
+        self.assertEqual(self.chan("link Other " + CH2), [])
+        self.assertEqual(self.hc.sends()[-1][1:3], ["t9", "--"])
+        self.assertTrue(self.hc.sends()[-1][3].endswith(") link Other " + CH2))
+        self.assertEqual(sl.read_config()["channels"], {SPACE: CH})
+
+    def test_r5_channel_message_goes_to_its_agent(self):
+        self.link()
+        self.assertEqual(self.chan("proj2: look at d-1"), [])  # success is silent; no prefix grammar
+        self.assertEqual(self.hc.sends()[-1], ["send", "t9", "--", "[Slack] (sent {}) proj2: look at d-1".format(
+            sl.shown_time(self.clock.t, self.clock.t))])
+        self.assertEqual(self.chan("a reply", thread_ts="1797500000.000100"), [])  # a thread reply: top level
+        self.assertEqual(len(self.hc.sends()), 2)
+
+    def test_h5_channel_drops(self):
+        self.link()
+        cases = [dict(channel=CH2), dict(channel_type="channel"), dict(channel_type="mpim"), dict(user=OTHER_USER),
+                 dict(bot_id="B01"), dict(bot_profile={"id": "B"}), dict(app_id="A01"), dict(hidden=True),
+                 dict(subtype="bot_message"), dict(subtype="thread_broadcast"), dict(subtype="file_share"),
+                 dict(subtype="message_deleted"), dict(subtype="channel_join"), dict(subtype="channel_topic"),
+                 dict(subtype="bot_message", bot_id="B02", workflow_id="Wf1"), dict(team="T0OTHER1"), dict(ent="E0OTHER1")]
+        for kw in cases:
+            with self.subTest(kw=kw):
+                self.assertEqual(self.chan("hello", **kw), [])
+        self.assertEqual(self.send("hello", channel=CH, channel_type="im"), [])  # a channel id in a DM event
+        self.assertEqual(self.send("hello", channel=DM, channel_type="group"), [])  # the DM id as a group
+        self.assertEqual(self.hc.sends(), [])
+
+    def test_h6_replays_per_conversation(self):
+        self.link()
+        env = self.envelope("one", channel=CH, channel_type="group")
+        self.lst.handle_envelope(env)
+        self.lst.handle_envelope(env)
+        self.lst.handle_envelope(dict(env, envelope_id="env-x"))
+        self.assertEqual(len(self.hc.sends()), 1)
+        ch_ts = env["payload"]["event"]["ts"]
+        self.assertEqual(self.chan("two", ts=ch_ts), [])  # at the channel's high water
+        self.assertEqual(len(self.hc.sends()), 1)
+        dm_ts = "{:.6f}".format(float(ch_ts) - 0.5)  # a DM message older than the channel's last: still handled
+        self.assertEqual(self.send("Proj: three", ts=dm_ts), ["Sent to Proj."])
+        self.assertEqual(len(self.hc.sends()), 2)
+        restarted = self.listener(state=sl.read_state())
+        restarted.config = sl.read_config()
+        restarted.handle_envelope(env)
+        self.assertEqual(len(self.hc.sends()), 2)
+        self.lst = restarted
+        old = "{:.6f}".format(self.clock.t - 15 * 60)
+        self.lst.state["highWater"] = {}
+        got = self.chan("late", ts=old)
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0].startswith("Not delivered (sent "), got)
+        self.assertEqual(self.api.to(CH)[-1], got[0])
+
+    def test_r4_old_state_float_is_the_dms(self):
+        sl.write_private(sl.path("state.json"), {"dm": DM, "highWater": 1797500005.5, "seen": []})
+        self.assertEqual(sl.read_state()["highWater"], {DM: 1797500005.5})
+        self.assertEqual(sl.read_state()["cards"], {})
+
+    def test_h7_channel_text(self):
+        self.link()
+        for text in ("x" * 4001, "a\x1b[201~b", "a\x9bb", "a\u202eb", "a\x00b", "a\rb"):
+            with self.subTest(text=repr(text[:8])):
+                got = self.chan(text)
+                self.assertTrue(got and got[0].startswith("Not delivered"), got)
+        self.assertEqual(self.hc.sends(), [])
+        for text in ("--force", "/clear", "$(rm -rf ~)"):
+            self.chan(text)
+            self.assertTrue(self.hc.sends()[-1][3].endswith(") " + text))
+            self.assertEqual(self.hc.sends()[-1][:3], ["send", "t9", "--"])
+        self.assertEqual(self.chan("look", files=[{"id": "F1"}]), ["Files are not relayed."])
+        edit = dict(subtype="message_changed", message={"user": OWNER, "text": "x"})
+        self.assertEqual(self.chan(None, user=None, **edit), ["Edits are not read; send a new message."])
+        self.assertEqual(self.chan(None, user=None, **edit), [])
+        self.assertEqual(self.send(None, user=None, **edit), ["Edits are not read; send a new message."])  # per conversation
+        self.assertEqual(self.api.to(CH)[-1], "Edits are not read; send a new message.")
+
+    def test_h8_stopped_blocked_or_failing(self):
+        self.link()
+        self.hc.send_ok = False
+        self.assertEqual(self.chan("hi")[0][:20], "Not sent: Proj: hc: ")
+        self.hc.status = "blocked"
+        self.assertEqual(self.chan("hi"), ["Not sent: Proj is waiting on a prompt."])
+        os.unlink(os.path.join(self.d, "heartbeat"))
+        self.assertEqual(self.chan("hi"), ["Not sent: Proj is stopped."])
+        self.assertEqual(self.api.to(CH)[-1], "Not sent: Proj is stopped.")
+        self.assertEqual(len(self.hc.sends()), 1)  # only the failing send
+
+    def test_h9_outbox_to_the_channel(self):
+        self.link()
+        sl.say(SPACE, "hi <!channel> <@U1> <#C1>")
+        sl.say(SPACE, "pa-phone --space x", copy=True)
+        sl.say(SPACE2, "to the DM")
+        self.lst.flush_outbox()
+        bodies = [b for b in self.api.bodies() if b["channel"] == CH]
+        self.assertEqual([b["text"] for b in bodies], ["hi &lt;!channel&gt; &lt;@U1&gt; &lt;#C1&gt;",
+                                                       "To copy, the next message:", "pa-phone --space x"])
+        self.assertEqual(bodies[2].get("mrkdwn"), False)
+        self.assertEqual(self.api.to(DM)[-1], "[Other] to the DM")
+
+    def test_h9_channel_refused_falls_back_to_the_dm(self):
+        self.link()
+        for code in ("not_in_channel", "is_archived", "channel_not_found"):
+            self.api.errors[("chat.postMessage", CH)] = code
+            sl.say(SPACE, "news")
+            self.lst.flush_outbox()
+            self.assertEqual(self.api.to(DM)[-1], "[Proj] news (channel {} refused: {})".format(CH, code))
+        self.assertEqual(sl.read_config()["channels"], {SPACE: CH})  # the link stays
+        self.assertEqual(os.listdir(sl.path("outbox")), [])
+
+    def test_h9_any_lasting_channel_refusal_falls_back_to_the_dm(self):
+        self.link()
+        for code in ("restricted_action", "invalid_arguments", "redirect"):
+            self.api.errors[("chat.postMessage", CH)] = code
+            sl.say(SPACE, "news")
+            self.lst.flush_outbox()
+            self.assertEqual(self.api.to(DM)[-1], "[Proj] news (channel {} refused: {})".format(CH, code))
+            self.assertEqual(os.listdir(sl.path("outbox")), [])
+        self.api.errors[("chat.postMessage", CH)] = "internal_error"
+        before = len(self.api.to(DM))
+        sl.say(SPACE, "later")
+        self.lst.flush_outbox()
+        self.assertEqual(len(self.api.to(DM)), before)
+        self.assertEqual(len(os.listdir(sl.path("outbox"))), 1)  # kept: posted once Slack answers
+        self.api.errors.clear()
+        self.lst.flush_outbox()
+        self.assertEqual(self.api.to(CH)[-1], "later")
+
+    def test_h9_copy_text_refused_after_its_header(self):
+        self.link()
+        head = "{:.6f}".format(self.clock.t + 0.5)
+        self.api.replies = [{"ok": True, "ts": head}, {"ok": False, "error": "is_archived"}]
+        sl.say(SPACE, "the text", copy=True)
+        self.lst.flush_outbox()
+        u = self.api.updates()
+        self.assertEqual([(b["channel"], b["ts"], b["text"], b["blocks"]) for b in u],
+                         [(CH, head, "Not posted here (is_archived); it is in the DM.", [])])
+        self.assertEqual(self.api.to(DM)[-2:], ["[Proj] to copy, the next message: (channel {} refused: is_archived)".format(CH),
+                                                "the text"])
+
+    def test_link_refusal_names_the_id_form(self):
+        self.assertEqual(self.send("link Proj C0123")[-1],
+                         "Not linked: C0123 is not a channel id (C or G and then 8 to 11 capital letters or digits: the "
+                         "channel's details, About, Channel ID).")
+
+    def test_h9_cap_in_the_channel(self):
+        self.link()
+        for k in range(40):
+            sl.say(SPACE, "m{}".format(k))
+        self.lst.flush_outbox()
+        self.assertEqual(self.api.to(CH), ["10 older messages were dropped."] + ["m{}".format(k) for k in range(10, 40)])
+
+    def test_v8_one_paced_path(self):
+        """Three spaces each posting 10 files, a card post and an update: every chat.* call at least POST_GAP after
+        the one before (one lock, the fake clock)."""
+        make_space("sp3cccccccccccc", name="Third", terminal="t7")
+        self.link()
+        self.link(SPACE2, CH2)
+        for k in range(10):
+            for space in (SPACE, SPACE2, "sp3cccccccccccc"):
+                sl.say(space, "m{}".format(k))
+        self.lst.flush_outbox()
+        make_space(cards=[card()])
+        self.lst.scan_cards()
+        c = card_json()
+        c.update(status="answered", answer="Alpha")
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        self.lst.scan_cards()
+        times = [t for m, t in self.api.times if m in ("chat.postMessage", "chat.update")]
+        self.assertGreater(len(times), 30)
+        self.assertTrue(any(m == "chat.update" for m, _t in self.api.times))
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        self.assertTrue(all(g >= sl.POST_GAP - 1e-9 for g in gaps), min(gaps))
+
+
+# ---- card messages (R8..R10; H10..H13) ---------------------------------------------------------------------------
+
+class CardPosts(Inbox):
+    def cards(self):
+        return [card()]
+
+    def posted(self, channel=None):
+        return [b for b in self.api.bodies() if b.get("blocks") and (channel is None or b["channel"] == channel)]
+
+    def test_r8_posted_once_to_the_channel_with_buttons(self):
+        self.link()
+        self.lst.scan_cards()
+        bodies = self.posted()
+        self.assertEqual(len(bodies), 1)
+        b = bodies[0]
+        self.assertEqual(b["channel"], CH)
+        self.assertEqual(b["text"], "Card d-1 · Proj: Which one?")
+        section, actions = b["blocks"]
+        self.assertTrue(section["text"]["text"].startswith("Card d-1 · t-1 · "))
+        self.assertIn("• Alpha: a", section["text"]["text"])
+        h = sha(card_text())
+        self.assertEqual([(e["action_id"], e["value"], e["text"]["text"]) for e in actions["elements"]],
+                         [("opt-0", h[:12] + ":0", "Alpha"), ("opt-1", h[:12] + ":1", "Beta"), ("other", h[:12], "Other…")])
+        entry = sl.read_state()["cards"][SPACE + "/d-1"]
+        self.assertEqual((entry["channel"], entry["sha"], entry["seen"]), (CH, h, None))
+        self.assertIsInstance(entry["ts"], str)
+        self.lst.scan_cards()
+        self.assertEqual(len(self.posted()), 1)
+
+    def test_r8_dm_when_not_linked_and_waits_with_no_dm(self):
+        self.lst.scan_cards()
+        b = self.posted()[0]
+        self.assertEqual(b["channel"], DM)
+        self.assertTrue(b["blocks"][0]["text"]["text"].startswith("Card d-1 in Proj · t-1 · "))
+        fresh = self.listener()
+        before = len(self.api.calls)
+        fresh.scan_cards()
+        self.assertEqual(len(self.api.calls), before)  # no DM saved, no channel: waits
+
+    def test_h10_files_that_are_not_cards(self):
+        dec = os.path.join(self.d, "decisions")
+        os.unlink(os.path.join(dec, "d-1.json"))
+        target = os.path.join(TMP, "real-card.json")
+        pa.write_json(target, card("d-9"))
+        os.symlink(target, os.path.join(dec, "d-9.json"))
+        for name, text in (("-rf.json", json.dumps(card("x"))), ("d 1.json", json.dumps(card("y"))),
+                           ("d-2.json", "not json"), ("d-3.json", "[1, 2]")):
+            with open(os.path.join(dec, name), "w") as f:
+                f.write(text)
+        pa.write_json(os.path.join(dec, "d-4.json"), card("d-4", options="none"))
+        self.lst.scan_cards()
+        bodies = self.posted()
+        self.assertEqual(len(bodies), 1)  # only d-4, a card that cannot be answered here
+        self.assertEqual(len(bodies[0]["blocks"]), 1)  # no buttons
+        self.assertIn("Answer it in the panel: broken: no question or no options list.",
+                      bodies[0]["blocks"][0]["text"]["text"])
+
+    def test_h11_hostile_card_text_and_limits(self):
+        opts = [{"label": "L{} <!channel>".format(k), "detail": "<@U1> " + "d" * 300} for k in range(10)]
+        opts += [{"label": "x" * 300}, {"label": "Other"}, {"label": "Same"}, {"label": "Same"}, {"label": ""},
+                 {"label": "two\nlines\x07"}]
+        make_space(cards=[card(question="<!channel> <@U0123ABCD> <https://x|y> *bold* " + "q" * 5000, options=opts,
+                               recommendation="<!here> " + "r" * 400)])
+        self.lst.scan_cards()
+        b = self.posted()[0]
+        section, actions = b["blocks"]
+        text = section["text"]["text"]
+        self.assertLessEqual(len(text), 3000)
+        self.assertNotIn("<", text)
+        self.assertNotIn("<", b["text"])
+        self.assertLessEqual(len(actions["elements"]), 25)
+        for e in actions["elements"]:
+            self.assertLessEqual(len(e["text"]["text"]), 75)
+            self.assertTrue(e["text"]["text"].strip())
+            self.assertFalse(any(sl.pa_phone.is_control(ch) or ch == "\n" for ch in e["text"]["text"]))
+        labels = [e["text"]["text"] for e in actions["elements"]]
+        self.assertEqual(labels.count("Other…"), 1)
+        self.assertEqual(labels[10], "x" * 72 + "…")
+        self.assertEqual(labels[-2], "two lines?")
+        make_space(cards=[card(options=[{"label": "o{}".format(k)} for k in range(30)])])
+        self.lst.state["cards"] = {}
+        self.lst.scan_cards()
+        b = self.posted()[-1]
+        self.assertEqual(len(b["blocks"]), 1)
+        self.assertIn("Answer it in the panel: too many options.", b["blocks"][0]["text"]["text"])
+
+    def test_h12_restart_and_answered_while_down(self):
+        self.link()
+        self.lst.scan_cards()
+        restarted = self.listener(state=sl.read_state())
+        restarted.config = sl.read_config()
+        restarted.scan_cards()
+        self.assertEqual(len(self.posted()), 1)  # not posted again
+        c = card_json()
+        c.update(status="answered", answer="Beta", answered=today("09:40"), answeredBy="person, in the panel")
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        again = self.listener(state=sl.read_state())
+        again.config = sl.read_config()
+        again.scan_cards()
+        u = self.api.updates()[-1]
+        self.assertEqual((u["channel"], u["blocks"]), (CH, []))
+        self.assertEqual(u["text"], "Card d-1 · answered Beta (person, in the panel, 09:40Z)")
+        self.assertEqual(sl.read_state()["cards"], {})
+
+    def test_h12_deleted_message_is_not_reposted(self):
+        self.link()
+        self.lst.scan_cards()
+        c = card_json()
+        c["question"] = "New question?"
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        self.api.errors[("chat.update", CH)] = "message_not_found"
+        self.lst.scan_cards()
+        self.api.errors.clear()
+        self.lst.scan_cards()
+        self.lst.scan_cards()
+        self.assertEqual(len(self.posted()), 1)
+
+    def test_h12_bad_state_entries_dropped(self):
+        sl.write_private(sl.path("state.json"), {"dm": DM, "highWater": {DM: 1.0}, "seen": [],
+                                                 "cards": {SPACE + "/d-1": {"channel": 5, "ts": "1.2", "sha": "x"},
+                                                           SPACE + "/d-2": {"channel": CH, "ts": None},
+                                                           SPACE + "/d-3": "x",
+                                                           SPACE + "/d-4": {"channel": CH, "ts": "1797500000.000100",
+                                                                            "sha": "a" * 64, "seen": None}}})
+        self.assertEqual(list(sl.read_state()["cards"]), [SPACE + "/d-4"])
+
+    def test_h13_rewritten_answered_withdrawn_archived(self):
+        self.link()
+        make_space(cards=[card(), card("d-2"), card("d-3"), card("d-4")])
+        self.lst.scan_cards()
+        self.assertEqual(len(self.posted()), 4)
+        c = card_json()
+        c["question"] = "Which one, really?"
+        c["options"].append({"label": "Gamma"})
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        c2 = card_json("d-2")
+        c2.update(status="answered", answer="Other", other=True, note="ask <!channel> later", answered=today("09:41"),
+                  answeredBy="person, in the panel")
+        pa.write_json(os.path.join(self.d, "decisions", "d-2.json"), c2)
+        c3 = card_json("d-3")
+        c3.update(status="withdrawn", withdrawnAt=today("09:42"), note="not needed")
+        pa.write_json(os.path.join(self.d, "decisions", "d-3.json"), c3)
+        os.unlink(os.path.join(self.d, "decisions", "d-4.json"))
+        self.lst.scan_cards()
+        ups = {u["text"].split(" ")[1]: u for u in self.api.updates()}
+        self.assertIn("Which one, really?", ups["d-1"]["blocks"][0]["text"]["text"])
+        self.assertEqual(len(ups["d-1"]["blocks"][1]["elements"]), 4)
+        self.assertEqual(ups["d-2"]["text"],
+                         'Card d-2 · answered Other: "ask &lt;!channel&gt; later" (person, in the panel, 09:41Z)')
+        self.assertEqual(ups["d-3"]["text"], "Card d-3 · withdrawn (09:42Z): not needed")
+        self.assertEqual(ups["d-4"]["text"], "Card d-4 · no longer open.")
+        for k in ("d-2", "d-3", "d-4"):
+            self.assertEqual(ups[k]["blocks"], [])
+        self.assertEqual(sorted(sl.read_state()["cards"]), [SPACE + "/d-1"])
+        self.assertEqual(sl.read_state()["cards"][SPACE + "/d-1"]["sha"], sha(card_text()))
+
+    def test_r10_network_error_keeps_the_entry(self):
+        self.link()
+        self.lst.scan_cards()
+        c = card_json()
+        c["status"] = "withdrawn"
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        self.api.errors[("chat.update", CH)] = "network"
+        self.lst.scan_cards()
+        self.assertIn(SPACE + "/d-1", sl.read_state()["cards"])
+        self.api.errors.clear()
+        self.lst.scan_cards()
+        self.assertEqual(sl.read_state()["cards"], {})
+
+    def test_r8_push_card_shows_the_check_and_keeps_seen(self):
+        make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
+        self.lst.scan_cards()
+        b = self.posted()[0]
+        self.assertIn("Ready.", b["blocks"][0]["text"]["text"])
+        self.assertEqual([e["text"]["text"] for e in b["blocks"][1]["elements"]], ["Push", "Not now", "Other…"])
+        self.assertEqual(sl.read_state()["cards"][SPACE + "/d-p"]["seen"], "S1")
+
+    def test_r8_scan_makes_no_hc_calls_and_runs_every_5_s(self):
+        before = len(self.hc.calls)
+        self.lst.scan_cards()
+        self.assertEqual(self.hc.calls[before:], [])
+        calls = []
+        with mock.patch.object(self.lst, "scan_cards", lambda: calls.append(1)):
+            self.lst.work(None)
+            self.lst.work(None)
+            self.clock.m += 5
+            self.lst.work(None)
+        self.assertEqual(len(calls), 2)
+
+
+class CardRefusals(Inbox):
+    """A card message Slack refuses for good: the person is told once in the DM and the card goes to the DM; nothing
+    is tried again every scan. A transient error is tried again."""
+
+    def cards(self):
+        return [card()]
+
+    def setUp(self):
+        super().setUp()
+        self.api.calls.clear()
+
+    def posted(self, channel=None):
+        return [b for b in self.api.bodies() if b.get("blocks") and (channel is None or b["channel"] == channel)]
+
+    def told(self):
+        return [t for t in self.api.to(DM) if not t.startswith("Card d-1 · Proj: ") and "This DM is" not in t]
+
+    def rewrite(self, **kw):
+        c = card_json()
+        c.update(kw)
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+
+    def test_channel_refuses_the_card_post(self):
+        for code in ("not_in_channel", "is_archived", "channel_not_found", "invalid_arguments"):
+            with self.subTest(code=code):
+                self.lst.state["cards"] = {}
+                self.lst.refused.clear()
+                self.api.calls.clear()
+                self.link()
+                self.api.errors[("chat.postMessage", CH)] = code
+                for _ in range(4):
+                    self.lst.scan_cards()
+                    self.clock.m += 5
+                self.assertEqual(len(self.posted(CH)), 1)  # tried once, not every scan
+                dm = self.posted(DM)
+                self.assertEqual(len(dm), 1)
+                self.assertEqual(len(dm[0]["blocks"]), 2)  # with its buttons
+                self.assertEqual(self.told(), ["Card d-1 of Proj: channel {} refused it ({}); it is posted here.".format(CH, code)])
+                self.assertEqual(sl.read_state()["cards"][SPACE + "/d-1"]["channel"], DM)
+                self.assertEqual(sl.read_config()["channels"], {SPACE: CH})  # the link stays
+
+    def test_the_dm_refuses_the_card_too(self):
+        self.link()
+        self.api.errors[("chat.postMessage", CH)] = "invalid_blocks"
+        self.api.errors[("chat.postMessage", DM)] = "invalid_blocks"
+        real = self.api
+
+        def plain_text_ok(method, token, body=None, timeout=None):
+            if method == "chat.postMessage" and not (body or {}).get("blocks"):
+                real.errors.pop(("chat.postMessage", DM), None)
+                try:
+                    return real(method, token, body, timeout)
+                finally:
+                    real.errors[("chat.postMessage", DM)] = "invalid_blocks"
+            return real(method, token, body, timeout)
+        self.lst.api = plain_text_ok
+        for _ in range(4):
+            self.lst.scan_cards()
+        self.assertEqual(len(self.posted(CH)), 1)
+        self.assertEqual(len(self.posted(DM)), 1)
+        self.assertEqual(self.told(), ["Card d-1 of Proj could not be posted (invalid_blocks); answer it with card Proj "
+                                       "d-1 or in the panel."])
+        self.assertTrue(sl.read_state()["cards"][SPACE + "/d-1"]["gone"])
+        self.rewrite(status="answered", answer="Alpha")
+        self.lst.scan_cards()
+        self.assertEqual(self.api.updates(), [])
+        self.assertEqual(sl.read_state()["cards"], {})
+
+    def test_no_dm_and_the_channel_refuses(self):
+        fresh = self.listener()
+        self.link()
+        fresh.config = sl.read_config()
+        self.api.errors[("chat.postMessage", CH)] = "is_archived"
+        before = len(self.api.calls)
+        for _ in range(4):
+            fresh.scan_cards()
+        self.assertEqual(len(self.api.calls) - before, 1)  # waits for a DM; the channel is not tried again
+
+    def test_transient_update_errors_are_tried_again(self):
+        self.link()
+        self.lst.scan_cards()
+        for code in ("network", "bad_response", "internal_error", "service_unavailable", "fatal_error",
+                     "request_timeout"):
+            with self.subTest(code=code):
+                self.rewrite(question="Q {}?".format(code))
+                self.api.errors[("chat.update", CH)] = code
+                self.lst.scan_cards()
+                entry = sl.read_state()["cards"][SPACE + "/d-1"]
+                self.assertFalse(entry["gone"])
+                self.assertEqual(entry["channel"], CH)
+                self.api.errors.clear()
+                self.lst.scan_cards()
+                self.assertIn("Q {}?".format(code), self.api.updates()[-1]["blocks"][0]["text"]["text"])
+                self.assertEqual(sl.read_state()["cards"][SPACE + "/d-1"]["sha"], sha(card_text()))
+        self.rewrite(status="answered", answer="Alpha", answered=today("09:41"), answeredBy="person, in the panel")
+        self.api.errors[("chat.update", CH)] = "bad_response"
+        self.lst.scan_cards()
+        self.assertIn(SPACE + "/d-1", sl.read_state()["cards"])
+        self.api.errors.clear()
+        self.lst.scan_cards()
+        self.assertEqual(self.api.updates()[-1]["text"], "Card d-1 · answered Alpha (person, in the panel, 09:41Z)")
+        self.assertEqual(self.told(), [])
+
+    def test_channel_message_that_cannot_be_updated_moves_to_the_dm(self):
+        self.link()
+        self.lst.scan_cards()
+        self.rewrite(question="Which one, now?")
+        self.api.errors[("chat.update", CH)] = "cant_update_message"
+        for _ in range(3):
+            self.lst.scan_cards()
+        dm = self.posted(DM)
+        self.assertEqual(len(dm), 1)
+        self.assertIn("Which one, now?", dm[0]["blocks"][0]["text"]["text"])
+        self.assertEqual(self.told(), ["Card d-1 of Proj: its message in {} cannot be updated (cant_update_message); "
+                                       "it is posted here.".format(CH)])
+        entry = sl.read_state()["cards"][SPACE + "/d-1"]
+        self.assertEqual((entry["channel"], entry["gone"], entry["sha"]), (DM, False, sha(card_text())))
+        self.assertEqual(len([u for u in self.api.updates() if u["channel"] == CH]), 1)  # tried once
+        self.rewrite(status="answered", answer="Alpha", answered=today("09:41"), answeredBy="person, in the panel")
+        self.lst.scan_cards()
+        u = self.api.updates()[-1]
+        self.assertEqual((u["channel"], u["ts"], u["blocks"]), (DM, entry["ts"], []))
+        self.assertEqual(sl.read_state()["cards"], {})
+
+    def test_dm_message_that_cannot_be_updated_is_told_once(self):
+        self.lst.scan_cards()
+        for code in ("cant_update_message", "message_not_found"):
+            with self.subTest(code=code):
+                self.lst.state["cards"][SPACE + "/d-1"]["gone"] = False
+                self.rewrite(question="Q {}?".format(code))
+                self.api.errors[("chat.update", DM)] = code
+                before = len(self.told())
+                for _ in range(3):
+                    self.lst.scan_cards()
+                self.assertEqual(self.told()[before:], ["Card d-1 of Proj: its message cannot be updated ({}); answer "
+                                                        "it with card Proj d-1 or in the panel.".format(code)])
+                self.assertEqual(len(self.posted()), 1)  # not reposted
+                self.assertTrue(sl.read_state()["cards"][SPACE + "/d-1"]["gone"])
+
+    def test_closed_card_whose_message_cannot_be_updated(self):
+        self.link()
+        self.lst.scan_cards()
+        self.rewrite(status="answered", answer="Beta", answered=today("09:40"), answeredBy="person, in the panel")
+        self.api.errors[("chat.update", CH)] = "cant_update_message"
+        self.lst.scan_cards()
+        self.lst.scan_cards()
+        self.assertEqual(self.told(), ["Card d-1 of Proj: its message cannot be updated (cant_update_message): Card "
+                                       "d-1 · answered Beta (person, in the panel, 09:40Z)"])
+        self.assertEqual(sl.read_state()["cards"], {})
+
+    def test_closed_card_whose_message_was_deleted_is_not_told(self):
+        self.link()
+        self.lst.scan_cards()
+        self.rewrite(status="withdrawn")
+        self.api.errors[("chat.update", CH)] = "message_not_found"
+        self.lst.scan_cards()
+        self.assertEqual(self.told(), [])
+        self.assertEqual(sl.read_state()["cards"], {})
+
+
+# ---- clicks and Other (R11..R13; H14..H19) -----------------------------------------------------------------------
+
+class ClickBase(Inbox):
+    def cards(self):
+        return [card(), card("d-wt", worktree="/x/wt", options=[{"label": "Delete"}, {"label": "Keep"}]),
+                card("d-r", rule="r-1", options=[{"label": "Approve"}, {"label": "Decline"}])]
+
+    def setUp(self):
+        super().setUp()
+        pa.write_json(os.path.join(self.d, "rules.json"), {"version": 1, "rules": [{"id": "r-1", "status": "proposed"}]})
+        self.link()
+        self.lst.scan_cards()
+
+    def entry(self, cid="d-1", space=SPACE):
+        return self.lst.state["cards"][space + "/" + cid]
+
+    def click_env(self, cid="d-1", action_id="opt-0", value=None, channel=None, ts=None, user=OWNER, team=TEAM, ent=ENT,
+                  action_ts=None, actions=None, ptype="block_actions", space=SPACE):
+        self.n += 1
+        key = space + "/" + cid
+        e = self.entry(cid, space) if key in self.lst.state["cards"] else {"channel": CH, "ts": "1.1", "sha": "0" * 64}
+        if value is None:
+            value = e["sha"][:12] + (":" + action_id[4:] if action_id.startswith("opt-") else "")
+        a = {"type": "button", "action_id": action_id, "block_id": "card", "value": value,
+             "action_ts": action_ts or "{:.6f}".format(self.clock.t)}
+        p = {"type": ptype, "user": {"id": user, "team_id": team}, "team": {"id": team},
+             "enterprise": {"id": ent} if ent else None, "channel": {"id": channel or e["channel"]},
+             "container": {"type": "message", "channel_id": channel or e["channel"], "message_ts": ts or e["ts"]},
+             "trigger_id": "trig-{}".format(self.n), "actions": [a] if actions is None else actions}
+        return {"envelope_id": "ienv-{}".format(self.n), "type": "interactive", "payload": p, "accepts_response_payload": False}
+
+    def deliver(self, env):
+        """The reader thread's part, then the worker's (as read_loop and worker do)."""
+        before = len(self.api.posts())
+        if self.lst.first_look(env):
+            self.lst.handle_item(env)
+        while not self.lst.events.empty():
+            self.lst.handle_item(self.lst.events.get_nowait())
+        return self.api.posts()[before:]
+
+    def click(self, *a, **kw):
+        return self.deliver(self.click_env(*a, **kw))
+
+    def unchanged(self, cid="d-1"):
+        self.assertEqual(card_json(cid)["status"], "open")
+
+
+class Clicks(ClickBase):
+    def test_r12_option_click_answers(self):
+        got = self.click("d-1", "opt-1")
+        c = card_json()
+        self.assertEqual((c["status"], c["answer"], c["answeredBy"]), ("answered", "Beta", "person, in Slack (herdr-me)"))
+        self.assertEqual(self.hc.sends()[-1], ["send", "t9", "--", "decision d-1 answered"])
+        u = self.api.updates()[-1]
+        self.assertEqual((u["channel"], u["blocks"]), (CH, []))
+        self.assertTrue(u["text"].startswith("Card d-1 · answered Beta (person, in Slack (herdr-me), "))
+        self.assertNotIn(SPACE + "/d-1", sl.read_state()["cards"])
+        self.assertEqual(got, [])  # success: the message says it
+        with open(os.path.join(self.d, "journal.jsonl")) as f:
+            line = json.loads(f.read().splitlines()[-1])
+        self.assertEqual((line["by"], line["trigger"], line["decision"], line["why"]),
+                         ("person, in Slack (herdr-me)", "slack", "d-1", "answered Beta"))
+
+    def test_r12_rule_card_click(self):
+        self.click("d-r", "opt-0")
+        rule = pa.read_json_safe(os.path.join(self.d, "rules.json"))["rules"][0]
+        self.assertEqual((rule["status"], rule["history"][-1]["change"]), ("active", "approved"))
+
+    def test_h18_worktree_card_one_click(self):
+        self.click("d-wt", "opt-0")
+        c = card_json("d-wt")
+        self.assertEqual((c["answer"], c["answeredBy"]), ("Delete", "person, in Slack (herdr-me)"))
+
+    def test_h14_envelopes_dropped(self):
+        cases = [dict(ptype="shortcut"), dict(ptype="message_action"), dict(ptype="view_closed"),
+                 dict(ptype="block_suggestion"), dict(actions=[]), dict(user=OTHER_USER), dict(team="T0OTHER1"),
+                 dict(ent="E0OTHER1"), dict(ent=None)]
+        for kw in cases:
+            with self.subTest(kw=kw):
+                self.assertEqual(self.click("d-1", "opt-0", **kw), [])
+        env = self.click_env("d-1", "opt-0")
+        env["payload"]["actions"] = env["payload"]["actions"] * 2
+        self.assertEqual(self.deliver(env), [])
+        env = self.click_env("d-1", "opt-0")
+        env["payload"]["team"] = None
+        env["payload"]["user"]["team_id"] = "T0OTHER1"
+        self.assertEqual(self.deliver(env), [])
+        for k, payload in enumerate(("x", None, [1], {})):
+            self.assertEqual(self.deliver({"envelope_id": "p-{}".format(k), "type": "interactive", "payload": payload}), [])
+        self.unchanged()
+        self.assertEqual(self.hc.sends(), [])
+        self.assertEqual(self.api.updates(), [])
+
+    def test_h14_no_enterprise_saved(self):
+        config = dict(sl.read_config(), enterprise=None)
+        sl.write_private(sl.path("config.json"), config)
+        self.lst.config = sl.read_config()
+        self.assertEqual(self.click("d-1", "opt-0", ent="E0ENT001"), [])
+        self.unchanged()
+        env = self.click_env("d-1", "opt-0", ent=None)
+        env["payload"].pop("enterprise")
+        self.deliver(env)
+        self.assertEqual(card_json()["answer"], "Alpha")
+
+    def test_h15_tampered_values(self):
+        h = self.entry()["sha"][:12]
+        cases = [("opt-1", h + ":2"), ("opt-01", h + ":1"), ("opt--1", h + ":1"), ("opt-99", h + ":99"),
+                 ("opt-1", h + "0:1"), ("opt-1", h[:11] + ":1"), ("opt-1", h.upper() + ":1"), ("opt-1", "../x:1"),
+                 ("opt-1", "abc:1:2"), ("opt-1", ":1"), ("opt-1", ""), ("opt-1", "a" * 2000), ("opt-1", h + ":1\n"),
+                 ("push", h), ("opt-1 ", h + ":1"), ("other", h + ":1"), ("other", h.upper()), ("opt-1", None)]
+        for aid, value in cases:
+            with self.subTest(aid=aid, value=value):
+                env = self.click_env("d-1", aid, value=value if value is not None else "x")
+                if value is None:
+                    env["payload"]["actions"][0].pop("value")
+                self.deliver(env)
+                self.unchanged()
+        self.click("d-1", "opt-0", ts="1797400000.000100")  # another message
+        self.click("d-1", "opt-0", channel=CH2)  # another conversation
+        self.click("d-1", "opt-0", channel=DM)
+        self.unchanged()
+        self.assertEqual(self.hc.sends(), [])
+        self.assertFalse(any(c[0] == "views.open" for c in self.api.calls))
+
+    def test_v3_card_found_only_from_where_the_click_was(self):
+        reads = []
+        real = sl.pa_phone.open_cards
+        with mock.patch.object(sl.pa_phone, "open_cards", lambda d: reads.append(d) or real(d)):
+            self.click("d-1", "opt-0", ts="1797400000.000100")
+        self.assertEqual(reads, [])
+        wt = self.entry("d-wt")
+        self.click("d-1", "opt-0", value=wt["sha"][:12] + ":0")  # d-wt's sha on d-1's message
+        self.unchanged("d-1")
+        self.unchanged("d-wt")
+
+    def test_h16_answered_elsewhere(self):
+        c = card_json()
+        c.update(status="answered", answer="Alpha", answeredBy="person, in the panel", answered=today("09:35"))
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        got = self.click("d-1", "opt-1")
+        self.assertEqual(got, ["Not answered: card d-1 is no longer open."])
+        self.assertEqual(card_json()["answer"], "Alpha")
+        self.assertEqual(self.api.updates()[-1]["text"], "Card d-1 · answered Alpha (person, in the panel, 09:35Z)")
+
+    def test_h16_changed_card(self):
+        old = self.entry()["sha"][:12]
+        c = card_json()
+        c["question"] = "Which one, now?"
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        got = self.click("d-1", "opt-0", value=old + ":0")
+        self.assertEqual(got, ["Card d-1 changed; it is shown again."])
+        self.unchanged()
+        u = self.api.updates()[-1]
+        self.assertIn("Which one, now?", u["blocks"][0]["text"]["text"])
+        self.assertEqual(self.entry()["sha"], sha(card_text()))
+
+    def test_h16_old_click_twice_and_two_options(self):
+        got = self.click("d-1", "opt-0", action_ts="{:.6f}".format(self.clock.t - 180))
+        self.assertEqual(len(got), 1)
+        self.assertRegex(got[0], r"^Not acted on: the click is from \d\d:\d\dZ; click again\.$")
+        self.assertEqual(self.api.to(CH)[-1], got[0])
+        self.unchanged()
+        env = self.click_env("d-1", "opt-0")
+        second = self.click_env("d-1", "opt-1")
+        self.deliver(env)
+        self.deliver(env)  # Slack's retry of the same envelope: acted on once
+        self.assertEqual(card_json()["answer"], "Alpha")
+        self.assertEqual(len([s for s in self.hc.sends() if s[3] == "decision d-1 answered"]), 1)
+        self.deliver(second)
+        self.assertEqual(card_json()["answer"], "Alpha")
+
+    def test_h16_bad_action_ts_dropped(self):
+        for ts in ("x", "nope", "1797500000", "-1.5"):
+            self.assertEqual(self.click("d-1", "opt-0", action_ts=ts), [])
+        self.unchanged()
+
+    def test_r12_refusal_keeps_buttons(self):
+        with mock.patch.object(sl.pa, "answer_card", mock.Mock(side_effect=pa.Problem("the card changed; reloaded"))):
+            got = self.click("d-1", "opt-0")
+        self.assertEqual(got, ["Not answered: the card changed; reloaded."])
+        self.assertIn(SPACE + "/d-1", self.lst.state["cards"])
+
+    def test_v12_no_token_in_state_or_log(self):
+        self.click("d-1", "opt-0")
+        self.click("d-wt", "other")
+        for name in os.listdir(sl.folder()):
+            p = os.path.join(sl.folder(), name)
+            if name != "tokens.json" and os.path.isfile(p):
+                with open(p) as f:
+                    self.assertNotIn("TEST", f.read(), name)
+
+
+class PushClicks(ClickBase):
+    def cards(self):
+        return [card("d-p", kind="push", push={"commit": "abc"}),
+                card("d-q", kind="queue", queue={"push": {"remote": "origin"}},
+                     options=[{"label": "Merge and push 2", "count": 2}, {"label": "Merge only", "count": 0}])]
+
+    def test_h17_push_click_runs_with_the_shown_seen(self):
+        self.click("d-p", "opt-0")
+        runs = [c for c in self.push.calls if c[0] == "run"]
+        self.assertEqual(runs, [["run", "d-p", "--answer", "Push", "--space", SPACE, "--seen", "S1", "--json"]])
+        self.assertEqual(self.push.calls[-2][0], "check")
+        self.assertIn("decision d-p answered Push", self.hc.sends()[-1][3])
+
+    def test_h17_push_facts_changed(self):
+        self.push.seen = "S2"
+        got = self.click("d-p", "opt-0")
+        self.assertEqual(got, ["The push facts changed; they are shown again."])
+        self.assertFalse(any(c[0] == "run" for c in self.push.calls))
+        self.assertEqual(self.entry("d-p")["seen"], "S2")
+        self.push.ok = False
+        self.click("d-p", "opt-0")
+        self.assertFalse(any(c[0] == "run" for c in self.push.calls))
+
+    def test_h17_not_now_and_queue_cards(self):
+        self.click("d-p", "opt-1")
+        self.assertEqual([c for c in self.push.calls if c[0] == "run"][-1],
+                         ["run", "d-p", "--answer", "Not now", "--space", SPACE, "--json"])
+        self.click("d-q", "opt-0")
+        self.assertEqual([c for c in self.push.calls if c[0] == "run"][-1],
+                         ["run", "d-q", "--answer", "Merge and push 2", "--space", SPACE, "--seen", "S1", "--json"])
+        self.click("d-q", "opt-1")
+        self.assertEqual([c for c in self.push.calls if c[0] == "run"][-1],
+                         ["run", "d-q", "--answer", "Merge only", "--space", SPACE, "--json"])
+
+    def test_h17_merge_only_queue_card_is_ordinary(self):
+        make_space(cards=[card("d-m", kind="queue", queue={}, options=[{"label": "Merge"}, {"label": "Not now"}])])
+        self.lst.scan_cards()
+        self.click("d-m", "opt-0")
+        self.assertEqual(card_json("d-m")["answer"], "Merge")
+        self.assertFalse(any(c[1] == "d-m" for c in self.push.calls if c[0] == "run"))
+
+
+class OtherBox(ClickBase):
+    def open_box(self, cid="d-1", **kw):
+        before = len(self.api.calls)
+        self.click(cid, "other", **kw)
+        calls = [c for c in self.api.calls[before:] if c[0] == "views.open"]
+        self.assertEqual(len(calls), 1)
+        return calls[0][2]
+
+    def submit(self, token, words="my own words", user=OWNER, callback="pa-other", values=None, team=TEAM):
+        self.n += 1
+        view = {"id": "V1", "callback_id": callback, "private_metadata": token,
+                "state": {"values": values if values is not None else {"words": {"w": {"type": "plain_text_input",
+                                                                                     "value": words}}}}}
+        env = {"envelope_id": "sub-{}".format(self.n), "type": "interactive",
+               "payload": {"type": "view_submission", "user": {"id": user, "team_id": team}, "team": {"id": team},
+                           "enterprise": {"id": ENT}, "view": view}}
+        return self.deliver(env)
+
+    def test_r13_the_box(self):
+        body = self.open_box()
+        self.assertEqual(body["trigger_id"][:5], "trig-")
+        view = body["view"]
+        self.assertEqual((view["type"], view["callback_id"], view["title"]["text"], view["submit"]["text"]),
+                         ("modal", "pa-other", "Your answer", "Answer"))
+        self.assertRegex(view["private_metadata"], r"^[0-9a-f]{32}$")
+        inp = [b for b in view["blocks"] if b["type"] == "input"][0]
+        self.assertEqual((inp["block_id"], inp["element"]["action_id"], inp["element"]["max_length"],
+                          inp["element"]["multiline"]), ("words", "w", pa.OTHER_MAX, True))
+        self.assertIn("Card d-1 · Proj", json.dumps(view, ensure_ascii=False))
+        self.assertIn(("views.open", 2.5), self.api.timeouts)
+        self.assertEqual(self.submit(view["private_metadata"], "  neither, ask me later  "), [])
+        c = card_json()
+        self.assertEqual((c["answer"], c["other"], c["note"]), ("Other", True, "neither, ask me later"))
+        self.assertTrue(self.api.updates()[-1]["text"].startswith('Card d-1 · answered Other: "neither, ask me later"'))
+
+    def test_h19_bad_submissions(self):
+        token = self.open_box()["view"]["private_metadata"]
+        self.assertEqual(self.submit(token, user=OTHER_USER), [])
+        self.assertEqual(self.submit(token, callback="other-cb"), [])
+        self.assertEqual(self.submit(token, team="T0OTHER1"), [])
+        self.unchanged()
+        self.assertEqual(self.submit("f" * 32), ["The box expired; click Other again."])
+        for words in ("", "   ", "x" * (pa.OTHER_MAX + 1), "a\x1bb", "a\u202eb"):
+            with self.subTest(words=repr(words[:5])):
+                token = self.open_box()["view"]["private_metadata"]
+                got = self.submit(token, words)
+                self.assertTrue(got and got[0].startswith("Not answered: ") and got[0].endswith("; click Other again."), got)
+                self.unchanged()
+                self.assertEqual(self.submit(token, "fine words"), [])  # used once: the second is dropped
+                self.unchanged()
+        token = self.open_box()["view"]["private_metadata"]
+        got = self.submit(token, values={})
+        self.assertTrue(got[0].startswith("Not answered: "), got)
+        self.unchanged()
+
+    def test_h19_expired_token_and_restart(self):
+        token = self.open_box()["view"]["private_metadata"]
+        self.clock.m += 601
+        self.assertEqual(self.submit(token), ["The box expired; click Other again."])
+        token = self.open_box()["view"]["private_metadata"]
+        restarted = self.listener(state=sl.read_state())
+        restarted.config = sl.read_config()
+        self.lst = restarted
+        self.assertEqual(self.submit(token), ["The box expired; click Other again."])
+        self.unchanged()
+
+    def test_h19_views_open_fails(self):
+        self.api.errors[("views.open", None)] = "expired_trigger_id"
+        got = self.click("d-1", "other")
+        self.assertEqual(got, ["Could not open the box (expired_trigger_id); click Other again."])
+        self.assertEqual(self.api.to(CH)[-1], got[0])
+        self.assertEqual(self.lst.boxes, {})
+
+    def test_h19_card_changed_before_the_submit(self):
+        token = self.open_box()["view"]["private_metadata"]
+        c = card_json()
+        c["question"] = "Changed?"
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        self.assertEqual(self.submit(token), ["Card d-1 changed; it is shown again."])
+        self.unchanged()
+
+    def test_h19_push_card_other(self):
+        make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
+        self.lst.scan_cards()
+        token = self.open_box("d-p")["view"]["private_metadata"]
+        self.submit(token, "wait for Monday")
+        self.assertEqual([c for c in self.push.calls if c[0] == "run"][-1],
+                         ["run", "d-p", "--answer", "Other", "--space", SPACE, "--json", "--note", "wait for Monday"])
+
+    def test_v7_ack_before_views_open(self):
+        """The reader thread acknowledges the click before it calls views.open, which may take seconds."""
+        order = []
+        real = self.api
+
+        def slow(method, token, body=None, timeout=None):
+            if method == "views.open":
+                order.append("views.open start")
+                time.sleep(2)
+                order.append("views.open end")
+            return real(method, token, body, timeout)
+        self.lst.api = slow
+        a, b = socket.socketpair()
+        a.settimeout(10)
+        b.settimeout(10)
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        ws = sl.WebSocket(a)
+        send = ws.send_text
+        ws.send_text = lambda text: (order.append("ack " + json.loads(text)["envelope_id"]), send(text))
+        t = threading.Thread(target=self.lst.read_loop, args=(ws,))
+        t.start()
+        env = self.click_env("d-1", "other")
+        b.sendall(server_frame(1, json.dumps(env).encode()))
+        started = time.monotonic()
+        ack = json.loads(read_client_frame(b)[2])
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(ack, {"envelope_id": env["envelope_id"]})
+        b.sendall(server_frame(1, json.dumps({"envelope_id": "e9", "type": "disconnect", "reason": "warning"}).encode()))
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(order[:3], ["ack " + env["envelope_id"], "views.open start", "views.open end"])
+
+    def test_h19_second_submission_dropped(self):
+        token = self.open_box()["view"]["private_metadata"]
+        self.assertEqual(self.submit(token, "mine"), [])
+        self.assertEqual(card_json()["note"], "mine")
+        before = len(self.api.calls)
+        self.assertEqual(self.submit(token, "mine again"), [])
+        self.assertEqual(self.api.calls[before:], [])
+        self.assertEqual(card_json()["note"], "mine")
+
+
+class ClickRefusals(ClickBase):
+    """A click on a card whose message cannot be kept in step, or whose space left the registry: the person is told
+    what happened and where to answer."""
+
+    def gone(self, cid="d-1"):
+        self.entry(cid)["gone"] = True
+
+    def test_click_on_a_card_whose_space_left_the_registry(self):
+        reg = pa.read_json_safe(os.path.join(pa.ROOT, "registry.json"))
+        reg["agents"] = [a for a in reg["agents"] if a["space"] != SPACE]
+        pa.write_json(os.path.join(pa.ROOT, "registry.json"), reg)
+        got = self.click("d-1", "opt-1")
+        self.assertEqual(card_json()["answer"], "Beta")
+        self.assertEqual(got, ["{} was not told (not in the registry); it reads the card on its next pass.".format(SPACE)])
+        self.assertTrue(self.api.updates()[-1]["text"].startswith("Card d-1 · answered Beta (person, in Slack"))
+        self.assertNotIn(SPACE + "/d-1", sl.read_state()["cards"])
+
+    def test_gone_message_click_on_a_changed_card(self):
+        old = self.entry()["sha"][:12]
+        self.gone()
+        c = card_json()
+        c["question"] = "Which one, now?"
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        for _ in range(2):
+            got = self.click("d-1", "opt-0", value=old + ":0")
+            self.assertEqual(got, ["Card d-1 changed, and its message cannot be updated; answer it with card Proj d-1 "
+                                   "or in the panel."])
+        self.unchanged()
+        self.assertEqual(self.api.updates(), [])
+
+    def test_gone_message_click_answers_and_says_so(self):
+        self.gone()
+        got = self.click("d-1", "opt-1")
+        self.assertEqual(card_json()["answer"], "Beta")
+        self.assertEqual(got, ["d-1 answered Beta."])
+
+    def test_gone_message_push_facts_changed(self):
+        make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
+        self.lst.scan_cards()
+        self.gone("d-p")
+        self.push.seen = "S2"
+        got = self.click("d-p", "opt-0")
+        self.assertEqual(got, ["The push facts changed, and its message cannot be updated; answer it with card Proj "
+                               "d-p or in the panel."])
+        self.assertFalse(any(c[0] == "run" for c in self.push.calls))
+
+
+# ---- agents (R15; H21) -------------------------------------------------------------------------------------------
+
+class AgentsList(Inbox):
+    def test_h21_running_only(self):
+        self.link()
+        os.unlink(os.path.join(self.d2, "heartbeat"))
+        got = self.send("agents")
+        self.assertEqual(got, ["Proj: idle, 0 open cards, channel {}".format(CH)])
+        for text in ("agents all", "AGENTS ALL", "agents all."):
+            got = self.send(text)
+            self.assertIn("Other: stopped", got[0], text)
+            self.assertIn("Proj: idle", got[0], text)
+        self.assertEqual(self.send("agents foo"), ["Proj: idle, 0 open cards, channel {}".format(CH)])
+        got = self.send("Nobody: hi")
+        self.assertIn("Agents: Proj.", got[0])
+        os.unlink(os.path.join(self.d, "heartbeat"))
+        self.assertEqual(self.send("agents"), ["No running agents. agents all lists every one."])
+
+    def test_help_names_the_new_commands(self):
+        for word in ("link <agent> <channel-id>", "unlink <agent>", "agents all"):
+            self.assertIn(word, sl.HELP)
 
 
 # ---- V9: pa-push-main's slack caller (R17, R18; H15) -------------------------------------------------------------
@@ -1389,6 +2443,25 @@ class Docs(unittest.TestCase):
             section = f.read().split("## Slack, live")[1].split("\n## ")[0]
         self.assertIn("not resumed in place", section)
         self.assertIn("pa-slack-live start", section)
+
+    def test_readme_carries_the_manifest_and_the_inbox(self):
+        with open(os.path.join(REPO, "README.md"), encoding="utf-8") as f:
+            section = f.read().split("## Slack, live")[1].split("\n## ")[0]
+        for text in ("oauth_config: {scopes: {bot: [im:history, groups:history, chat:write]}}",
+                     "event_subscriptions: {bot_events: [message.im, message.groups]}", "interactivity: {is_enabled: true}",
+                     "Reinstall to Workspace", "link <agent> <channel-id>", "unlink <agent>", "agents all", "Other…"):
+            self.assertIn(text, section)
+        self.assertNotIn("6-digit", section)
+        self.assertNotIn("request_url", section)
+
+    def test_core_says_what_to_mirror(self):
+        for parts in (("runtime", "core", "reference", "phone.md"), ("runtime", "core", "orchestrator.md")):
+            with open(os.path.join(REPO, *parts), encoding="utf-8") as f:
+                text = " ".join(f.read().split())
+            self.assertIn("never pass lines, tool output, worker messages, round or phase updates, or the same thing twice",
+                          text, parts[-1])
+            for what in ("finished task", "card", "answer", "question"):
+                self.assertIn(what, text.split("never pass lines")[0].split("pa-slack-say")[-1], parts[-1])
 
 
 if __name__ == "__main__":
