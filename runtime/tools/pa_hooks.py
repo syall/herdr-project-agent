@@ -648,17 +648,256 @@ def guard_folders(data):
     return candidates, hook_context(data)
 
 
+PUBLISH_COMMIT = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+MCP_REFUSED = ("Refused by the Project Agent's guard: {} publishes or merges a change request, which this tool never does for "
+               "a worker. On the person's Publish answer, publish with the command line, which the guard checks; else say in "
+               "your report that it is ready to publish.")
+
+
+def git_line(repo, *args):
+    """git's output in repo, stripped, or None when it fails or takes more than 3 s."""
+    try:
+        done = subprocess.run(["git", "-C", repo] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              universal_newlines=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def publish_entries(card):
+    """The card's publish list when it is a non-empty list of well-formed entries, else None."""
+    entries = card.get("publish")
+    text = lambda e, key: e.get(key) is None or isinstance(e.get(key), str)
+    if not isinstance(entries, list) or not entries or not all(
+            isinstance(e, dict) and isinstance(e.get("repo"), str) and os.path.isabs(e["repo"]) and isinstance(e.get("commit"), str)
+            and PUBLISH_COMMIT.fullmatch(e["commit"]) and text(e, "changeRequest") and text(e, "branch") for e in entries):
+        return None
+    return entries
+
+
+def same_folder(a, b):
+    return os.path.realpath(a).lower() == os.path.realpath(b).lower()
+
+
+def publish_word(record, check):
+    """None when an answered Publish card of the worker's task, read from its space's decisions/ now, has an entry for
+    the worker's repository, every entry's commit is HEAD in its repo now, and check(entry) is None for that entry; else
+    (reason, worded): the first reason, worded when such a card exists whatever its commit."""
+    if not record:
+        return "this folder has no task record", False
+    task, folder = record.get("task"), os.path.join(pa.space_dir(record["space"]), "decisions")
+    found, other = [], False
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        card = pa.read_json_safe(os.path.join(folder, name)) if name.endswith(".json") else None
+        entries = publish_entries(card) if isinstance(card, dict) and card.get("task") == task else None
+        mine = next((e for e in entries or [] if same_folder(e["repo"], record["root"])), None)
+        if mine is None or card.get("status") != "answered":
+            continue
+        if card.get("other") is True or card.get("answer") == "Other":
+            other = card.get("id") or name
+        elif card.get("answer") == "Publish":
+            found.append((entries, mine))
+    if not found:
+        return ("the card {} was answered Other: no tool acts on Other; the Project Agent asks again".format(other), False) if other \
+            else ("no answered Publish card for task {}".format(task), False)
+    reasons = []
+    for entries, mine in found:
+        heads = [(e, git_line(e["repo"], "rev-parse", "HEAD")) for e in entries]
+        moved = next(((e, h) for e, h in heads if h != e["commit"]), None)
+        reason = "the card's commit {} is not HEAD {} in {}: a commit after the word, so the Project Agent asks again".format(
+            moved[0]["commit"], moved[1] or "(unreadable)", moved[0]["repo"]) if moved else check(mine)
+        if reason is None:
+            return None
+        reasons.append(reason)
+    return reasons[0], True
+
+
+SPLITS = re.compile(r"[\s;&|()<>]")  # a blank or a character that ends a simple command or starts a redirect
+
+
+def command_words(line, depth=0):
+    """The simple commands of a line as word lists, each redirect target as a word list of its own (a program may read
+    its script from it), then those of each word or redirect target holding a blank or a separator, read as a line of
+    its own (the script of sh -c, eval, ssh or a here-string), 4 levels deep."""
+    redirects = []
+    commands = _load_guard().simple_commands(line, redirects)
+    found = list(commands) + [[t] for _, t in redirects if t]
+    for text in [w for words in commands for w in words] + [t for _, t in redirects if t] if depth < 4 else []:
+        if SPLITS.search(text):
+            found += command_words(text, depth + 1)
+    return found
+
+
+def command_text(words):
+    """A simple command as text, each word kept one word: its blanks and separators made _."""
+    return " ".join(SPLITS.sub("_", w) for w in words)
+
+
+def programs_of(patterns):
+    """The program each profile pattern names first (cr in \\bcr\\b..., pipelines and pipeline in \\bpipelines?\\b), its
+    escapes (\\b, \\s, \\w) and flag groups ((?is)) taken out: a guess, used only to refuse more."""
+    found = [re.search(r"[A-Za-z][\w.-]*(\?)?", re.sub(r"\\.|\(\?[A-Za-z]+\)", "", p.lower())) for p in patterns]
+    return tuple(n for m in found if m for n in ([m.group()[:-1], m.group()[:-2]] if m.group(1) else [m.group()]))
+
+
+def alone(command, hits, publishing):
+    """The profile publish is the program of the line's one simple command, with nothing before it, and no other
+    command text of the line matches it."""
+    guard = _load_guard()
+    commands = guard.simple_commands(command)
+    if len(commands) != 1 or guard.program_position(commands[0]) or hits != [command_text(commands[0])]:
+        return False
+    return bool(re.match(publishing["match"], command_text([guard.program(commands[0][0])] + commands[0][1:])))
+
+
+def one_command(command, cwd, root):
+    """The reason a publish line is not a command of its own in the card's repository, or None: one simple command, no
+    $, backquote, unquoted ( or ) or word the shell rewrites, and cwd inside root's repository."""
+    guard = _load_guard()
+    if len(guard.simple_commands(command)) != 1 or re.search(r"[`$]", command) or re.search(r"[()]", guard.unquoted(command)) \
+            or guard.respelled(command):
+        return guard.ALONE
+    top = git_line(cwd, "rev-parse", "--show-toplevel") if cwd else None
+    if top is None or not same_folder(top, root):
+        return "the command runs in {}, not in the card's repository {}".format(top or cwd, root)
+    return None
+
+
+def target_reason(kind, args, entry, root, mains):
+    """R5's checks of a gh pr or push against the card's entry for this repository: None, or the reason."""
+    branch, current = entry.get("branch"), git_line(root, "rev-parse", "--abbrev-ref", "HEAD")
+    if kind == "push":
+        remote, pushed = args
+        if remote not in (git_line(root, "remote") or "").split():
+            return "the remote {} is not one git remote lists".format(remote)
+        if pushed != current:
+            return "the command pushes {}, the current branch is {}".format(pushed, current)
+        if branch is None:
+            return "the card names no branch"
+        if pushed != branch:
+            return "the command names {}, the card names {}".format(pushed, branch)
+        return "{} is a main branch".format(pushed) if pushed in mains else None
+    if kind == "create":
+        if branch is None:
+            return "the card names no branch"
+        return None if current == branch else "the current branch is {}, the card names {}".format(current, branch)
+    named, url = args[0], entry.get("changeRequest")
+    if named is None:
+        return None
+    number = re.fullmatch(r"#?(\d+)", named)
+    if url and (named == url or number and url.rstrip("/").endswith("/pull/" + number.group(1))):
+        return None
+    return "the command names {}, the card names {}".format(named, url or "no change request")
+
+
+def change_request_reason(publishing, hits, entry):
+    """R6: each publishing command (hits, as command_text) names a change request (publishing["target"], read through
+    publishing["id"]), and each one named is the entry's."""
+    read = lambda text: re.fullmatch(publishing["id"], text or "")
+    found = [[m.group(1) for m in re.finditer(publishing["target"], text)] for text in hits]
+    named, card = [t for each in found for t in each], read(entry.get("changeRequest"))
+    if not all(found) or not all(read(t) for t in named):
+        return "the command names no change request"
+    wrong = next((t for t in named if not card or read(t).group(1) != card.group(1)), None)
+    return wrong and "the command names {}, the card names {}".format(wrong, entry.get("changeRequest") or "no change request")
+
+
+def option_rules(options):
+    """A profile's programOptions read as (program, flags, values) entries, and the malformed ones as (program, why),
+    program None when no program can be read from it: data of another shape must refuse, never loosen the list."""
+    if not isinstance(options, list):
+        return [], [(None, "it is not a list")]
+    rules, broken = [], []
+    for rule in options:
+        if not isinstance(rule, dict):
+            broken.append((None, "an entry is not an object"))
+            continue
+        given, program = rule.get("program"), _load_guard().program
+        name = program(given.strip()) if isinstance(given, str) else ""
+        flags, values = rule.get("flags", []), rule.get("values", {})
+        if not re.fullmatch(r"\w[\w.+-]*", name):
+            broken.append((None, "an entry names no program"))
+        elif given != given.strip() or program(given) != given.lower():
+            broken.append((name, "program is not a bare name"))
+        elif not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
+            broken.append((name, "flags is not a list of strings"))
+        elif not isinstance(values, dict) or not all(isinstance(v, str) and compiles(v) for v in values.values()):
+            broken.append((name, "values is not an object of option to regex"))
+        else:
+            rules.append((name, flags, values))
+    return rules, broken
+
+
+def compiles(pattern):
+    try:
+        re.compile(pattern)
+        return True
+    except re.error:
+        return False
+
+
+def options_reason(words, program, flags, values):
+    """Why a simple command breaks a profile's programOptions entry, or None. Every word naming its program, wherever
+    it stands (after a launcher, eval, find -exec), starts a use: each later word must be one of its flags, or one of
+    its values options followed by a word its regex takes whole; each option once."""
+    for start in [k for k, word in enumerate(words) if _load_guard().program(word) == program]:
+        seen, k = set(), start + 1
+        while k < len(words):
+            word = words[k]
+            if word not in flags and word not in values:
+                return "`{}` is not on the list".format(word)
+            if word in seen:
+                return "`{}` is given twice".format(word)
+            seen.add(word)
+            if word in values:
+                if k + 1 == len(words):
+                    return "`{}` needs a value as the next word".format(word)
+                if not re.fullmatch(values[word], words[k + 1]):
+                    return "`{}` is not a value `{}` takes".format(words[k + 1], word)
+                k += 1
+            k += 1
+    return None
+
+
 def _hook_guard(data, _args):
     starts, (record, agent, profile) = guard_folders(data)
     tool, tool_input = data.get("tool_name"), data.get("tool_input") or {}
     extra_commands = [(p, "a release tool ({} profile)".format(profile.get("name"))) for p in (profile or {}).get("releaseTools", [])]
     extra_paths = [(p, "a secret ({} profile)".format(profile.get("name"))) for p in (profile or {}).get("secretPaths", [])]
+    mains = ["main", "master", "trunk"] + list((profile or {}).get("mainBranches", []))
     if tool == "Bash":
-        command = tool_input.get("command") or ""
-        for pattern, what in DENY_COMMANDS + extra_commands:
+        command, cwd = tool_input.get("command") or "", data.get("cwd")
+        options, broken = option_rules((profile or {}).get("programOptions", []))
+        profiled = (profile or {}).get("publishCommands") or extra_commands or options or broken  # else a missing guard must not come before the refusals below
+        lines = command_words(command) if profiled else []
+        texts = [command_text(words) for words in lines]
+        for publishing in (profile or {}).get("publishCommands", []):
+            hits = [text for text in texts if re.search(publishing["match"], text)]
+            if hits:
+                found = publish_word(record, lambda e: one_command(command, cwd, record["root"]) or change_request_reason(
+                    publishing, hits, e)) if alone(command, hits, publishing) else (_load_guard().ALONE, True)
+                if found:
+                    block(_load_guard().DENY_PUBLISH.format(_load_guard().shown(command), found[0]))
+        for name, why in broken:
+            if name is None and not _load_guard().reads_only(command):
+                block("Blocked by the Project Agent safety hook: the {} profile's programOptions is malformed ({}), so only lines "
+                      "that read run until the profile is fixed. {}".format(profile.get("name"), why, ROUTE))
+            if name and any(_load_guard().program(word) == name for words in lines for word in words):
+                block("Blocked by the Project Agent safety hook: the {} profile's programOptions entry for {} is malformed ({}), so "
+                      "{} does not run until the profile is fixed. {}".format(profile.get("name"), name, why, name, ROUTE))
+        for name, flags, values in options:
+            why = next(filter(None, (options_reason(words, name, flags, values) for words in lines)), None)
+            if why:
+                listed = flags + ["{} <value>".format(o) for o in values]
+                block("Blocked by the Project Agent safety hook: {}. {} runs only with these options, each at most once, spelled "
+                      "exactly, a value as the next word: {} ({} profile). {}".format(
+                          why, name, ", ".join(listed), profile.get("name"), ROUTE))
+        for pattern, what in DENY_COMMANDS:
             if re.search(pattern, command):
                 block("Blocked by the Project Agent safety hook: {}. {}".format(what, ROUTE))
-        mains = ["main", "master", "trunk"] + list((profile or {}).get("mainBranches", []))
+        for pattern, what in extra_commands:
+            if re.search(pattern, " ; ".join(texts)):
+                block("Blocked by the Project Agent safety hook: {}. {}".format(what, ROUTE))
         if re.search(r"\bgit\s+push\b[^;&|]*[\s:/](" + "|".join(re.escape(b) for b in mains) + r")(\s|$)", command):
             block("Blocked by the Project Agent safety hook: a push to the main branch. " + ROUTE)
         if re.search(r"\bgit\s+push\b", command) and record:
@@ -667,9 +906,24 @@ def _hook_guard(data, _args):
             if branch in mains:
                 block("Blocked by the Project Agent safety hook: a push from the main branch ({}). {}".format(branch, ROUTE))
         # After the refusals above (unchanged): the denylist.
-        refusal = slack_folder_refusal(command, starts[:1], pa.ROOT) or _load_guard().check_command(command)
+        publish = (lambda kind, *args: publish_word(record, lambda e: one_command(command, cwd, record["root"]) or target_reason(
+            kind, args, e, record["root"], mains))) if record else None
+        listed = tuple(rule[0] for rule in options + broken if rule[0])
+        refusal = slack_folder_refusal(command, starts[:1], pa.ROOT) or _load_guard().check_command(command, publish, programs_of(
+            [p.get("match", "") for p in (profile or {}).get("publishCommands", [])] + (profile or {}).get("releaseTools", [])) + listed)
         if refusal:
             block(refusal)
+        guard, matches = _load_guard(), [p.get("match", "") for p in (profile or {}).get("publishCommands", [])]
+        loose = guard.normalized(command)  # a line that is not plain, read as its words may spell it
+        if (matches or extra_commands or listed) and not guard.plain(command) and not guard.reads_only(command) and (any(
+                re.search(p, loose) for p in matches + [p for p, _ in extra_commands]) or guard.names_a_publisher(
+                    loose, programs_of(matches) + listed)):
+            block(guard.WRITTEN_OUT.format(guard.shown(command)))
+    elif tool.startswith("mcp__"):
+        given = json.dumps(tool_input, sort_keys=True)
+        for refused in (profile or {}).get("mcpRefusals", []):
+            if re.search(refused["tool"], tool) and re.search(refused["input"], given):
+                block(MCP_REFUSED.format(tool))
     else:
         path = tool_input.get("file_path") or tool_input.get("path") or tool_input.get("notebook_path") or ""
         # The Slack listener's folder holds its tokens: no file in it is read, no folder that holds it is searched
@@ -696,7 +950,7 @@ def hook_settings():
     run = lambda name: {"type": "command", "command": os.path.join("$HOME", ".local", "bin", "pa-hook") + " " + name}
     return {
         "PreToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [dict(run("test-file-lock"), timeout=10)]},
-                       {"matcher": "Bash|Read|Grep|Edit|Write|MultiEdit|NotebookEdit", "hooks": [dict(run("guard"), timeout=10)]}],
+                       {"matcher": "Bash|Read|Grep|Edit|Write|MultiEdit|NotebookEdit|mcp__.*", "hooks": [dict(run("guard"), timeout=10)]}],
         "PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [dict(run("lint-after-edit"), timeout=150)]}],
         "TaskCompleted": [{"hooks": [dict(run("affected-tests"), timeout=AFFECTED_LIMIT + 30)]}],
         "Stop": [{"hooks": [dict(run("affected-tests --stop"), timeout=AFFECTED_LIMIT + 30)]}],

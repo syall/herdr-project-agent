@@ -236,7 +236,7 @@ no passes and no answer notices.
 ## The worker guard
 
 Each worker's `pa-hook guard` refuses a short list of commands that the core Safety rules keep for you:
-`git push` in any form, opening, readying or merging a pull request, deleting a branch or a worktree, and
+`git push` in any form, opening, readying or merging a pull request, deleting a branch or a worktree, `pa-decide`, and
 `pa-push-main`, `pa-push-allow`, `pa-worktree-allow` and `pa_push.py`; it also refuses a worker the Project Agent's
 own commands `pa-restart`, `pa-context`, a price fetch and the `pa-places` writes (`add`, `block`, `unblock`, `drop`,
 `start`; its read commands run). A worker's line that names your commands (`pa-push-main`, `pa-push-allow`,
@@ -248,6 +248,29 @@ uncommitted work, reading secrets, a profile's `releaseTools`) and refuses edito
 Agent's state. It is a fence for workers that follow their rules, not a sandbox: a script a worker writes can still
 do what your user can. When it cannot load, it refuses everything. The rules it had before (an allowlist, plain
 lines, a Bash write rule) are described in `docs/worker-guard-history.md`, with the commits that hold them.
+
+Publishing is yours, and a worker does it on your word. Change requests a worker creates or updates are drafts.
+When you answer a publish card `Publish`, the guard lets that task's worker run the publish (`gh pr create`,
+`new` or `ready`, `git push [-u] <remote> <branch>` of the task branch, or a profile's `publishCommands`) only
+as the program of the line's one simple command, with nothing before it (no launcher, wrapper, runner, `sh -c`,
+`eval`, here-string, substitution, `cd` or other command; a publish in another command's quoted words is refused,
+word or not), run in that repository,
+while the card, read from the space's `decisions/` at that moment, names its repository, every entry's commit is
+HEAD and the command names the card's change request or branch; otherwise it says why. A commit after your answer
+ends it. Merging stays refused. `env -S` (`--split-string`) is refused outright. The guard reads `{a,b}` and
+`{a..b}` and zsh's `=name`, `noglob`, `nocorrect` and `-` as the shell does; a line with a word the shell
+rewrites (any of those, or a glob) near `gh`, a `git push`, `pa-decide` or the profile's publish or release tool is
+refused, and so is the publish itself: write each word out as it runs. A `$'..'` escape other than `\n`, `\t`,
+`\\`, `\'` and `\"` is refused anywhere. A line that is not plain (anything but letters, digits, `. / _ - : = @ % +
+, ~ ^ #`, blanks, `| & ; < >` and `'..'` or `".."` holding no `$`, backquote, backslash or `!`) is refused when its
+text, with quote marks, backslashes, braces, `$`, `=` and globs taken out, names `gh`, a `git push`, `pa-decide`
+or the profile's publish tool or a publish or release option, unless it only reads. A profile's `mcpRefusals` refuse
+MCP tool calls that would publish or merge. A profile's `programOptions` names a program that runs only with the
+options it lists: wherever a word names that program (in any case, by a path), each later word of that command must
+be one of its `flags` or one of its `values` options followed by a word its regex takes whole, each option once;
+anything else (another spelling, an abbreviation, a cluster, `--opt=value`) is refused with the list. Each entry is
+`{"program": <bare name>, "flags": [<option>, ...], "values": {<option>: <regex>}}`; an entry of another shape refuses
+every line naming its program, and a field naming no program refuses every line that does more than read.
 
 ## The merge queue (`pa-queue`)
 

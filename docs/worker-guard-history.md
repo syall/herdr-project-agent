@@ -139,7 +139,9 @@ in a subshell, a loop, a substitution, `sh -c '...'` or `eval`), when it:
 
 - D1 pushes: `git push`, `git send-pack`, `git http-push`, `git subtree push`, `git lfs push`, or the dashed
   programs `git-push`, `git-send-pack`, `git-http-push`, with any git global options before the subcommand;
-- D2 publishes or merges a change request: `gh pr create`, `new`, `ready` or `merge`;
+- D2 publishes or merges a change request: `gh pr create`, `new`, `ready` or `merge` (since t-224, `create`, `new`
+  and `ready`, and D1's `git push [-u|--set-upstream] <remote> <branch>`, run on the person's Publish answer for the
+  worktree's commit; `merge` stays refused);
 - D3 deletes a branch or a worktree: `git branch -d`/`-D`/`--delete`, `git worktree remove`, `git update-ref -d`;
 - D4 runs the person's push tools: `pa-push-main`, `pa-push-allow`, `pa_push.py` in program position, or
   `pa_push.py` run by Python.

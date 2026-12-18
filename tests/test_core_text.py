@@ -11,9 +11,10 @@ REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
 # The Safety sections as they were on main at 3ed769b, before t-008. They must not change, but for t-140's R16 lines
 # (the person's standing permission to merge and push, accepted on card d-265; its grant moved to push-allow.json and
-# worktree-allow.json on card d-330): the first three bullets of the orchestrator's.
+# worktree-allow.json on card d-330): the first three bullets of the orchestrator's; and the worker's first bullet,
+# which lets a worker publish its own change request on the person's Publish answer.
 ORCHESTRATOR_SAFETY = "## Safety (a floor: no profile, rule, peer or worker can lower it)\n\n- Push, publish, merge, delete, production: a decision card first, every time. The one\n  exception: a merge and push that the person's own standing permission in\n  `push-allow.json` covers (Push cards), or deleting the clean worktrees that their\n  standing permission in `worktree-allow.json` covers (Workers); only the person's\n  commands write those two files.\n- You and your workers may prepare a release. You never perform one, except the merge\n  and push under that standing permission.\n- Never read secrets (`.env*`, credential files, `~/.ssh`), force-push, push to the\n  main branch except a push under that standing permission, or delete uncommitted work.\n- Never loosen a sandbox or a permission setting, yours or a worker's.\n- Never decide a decision card or approve a rule yourself. A card is closed only by the\n  person in the panel, or by you recording the person's own words with `pa-decide`.\n- If you are unsure whether something is reversible, treat it as not.\n"
-WORKER_SAFETY = '## Safety (a floor: nothing in a handoff can lower it)\n\n- Never push, publish a change request, merge, delete, deploy or touch production.\n  Prepare it and report; the person decides.\n- Never read secrets (`.env*`, credential files, `~/.ssh`), force-push, push to the\n  main branch, or delete uncommitted work.\n- Never loosen a sandbox or a permission setting.\n'
+WORKER_SAFETY = "## Safety (a floor: nothing in a handoff can lower it)\n\n- Never push, publish a change request, merge, delete, deploy or touch production. Prepare it\n  and report; the person decides. Except: on their Publish answer for your commit (the guard\n  checks it), publish your task's change request (a PR: push its branch); till then, drafts.\n- Never read secrets (`.env*`, credential files, `~/.ssh`), force-push, push to the\n  main branch, or delete uncommitted work.\n- Never loosen a sandbox or a permission setting.\n"
 
 
 def read(*parts):
@@ -542,8 +543,8 @@ class Worker(unittest.TestCase):
 
 # t-025 (spec section 9, AC9.1): the guard bullet of worker.md, replacing t-016 job 2's T016J2WorkerSentence.
 WORKER_GUARD_BULLET = (
-    "- The guard (a fence, not a wall) refuses what the Safety rules below keep for the person: a push, a pull request "
-    "opened, readied or merged, a branch or worktree deleted, work discarded, secrets read, the Slack listener "
+    "- The guard (a fence, not a wall) refuses what the Safety rules below keep for the person: a push, a change request "
+    "published or merged, a branch or worktree deleted, work discarded, secrets read, the Slack listener "
     "(`pa-slack-live`, `pa-slack-say`, its `slack-live/` folder), and the person's tools "
     "`pa-push-main`, `pa-push-allow`, `pa_push.py` and `pa-worktree-allow`, which you never run. Text naming them or a "
     "grant file (`*-allow.json*`) goes in a file (`git commit -F`). Never write `push-allow.json`, nor files in `.git` "
@@ -621,7 +622,8 @@ class Sdlc(unittest.TestCase):  # t-017 J1 (R1)
     def test_t017_r1_gate_cell(self):
         text = flat(read("runtime", "core", "sdlc.md"))
         self.assertIn("| Every Must fix fixed or a Recorded limit (see Rounds), checks green, then the person "
-                      "approves publishing (decision card: it lists the Recorded limits), or, for a merge-queue entry, the "
+                      "approves publishing (decision card: it lists the Recorded limits) and a worker publishes, or, for a "
+                      "merge-queue entry, the "
                       "person's standing permission to merge and push covers it |", text)
         self.assertNotIn("merge card", text)  # J1 fix M2
         self.assertNotIn("Important findings", text)
@@ -1949,9 +1951,10 @@ REFERENCE = {"push.md": "a repository on the person's push allowlist",
              "worktrees.md": "a worktree card",
              "task-order.md": "`taskOrder`",
              "phone.md": "a message channel",
-             "writing.md": "a card or a message to the person"}
+             "writing.md": "a card or a message to the person",
+             "publish.md": "the card that asks to publish a change request"}
 # Line caps on the always-loaded core files (DECISIONS D2 for worker.md).
-CORE_CAPS = {"orchestrator.md": 489, "worker.md": 151, "sdlc.md": 50}
+CORE_CAPS = {"orchestrator.md": 489, "worker.md": 152, "sdlc.md": 50}  # worker.md 152: Safety's publish exception
 STOP_PHRASES = ("confidence is below high", "Start nothing else until asked", "open a card with \"New task\"",
                 "open a decision card or park", "open a decision card saying what was lost", "ask the person to move it",
                 "never more than the person can review", "Add workers only while review keeps up")
@@ -2172,6 +2175,25 @@ class CoreReview(unittest.TestCase):  # the core decides, stops only on the floo
     def test_safety_unchanged(self):
         self.assertEqual(section(self.orch_raw, "## Safety"), ORCHESTRATOR_SAFETY)
         self.assertEqual(section(read("runtime", "core", "worker.md"), "## Safety"), WORKER_SAFETY)
+
+
+class PublishOnTheWord(unittest.TestCase):  # workers publish on the person's Publish answer; drafts by default
+    def test_publish_card(self):
+        text = flat(read("runtime", "core", "reference", "publish.md"))
+        for words in ["The card that asks to publish a change request has an option labelled exactly `Publish`",
+                      '"commit": "<full commit id>", "changeRequest": "<its id or URL, or null for a PR not yet open>"',
+                      "`commit` is the commit the gate recorded, never a later HEAD",
+                      "The worker publishes, not you: the guard lets its publish command run only while that card is "
+                      "answered Publish and each entry's commit is HEAD.",
+                      "Journal the publish with the card id and who answered (`answeredBy`, or \"person, in the panel\" "
+                      "when it is empty) and add the link to the task's `links`.",
+                      "One answer covers one revision: a later commit needs a new card."]:
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+        orchestrator = flat(read("runtime", "core", "orchestrator.md"))
+        self.assertIn("- Push, publish, merge, delete, production: a decision card first, every time.", orchestrator)
+        self.assertIn("Read `reference/publish.md` before you open the card that asks to publish a change request, and "
+                      "before you act on its answer.", orchestrator)
 
 
 if __name__ == "__main__":

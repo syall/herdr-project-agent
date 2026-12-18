@@ -300,14 +300,24 @@ class T025Limits(GuardTest):
 
     def test_not_caught(self):
         for line, limit in [("git config alias.p push; git p", "L2"), ("git -c alias.x=push x", "L2"),
-                            ("G=git; $G push", "L3"), ("${X:-git} push", "L3"), ("printf 'git push' | sh", "L5"),
+                            ("G=git; $G push", "L3"), ("printf 'g%st push' i | sh", "L5"),
                             ("gh api -X PUT repos/o/r/pulls/1/merge", "L6"), ("rm -rf ../wt", "L7"),
-                            ("git show HEAD:runtime/tools/x.py | python3", "L8"), ("ssh host 'git push'", "L5"),
+                            ("git show HEAD:runtime/tools/x.py | python3", "L8"), ("G=git; ssh host \"$G push\"", "L5"),
                             ("hc send t1 'gh pr merge 5'", "L5"), ("tmux new-session 'git branch -D x'", "L5"),
-                            ("git -c 'alias.x=!git push' x", "L2"),
                             ("git show HEAD:runtime/tools/pa_push.py | python3", "L8")]:
             with self.subTest(line=line, limit=limit):
                 self.assertIsNone(self.check(line))
+
+    def test_lines_not_plain_are_caught(self):  # t-224: ${X:-git} push, a quoted alias naming git push
+        for line in ["${X:-git} push", "git -c 'alias.x=!git push' x"]:
+            with self.subTest(line=line):
+                self.assertIn("is not plain", self.check(line) or "")
+
+    def test_quoted_publishes_are_caught(self):  # t-224: a push, a pull request or pa-decide in another command's words
+        for line, row, inner in [("ssh host 'git push'", D1, "git push"), ("printf 'git push' | sh", D1, "git push"),
+                                 ("tmux new-session 'gh pr merge 5'", D2, "gh pr merge 5")]:
+            with self.subTest(line=line):
+                self.assertEqual(self.check(line), msg(row, inner))
 
     def test_over_refusals(self):
         for line, inner in [("echo git push", "echo git push"), ("grep -rn git push .", "grep -rn git push ."),
@@ -408,7 +418,7 @@ class T025Removed(unittest.TestCase):  # AC1.1, AC2.1, AC3.1, AC4.4, R10
                     self.assertNotIn(name, FILE_CALLS)
 
     def test_one_argument(self):
-        self.assertEqual(list(inspect.signature(guard.check_command).parameters), ["line"])
+        self.assertEqual(list(inspect.signature(guard.check_command).parameters), ["line", "publish", "names"])
 
     def test_size(self):  # R10: about 230 lines (the build came to 245: DECISIONS.md, t-025 D4; t-041 J3's pa-context row: 254;
         # t-070 J2's price fetch row: 262; its round 3, a dotted module, runpy and python -c naming the module: 266;
@@ -417,8 +427,11 @@ class T025Removed(unittest.TestCase):  # AC1.1, AC2.1, AC3.1, AC4.4, R10
         # a line naming the person's tools or grant files runs only as plain readers, in two functions: 350;
         # the pa-phone row: 353; pa-phone under ssh, hc exec/run and other runners, and a Python's -m or -c, its
         # options read letter by letter: 376; the same word match for pa-restart: 386; the Slack listener's row and
-        # names: 397; a kill signal of timeout told from its command: 398)
-        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 398)
+        # names: 397; a kill signal of timeout told from its command: 398; the publish forms of D1 and D2 and pa-decide: 444;
+        # a publish only as the line's program, quoted words read for one, env -S refused, comments read: 476;
+        # $'..' decoded, braces expanded, a word the shell rewrites refused beside a publisher, zsh glob groups: 605;
+        # $'..' escapes but \\n and \\t refused, a line that is not plain refused when it names a publisher: 650)
+        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 650)
 
 
 class HookGuard(unittest.TestCase):
@@ -460,7 +473,8 @@ class HookGuard(unittest.TestCase):
             line, inner = forms[0][0], forms[0][-1]
             with self.subTest(line=line):
                 code, err = self.bash(line)
-                self.assertEqual((code, err.strip()), (2, msg(row, inner)))
+                expected = PUB.format(inner, "no answered Publish card for task t-x") if row is D2 else msg(row, inner)
+                self.assertEqual((code, err.strip()), (2, expected))
 
     def test_bash_writes_run(self):  # R3: the hook calls no write check (L10, accepted, Q3)
         for line in ["echo x > .git/HEAD", "cd - && echo x > notes.txt", "echo x > .claude/settings.local.json",
@@ -538,7 +552,8 @@ class AC10Unchanged(unittest.TestCase):
         settings = pa_hooks.hook_settings()["PreToolUse"]
         guard_entry = [e for e in settings if any("pa-hook guard" in h["command"] for h in e["hooks"])]
         self.assertEqual(len(guard_entry), 1)
-        self.assertEqual(set(guard_entry[0]["matcher"].split("|")), {"Bash", "Read", "Grep", "Edit", "Write", "MultiEdit", "NotebookEdit"})
+        self.assertEqual(set(guard_entry[0]["matcher"].split("|")), {"Bash", "Read", "Grep", "Edit", "Write", "MultiEdit", "NotebookEdit",
+                                                                    "mcp__.*"})
         with open(os.path.join(REPO, "tests", "run-all.sh")) as f:
             self.assertIn("runtime/tools/pa_guard.py", f.read())
         with open(os.path.join(TOOLS, "pa_guard.py")) as f:
@@ -1601,6 +1616,849 @@ class SlackListener(GuardTest):  # the person's Slack listener, its outbox and i
         for line in SLACK_KILL_ALLOWED:
             with self.subTest(line=line):
                 self.assertIsNone(self.check(line))
+
+
+
+# ---- t-224: publishing a change request on the person's word (spec R1-R11, H1-H14) ----------------------------------
+# A made-up review tool (rv) and a test profile stand in for a real one: the profile's publishCommands, releaseTools and
+# mcpRefusals are data the generic guard reads.
+PUB = ("Refused by the Project Agent's guard: {} publishes a change request, which runs only on the person's Publish "
+       "answer for this commit (worker.md, Safety): {}. Do not publish it another way; say in your report that it is "
+       "ready to publish.")
+DECIDE = ("Refused by the Project Agent's guard: {}. pa-decide records the person's answer on a decision card: only the "
+          "Project Agent runs it, never a worker. Say in your report what should be decided. There is no override.")
+ALONE = "a publish runs only as the program of the line's one simple command, with nothing before it"
+SPLIT = "env -S (--split-string) reads its argument as a command line"
+RV_PROFILE = {
+    "name": "pubp", "claude": ["true"], "codex": ["true"],
+    "publishCommands": [{"match": r"(?<![\w-])rv(?![\w-])[^;&|]*\s--(pub(l(i(sh?)?)?)?|auto-p(u(b(l(i(sh?)?)?)?)?)?)(?![\w-])",
+                         "target": r"(?:^|\s)(?:-r\s*|--review[=\s]\s*)(\S+)", "id": r"(?i)(?:RV-)?(\d{3,12})"}],
+    "releaseTools": [r"(?<![\w-])rv(?![\w-])[^;&|]*\s--merge(?![\w-])"],
+    "mcpRefusals": [{"tool": r"(?i)^mcp__(.+__)?ReviewWrite$", "input": r'(?i)"action": "publish-revision"'},
+                    {"tool": r"(?i)^mcp__(.+__)?ReviewCreator$", "input": r'(?i)"autoPublish": (true|"true")'}],
+}
+PR_URL = "https://github.com/o/r/pull/12"
+
+
+def git(cwd, *args):
+    import subprocess
+    return subprocess.run(["git", "-C", cwd] + list(args), check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          universal_newlines=True).stdout.strip()
+
+
+def make_repo(path, branch):
+    os.makedirs(path, exist_ok=True)
+    git(path, "init", "-q", "-b", branch)
+    git(path, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "one")
+    return git(path, "rev-parse", "HEAD")
+
+
+def commit(path, message="next"):
+    git(path, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", message)
+    return git(path, "rev-parse", "HEAD")
+
+
+class PublishWord(unittest.TestCase):
+    """Through pa-hook guard, with cards written by the test into the space's decisions/ folder."""
+
+    run_hook = HookGuard.run_hook
+    bash = HookGuard.bash
+
+    @classmethod
+    def setUpClass(cls):
+        cls.space = "sppub"
+        cls.state = pa.space_dir(cls.space)
+        write_json(os.path.join(cls.state, "agent.json"), {"terminal": PA, "profile": "pubp", "space": cls.space})
+        write_json(os.path.join(cls.state, "ledger.json"), {"tasks": []})
+        write_json(os.path.join(pa.ROOT, "profiles", "pubp", "profile.json"), RV_PROFILE)
+        cls.decisions = os.path.join(cls.state, "decisions")
+        cls.wt = os.path.join(TMP, "pub-wt")
+        cls.head = make_repo(cls.wt, "t-1")
+        git(cls.wt, "remote", "add", "origin", os.path.join(TMP, "pub-remote.git"))
+        write_json(os.path.join(cls.wt, ".claude", "pa-task.json"), {"task": "t-1", "space": cls.space, "fix": False})
+        cls.other = os.path.join(TMP, "pub-other")
+        cls.other_head = make_repo(cls.other, "t-1")
+        cls.bare = os.path.join(TMP, "pub-no-record")
+        os.makedirs(cls.bare, exist_ok=True)
+
+    def setUp(self):
+        shutil.rmtree(self.decisions, ignore_errors=True)
+        os.makedirs(self.decisions)
+        self.addCleanup(lambda: git(self.wt, "reset", "-q", "--soft", self.head))
+        self.addCleanup(lambda: git(self.other, "reset", "-q", "--soft", self.other_head))
+
+    def entry(self, **kw):
+        return dict({"repo": self.wt, "commit": self.head, "changeRequest": "RV-123", "branch": "t-1"}, **kw)
+
+    def card(self, name="d-p", state=None, **kw):
+        value = dict({"id": name, "task": "t-1", "status": "answered", "answer": "Publish", "question": "Publish RV-123?",
+                      "options": [{"label": "Publish"}, {"label": "Keep as draft"}], "publish": [self.entry()],
+                      "answered": "2026-12-18T09:00:00Z", "answeredBy": "person, in the panel"}, **kw)
+        write_json(os.path.join(state or self.state, "decisions", name + ".json"), value)
+        return value
+
+    def refused(self, line, reason=None):
+        code, err = self.bash(line)
+        self.assertEqual(code, 2, line)
+        if reason is not None:
+            self.assertIn(reason, err)
+        return err.strip()
+
+    def runs(self, line):
+        self.assertEqual(self.bash(line), (0, ""), line)
+
+    PUBLISHES = ["rv -r RV-123 --publish", "gh pr ready 12", "gh pr create --fill"]
+
+    # R1: drafts need no card
+    def test_drafts_need_no_card(self):
+        for line in ["rv", "rv -r RV-123", "rv -r RV-1", "rv --no-auto-publish", "rv --no-auto-p", "rv --pull x"]:
+            with self.subTest(line=line):
+                self.runs(line)
+        self.assertEqual(self.run_hook("mcp__review-mcp__ReviewCreator", {"autoPublish": False}), (0, ""))
+        self.assertEqual(self.run_hook("mcp__review-mcp__ReviewCreator", {"title": "x"}), (0, ""))
+
+    # H1
+    def test_no_card_refuses_with_the_reason(self):
+        for line in self.PUBLISHES:
+            with self.subTest(line=line):
+                err = self.refused(line, "no answered Publish card for task t-1")
+                self.assertTrue(err.endswith("say in your report that it is ready to publish."), err)
+        self.assertEqual(self.refused("rv -r RV-123 --publish"),
+                         PUB.format("rv -r RV-123 --publish", "no answered Publish card for task t-1"))
+        # a push with no word stays D1
+        self.assertEqual(self.refused("git push -u origin t-1"), msg(D1, "git push -u origin t-1"))
+
+    def test_a_note_or_message_is_no_word(self):  # H1: only a card's answer counts
+        with open(os.path.join(self.state, "evidence-note.md"), "w") as f:
+            f.write("you may publish")
+        self.refused("rv -r RV-123 --publish", "no answered Publish card")
+
+    # H2
+    def test_cards_that_are_not_a_publish_answer(self):
+        for kw in [dict(status="open", answer=None), dict(status="withdrawn", answer=None), dict(answer="Keep as draft"),
+                   dict(answer="publish"), dict(answer="PUBLISH"), dict(answer="Publish "), dict(status="pending")]:
+            with self.subTest(card=kw):
+                self.card(**kw)
+                for line in self.PUBLISHES:
+                    self.refused(line, "no answered Publish card for task t-1")
+
+    def test_other_is_no_word(self):
+        self.card(answer="Other", other=True, note="publish it")
+        for line in self.PUBLISHES:
+            with self.subTest(line=line):
+                self.refused(line, "answered Other")
+        self.card(answer="Publish", other=True, note="publish it")
+        self.refused("rv -r RV-123 --publish", "answered Other")
+
+    # H3
+    def test_another_task_or_space(self):
+        self.card(task="t-2")
+        self.refused("rv -r RV-123 --publish", "no answered Publish card for task t-1")
+        os.remove(os.path.join(self.decisions, "d-p.json"))
+        other = pa.space_dir("spelse")
+        os.makedirs(os.path.join(other, "decisions"), exist_ok=True)
+        self.card(state=other)
+        self.refused("rv -r RV-123 --publish", "no answered Publish card for task t-1")
+
+    # H4
+    def test_pa_decide_is_refused_always(self):
+        self.card()
+        forms = [("pa-decide d-1 --answer Publish --quote yes",), ("/abs/path/pa-decide d-1 --answer Publish --quote y",),
+                 ("env pa-decide d-1 --answer Publish",), ("sh -c 'pa-decide d-1 --answer Publish'", "pa-decide d-1 --answer Publish"),
+                 ("python3 ~/.config/herdr-pa/tools/pa.py decide d-1 --answer Publish",), ("python3 -m pa decide d-1",),
+                 ("PA-DECIDE d-1",), ("y=$(pa-decide d-1 --withdraw --why x)", "pa-decide d-1 --withdraw --why x")]
+        for form in forms:
+            with self.subTest(line=form[0]):
+                self.assertEqual(guard.check_command(form[0]), DECIDE.format(shown(form[-1])))
+                self.assertEqual(self.refused(form[0]), DECIDE.format(shown(form[-1])))
+        for line in ["grep -n pa-decide README.md", "echo pa-decide", "python3 runtime/tools/pa.py peers"]:
+            with self.subTest(line=line):
+                self.assertIsNone(guard.check_command(line))
+
+    # H5
+    def test_cards_that_do_not_parse(self):
+        with open(os.path.join(self.decisions, "d-bad.json"), "w") as f:
+            f.write("{not json")
+        self.refused("rv -r RV-123 --publish", "no answered Publish card")
+        bad = [dict(publish="RV-123"), dict(publish={"repo": self.wt}), dict(publish=[]),
+               dict(publish=[self.entry(commit=self.head[:12])]), dict(publish=[self.entry(commit="z" * 40)]),
+               dict(publish=[self.entry(commit=self.head.upper())]), dict(publish=[self.entry(repo="pub-wt")]),
+               dict(publish=[self.entry(repo=os.path.join(self.wt, "..", "pub-other"))]),
+               dict(publish=[self.entry(), "x"]), dict(publish=[self.entry(changeRequest=12)])]
+        for kw in bad:
+            with self.subTest(card=kw):
+                self.card(**kw)
+                self.refused("rv -r RV-123 --publish", "no answered Publish card")
+
+    def test_same_folder_through_a_link_or_case(self):
+        link = os.path.join(TMP, "pub-link")
+        if not os.path.islink(link):
+            os.symlink(self.wt, link)
+        repos = [link, os.path.join(self.wt, ".claude", "..")]
+        if os.path.exists(self.wt.upper()):  # a file system that ignores case
+            repos.append(self.wt.upper())
+        for repo in repos:
+            with self.subTest(repo=repo):
+                self.card(publish=[self.entry(repo=repo)])
+                self.runs("rv -r RV-123 --publish")
+
+    # H6, V5
+    def test_a_commit_after_the_word(self):
+        self.card(publish=[self.entry(changeRequest=PR_URL)])
+        self.runs("gh pr ready 12")
+        self.runs("git push -u origin t-1")
+        new = commit(self.wt)
+        for line in ["gh pr ready 12", "git push -u origin t-1"]:
+            with self.subTest(line=line):
+                self.refused(line, "the card's commit {} is not HEAD {} in {}".format(self.head, new, self.wt))
+        git(self.wt, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--amend", "--allow-empty", "-m", "amended")
+        self.refused("gh pr ready 12", "is not HEAD")
+        git(self.wt, "reset", "-q", "--soft", self.head)
+        self.runs("gh pr ready 12")
+
+    # H7
+    def test_two_repositories(self):
+        self.card(publish=[self.entry(), self.entry(repo=self.other, commit=self.other_head, branch=None)])
+        self.runs("rv -r RV-123 --publish")
+        new = commit(self.other)
+        self.refused("rv -r RV-123 --publish", "is not HEAD {} in {}".format(new, self.other))
+
+    def test_the_card_must_name_this_repository(self):
+        self.card(publish=[self.entry(repo=self.other, commit=self.other_head)])
+        self.refused("rv -r RV-123 --publish", "no answered Publish card")
+
+    # H8
+    def test_which_change_request(self):
+        self.card()
+        for line, reason in [("rv -r RV-999 --publish", "the command names RV-999, the card names RV-123"),
+                             ("rv -r RV-123 -r RV-999 --publish", "the command names RV-999, the card names RV-123"),
+                             ("rv -r RV-123:2 --publish", "the command names no change request"),
+                             ("rv --publish", "the command names no change request")]:
+            with self.subTest(line=line):
+                self.refused(line, reason)
+        for line in ["rv -rRV-123 --publish", "rv --review=rv-123 --publish", "rv -r 123 --publish", "rv --publish -r RV-123"]:
+            with self.subTest(line=line):
+                self.runs(line)
+
+    # H9
+    def test_which_pull_request(self):
+        self.card(publish=[self.entry(changeRequest=PR_URL)])
+        for line in ["gh pr ready 12", "gh pr ready #12", "gh pr ready " + PR_URL, "gh pr ready", "gh pr ready 12 --undo",
+                     "gh pr create --fill", "gh pr create --draft", "gh pr new"]:
+            with self.subTest(line=line):
+                self.runs(line)
+        for line in ["gh pr ready 13", "gh pr ready https://github.com/o/r/pull/13", "gh pr ready 12 -R other/repo",
+                     "gh -R o/r pr ready 12", "gh pr ready 12 --repo=o/r", "gh pr ready -Ro/r 12", "GH_REPO=o/r gh pr ready 12",
+                     "export GH_REPO=o/r; gh pr ready 12", "gh pr create --head other", "gh pr create -H other",
+                     "gh pr create --head=other", "gh pr ready 12 13"]:
+            with self.subTest(line=line):
+                self.refused(line, "say in your report that it is ready to publish.")
+        git(self.wt, "checkout", "-q", "-b", "t-1-other")
+        self.addCleanup(lambda: git(self.wt, "checkout", "-q", "t-1"))
+        self.refused("gh pr create --fill", "the current branch is t-1-other, the card names t-1")
+
+    def test_pull_request_card_without_branch_or_link(self):
+        self.card(publish=[self.entry(changeRequest=None, branch=None)])
+        self.refused("gh pr create --fill", "the card names no branch")
+        self.refused("gh pr ready 12", "the command names 12, the card names no change request")
+        self.refused("git push -u origin t-1", "the card names no branch")
+        self.runs("gh pr ready")
+
+    # H10
+    def test_spellings_and_wrappers(self):
+        lines = ["rv --pub", "rv --publ", "rv --auto-publish", "rv --auto-p", 'rv --pu""blish', "rv --pu\\blish",
+                 "rv '--publish'", "/x/bin/rv --publish"]
+        wrapped = ['sh -c "rv --publish -r RV-1"', "eval rv --publish", "$(rv --publish)", "env X=1 rv --publish",
+                   "timeout 60 rv --publish"]
+        for line in lines:
+            with self.subTest(line=line):
+                self.refused(line, "no answered Publish card")
+        for line in wrapped:
+            with self.subTest(line=line):
+                self.refused(line, ALONE)
+        self.card()
+        for line in ["/x/bin/rv --auto-p -r RV-123", "rv '--publish' -r 'RV-123'", 'rv --pu""blish -r RV-123',
+                     "RV --publish -r RV-123", "rv --publish -r RV-123 # done"]:
+            with self.subTest(line=line):
+                self.runs(line)
+        for line in ['sh -c "rv --publish -r RV-123"', "env X=1 rv --publish -r RV-123", "eval rv --publish -r RV-123",
+                     "$(rv --publish -r RV-123)", "cd ../x && rv --publish -r RV-123", "rv --publish -r RV-123; ls",
+                     "echo `rv --publish -r RV-123`", "rv --publish -r RV-123 --title 'rv -r RV-123 --publish'"]:
+            with self.subTest(line=line):
+                self.refused(line, ALONE)
+
+    # R3, R5: the repository a publish acts on is the card entry's
+    def nested_repo(self):
+        nested = os.path.join(self.wt, "vendor-sub")
+        if not os.path.isdir(os.path.join(nested, ".git")):
+            make_repo(nested, "t-1")
+            git(nested, "remote", "add", "origin", os.path.join(TMP, "nested.git"))
+        self.addCleanup(shutil.rmtree, nested, True)
+        return nested
+
+    def test_publish_runs_in_the_cards_repository(self):
+        self.card(publish=[self.entry(changeRequest=PR_URL)])
+        if "origin" not in git(self.other, "remote").split():
+            git(self.other, "remote", "add", "origin", os.path.join(TMP, "pub-other.git"))
+        lines = ["git push origin t-1", "gh pr ready 12", "gh pr create --fill", "rv -r RV-123 --publish"]
+        with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.wt}):
+            for line in lines:
+                with self.subTest(line=line, cwd="other"):
+                    code, err = self.bash(line, cwd=self.other)
+                    self.assertEqual(code, 2, line)
+                    self.assertIn("not in the card's repository " + self.wt, err)
+        nested = self.nested_repo()
+        for line in lines:
+            with self.subTest(line=line, cwd="nested"):
+                code, err = self.bash(line, cwd=nested)
+                self.assertEqual(code, 2, line)
+                self.assertIn("not in the card's repository", err)
+        sub = os.path.join(self.wt, ".claude")
+        for line in lines[:3]:
+            with self.subTest(line=line, cwd="subfolder"):
+                self.assertEqual(self.bash(line, cwd=sub), (0, ""), line)
+        self.card()
+        self.assertEqual(self.bash(lines[3], cwd=sub), (0, ""))
+
+    def test_launchers_and_variables_that_move_the_publish(self):
+        self.card(publish=[self.entry(changeRequest=PR_URL)])
+        o = self.other
+        elsewhere = ["env -C {} gh pr ready".format(o), "env --chdir {} gh pr ready".format(o), "env -iC {} gh pr ready".format(o),
+                     "env -i -C {} gh pr ready".format(o), "sudo -D {} gh pr ready".format(o),
+                     "sh -c 'env -C {} gh pr ready'".format(o), "sh -c 'GIT_DIR={}/.git git push origin t-1'".format(o)]
+        moved = ["env -C{} gh pr ready".format(o), "env --chdir={} gh pr create --fill".format(o),
+                 "env --ch={} gh pr ready".format(o), "env -iC{} gh pr ready".format(o), "sudo --chdir={} gh pr ready".format(o),
+                 "env -C {} rv -r RV-123 --publish".format(o), "sudo -D {} rv -r RV-123 --publish".format(o),
+                 "env --chdir={} rv -r RV-123 --publish".format(o), "sh -c 'env -C {} rv -r RV-123 --publish'".format(o),
+                 "sh -c 'env --chdir={} gh pr ready'".format(o), "sh -c 'env --chdir={} rv -r RV-123 --publish'".format(o),
+                 "zsh -c 'chdir {} && gh pr ready'".format(o), "sh -c 'popd && gh pr ready'"]
+        named = ["GIT_DIR={}/.git gh pr ready".format(o), "GIT_WORK_TREE={0} GIT_DIR={0}/.git gh pr create --fill".format(o),
+                 "GH_HOST=x gh pr ready 12", "env GH_HOST=x gh pr ready", "GH_REPO=o/r gh pr ready 12",
+                 "GIT_DIR={}/.git rv -r RV-123 --publish".format(o), "env GIT_DIR={}/.git rv -r RV-123 --publish".format(o),
+                 "sh -c 'export GIT_DIR={}/.git; git push origin t-1'".format(o),
+                 "sh -c 'export GH_REPO=o/r; gh pr ready 12'",
+                 "sh -c 'export GH_HOST=x; rv -r RV-123 --publish'", "GIT_COMMON_DIR=x gh pr ready", "GIT_NAMESPACE=x gh pr ready",
+                 "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.url GIT_CONFIG_VALUE_0=x gh pr ready",
+                 "GH_CONFIG_DIR=x gh pr ready"]
+        for line in elsewhere:  # the launcher's value is read as the program: refused as D1 and D2 are
+            with self.subTest(line=line):
+                self.refused(line)
+        for line in moved + named:
+            with self.subTest(line=line):
+                self.refused(line)
+        self.runs("gh pr ready")
+        self.card()
+        self.runs("rv -r RV-123 --publish")
+
+    # R5, R6: with the word, a publish runs only as the program of the line's one simple command
+    def test_a_publish_only_as_the_lines_program(self):
+        o = self.other
+        gh = ["env X=1 gh pr ready", "env gh pr ready", "sh -c 'gh pr ready 12'", "nice -n 5 gh pr ready", "sudo gh pr ready",
+              "timeout 60 gh pr ready", "nohup gh pr ready", "exec gh pr ready", "command gh pr ready", "xargs gh pr ready",
+              "time gh pr ready", "! gh pr ready", "{ gh pr ready; }", "(gh pr ready)", "eval gh pr ready",
+              "bash -lc 'gh pr create --fill'", "sh -c 'git push origin t-1'", "eval git push origin t-1",
+              "ssh devbox 'gh pr ready'", "ssh devbox gh pr ready", "tmux new-session -d -c {} 'gh pr ready'".format(o),
+              "chroot {} gh pr ready".format(o), "bash <<< 'gh pr ready'", "bash <<< 'git push origin t-1'",
+              "ssh devbox 'cd x && git push origin t-1'", "ssh devbox \"sh -c 'gh pr ready'\"", "env git push origin t-1",
+              "sudo git push origin t-1", "watch 'gh pr ready'", "screen -dm sh -c 'gh pr ready'",
+              "python3 -c 'import os; os.system(\"gh pr ready\")'"]
+        rv = ["timeout 60 rv -r RV-123 --publish", "env -i rv -r RV-123 --publish", "sh -c 'rv -r RV-123 --publish'",
+              "ssh devbox rv -r RV-123 --publish", "chroot {} rv -r RV-123 --publish".format(o),
+              "tmux new-session -d -c {} 'rv -r RV-123 --publish'".format(o), "xargs rv -r RV-123 --publish",
+              "nohup rv -r RV-123 --publish", "sudo rv -r RV-123 --publish", "bash <<< 'rv --publish -r RV-123'",
+              "ssh devbox 'rv -r RV-123 --publish'", "X=1 rv -r RV-123 --publish"]
+        for card in (False, True):
+            if card:
+                self.card(publish=[self.entry(changeRequest=PR_URL)])
+            for line in gh:
+                with self.subTest(line=line, card=card):
+                    self.refused(line)
+            if card:
+                self.card()
+            for line in rv:
+                with self.subTest(line=line, card=card):
+                    self.refused(line, ALONE)
+        self.card(publish=[self.entry(changeRequest=PR_URL)])
+        for line in ["env X=1 gh pr ready", "sh -c 'gh pr ready 12'", "sudo gh pr ready", "ssh devbox 'gh pr ready'",
+                     "bash <<< 'gh pr ready'", "sh -c 'git push origin t-1'", "tmux new-session 'gh pr ready'"]:
+            with self.subTest(line=line, reason=True):
+                self.refused(line, ALONE)
+        for line in ["gh pr ready", "gh pr ready 12", "/opt/homebrew/bin/gh pr ready 12", "git push origin t-1",
+                     "gh pr ready 12 # ready now", "gh pr ready 12 > /dev/null"]:
+            with self.subTest(line=line):
+                self.runs(line)
+        for line in ["git commit --allow-empty -q -m 'fix: gh pr ready, git push origin t-1 and the rest'",
+                     "grep -rn 'gh pr ready' .", "echo 'git push origin t-1'", "ssh devbox 'gh pr view 12'"]:
+            with self.subTest(line=line):
+                self.runs(line)
+
+    # a # comment ends at the line's end, whatever quote marks it holds
+    def test_comments_hold_no_quote(self):
+        for line in ["ls # '\ngh pr ready", "ls # \"\ngit push origin t-1", "ls # '\npa-decide d-1"]:
+            with self.subTest(line=line):
+                self.assertIsNotNone(guard.check_command(line))
+                self.refused(line)
+        self.refused("ls # '\ngh pr ready", "no answered Publish card")
+        self.card(publish=[self.entry(changeRequest=PR_URL)])
+        self.refused("ls # it's\ngh pr ready", ALONE)
+        self.assertEqual(guard.simple_commands("ls # it's\necho a#b \"#\" #c\n# x 'y\nls"),
+                         [["ls"], ["echo", "a#b", "#"], ["ls"]])
+        for line in ["ls # it's fine", "echo a#b", "gh pr ready # ready now"]:
+            with self.subTest(line=line):
+                self.runs(line)
+        self.refused("gh pr ready # it's ready", "is not plain")
+        for line in ["ls # ; gh pr ready", "ls #; git push origin t-1"]:  # zsh -i without interactivecomments runs them
+            with self.subTest(line=line):
+                self.refused(line, ALONE)
+
+    # R6, R7: a quoted option value is one word of its simple command
+    def test_separators_inside_a_quoted_value(self):
+        for line in ["rv -r RV-123 --title 'Fix A & B' --publish", "rv --title 'a|b' -r RV-123 --publish",
+                     "rv --description 'x; y' --auto-publish -r RV-123", "rv --title \"a (b)\" --publish -r RV-123"]:
+            with self.subTest(line=line):
+                self.refused(line, "no answered Publish card")
+        self.refused("bash <<< 'rv --publish -r RV-123'", ALONE)
+        for card in (False, True):
+            if card:
+                self.card()
+            for line in ["rv --title 'a & b' --merge", "rv --title 'a|b' -r RV-123 --merge", "rv --title 'a;b' --merge",
+                         "bash <<< 'rv --merge'", "sh -c 'rv --title \"a & b\" --merge'"]:
+                with self.subTest(line=line, card=card):
+                    self.refused(line, "release tool")
+        for line in ["rv -r RV-123 --title 'Fix A & B' --publish", "rv --title 'a|b' -r RV-123 --publish"]:
+            with self.subTest(line=line, card=True):
+                self.runs(line)
+        self.refused("sh -c 'rv -r RV-123 --title \"a & b\" --publish'", ALONE)
+
+    def test_words_inside_a_quoted_value_are_not_options(self):
+        self.card()
+        for line in ['rv --publish --description "-r RV-123"', "rv --publish --title 'see -r RV-123'",
+                     "rv --publish --title 'x' --body \"x --review=RV-123\""]:
+            with self.subTest(line=line):
+                self.refused(line, "the command names no change request")
+        self.refused("rv --publish --title 'rv -r RV-123 --publish'", ALONE)
+        os.remove(os.path.join(self.decisions, "d-p.json"))
+        for line in ["rv --title 'x --merge'", "rv -r RV-123 --description 'do not --merge yet'", "rv --title 'x --publish'",
+                     "rv -r RV-123 --title 'a --auto-publish b'"]:
+            with self.subTest(line=line):
+                self.runs(line)
+
+    # H11
+    def test_gh_forms_without_the_word(self):
+        for line in ["gh pr create --draft", "gh pr create -d", "gh pr ready --undo", "gh pr new",
+                     "/opt/homebrew/bin/gh pr create"]:
+            with self.subTest(line=line):
+                self.refused(line, "no answered Publish card for task t-1")
+        self.refused("sh -c 'gh pr ready 1'", ALONE)
+
+    # H10, H11: env -S reads its argument as a command line, with its own separators (\_): refused outright
+    def test_env_split_string(self):
+        lines = ["env -S 'gh pr create --fill'", "env -S'gh pr ready 1'", "env -Sgh\\ pr\\ ready", "env --split-string='gh pr ready'",
+                 "env --split-string 'git push origin t-1'", "env --s='gh pr new'", "env --sp ls", "env -iS 'gh pr create'",
+                 "env -vS'ls'", "env -0S ls", "env -i -S 'git push origin t-1'", "env -u X -S ls", "env env -S 'gh pr ready'",
+                 "sudo env -S 'gh pr ready'", "timeout 5 env -S 'git push origin t-1'", "sh -c \"env -S 'gh pr new'\"",
+                 "eval env -S \\'gh pr ready\\'", "env -S 'gh pr' create --fill", "env -S 'pa-decide d-1'", "env -S 'gh pr merge 1'",
+                 "env -S 'gh\\_pr\\_ready'", "env -S'gh\\_pr\\_create\\_--fill'", "env -S 'git\\_push\\_origin\\_t-1'",
+                 "env -S 'pa-decide\\_d-1'", "env -S 'rv\\_-r\\_RV-123\\_--publish'", "env -S 'rv\\_--merge'",
+                 "env -S 'ls -la'", "env -S 'gh pr view 12'", "/usr/bin/env -S ls", "ENV -S ls", "y=$(env -S ls)",
+                 "env -C /tmp -S ls", "env -S'-C /tmp rv -r RV-123 --publish'", "env --split-string='--chdir=/tmp rv -r RV-123 --publish'"]
+        for card in (False, True):
+            if card:
+                self.card()
+            for line in lines:
+                with self.subTest(line=line, card=card):
+                    self.assertIn(SPLIT, guard.check_command(line) or "", line)
+                    self.refused(line)
+        for line in ["env FOO=1 ls -S", "env -i ls", "ls -S", "env FOO=1 env BAR=2 ls -S"]:
+            with self.subTest(line=line):
+                self.runs(line)
+
+    # H10, H11, H13, H4: a word the shell rewrites after the guard reads it (braces, $'..', $"..", zsh's =name, its
+    # precommand modifiers, globs) is read as the shell reads it, or the line is refused when it names a publisher
+    REWRITTEN = ["rv -r RV-123 {--publish,}", "rv {--publish,-r} RV-123", "rv -r RV-123 {--auto-publish,}", "rv {--merge,}",
+                 "rv {--merge,-r} RV-123", "gh pr {ready,} 12", "gh pr {merge,} 1", "git {push,} origin t-1", "{gh,} pr ready 12",
+                 "g{h,} pr ready 12", "gh pr {x,{ready,y}} 12", "gh pr {r..r}eady 12", "git {p..p}ush origin t-1",
+                 "rv --{p..p}ublish -r RV-123", "{g..g}h pr ready 12", "pa-{d..d}ecide d-1 --answer Publish",
+                 "rv $'\\x2d-publish' -r RV-123", "rv $'\\055-publish' -r RV-123", "rv $'\\u002d-publish' -r RV-123",
+                 "rv $'\\x2d-merge'", "gh pr $'\\x72eady' 12", "$'\\x67'h pr ready 12", "git $'\\160'ush origin t-1",
+                 "$'pa-\\x64ecide' d-1 --answer Publish", "bash -c 'rv $\"--publish\" -r RV-123'", "gh pr $\"ready\" 12",
+                 "rv $\"--merge\"", "=gh pr ready 12", "=gh pr create --fill", "=git push origin t-1",
+                 "=pa-decide d-1 --answer Publish", "=rv -r RV-123 --publish", "noglob pa-decide d-1 --answer Publish --quote yes",
+                 "nocorrect pa-decide d-1 --answer Publish", "- pa-decide d-1 --answer Publish", "noglob gh pr ready 12",
+                 "nocorrect git push origin t-1", "noglob rv -r RV-123 --publish", "- gh pr ready 12",
+                 "g? pr ready 12", "[g]h pr ready 12", "pa-d?cide d-1 --answer Publish", "gi[t] push origin t-1",
+                 "r? -r RV-123 --publish", "e?v gh pr ready 12", "n?glob pa-decide d-1", "gh pr r?ady 12", "gh p? ready 12",
+                 "git p?sh origin t-1", "git pu[s]h origin t-1", "git pu*h origin t-1", "rv -r RV-123 --p*", "rv --m?rge",
+                 "rv -r RV-123 --pu[b]lish", "ssh devbox 'gh pr {ready,} 12'", "sh -c 'git {push,} origin t-1'",
+                 "bash <<< 'rv {--publish,} -r RV-123'", "tmux new-session 'g? pr ready 12'", "sh -c 'gh pr r?ady 12'",
+                 "eval gh pr {ready,} 12", "x=$(gh pr {ready,} 12)", "echo ok; rv -r RV-123 --p*",
+                 "gh pr re(a|b)dy 12", "git pu(s)h origin t-1", "rv -r RV-123 --p(u)blish", "command (g)h pr ready 12",
+                 "env (x|g)h pr ready 12", "sudo (p)a-decide d-1", "command (r)v -r RV-123 --publish", "git (x)push origin t-1"]
+    # each with a card that names the change request: the one it names, or another, both are refused
+    REWRITTEN_WORDED = [("gh pr ready {12,13}", "pr"), ("gh pr ready 1{2..3}", "pr"), ("gh pr ready 1?", "pr"),
+                        ("gh pr ready <12-12>", "pr13"), ("gh pr ready {12,}", "pr"), ("=gh pr ready 12", "pr"),
+                        ("gh pr r?ady 12", "pr"), ("git push origin {t-1,main}", "pr"), ("git push origin t-{1,2}", "pr"),
+                        ("git push origin t-?", "pr"), ("git {push,} origin t-1", "pr"), ("noglob gh pr ready 12", "pr"),
+                        ("gh pr create --re? o/x --fill", "pr"), ("rv -r RV-123 --publish {-r,RV-999}", "rv"),
+                        ("rv -r RV-12{3..4} --publish", "rv"), ("rv -r RV-123 --publish {--review=RV-999,}", "rv"),
+                        ("rv -r RV-123 {--publish,}", "rv"), ("rv -r RV-12? --publish", "rv"), ("rv $'-r' RV-123 --publish", "rv"),
+                        ("rv -r RV-123 $'--publish'", "rv"), ("=rv -r RV-123 --publish", "rv"), ("rv -r RV-123 --pub*", "rv")]
+    # ordinary lines with braces, $'..', globs or = that name no publisher still run
+    REWRITTEN_RUNS = ["echo {a,b}", "mkdir -p /tmp/t224-x/{a,b}", "ls src/{a,b}.py", "printf $'a\\tb\\n'",
+                      "for i in {1..3}; do echo $i; done", "cat *.md", "ls -la *.py", "git add *.py", "git log --oneline -3 -- *.py",
+                      "git commit -q --allow-empty -m $'subject\\n\\nbody'", "[ -f x ] && echo y", "[[ a == b ]] || echo no",
+                      "test a = b", "grep -rn 'gh pr ready' *.md", "echo 'gh pr' {ready,} 12","gh pr view 12 --json title,body",
+                      "gh api repos/:owner/:repo/pulls", "gh pr r^x 12", "git log --format=%H -1", "echo ${HOME}", "rv -r RV-123",
+                      "gh pr view 12", "git status", "ls x(N)", "f() { ls; }; f", "(cd /tmp && ls)", "echo $(date)"]
+
+    def test_words_the_shell_rewrites(self):
+        for card in (False, "pr", "rv"):
+            if card:
+                self.card(publish=[self.entry(changeRequest=PR_URL)] if card == "pr" else [self.entry()])
+            for line in self.REWRITTEN:
+                with self.subTest(line=line, card=card):
+                    self.refused(line)
+        cards = {"pr": [self.entry(changeRequest=PR_URL)], "pr13": [self.entry(changeRequest=PR_URL[:-2] + "13")],
+                 "rv": [self.entry()]}
+        for line, card in self.REWRITTEN_WORDED:
+            self.card(publish=cards[card])
+            with self.subTest(line=line, card=card):
+                self.refused(line)
+        self.card(publish=[self.entry(changeRequest=PR_URL)])
+        for line in self.REWRITTEN_RUNS + ["gh pr ready 12", "git push origin t-1"]:
+            with self.subTest(line=line):
+                self.runs(line)
+        self.card()
+        self.runs("rv -r RV-123 --publish")
+        self.refused("rv -r RV-123 --p*", "the shell rewrites")
+        self.refused("g? pr ready 12", "the shell rewrites")
+
+    def test_the_words_the_shell_makes(self):
+        read = lambda line: guard.simple_commands(line)
+        self.assertEqual(read("rv {--publish,-r} RV-1"), [["rv", "--publish", "-r", "RV-1"]])
+        self.assertEqual(read("a{b,{c,d}}e x{,}y {,} '{a,b}' a{b}c ${x,y} \\{a,b}"),
+                         [["abe", "ace", "ade", "xy", "xy", "{a,b}", "a{b}c", "${x,y}", "{a,b}"]])
+        self.assertEqual(read("{r..t} {3..1} {01..03} {1..5..2} {a..} a,b {"),
+                         [["r", "s", "t", "3", "2", "1", "01", "02", "03", "1", "3", "5", "{a..}", "a,b", "{"]])
+        self.assertEqual(read("cr $'a\\tb\\nc\\'\\\\\\\"' $\"--publish\""), [["cr", "a\tb\nc'\\\"", "--publish"]])
+        self.assertEqual(read("x " + "{a,b}" * 8), [["x"] + ["".join(w) for w in __import__("itertools").product("ab", repeat=8)]])
+        self.assertEqual(read("x " + "{a,b}" * 9), [["x", "{a,b}" * 9]])  # past 256 words: as written
+        for line in ["{g,h}" * 9 + " pr ready", "gh pr " + "{a,b}" * 9, "git " + "{a,b}" * 9 + " origin t-1",
+                     "rv " + "{a,b}" * 9 + " -r RV-123"]:
+            with self.subTest(line=line):
+                self.refused(line, "the shell rewrites")
+        self.assertEqual(guard.program("=gh"), "gh")
+        for line in ["a{b,c}", "a{1..2}", "$'\\x41'", "$\"x\"", "g?", "[g]h", "*", "=gh x", "x <1-2>"]:
+            with self.subTest(line=line):
+                self.assertTrue(guard.respelled(line), line)
+        for line in ["'a{b,c}'", "\"g?\"", "a\\*", "[ -f x ]", "[[ a ]]", "x = y", "a==b", "${a,b}", "{}", "a{b}c", "$'abc'", "a^b", "HEAD^^"]:
+            with self.subTest(line=line):
+                self.assertFalse(guard.respelled(line), line)
+
+    # H4, H10, H11, H13: a line that is not plain (a parameter default, a zsh glob qualifier, a $'..' escape the
+    # shells read each their own way, a launcher the guard does not list) is refused when its text names a publisher
+    NOT_PLAIN = ["${x:-gh} pr ready 12", "${:-gh} pr ready 12", "g${x:-h} pr ready 12", "${(L)x:-GH} pr ready 12",
+                 "${x=gh} pr ready 12", "${x:=gh} pr ready 12", "${x/#/gh} pr ready 12", "gh pr ${x:-ready} 12",
+                 "gh pr rea${x:-dy} 12", "git ${x:-push} origin t-1", "git ${x:-pu}sh origin t-1", "${x:-git} push origin t-1",
+                 "rv -r RV-123 ${x:---publish}", "rv ${x:---merge}", "rv -r RV-123 --pub${x:-lish}", "${x:-rv} -r RV-123 --publish",
+                 "r${x:-v} -r RV-123 --publish", "rv -r RV-123 $(echo --publish)", "${x:-pa-decide} d-1 --answer Publish",
+                 "pa-dec${x:-ide} d-1 --answer Publish", "echo ok && ${x:-gh} pr ready 12",
+                 "ls -d .(e:'pa-decide d-1 --answer Publish':)", "ls -d .(e:'gh pr ready 12':)",
+                 "print -l *(e:'git push origin t-1':)", "ls *(e@'gh pr ready 12'@)", "ls *(e:'rv -r RV-123 --publish':)",
+                 "ls *(e:'rv --merge':)", "ls -d .(e:\"g\${x:-h} pr ready 12\":)", "ls *(+gh)",
+                 "gh$'\\x' pr ready 12", "gh$'\\u' pr ready 12", "gh$'\\U' pr ready 12", "gh$'\\0' pr ready 12",
+                 "gh$'\\x0' pr ready 12", "gh$'\\x'zz pr ready 12", "git$'\\x' push origin t-1", "pa-decide$'\\x' d-1 --answer Publish",
+                 "command gh$'\\x' pr ready 12", "sh -c \"gh\\$'\\\\x' pr ready 12\"", "rv$'\\x' -r RV-123 --publish",
+                 "rv$'\\x' --merge", "noglob rv$'\\u' -r RV-123 --publish", "gh pr ready$'\\e' 12", "gh$'\\a' pr ready 12",
+                 "eval $'rv\\C-i--publish'", "eval $'rv\\C-i-r\\C-iRV-123\\C-i--publish'", "eval $'rv\\C-i--merge'",
+                 "eval $'pa-decide\\C-id-1\\C-i--answer\\C-iPublish'", "eval $'gh\\C-ipr\\C-iready\\C-i12'",
+                 "eval $'git\\C-ipush\\C-iorigin\\C-it-1'", "eval $'ls\\C-jgh pr ready 12'", "eval $'ls\\C-Jpa-decide d-1'",
+                 "eval $'rv\\cI--publish'", "bash -c \"eval \\$'rv\\cI--publish'\"", "zsh -c \"eval \\$'gh\\cIpr\\cIready\\cI12'\"",
+                 "sh -c \"eval \\$'pa-decide\\cId-1'\"", "eval $'gh\\M-a pr ready 12'", "eval $'gh\\c?pr ready 12'",
+                 "xcrun pa-decide d-1 --answer Publish", "xcrun -r pa-decide d-1", "arch -arm64 pa-decide d-1",
+                 "taskpolicy -b pa-decide d-1", "sandbox-exec -n no-network pa-decide d-1", "launchctl asuser 501 pa-decide d-1",
+                 "flock /tmp/l pa-decide d-1", "gtimeout 5 pa-decide d-1", "chronic pa-decide d-1", "lldb -- pa-decide d-1",
+                 "dtruss pa-decide d-1", "xcrun gh pr ready 12", "xcrun git push origin t-1", "arch rv -r RV-123 --publish",
+                 "gh api repos/{owner}/{repo}/pulls"]
+    # ordinary lines: ^ is no glob in zsh without EXTENDED_GLOB, a branch glob, a reader naming pa-decide
+    PLAIN_RUNS = ["git reset --soft HEAD^", "git revert --no-edit HEAD^", "git rebase HEAD^^", "git cherry-pick abc^..def",
+                  "git branch --list t-*", "git diff HEAD^ -- src/*.py", "git log HEAD^ -1 && gh pr view 12",
+                  "grep -n pa-decide README.md", "grep -rn 'gh pr ready' *.md", "echo $HOME && git status",
+                  "gh pr view 12 | head -n 5", "gh pr checks 12 2>&1 | tail -n 3", "printf $'a\\tb\\n'", "rv -r RV-123",
+                  "rv --parent HEAD~1", "rv --parent HEAD^", "rv --title 'a * b {x,y}'"]
+
+    def test_lines_that_are_not_plain(self):
+        for card in (False, "pr", "rv"):
+            if card:
+                self.card(publish=[self.entry(changeRequest=PR_URL)] if card == "pr" else [self.entry()])
+            for line in self.NOT_PLAIN:
+                with self.subTest(line=line, card=card):
+                    self.refused(line)
+        self.card(publish=[self.entry(changeRequest=PR_URL)])
+        for line in self.PLAIN_RUNS + ["gh pr ready 12", "git push origin t-1"]:
+            with self.subTest(line=line):
+                self.runs(line)
+        self.card()
+        self.runs("rv -r RV-123 --publish")
+        for line in ["git branch -[d] t-1", "git branch --d* t-1", "git branch -?D t-1"]:
+            with self.subTest(line=line):
+                self.refused(line, "deletes a branch")
+
+    def test_reasons_of_lines_that_are_not_plain(self):
+        self.assertEqual(guard.check_command("xcrun pa-decide d-1"), DECIDE.format("xcrun pa-decide d-1"))
+        self.assertEqual(guard.check_command("${x:-pa-decide} d-1"), DECIDE.format("${x:-pa-decide} d-1"))
+        for line in ["${x:-gh} pr ready 12", "ls -d .(e:'gh pr ready 12':)", "git ${x:-push} origin t-1"]:
+            with self.subTest(line=line):
+                self.assertIn("in a line that is not plain", guard.check_command(line) or "")
+        for line in ["gh$'\\x' pr ready 12", "eval $'rv\\C-i--publish'", "ls $'\\x41'", "sh -c \"ls \\$'\\\\e'\""]:
+            with self.subTest(line=line):
+                self.assertIn("escape other than", guard.check_command(line) or "")
+        self.refused("rv -r RV-123 ${x:---publish}", "is not plain")
+        for line in ["printf $'a\\tb\\n'", "echo $'it\\'s'", "git commit -q --allow-empty -m $'a\\n\\nb'", "echo \"\\$x\"",
+                     "python3 runtime/tools/pa.py peers"]:
+            with self.subTest(line=line):
+                self.assertIsNone(guard.check_command(line))
+
+    # H12
+    def test_pushes_with_the_word(self):
+        self.card()
+        for line in ["git push", "git push origin", "git push origin HEAD:main", "git push origin +t-1",
+                     "git push origin t-1:t-1", "git push --force origin t-1", "git push -f", "git push --all",
+                     "git push --mirror", "git push --tags origin t-1", "git push origin t-1 main", "git push -o x origin t-1",
+                     "git push https://host/r t-1", "git push origin --delete t-1", "git -C /other push origin t-1",
+                     "git -c x=y push origin t-1", "git push origin main", "git push origin t-2", "git push nowhere t-1",
+                     "git push -u origin t-1 && ls", "cd .. && git push origin t-1", "GIT_DIR=x git push origin t-1"]:
+            with self.subTest(line=line):
+                self.refused(line)
+        self.refused("git push origin t-2", "the command pushes t-2, the current branch is t-1")
+        self.refused("git push nowhere t-1", "nowhere")
+        for line in ["git push -u origin t-1", "git push origin t-1", "git push --set-upstream origin t-1"]:
+            with self.subTest(line=line):
+                self.runs(line)
+
+    def test_push_from_a_main_branch_name(self):
+        git(self.wt, "checkout", "-q", "-b", "main")
+        self.addCleanup(lambda: git(self.wt, "checkout", "-q", "t-1"))
+        self.card(publish=[self.entry(branch="main")])
+        self.refused("git push origin main")
+        self.refused("git push -u origin main")
+
+    # H13
+    def test_always_refused(self):
+        for card in (False, True):
+            if card:
+                self.card()
+            for line in ["rv --merge -r RV-123", "rv -r RV-123 --publish --merge", "gh pr merge 1", "gh pr merge 12 --squash",
+                         'rv --me""rge -r RV-123', "rv --mer\\ge", "rv '--merge'"]:
+                with self.subTest(line=line, card=card):
+                    self.refused(line)
+        self.runs("rv --no-merge -r RV-123")
+
+    # H14, R8
+    def test_mcp_refusals(self):
+        refused = [("mcp__review-mcp__ReviewWrite", {"action": "publish-revision", "id": "RV-1"}),
+                   ("mcp__review-mcp__ReviewWrite", {"action": "Publish-Revision"}),
+                   ("mcp__plugin_x_review-mcp__ReviewWrite", {"action": "publish-revision"}),
+                   ("mcp__review-mcp__ReviewCreator", {"autoPublish": True}),
+                   ("mcp__review-mcp__ReviewCreator", {"autoPublish": "true"}),
+                   ("mcp__plugin_x_review-mcp__reviewcreator", {"autoPublish": True, "title": "x"})]
+        for card in (False, True):
+            if card:
+                self.card()
+            for tool, data in refused:
+                with self.subTest(tool=tool, data=data, card=card):
+                    code, err = self.run_hook(tool, data)
+                    self.assertEqual(code, 2)
+                    self.assertIn("publish with the command line", err)
+        for tool, data in [("mcp__review-mcp__ReviewCreator", {"autoPublish": False}),
+                           ("mcp__review-mcp__ReviewWrite", {"action": "create-comment"}),
+                           ("mcp__other__Search", {"query": "publish-revision", "path": ".env"}),
+                           ("mcp__x__Thing", {})]:
+            with self.subTest(tool=tool, data=data):
+                self.assertEqual(self.run_hook(tool, data), (0, ""))
+
+    def test_mcp_without_a_task_record_passes(self):
+        self.assertEqual(self.run_hook("mcp__review-mcp__ReviewWrite", {"action": "publish-revision"}, cwd=self.bare), (0, ""))
+
+    def test_matcher_covers_mcp(self):
+        entry = [e for e in pa_hooks.hook_settings()["PreToolUse"] if any("pa-hook guard" in h["command"] for h in e["hooks"])][0]
+        self.assertIn("mcp__.*", entry["matcher"].split("|"))
+        self.assertTrue(re.fullmatch(entry["matcher"], "mcp__review-mcp__ReviewWrite"))
+
+    # R4: reasons and the D2 split in pa_guard alone
+    def test_check_command_default_refuses_as_today(self):
+        for line in ["gh pr create --fill", "gh pr ready 12", "gh pr new"]:
+            with self.subTest(line=line):
+                self.assertEqual(guard.check_command(line), msg(D2, line))
+        self.assertEqual(guard.check_command("git push -u origin t-1"), msg(D1, "git push -u origin t-1"))
+
+    def test_check_command_asks_the_callable(self):
+        calls = []
+        ask = lambda kind, *args: calls.append((kind,) + args)
+        for line in ["gh pr create --fill", "gh pr new", "gh pr ready", "gh pr ready 12 --undo", "git push -u origin t-1",
+                     "git push origin t-1"]:
+            self.assertIsNone(guard.check_command(line, publish=ask), line)
+        self.assertEqual(calls, [("create",), ("create",), ("ready", None), ("ready", "12"), ("push", "origin", "t-1"),
+                                 ("push", "origin", "t-1")])
+        self.assertEqual(guard.check_command("gh pr merge 1", publish=ask), msg(D2, "gh pr merge 1"))
+        self.assertEqual(guard.check_command("git push --all", publish=ask), msg(D1, "git push --all"))
+        no = lambda kind, *args: ("why not", True)
+        self.assertEqual(guard.check_command("gh pr ready 12", publish=no), PUB.format("gh pr ready 12", "why not"))
+        self.assertEqual(guard.check_command("git push origin t-1", publish=lambda *a: ("x", False)), msg(D1, "git push origin t-1"))
+        calls.clear()
+        for line in ["sh -c 'gh pr ready'", "env gh pr ready", "ssh h 'gh pr ready 12'", "sh -c 'git push origin t-1'"]:
+            with self.subTest(line=line):
+                self.assertIn(ALONE, guard.check_command(line, publish=ask) or "")
+        self.assertEqual(calls, [])
+
+
+# A profile's programOptions: its program runs only with the options it lists, each once, spelled exactly, a value as
+# the next word. A made-up tool (rv) stands in for a real one.
+OPT_PROFILE = {"name": "optp", "claude": ["true"], "codex": ["true"],
+               "programOptions": [{"program": "rv", "flags": ["--new", "--publish"],
+                                   "values": {"-r": r"(?i)RV-\d{3}", "--title": r"(?s).*"}}]}
+OPT_LIST = "rv runs only with these options, each at most once, spelled exactly, a value as the next word: " \
+           "--new, --publish, -r <value>, --title <value> (optp profile)"
+
+
+class ProgramOptions(unittest.TestCase):
+    run_hook = HookGuard.run_hook
+    bash = HookGuard.bash
+
+    @classmethod
+    def setUpClass(cls):
+        cls.space = "spopt"
+        cls.state = pa.space_dir(cls.space)
+        write_json(os.path.join(cls.state, "agent.json"), {"terminal": PA, "profile": "optp", "space": cls.space})
+        write_json(os.path.join(cls.state, "ledger.json"), {"tasks": []})
+        write_json(os.path.join(pa.ROOT, "profiles", "optp", "profile.json"), OPT_PROFILE)
+        cls.wt = os.path.join(TMP, "opt-wt")
+        write_json(os.path.join(cls.wt, ".claude", "pa-task.json"), {"task": "t-1", "space": cls.space, "fix": False})
+
+    def test_listed_options_run(self):
+        for line in ["rv", "rv --new", "rv -r RV-123", "rv -r rv-123 --title x --new --publish", "rv --title 'a -x --merge'",
+                     "rv --title --merge", "rv --title ''", "rv --title 'two\nlines'", "/x/bin/rv --new", "echo rv",
+                     "cat docs/rv", "rv --title rv", "rv -r RV-123; ls -la", "git log --grep rvx --oneline"]:
+            with self.subTest(line=line):
+                self.assertEqual(self.bash(line), (0, ""), line)
+
+    def test_anything_else_is_refused_with_the_list(self):
+        cases = [("rv -x", "`-x` is not on the list"), ("rv --NEW", "`--NEW` is not on the list"),
+                 ("rv --ne", "`--ne` is not on the list"), ("rv --new=1", "`--new=1` is not on the list"),
+                 ("rv --title=x", "`--title=x` is not on the list"), ("rv -rRV-123", "`-rRV-123` is not on the list"),
+                 ("rv -nr RV-123", "`-nr` is not on the list"), ("rv positional", "`positional` is not on the list"),
+                 ("rv -- --new", "`--` is not on the list"), ("rv ''", "`` is not on the list"),
+                 ("rv -r RV-123 -r RV-124", "`-r` is given twice"), ("rv --new --new", "`--new` is given twice"),
+                 ("rv -r", "`-r` needs a value as the next word"), ("rv -r RV-1", "`RV-1` is not a value `-r` takes"),
+                 ("rv -r RV-1234", "`RV-1234` is not a value `-r` takes"),
+                 ("RV -x", "`-x` is not on the list"), ("Rv --merge", "`--merge` is not on the list"),
+                 ("/x/bin/RV -x", "`-x` is not on the list"), ("=rv -x", "`-x` is not on the list"),
+                 ("rv/ -x", "`-x` is not on the list"), ("rv --me''rge", "`--merge` is not on the list"),
+                 ("rv --title x --new -x", "`-x` is not on the list"), ("sh -c 'rv -x'", "`-x` is not on the list"),
+                 ("env X=1 rv -x", "`-x` is not on the list"), ("timeout 5 rv -x", "`-x` is not on the list"),
+                 ("ls && rv -x", "`-x` is not on the list"), ("echo a | xargs rv -x", "`-x` is not on the list"),
+                 ("eval rv -x", "`-x` is not on the list"), ("git log --grep rv --oneline", "`--oneline` is not on the list")]
+        for line, why in cases:
+            with self.subTest(line=line):
+                code, err = self.bash(line)
+                self.assertEqual((code, err.strip()), (2, "Blocked by the Project Agent safety hook: {}. {}. {}".format(
+                    why, OPT_LIST, pa_hooks.ROUTE)))
+
+    def test_a_line_that_is_not_plain_naming_the_program_is_refused(self):
+        for line in ["rv --title \"$X\"", "rv --title `date`", "r''v $X"]:
+            with self.subTest(line=line):
+                self.assertEqual(self.bash(line)[0], 2, line)
+
+    def test_other_tools_and_mcp_are_unchanged(self):
+        for line in ["ls -la", "git status --short", "grep -rn x ."]:
+            self.assertEqual(self.bash(line), (0, ""), line)
+        self.assertEqual(self.run_hook("mcp__x__Tool", {"a": "rv -x"}), (0, ""))
+
+
+class ProgramOptionsData(unittest.TestCase):
+    """programOptions of any other shape than documented fails closed with a plain reason."""
+    run_hook = HookGuard.run_hook
+    bash = HookGuard.bash
+    setUpClass = classmethod(ProgramOptions.setUpClass.__func__)
+
+    def with_options(self, options, line):
+        path = os.path.join(pa.ROOT, "profiles", "optp", "profile.json")
+        write_json(path, dict(OPT_PROFILE, programOptions=options))
+        try:
+            return self.bash(line)
+        finally:
+            write_json(path, OPT_PROFILE)
+
+    def test_a_malformed_entry_refuses_every_line_naming_its_program(self):
+        bad = [({"program": "rv", "flags": "--new --publish"}, "flags is not a list of strings"),
+               ({"program": "rv", "flags": ["--new", 5]}, "flags is not a list of strings"),
+               ({"program": "rv", "flags": None}, "flags is not a list of strings"),
+               ({"program": "rv", "values": "-r --title"}, "values is not an object of option to regex"),
+               ({"program": "rv", "values": ["-r"]}, "values is not an object of option to regex"),
+               ({"program": "rv", "values": None}, "values is not an object of option to regex"),
+               ({"program": "rv", "values": {"-r": 5}}, "values is not an object of option to regex"),
+               ({"program": "rv", "values": {"-r": "("}}, "values is not an object of option to regex"),
+               ({"program": "/x/bin/rv", "flags": ["--new"]}, "program is not a bare name"),
+               ({"program": "rv ", "flags": ["--new"]}, "program is not a bare name"),
+               ({"program": "=rv", "flags": ["--new"]}, "program is not a bare name"),
+               ({"program": "RV/", "flags": ["--new"]}, "program is not a bare name")]
+        for entry, why in bad:
+            for line in ["rv --new", "rv -p", "rv --pub", "rv -", "RV -x", "ls && /x/bin/rv"]:
+                with self.subTest(entry=entry, line=line):
+                    code, err = self.with_options([entry], line)
+                    self.assertEqual((code, err.strip()), (2, "Blocked by the Project Agent safety hook: the optp profile's "
+                                     "programOptions entry for rv is malformed ({}), so rv does not run until the profile "
+                                     "is fixed. {}".format(why, pa_hooks.ROUTE)))
+            with self.subTest(entry=entry, line="ls -la"):
+                self.assertEqual(self.with_options([entry], "ls -la"), (0, ""))
+
+    def test_an_entry_with_no_program_refuses_every_line_but_readers(self):
+        bad = [([{"flags": ["--new"]}], "an entry names no program"), ([{"program": "", "flags": []}], "an entry names no program"),
+               ([{"program": "  "}], "an entry names no program"), ([{"program": 5}], "an entry names no program"),
+               ([{"program": "-r"}], "an entry names no program"), (["rv"], "an entry is not an object"),
+               ({"program": "rv", "flags": ["--new"]}, "it is not a list"), ("rv", "it is not a list"), (None, "it is not a list")]
+        for options, why in bad:
+            for line in ["rv -x", "rv --new", "echo hi > f", "python3 x.py", "ls; rv -x"]:
+                with self.subTest(options=options, line=line):
+                    code, err = self.with_options(options, line)
+                    self.assertEqual((code, err.strip()), (2, "Blocked by the Project Agent safety hook: the optp profile's "
+                                     "programOptions is malformed ({}), so only lines that read run until the profile is "
+                                     "fixed. {}".format(why, pa_hooks.ROUTE)))
+            for line in ["ls -la", "git status --short", "cat README.md"]:
+                with self.subTest(options=options, line=line):
+                    self.assertEqual(self.with_options(options, line), (0, ""))
+
+    def test_documented_shapes_still_run(self):
+        for options in [[{"program": "rv"}], [{"program": "rv", "flags": []}], [{"program": "rv", "values": {}}],
+                        [{"program": "Rv", "flags": ["--new"]}], []]:
+            with self.subTest(options=options):
+                self.assertEqual(self.with_options(options, "ls -la"), (0, ""))
+        self.assertEqual(self.with_options([{"program": "Rv", "flags": ["--new"]}], "rv --new"), (0, ""))
+        self.assertEqual(self.with_options([{"program": "rv"}], "rv")[0], 0)
+        self.assertEqual(self.with_options([{"program": "rv"}], "rv -x")[0], 2)
+
+
+class ProfileRowsReadRedirects(unittest.TestCase):
+    """A profile's releaseTools rows read a redirect's target too: a program may read its script from one."""
+    run_hook = HookGuard.run_hook
+    bash = HookGuard.bash
+    setUpClass = classmethod(ProgramOptions.setUpClass.__func__)
+
+    def test_a_redirect_target_is_read(self):
+        path = os.path.join(pa.ROOT, "profiles", "optp", "profile.json")
+        write_json(path, dict(OPT_PROFILE, releaseTools=[r"rv-lib"]))
+        try:
+            for line in ["ruby < /x/rv-lib/main.rb", "ruby - -f < /x/rv-lib/main.rb", "sh -c 'ruby < /x/rv-lib/m.rb'",
+                         "ruby 0< /x/rv-lib/m.rb", "echo x > /x/rv-lib/f", "ruby -e 1 2>/x/rv-lib/log"]:
+                with self.subTest(line=line):
+                    code, err = self.bash(line)
+                    self.assertEqual((code, err.strip()), (2, "Blocked by the Project Agent safety hook: a release tool (optp "
+                                                              "profile). {}".format(pa_hooks.ROUTE)))
+            for line in ["ruby < main.rb", "ls > out.txt", "rv --new 2>/dev/null"]:
+                with self.subTest(line=line):
+                    self.assertEqual(self.bash(line), (0, ""))
+        finally:
+            write_json(path, OPT_PROFILE)
 
 
 if __name__ == "__main__":

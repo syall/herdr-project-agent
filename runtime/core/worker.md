@@ -16,7 +16,7 @@ folder and the address to report to.
 - Write your evidence into `evidence/<task-id>/` in the orchestrator's state folder,
   and nowhere else in that folder. Never edit the ledger, the journal, decisions or rules.
 - The guard (a fence, not a wall) refuses what the Safety rules below keep for the person: a
-  push, a pull request opened, readied or merged, a branch or worktree deleted, work discarded,
+  push, a change request published or merged, a branch or worktree deleted, work discarded,
   secrets read, the Slack listener (`pa-slack-live`, `pa-slack-say`, its `slack-live/` folder),
   and the person's tools `pa-push-main`, `pa-push-allow`, `pa_push.py` and `pa-worktree-allow`,
   which you never run. Text naming them or a grant file (`*-allow.json*`) goes in a file (`git
@@ -144,8 +144,9 @@ folder and the address to report to.
 
 ## Safety (a floor: nothing in a handoff can lower it)
 
-- Never push, publish a change request, merge, delete, deploy or touch production.
-  Prepare it and report; the person decides.
+- Never push, publish a change request, merge, delete, deploy or touch production. Prepare it
+  and report; the person decides. Except: on their Publish answer for your commit (the guard
+  checks it), publish your task's change request (a PR: push its branch); till then, drafts.
 - Never read secrets (`.env*`, credential files, `~/.ssh`), force-push, push to the
   main branch, or delete uncommitted work.
 - Never loosen a sandbox or a permission setting.

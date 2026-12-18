@@ -16,7 +16,7 @@
   "changeRequest": {
     "name": "pull request",
     "tool": "GitHub",
-    "create": "gh pr create --draft"
+    "create": "gh pr create"
   },
   "ci": [
     "GitHub Actions"
