@@ -990,11 +990,53 @@ class Cards(Live):
         self.assertTrue(got[0].startswith("Not delivered"), got)
         self.assertEqual(card_json("d-wt")["status"], "open")
 
+    def shown(self, **kw):
+        make_space(cards=[card("d-c", **kw)])
+        self.send("card Proj d-c")
+        return self.api.bodies()[-1]["blocks"][0]["text"]["text"]
+
+    def test_context_shown_as_lists(self):
+        text = self.shown(context="Intro.\n\n- one <@U1>\n  - two\n1. first", recommendation="Alpha")
+        head, question, blank, *rest = text.split("\n")
+        self.assertEqual((question, blank), ("Which one?", ""))
+        em = "\u2003"
+        self.assertEqual(rest[:6], ["Intro.", "", "\u2022 one &lt;@U1&gt;", em * 2 + "\u25e6 two", "1. first", ""])
+        self.assertEqual(rest[6:], ["• Alpha: a", "• Beta: b", "Recommended: Alpha"])
+        self.assertNotIn("<@U1>", text)
+
+    def test_long_context_cut_on_a_line_end(self):
+        lines = ["- line {} {}".format(k, "x" * 50) for k in range(60)]
+        details = [{"label": "Alpha", "detail": "a" * 400}, {"label": "Beta", "detail": "b"}]
+        text = self.shown(context="\n".join(lines), options=details, recommendation="Beta")
+        self.assertLessEqual(len(text), sl.SECTION_MAX)
+        self.assertTrue(text.endswith("• Alpha: " + sl.cut("a" * 400, 300) + "\n• Beta: b\nRecommended: Beta"), text[-400:])
+        body = text.split("\n")
+        cut_at = body.index("… (the rest is in the panel)")
+        self.assertTrue(all(l.startswith("\u2022 line ") and l.endswith("x" * 50) for l in body[3:cut_at]), body[cut_at - 1])
+        self.assertGreater(cut_at, 10)
+
+    def test_little_room_drops_the_context_not_the_options(self):
+        # The room left for the context runs from below the cut marker's length down past zero.
+        for extra in range(60, 210):
+            opts = [{"label": "L{}".format(k), "detail": "d" * 300} for k in range(9)] + [{"label": "Last", "detail": "e" * extra}]
+            with self.subTest(extra=extra):
+                plain = self.shown(options=opts, recommendation="L0")
+                withc = self.shown(options=opts, recommendation="L0", context="- a\n- b")
+                self.assertLessEqual(len(withc), sl.SECTION_MAX)
+                if plain.endswith("Recommended: L0"):
+                    self.assertTrue(withc.endswith("Recommended: L0"), withc[-80:])
+                    self.assertIn("• Last: " + "e" * extra + "\n", withc)
+
+    def test_push_card_shows_no_context(self):
+        make_space(cards=[card("d-p", kind="push", push={"commit": "abc"}, context="- commit list")])
+        self.send("card Proj d-p")
+        self.assertNotIn("commit list", self.api.bodies()[-1]["blocks"][0]["text"]["text"])
+
     def test_v8_push_card(self):
         make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
         self.send("card Proj d-p")
         b = self.api.bodies()[-1]
-        self.assertIn("Ready.", b["blocks"][0]["text"]["text"])
+        self.assertIn("Ready to push.", b["blocks"][0]["text"]["text"])
         self.assertEqual([e["text"]["text"] for e in b["blocks"][1]["elements"]], ["Push", "Not now", "Other…"])
         self.assertEqual(self.push.calls[-1], ["check", "d-p", "--space", SPACE, "--json"])
         got = self.send("answer Proj d-p push")
@@ -1121,6 +1163,15 @@ class Outbox(Live):
         self.assertEqual(bodies[1]["text"], "[Proj] to copy, the next message:")  # whose text it is, before it
         self.assertEqual(bodies[2], {"channel": DM, "text": "pa-phone --space x &lt;!channel&gt;", "mrkdwn": False})
         self.assertEqual(os.listdir(sl.path("outbox")), [])
+
+    def test_say_lists_converted_copy_not(self):
+        self.first()
+        sl.say(SPACE, "Done:\n- one\n  - two")
+        sl.say(SPACE, "- literal", copy=True)
+        self.lst.flush_outbox()
+        bodies = self.api.bodies()[-3:]
+        self.assertEqual(bodies[0]["text"], "[Proj] Done:\n\u2022 one\n\u2003\u2003\u25e6 two")
+        self.assertEqual(bodies[2]["text"], "- literal")
 
     def test_v10_waits_for_a_dm(self):
         sl.say(SPACE, "early")
@@ -1768,7 +1819,7 @@ class CardPosts(Inbox):
         make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
         self.lst.scan_cards()
         b = self.posted()[0]
-        self.assertIn("Ready.", b["blocks"][0]["text"]["text"])
+        self.assertIn("Ready to push.", b["blocks"][0]["text"]["text"])
         self.assertEqual([e["text"]["text"] for e in b["blocks"][1]["elements"]], ["Push", "Not now", "Other…"])
         self.assertEqual(sl.read_state()["cards"][SPACE + "/d-p"]["seen"], "S1")
 

@@ -530,6 +530,21 @@ def escape(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+SLACK_BULLETS = ("\u2022", "\u25e6", "\u25aa")
+EM = "\u2003"  # Slack drops plain leading spaces; an em space keeps an item's indent
+
+
+def to_mrkdwn(text):
+    """Text in the card text convention (pa.card_blocks) as Slack draws it: items with a bullet by depth, numbers
+    kept, indents as em spaces, one blank line per paragraph break. Not escaped: escape() comes after."""
+    out = []
+    for b in pa.card_blocks(text):
+        lead = EM * 2 * b["depth"]
+        out.append("" if b["kind"] == "break" else lead + SLACK_BULLETS[b["depth"]] + " " + b["text"] if b["kind"] == "item"
+                   else lead + b["mark"] + ". " + b["text"] if b["kind"] == "num" else lead + b["text"])
+    return "\n".join(out)
+
+
 def parse_ts(value):
     """Slack's ts ("1734444300.000200", UTC epoch) as a float, else None."""
     if not isinstance(value, str) or not re.fullmatch(r"\d{9,11}\.\d{1,6}", value, re.ASCII):
@@ -1348,15 +1363,23 @@ class Listener:
         if c.get("task"):
             head.append(one_line(c["task"]))
         head.append(shown_time(pa.parse_stamp(c.get("created")), self.now()))
-        lines = [" · ".join(head), cut(c.get("question") or "", 600)]
+        top = escape(pa_phone.clean("\n".join([" · ".join(head), cut(c.get("question") or "", 600)])))
         options = [] if entry["why"] else self.options(c)
-        lines += ["• {}{}".format(label, ": " + cut(detail, 160) if detail else "") for label, detail in options]
+        lines = ["• {}{}".format(label, ": " + cut(detail, 300) if detail else "") for label, detail in options]
         if isinstance(c.get("recommendation"), str) and c["recommendation"].strip():
             lines.append("Recommended: " + cut(c["recommendation"], 200))
         lines += facts
         why = entry["why"] or ("too many options" if len(options) > MAX_BUTTONS else None)
         tail = escape("\nAnswer it in the panel: {}.".format(why)) if why else ""
-        body = escape(pa_phone.clean("\n".join(lines)))
+        rest = escape(pa_phone.clean("\n".join(lines)))
+        context = escape(pa_phone.clean(to_mrkdwn(c.get("context")))) if isinstance(c.get("context"), str) and not pa.is_push(c) else ""
+        room = SECTION_MAX - len(tail) - len(top) - len(rest) - 4  # the blank lines around the context
+        marker = "… (the rest is in the panel)"
+        if len(context) > room:  # the context gives way first, cut at a line end; options and facts stay whole
+            keep = context[:max(0, room - len(marker) - 1)]
+            end = keep.rfind("\n")
+            context = (keep[:end] + "\n" if end > 0 else "") + marker if room >= len(marker) else ""
+        body = top + ("\n\n" + context + "\n" if context else "") + ("\n" + rest if rest else "")
         room = SECTION_MAX - len(tail)
         if len(body) > room:
             body = re.sub(r"&[a-z]*\Z", "", body[:room - 1]) + "…"  # never half an entity
@@ -1625,7 +1648,7 @@ class Listener:
         channel = self.thread_channel(space, thread) if thread else self.linked().get(space)
         if channel and channel != dm:
             head = self.post("To copy, the next message:", channel=channel, thread=thread) if copy else None
-            ts = self.post(text, copy=copy, channel=channel, thread=thread) if head or not copy else None
+            ts = self.post(text if copy else to_mrkdwn(text), copy=copy, channel=channel, thread=thread) if head or not copy else None
             if ts is not None and not thread:
                 self.keep_thread(ts, channel, space, text)
             if ts is not None or self.last_code in TRANSIENT:
@@ -1641,7 +1664,7 @@ class Listener:
             ts = self.post("[{}] to copy, the next message:{}".format(name, note), channel=dm, thread=thread) and \
                 self.post(text, copy=True, channel=dm, thread=thread)
         else:
-            ts = self.post("[{}] {}{}".format(name, text, note), channel=dm, thread=thread)
+            ts = self.post("[{}] {}{}".format(name, to_mrkdwn(text), note), channel=dm, thread=thread)
         if ts and not thread:
             self.keep_thread(ts, dm, space, text)
         return ts

@@ -23,8 +23,8 @@ from test_pa_queue_merge import MBase, review_file  # noqa: E402
 
 LIMITS = "Recorded limits: t-A none; t-B none; t-C none"
 ALLP = "Merge all in order and push"
-CONTEXT_PUSH = "Your answer also pushes the merged commits; the panel shows what it would push, read now."
-CONTEXT_TODAY = "Nothing is pushed: the push card follows."
+CONTEXT_PUSH = "Your answer also pushes the merged commits; the panel shows what it would push."
+CONTEXT_TODAY = "Nothing is pushed yet: a push card follows."
 PERSON_ENV = {"HOME": TEST_ENV["HOME"], "PATH": "/usr/bin:/bin"}
 PANEL_TREE = [{"pid": 31, "comm": "/Users/p/.local/bin/herdr-core", "args": "/Users/p/.local/bin/herdr-core"},
               {"pid": 1, "comm": "/sbin/launchd", "args": "/sbin/launchd"}]
@@ -113,11 +113,9 @@ class A1Card(Base):
         self.assertEqual([o["label"] for o in c["options"]], [ALLP, "Merge up to t-A and push", "Not now"])
         self.assertEqual([o["count"] for o in c["options"]], [2, 1, 0])
         self.assertEqual(c["recommendation"], ALLP)
-        self.assertEqual(c["question"], "Merge 2 queued changes into main of proj, in order, and push main?")
-        self.assertEqual(c["options"][0]["detail"], "Merges t-A, t-B into local main in order, then pushes main to {} as a "
-                                                    "fast-forward of exactly those commits. No force.".format(self.url))
-        self.assertEqual(c["options"][1]["detail"], "Merges t-A into local main in order, then pushes main to {} as a "
-                                                    "fast-forward of exactly those commits. No force.".format(self.url))
+        self.assertEqual(c["question"], "Merge 2 finished changes into main of proj, in order, then push main?")
+        self.assertEqual(c["options"][0]["detail"], 'Merges t-A "T", t-B "T" into main, then pushes main.')
+        self.assertEqual(c["options"][1]["detail"], 'Merges t-A "T" into main, then pushes main.')
         self.assertEqual(c["options"][2]["detail"], "Nothing merges or is pushed.")
         self.assertIn(CONTEXT_PUSH, c["context"])
         self.assertNotIn(CONTEXT_TODAY, c["context"])
@@ -131,7 +129,8 @@ class A1Card(Base):
         self.assertEqual([o["label"] for o in c["options"]], ["Merge all in order", "Merge up to t-A", "Not now"])
         self.assertEqual(c["options"][-1]["detail"], "Nothing merges.")
         self.assertEqual(c["recommendation"], "Merge all in order")
-        self.assertTrue(c["question"].startswith("Merge 2 queued changes into main of proj, in order?"), c["question"])
+        self.assertEqual(c["question"], "Merge 2 finished changes into main of proj, in order?")
+        self.assertEqual(c["options"][0]["detail"], 'Merges t-A "T", t-B "T" into main.')
         self.assertIn(CONTEXT_TODAY, c["context"])
         self.assertNotIn(CONTEXT_PUSH, c["context"])
 
@@ -482,7 +481,7 @@ class A3Run(Base):
         self.assertEqual(res["state"], "refused")
         self.assertIn("local main has commits that are not from this card: 1; a push card lists them", res["message"])
         p = self.card(res["pushCard"])
-        self.assertIn("- {} main README (t <t@example.invalid>) (not from a queued task)".format(hand[:7]), p["context"])
+        self.assertIn("- {} main README (not from a queued task)".format(hand[:7]), p["context"])
 
     def test_a6_2_the_check_shows_the_extra_commit(self):
         hand = self.on_main("README", "by hand\n")

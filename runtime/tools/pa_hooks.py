@@ -2636,33 +2636,33 @@ def merged_word(c):
     return "merged: unknown" if c["merged"] is None else "merged" if c["merged"] else "not merged"
 
 
-def repo_lines(r):
-    head = "{}: branch {}".format(r["name"], r["branch"] or "?")
+def merged_pushed(n, merged, pushed, base=None):
+    """A branch's commits in words: "all merged into main, 2 pushed"; "no commits" for none."""
+    if not n:
+        return "no commits"
+    into = " into {}".format(base) if base else ""
+    m = "merged: unknown" if merged is None else "all merged{}".format(into) if merged == n else "{} of {} merged{}".format(merged, n, into)
+    return "{}, {}".format(m, "all pushed" if pushed == n else "not pushed yet" if not pushed else "{} pushed".format(pushed))
+
+
+def repo_lines(r, named=False):
+    """One repository on a worktree card, as items: its branch with its commits in words, files, uncommitted."""
+    n = r["commitsTotal"]
+    head = "- Branch {}{}".format(r["branch"] or "?", " in " + r["name"] if named else "")
     if r["fork"]:
-        n = r["commitsTotal"]
-        head += ", from {} at {}: {} commit{}, {}, {} pushed".format(
-            r["base"] or "its start", r["fork"], n, "" if n == 1 else "s",
-            "{} merged into {}".format(r["merged"], r["base"]) if r["base"] else "merged: unknown", r["pushed"])
+        head += ": {} commit{}, {}".format(n, "" if n == 1 else "s", merged_pushed(n, r["merged"] if r["base"] else None, r["pushed"], r["base"])) \
+            if n else ": no commits"
     lines = [head]
-    if r["commitsTotal"]:
-        lines.append("  merged and pushed are from local refs; last fetch: {}".format(r.get("fetched") or "never"))
     shown = r["commits"][:CARD_COMMITS]
-    for c in shown:
-        lines.append("  {} {}  ({}, {})".format(c["sha"], cut(c["subject"], SUBJECT), merged_word(c), "pushed" if c["pushed"] else "not pushed"))
-    if r["commitsTotal"] > len(shown):
-        lines.append("  … {} shown, {} more".format(len(shown), r["commitsTotal"] - len(shown)))
+    lines += ["  - {} {}".format(c["sha"], cut(c["subject"], SUBJECT)) for c in shown]
+    if n > len(shown):
+        lines.append("  - … {} shown, {} more".format(len(shown), n - len(shown)))
     if r["filesTotal"]:
-        listed = ["{} (binary)".format(cut_path(f["path"])) if f["added"] is None else
-                  " ".join(x for x in (cut_path(f["path"]), counts(f["added"], f["removed"])) if x) for f in r["files"][:CARD_FILES]]
-        more = r["filesTotal"] - len(listed)
-        lines.append("  Files changed: {} ({}): {}{}".format(r["filesTotal"], counts(r["added"], r["removed"]) or "+0",
-                                                          ", ".join(listed), ", … {} more".format(more) if more > 0 else ""))
-    if r["uncommittedTotal"]:
-        listed = ["{} {}".format(u["status"], cut_path(u["path"])) for u in r["uncommitted"][:CARD_UNCOMMITTED]]
-        more = r["uncommittedTotal"] - len(listed)
-        lines.append("  Uncommitted: {}: {}{}".format(r["uncommittedTotal"], ", ".join(listed), ", … {} more".format(more) if more > 0 else ""))
+        lines.append("- Files changed: {} ({})".format(r["filesTotal"], counts(r["added"], r["removed"]) or "+0"))
+    lines.append("- Uncommitted: {} file{}".format(r["uncommittedTotal"], "" if r["uncommittedTotal"] == 1 else "s")
+                 if r["uncommittedTotal"] else "- Nothing uncommitted.")
     if r["error"]:
-        lines.append("  could not read the changes: {}".format(r["error"]))
+        lines.append("- Could not read the changes: {}".format(r["error"]))
     return lines
 
 
@@ -2701,6 +2701,7 @@ def branch_loss(desc, facts):
 
 
 def deleting_text(facts, loss=None):
+    """What deleting does to the branch and to anything not saved elsewhere, in one sentence."""
     loses_commits = facts.get("removesBranches") and facts.get("unpushed", 0) > 0
     n = facts.get("uncommitted", 0)
     lost = "; the {} uncommitted files are DISCARDED".format(n) if n else ""
@@ -2708,41 +2709,46 @@ def deleting_text(facts, loss=None):
         said = ("; whether every commit is merged or pushed is unknown" if loss["lost"] is None else
                 "; {} commits ({}) are neither merged nor on a remote and would be LOST".format(loss["lost"], ", ".join(loss["lostIn"]))
                 if loss["lost"] else "; all their commits are merged or pushed")
-        return "Deleting also deletes its branches ({}){}{}.".format(facts.get("branch"), said, lost)
+        return "Its branches ({}) are deleted too{}{}.".format(facts.get("branch"), said, lost)
     if facts.get("removesBranches"):
-        return "Deleting also deletes its branches ({}){}{}.".format(
+        return "Its branches ({}) are deleted too{}{}.".format(
             facts.get("branch"), "; the commits that are on no remote would be LOST" if loses_commits else "", lost)
     holder = facts.get("holderNote") or ""
-    return "Deleting: the branch {} is deleted when every commit is merged and pushed, else kept with its commits{}.{}".format(
+    return "The branch {} is deleted when every commit is merged and pushed, else kept with its commits{}.{}".format(
         facts.get("branch"), lost or "; nothing uncommitted is lost", holder)
 
 
-def card_context(desc, row, facts, gone, extra=(), md_file="WORKTREE.md"):
-    """The card's context: one fact per line, at most CONTEXT_MAX characters (spec 4.5). extra: lines after the
-    Tasks line (the job, rule (b)); md_file: the evidence file with the full list."""
-    loss = branch_loss(desc, facts)
-    lines = ["{} ({})".format(row["path"], desc.get("kind") or facts.get("kind") or "git worktree"),
-             "Tasks: " + ", ".join('{} "{}" ({})'.format(t["id"], cut(t["title"], 60), t["state"]) for t in desc["tasks"])] + list(extra)
+def card_context(desc, row, facts, extra=(), md_file="WORKTREE.md"):
+    """The card's context in the card text convention, at most CONTEXT_MAX characters (spec 4.5): what the task is
+    and whether anything is lost, the worktree as items, what deleting does. extra: items after the folder (the job,
+    rule (b)); md_file: the evidence file with the full lists (files, fork commits, workers)."""
+    loss, dirty = card_loss(desc, facts)
+    kind = desc.get("kind") or facts.get("kind") or "git worktree"
+    states = "; ".join('{} "{}" is {}'.format(t["id"], cut(t["title"], 60), t["state"]) for t in desc["tasks"])
+    lines = ["{}. {}".format(states, "Deleting loses something: see below." if dirty else "Nothing is lost if you delete it."), "",
+             "- Folder: {}{}".format(row["path"], "" if kind == "git worktree" else " ({})".format(kind))]
+    lines += ["- " + x for x in extra]
     if desc.get("error"):
-        lines.append("could not read the changes: {}".format(desc["error"]))
+        lines.append("- Could not read the changes: {}".format(desc["error"]))
     if desc.get("note") or desc.get("error"):
-        lines += [desc["note"]] if desc.get("note") else []
-        lines.append("Uncommitted files: {}. Commits not on any remote: {}.".format(facts.get("uncommitted", 0), facts.get("unpushed", 0)))
+        lines += ["- " + desc["note"]] if desc.get("note") else []
+        lines.append("- Uncommitted files: {}. Commits not on any remote: {}.".format(facts.get("uncommitted", 0), facts.get("unpushed", 0)))
     changed = [(i, r) for i, r in enumerate(desc["repos"]) if not unchanged(r)]
     for i, r in changed[:CARD_REPOS]:
-        lines += repo_lines(r)
+        lines += repo_lines(r, len(desc["repos"]) > 1)
         if loss and i in loss["lines"]:
-            lines.append(loss["lines"][i])
+            lines.append("  - " + loss["lines"][i].strip())
     more = max(0, len(changed) - CARD_REPOS) + len(desc.get("notDescribed") or [])
     if more:
-        lines.append("… and {} more repositories ({})".format(more, md_file))
+        lines.append("- … and {} more repositories ({})".format(more, md_file))
     still = [r["name"] for r in desc["repos"] if unchanged(r)]
     if still:
-        lines.append("Unchanged: " + ", ".join(still))
-    lines += ["Workers: " + gone, "No other terminal is working in it.", deleting_text(facts, loss), "Full list: " + md_file]
+        lines.append("- Unchanged: " + ", ".join(still))
+    lines += ["- No worker or terminal is working in it.", "", "Deleting removes the folder. " + deleting_text(facts, loss), "",
+              "Details: " + md_file]
     text = "\n".join(lines)
     if len(text) > CONTEXT_MAX:
-        tail_ = "… (full list in {})".format(md_file)
+        tail_ = "… (the rest is in {})".format(md_file)
         keep = text[:CONTEXT_MAX - len(tail_) - 1]
         text = (keep[:keep.rfind("\n")] if "\n" in keep else keep) + "\n" + tail_
     return text
@@ -3211,12 +3217,12 @@ def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=N
     pa.write_card(directory, path, dict(carry, **{
         "id": cid, "task": task, "worktree": row["path"], "branch": facts.get("branch") or None, "job": job, "main": main,
         "rule": rule, "tasks": row_tasks(row),
-        "question": "Delete the worktree for {}{}?".format(titles, ", job {}".format(clean(job)) if named else ""),
-        "context": card_context(desc, row, facts, gone, extra, md_file),
+        "question": "Delete the finished worktree of {}{}?".format(titles, ", job {}".format(clean(job)) if named else ""),
+        "context": card_context(desc, row, facts, extra, md_file),
         "evidence": evidence,
         "changes": card_changes(desc),
-        "options": [{"label": "Delete", "detail": "Remove the {}{}.{}".format(facts.get("kind", "worktree folder"),
-                     " with everything listed above that is not saved elsewhere" if dirty else "", squash)},
+        "options": [{"label": "Delete", "detail": "The folder goes{}.{}".format(
+                     "; with it, everything listed above that is not saved elsewhere" if dirty else "", squash)},
                     {"label": "Keep", "detail": "Leave the worktree. It will not be asked about again."}],
         "recommendation": "Keep" if dirty else "Delete", "status": "open", "answer": None, "note": None,
         "snapshot": card_snapshot(facts, desc),
@@ -3405,40 +3411,42 @@ def worktree_item(directory, cand, profile, on_card):
     return item, worktree_md(desc, row, facts, gone, on_card, extra)
 
 
-def worktree_line(item):
-    """One worktree on a batch card: task, job, branch, commits (merged, pushed), uncommitted, and what deleting costs."""
+def worktree_line(item, title=""):
+    """One worktree on a batch card, as an item: task, title, job, branch, its commits in words, what deleting costs;
+    the person's earlier words on it as items under it."""
     c = item.get("counts") or {}
     n = c.get("commits", 0)
-    parts = ["{} {}".format(clean(item.get("task")), cut(clean(item.get("job")), 40)), cut(clean(item.get("branch") or "?"), 60),
-             "{} commit{}, {} merged, {} pushed".format(n, "" if n == 1 else "s", c.get("merged", 0), c.get("pushed", 0)),
-             "{} uncommitted".format(c["uncommitted"]) if c.get("uncommitted") else "clean"]
+    named = "" if item.get("main") and item.get("job") == "main" else ", job " + cut(clean(item.get("job")), 40)
+    line = '- {} "{}"{}: branch {}, {}{}'.format(
+        clean(item.get("task")), cut(clean(title), 60), named, cut(clean(item.get("branch") or "?"), 60),
+        "{} commit{}, ".format(n, "" if n == 1 else "s") if n else "", merged_pushed(n, c.get("merged", 0), c.get("pushed", 0)))
     if item.get("cost"):
-        parts.append(clean(item["cost"]))
-    lines = ["  " + cut(" · ".join(parts), BATCH_LINE)]
+        line += "; " + clean(item["cost"])
+    lines = [cut(line, BATCH_LINE)]
     for h in item.get("held") or []:  # the person's earlier words on this worktree, each hold on its own line
         said = ["{!r}".format(clean(h["answer"]))] if h.get("answer") is not None else []
         if h.get("note"):
             said.append('note "{}"'.format(clean(h["note"])))
-        lines.append("    " + cut("you said before, on card {}: {}".format(clean(h.get("card")), ", ".join(said)), HELD_LINE))
+        lines.append("  - " + cut("You said before, on card {}: {}".format(clean(h.get("card")), ", ".join(said)), HELD_LINE))
     return "\n".join(lines)
 
 
-def worktrees_card_text(items, total):
+def worktrees_card_text(items, total, titles=None):
     """(shown, context) of a batch card: the first items that fit BATCH_MAX and BATCH_CONTEXT_MAX, grouped by whether
-    deleting loses something; `total` candidates in all, the rest named as waiting."""
+    deleting loses something; `total` candidates in all, the rest named as waiting. titles: {task: title}."""
+    titles = titles or {}
+
     def text(shown):
         n, more = len(shown), total - len(shown)
-        lines = ["{} worktrees whose jobs are over. Deleting removes each folder; a branch is deleted when every commit is merged "
-                 "and pushed, else kept, unless a line says otherwise. "
-                 "Files git ignores are not counted.".format(n)]
+        lines = ["{} worktrees whose tasks are finished.".format(n)]
         kept, lossy = [i for i in shown if i["lossless"]], [i for i in shown if not i["lossless"]]
-        if kept:
-            lines += ["Nothing is lost ({}):".format(len(kept))] + [worktree_line(i) for i in kept]
-        if lossy:
-            lines += ["Deleting loses something ({}):".format(len(lossy))] + [worktree_line(i) for i in lossy]
+        for head, group in (("Nothing is lost if you delete these ({}):", kept), ("Deleting these loses something ({}):", lossy)):
+            if group:
+                lines += ["", head.format(len(group))] + [worktree_line(i, titles.get(i.get("task"), "")) for i in group]
         if more:
-            lines.append("… and {} more wait for the next card, once this one is answered".format(more))
-        lines.append("Each worktree's full list: WORKTREE*.md in its task's evidence folder.")
+            lines += ["", "… and {} more wait for the next card, once this one is answered.".format(more)]
+        lines += ["", "Deleting removes each folder; a branch goes only when all its commits are merged and pushed. "
+                      "Files git ignores are not counted.", "", "Details: WORKTREE*.md in each task's evidence folder."]
         return "\n".join(lines)
     shown = list(items[:BATCH_MAX])
     while len(shown) > 2 and len(text(shown)) > BATCH_CONTEXT_MAX:
@@ -3453,14 +3461,14 @@ def batch_options(shown):
     options = []
     if k and m:
         options.append({"label": "Delete the {} where nothing is lost".format(k), "scope": "lossless",
-                        "detail": "Remove the {} listed under Nothing is lost. The {} under Deleting loses something stay, and the "
-                                  "next card asks about them again.".format(k, m)})
+                        "detail": "The {} where nothing is lost are deleted. The {} that lose something stay; the next card "
+                                  "asks about them again.".format(k, m)})
     options.append({"label": "Delete all {}".format(n), "scope": "all",
-                    "detail": "Remove every worktree listed above{}.".format(
-                        ", including the {} listed under Deleting loses something: their uncommitted files and unpushed commits "
-                        "are lost".format(m) if m else "")})
+                    "detail": "Every worktree listed is deleted{}.".format(
+                        ", including the {} that lose something: their uncommitted files and unpushed commits are gone".format(m)
+                        if m else "")})
     options.append({"label": "Keep all {}".format(n), "scope": "keep",
-                    "detail": "Leave them all. None of them is asked about again."})
+                    "detail": "They all stay. None of them is asked about again."})
     # Option 1 when shown, else Delete all; Keep all when every one loses something (as a single card recommends Keep).
     return options, options[0]["label"] if k else options[-1]["label"]
 
@@ -3476,7 +3484,8 @@ def open_worktrees_card(directory, candidates, profile, old=None, listing=None):
     holds = worktree_holds(directory, listing)
     for (item, _text), c in zip(built, ordered):
         item["held"] = item_held(holds, c["row"])  # every hold's words, under the worktree they hold (round 6)
-    shown, context = worktrees_card_text([b[0] for b in built], len(ordered))
+    shown, context = worktrees_card_text([b[0] for b in built], len(ordered),
+                                         {c["owner"][0]: c["row"]["titles"].get(c["owner"][0], "") for c in ordered})
     for (item, text_), c in zip(built[:len(shown)], ordered):
         try:
             pa.write_text(os.path.join(directory, "evidence", item["task"], item["md"]), text_)
@@ -3784,16 +3793,17 @@ def unrecorded_card(card_id, scan, old=None):
     """The card that lists the worktrees no task records: Record as guessed or Leave them alone; no Delete option and no
     `worktree` field, so neither pa-worktree remove nor the panel's worktree path can take it (AC4.2)."""
     items = scan["items"]
-    lines = []
-    for folder in dict.fromkeys(i["folder"] for i in items):
-        lines.append("Worktrees under {} that no task records. Nothing on this card deletes anything.".format(clean(folder)))
-        for i in (i for i in items if i["folder"] == folder):
-            lines.append("{} ({}): branch {}, {} commits ({} merged, {} pushed), {} uncommitted; terminals in it: {}; guess: {}, job {}".format(
-                clean(i["path"]), i["kind"], i["branch"], i["commits"], i["merged"], i["pushed"],
-                "unknown" if i["uncommitted"] is None else i["uncommitted"], ", ".join(clean(t) for t in i["terminals"]) or "none",
-                clean(i["guess"]), clean(i["job"])))
+    lines = ["These worktree folders belong to no task the agent knows of. Nothing on this card deletes anything.", ""]
+    for i in items:
+        n = i["commits"]
+        lines.append("- {}: branch {}, {}{}, {}; looks like {}, job {}".format(
+            clean(i["path"]), i["branch"], "{} commit{} ".format(n, "" if n == 1 else "s") if n else "",
+            "({})".format(merged_pushed(n, i["merged"], i["pushed"])) if n else "no commits",
+            "uncommitted files unknown" if i["uncommitted"] is None else "{} uncommitted".format(i["uncommitted"]) if i["uncommitted"]
+            else "nothing uncommitted", clean(i["guess"]), clean(i["job"])))
     if scan["more"]:
-        lines.append("… and {} more (more than {}; listed on the next card)".format(len(scan["more"]), UNRECORDED_CAP))
+        lines.append("- … and {} more (more than {}; listed on the next card)".format(len(scan["more"]), UNRECORDED_CAP))
+    lines.append("")
     first = clean(items[0]["name"])
     lines.append('In the note you can say per folder: "{0}: {1}" or "{0}: leave".'.format(first, clean(items[0]["guess"])))
     card = {"id": card_id, "task": None, "kind": "unrecorded-worktrees", "paths": [i["path"] for i in items],
@@ -5974,7 +5984,7 @@ def leftovers_card_text(listed, held):
     """(the workers on the card, its context). A card holds only the workers whose lines it shows in full:
     at most LEFTOVERS_PER_CARD, and no more than fit in CONTEXT_MAX with the header and the footer. The
     panel shows the whole context, so what "Close all listed" can close is exactly what the person saw."""
-    header = "Workers recorded before one-worker-per-job, listed by `pa-worker close --leftovers`. Nothing has been closed."
+    header = "Workers from before the one-worker-per-job change. Nothing is closed yet."
     held_line = ("Not listed (the agent closes them later, after their reports): " + ", ".join(
         "{} ({})".format(h["address"], h["why"]) for h in held)) if held else ""
     held_line = cut(held_line, 400)
@@ -6051,10 +6061,9 @@ def close_leftovers(directory, agent, profile, dry_run):
                 "id": card_id, "kind": "leftovers", "task": None,
                 "question": "Close the {} worker(s) left from before one-worker-per-job that are listed here?".format(len(on_card)),
                 "context": context,
-                "options": [{"label": CLOSE_ALL, "detail": "The agent closes each worker listed here with `pa-worker close --card {}`. It skips "
-                             "one marked keep (tell the agent \"keep tNN\" first), and one that is working, blocked, has uncommitted files, or "
-                             "became active or changed since this card. Leave the note empty: a note means nothing on this card is closed. "
-                             "Worktrees, branches, tasks and evidence stay.".format(card_id)},
+                "options": [{"label": CLOSE_ALL, "detail": "The listed workers are closed. One marked keep, working, waiting, with uncommitted "
+                             "files or changed since this card is left open. Their worktrees, branches, tasks and evidence stay. Leave the "
+                             "note empty: a note closes nothing."},
                             {"label": CLOSE_NONE, "detail": "Leave them. The agent closes each later, once it has read its report."}],
                 "evidence": [], "recommendation": None, "status": "open", "answer": None, "note": None,
                 "workers": on_card, "more": len(listed) - len(on_card), "notListed": held, "created": pa.now(), "answered": None}))

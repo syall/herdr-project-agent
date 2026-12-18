@@ -29,6 +29,7 @@ import { WorkerPane } from "./worker.js";
 import { PushCards, isPush, shownOnly, PUSH, pushOptions, runsLabel, RUN_TIMEOUT, GRACE } from "./push.js";
 import { CostsPane } from "./costs.js";
 import { Copier, sel } from "./copy.js";
+import { cardBlocks, cardLinks } from "./cardtext.js";
 import { tick, cadence, holdReason, setSchedule, requestPass, PRESETS, MIN_MINUTES } from "./timer.js";
 import { Awake } from "./awake.js";
 import { Reconnect, EVERY as RECONNECT_EVERY } from "./reconnect.js";
@@ -36,6 +37,7 @@ import { Reconnect, EVERY as RECONNECT_EVERY } from "./reconnect.js";
 // t-145: the active states, in the order the profile line counts them (never parked or done).
 const ACTIVE = ["needs-decision", "in-progress", "investigating", "review", "queued"];
 const FINISHED_SHOWN = 10; // t-145: finished decisions and done tasks drawn before their Archived (n) row
+const BULLETS = ["•", "◦", "▪"]; // a card item's mark by depth
 // t-157: a finished heading's counts: "10 shown · 190 archived", then " · 164 older not loaded" (cards the list left out).
 const finishedCounts = (shown, archived, notLoaded = 0) => `${shown} shown${archived > 0 ? ` · ${archived} archived` : ""}${notLoaded > 0 ? ` · ${notLoaded} older not loaded` : ""}`;
 const TASK_FOCUS = ["head", "top", "up", "down", "bottom", "next"]; // t-142: a task head's focus handles (wantTaskFocus)
@@ -1602,6 +1604,18 @@ export default class ProjectAgent extends View {
     ].join("\n");
   }
 
+  // Card text as rows (cardtext.js): a break is a gap, an item or numbered item has its mark in a fixed column with
+  // its text wrapping under itself, depth indents. `selId`: each row selectable as `<selId>-<i>`; null inside a
+  // clickable row (an option), where text is never selectable.
+  blocks(t, text, selId) {
+    const shown = (b, i) => (selId ? sel(`${selId}-${i}`, b.text) : b.text);
+    return v_flex().gap(2).children(cardBlocks(text).map((b, i) => b.kind === "break" ? div().h(6)
+      : b.kind === "item" || b.kind === "num" ? h_flex().items_start().text_size(12).text_color(t.muted).when(b.depth > 0, (d) => d.pl(12 * b.depth))
+        .child(div().flex_none().w(b.kind === "num" ? 24 : 14).child(b.kind === "num" ? `${b.mark}.` : BULLETS[b.depth]))
+        .child(div().flex_1().min_w(0).child(shown(b, i)))
+      : div().text_size(12).text_color(t.muted).when(b.depth > 0, (d) => d.pl(12 * b.depth)).child(shown(b, i))));
+  }
+
   card(t, entry, space) {
     let c = entry.card;
     if (!c) {
@@ -1651,11 +1665,12 @@ export default class ProjectAgent extends View {
       .child(div().text_size(13).font_semibold().text_color(t.foreground).child(sel(`sel-q-${entry.id}`, String(c.question))))
       // A push card: the facts pa-push-main check read now, never the card file's context (push.js).
       .when(push, (el) => el.child(this.push.block(t, space, entry, (_e, cx) => { this.push.check(space, entry, cx); cx.notify(); }, (_e, cx) => { this.push.leave(space.id); this.view = "decisions"; cx.notify(); }, pushLines)))
-      // The context, one row per line; a line that starts with two spaces is indented (a worktree card's details).
+      // The context, one row per line in the card text convention (cardtext.js): paragraphs, items, indented lines.
       // Selectable (t-026): the question, the context rows and the closing lines below; never the option rows.
       .when(!push && Boolean(c.context) && !String(c.context).includes("\n"), (el) => el.child(div().text_size(12).text_color(t.muted).child(sel(`sel-ctx-${entry.id}`, String(c.context)))))
-      .when(!push && String(c.context ?? "").includes("\n"), (el) => el.child(v_flex().gap(2).children(String(c.context).split("\n").map((line, i) =>
-        div().text_size(12).text_color(t.muted).when(line.startsWith("  "), (d) => d.pl(12)).child(sel(`sel-ctx-${entry.id}-${i}`, line.startsWith("  ") ? line.trimStart() : line))))))
+      .when(!push && String(c.context ?? "").includes("\n"), (el) => el.child(this.blocks(t, String(c.context), `sel-ctx-${entry.id}`)))
+      .when(!push && cardLinks(c).length > 0, (el) => el.child(h_flex().flex_wrap().gap(6).children(cardLinks(c).map((url, i) =>
+        div().id(`card-link-${entry.id}-${i}`).flex_none().text_size(11.5).text_color(t.accent).cursor_pointer().on_click((_e, cx) => this.openLink(url, cx)).child(`${url} ↗`)))))
       .when(Boolean(task), (el) => el.children(this.actions(t, task, space)))
       .children([...listed, ...(open ? [[{ label: OTHER, detail: otherDetail }, "other"]] : [])].map(([o, i]) => {
         // The Other row (t-046) is drawn only while the card is open, and is never the recommended one.
@@ -1671,7 +1686,8 @@ export default class ProjectAgent extends View {
           }))
           .when(open, (el) => el.child(div().flex_none().size(12).rounded(6).border(1).border_color(chosen ? t.accent : t.input).bg(chosen ? t.accent : t.background)))
           .child(div().flex_none().min_w(18).text_size(12.5).font_semibold().text_color(t.foreground).child(String(o.label)))
-          .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).child(String(o.detail ?? "")))
+          .child(String(o.detail ?? "").includes("\n") ? this.blocks(t, String(o.detail), null).flex_1().min_w(0)
+            : div().flex_1().min_w(0).text_size(12).text_color(t.muted).child(String(o.detail ?? "")))
           .when(recommended, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("recommended")));
       }))
       .when(open && !pushAnswered && Boolean(this.notes[noteKey(space.id, entry.id)]), (el) => el.child(Input.new(this.notes[noteKey(space.id, entry.id)]).h(30).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground))

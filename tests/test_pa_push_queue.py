@@ -105,8 +105,10 @@ class P1Labels(Queued):
         c = self.card(CARD)
         rows = [(x["sha"], x.get("queueTask"), x.get("queueJob")) for x in c["push"]["commits"]]
         self.assertEqual(rows, [(self.b1, TASK, None), (self.a1, TASK_A, None)])
-        self.assertIn("- {} work of A (t <t@example.invalid>) (from t-A)".format(self.a1[:7]), c["context"])
-        self.assertIn("- {} task work (t <t@example.invalid>) (from t-1)".format(self.b1[:7]), c["context"])
+        lines = c["context"].split("\n")
+        self.assertIn("- {} work of A".format(self.a1[:7]), lines)
+        self.assertIn("- {} task work".format(self.b1[:7]), lines)
+        self.assertEqual([l for l in lines if l.startswith("- From: ")], ["- From: t-A \"A\" (1 commit)", "- From: t-1 \"T\" (1 commit)"])
         self.assertNotIn("not from this task", c["context"])
 
     def test_p1b_without_queue_json_the_card_is_as_before(self):
@@ -120,16 +122,17 @@ class P1Labels(Queued):
             self.assertEqual(set(x), {"sha", "subject", "author", "fromTask"})
         self.assertNotIn("replaces", p)
         self.assertNotIn("batch", p)
-        lines = ["Repository: {}".format(self.main),
-                 "Push to: {} branch main (on your push allowlist). The remote main is at {} now.".format(self.url, self.m0[:7]),
-                 "Local main is at {}; this card fast-forwards it to {} first.".format(self.m0[:7], self.b1[:7]),
-                 "Gated commit: {} on t-1-x (pa-gate review passed at {}).".format(self.b1[:7], p["gateAt"]),
-                 "Commits to push (2):",
-                 "- {} task work (t <t@example.invalid>)".format(self.b1[:7]),
-                 "- {} work of A (t <t@example.invalid>) (not from this task)".format(self.a1[:7])]
+        lines = ["These commits are merged into local main and passed their checks. Pushing publishes them to the remote.", "",
+                 "- Repository: {}".format(self.main),
+                 "- Remote main moves from {} to {}, a fast-forward, no force.".format(self.m0[:7], self.b1[:7]),
+                 "- Local main moves from {} to {} first, a fast-forward.".format(self.m0[:7], self.b1[:7]),
+                 '- From: t-1 "T"', "",
+                 "Commits (2):",
+                 "- {} task work".format(self.b1[:7]),
+                 "- {} work of A (not from this task)".format(self.a1[:7]), ""]
         got = c["context"].split("\n")  # origin's URL is the allowlist URL here: no origin note
         self.assertEqual(got[:len(lines)], lines)
-        self.assertTrue(got[len(lines)].startswith("Will run: "))
+        self.assertTrue(got[len(lines)].startswith("Runs: "))
         self.assertEqual(got[len(lines) + 1:], ["The panel checks every fact again when you look, and the push runs only when you answer Push."])
 
     def test_p2_one_line_per_merged_entry_in_merge_order(self):
@@ -139,11 +142,9 @@ class P1Labels(Queued):
         self.assertEqual(code, 0, err)
         c = self.card(CARD)
         lines = c["context"].split("\n")
-        head = lines.index("Merged into local main by the queue (2), in merge order:")
-        self.assertEqual(lines[head + 1:head + 3], [
-            "- t-A: 1 commit, tip {}, suite passed on tree {}".format(self.a1[:7], tree[:7]),
-            "- t-1: 1 commit, tip {}".format(self.b1[:7])])
-        self.assertLess(head, lines.index("Commits to push (2):"))
+        head = lines.index('- From: t-A "A" (1 commit)')
+        self.assertEqual(lines[head + 1], '- From: t-1 "T" (1 commit)')
+        self.assertLess(head, lines.index("Commits (2):"))
         self.assertEqual([(b["task"], b["count"], b["tip"]) for b in c["push"]["batch"]], [(TASK_A, 1, self.a1), (TASK, 1, self.b1)])
 
     def test_p2b_an_entry_already_pushed_gets_no_line(self):
@@ -156,8 +157,8 @@ class P1Labels(Queued):
         code, _o, err = self.plan_for(TASK)
         self.assertEqual(code, 0, err)
         c = self.card(CARD)
-        self.assertIn("Merged into local main by the queue (1), in merge order:", c["context"])
-        self.assertNotIn("- t-A:", c["context"])
+        self.assertIn('- From: t-1 "T" (1 commit)', c["context"].split("\n"))
+        self.assertNotIn("- From: t-A", c["context"])
         self.assertEqual([b["task"] for b in c["push"]["batch"]], [TASK])
 
 
@@ -170,7 +171,7 @@ class P1HandCommit(Queued):
         self.assertEqual(code, 0, err)
         c = self.card(CARD)
         self.assertEqual([x.get("queueTask") for x in c["push"]["commits"]], [TASK, TASK_A, None])
-        self.assertIn("- {} by hand on main (t <t@example.invalid>) (not from a queued task)".format(self.hand[:7]), c["context"])
+        self.assertIn("- {} by hand on main (not from a queued task)".format(self.hand[:7]), c["context"])
 
 
 # ---- P3: one push card for several merges --------------------------------------------------------

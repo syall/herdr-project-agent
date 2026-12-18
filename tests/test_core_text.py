@@ -273,8 +273,8 @@ class Orchestrator(unittest.TestCase):
 
     def test_t017_r1_merge_card_limits(self):  # AC1.3, G6
         cards = flat(self.raw[self.raw.index("## Decision cards"):self.raw.index("## Workers")])
-        self.assertIn("The card that asks to publish or merge lists the Recorded limits (Rounds), one line each.",
-                      cards)
+        self.assertIn("The card that asks to publish or merge lists the Recorded limits (Rounds) in words, one `- ` item "
+                      "each, and links each change request it covers.", cards)
         self.assertNotIn("merge card", self.text)  # J1 fix M2
 
     def test_t017_r5_scope(self):  # AC5.1-5.3
@@ -369,7 +369,8 @@ class Orchestrator(unittest.TestCase):
 
     def test_t017_j8_commit_and_approval(self):  # RL-E, 7b F2
         cards = flat(self.raw[self.raw.index("## Decision cards"):self.raw.index("## Workers")])
-        self.assertIn("The card that asks to publish or merge lists the Recorded limits (Rounds), one line each. A "
+        self.assertIn("The card that asks to publish or merge lists the Recorded limits (Rounds) in words, one `- ` item each, and "
+                      "links each change request it covers. A "
                       "commit after the last check needs a recheck before that "
                       "card. The person's approval on that card is for the commit the gate recorded: if anything is "
                       "committed after it, the approval no longer stands and the card is asked again. Set the task",
@@ -377,8 +378,8 @@ class Orchestrator(unittest.TestCase):
 
     def test_t017_j8_push_card_only_by_tool(self):  # 7b RL2
         cards = flat(self.raw[self.raw.index("## Decision cards"):self.raw.index("## Workers")])
-        self.assertIn("touching production. Write `decisions/<id>.json` (never a push card: only `pa-push-main plan` "
-                      "writes one): ```json", cards)
+        self.assertIn("touching production. Write `decisions/<id>.json` in the shape `writing.md` gives (never a push card: "
+                      "only `pa-push-main plan` writes one), then run `pa-doctor --card <id>`.", cards)
 
     def test_t017_j8_high_full_before_card(self):  # RL-A
         self.assertIn("High tier: the check right before the first card that asks to publish or merge is full. "
@@ -1872,7 +1873,8 @@ class T218DoneWhen(unittest.TestCase):  # a definition of done the checks judge 
         self.assertIn("anything else real a Recorded limit (listed in the merge report and next check's handoff)",
                       self.rounds())
         orch = flat(self.orch_raw)
-        self.assertIn("The card that asks to publish or merge lists the Recorded limits (Rounds), one line each.", orch)
+        self.assertIn("The card that asks to publish or merge lists the Recorded limits (Rounds) in words, one `- ` item each, "
+                      "and links each change request it covers.", orch)
         self.assertIn("its one-line report lists the Recorded limits (Rounds).", orch)
         self.assertIn("which lists the Recorded limits (for high tier", flat(ref("push.md")))
         self.assertIn("(decision card: it lists the Recorded limits)", self.sdlc)
@@ -1946,7 +1948,8 @@ class CommitAndCommentText(unittest.TestCase):
 REFERENCE = {"push.md": "a repository on the person's push allowlist",
              "worktrees.md": "a worktree card",
              "task-order.md": "`taskOrder`",
-             "phone.md": "a message channel"}
+             "phone.md": "a message channel",
+             "writing.md": "a card or a message to the person"}
 # Line caps on the always-loaded core files (DECISIONS D2 for worker.md).
 CORE_CAPS = {"orchestrator.md": 489, "worker.md": 151, "sdlc.md": 50}
 STOP_PHRASES = ("confidence is below high", "Start nothing else until asked", "open a card with \"New task\"",
@@ -2102,6 +2105,27 @@ class CoreReview(unittest.TestCase):  # the core decides, stops only on the floo
     def test_r6_reference_is_generic(self):
         for name in REFERENCE:
             self.assertIsNone(re.search(r"/Users/|/home/|\bsp[0-9a-f]{32}\b", ref(name)), name)
+
+    def test_plain_words_rule_always_loaded(self):  # t-226 R1
+        cards = part(self.orch_raw, "## Decision cards", "## Rules")
+        for words in ("Write to the person in plain words they can read cold: chat replies, Slack messages, finished-task "
+                      "lines and cards alike.",
+                      "An id (task, card, change request, worker, finding, job, question, requirement, commit) never stands "
+                      "alone: say what it is in words next to it (`t-216, the pa-phone guard`) or leave it out, and a change "
+                      "request always comes with its link.",
+                      "Read `reference/writing.md` once per session before your first reply"):
+            self.assertIn(words, cards)
+        self.assertNotIn("```json", cards)
+
+    def test_writing_reference_holds_the_card_shape(self):  # t-226 R2
+        text = ref("writing.md")
+        self.assertIn('{ "id": "d-007", "task": "t-003", "question": "...",\n  "context": "short summary, with paths to the '
+                      'evidence",\n  "options": [ { "label": "A", "detail": "..." }, { "label": "B", "detail": "..." } ],\n  '
+                      '"evidence": [ "spec.md" ],\n  "recommendation": "A", "status": "open", "answer": null, "note": null,\n  '
+                      '"created": "<UTC time>", "answered": null }', text)
+        for words in ("Known limits you accept with this:", "I recommend <label>: <one-line reason>.", "`pa-doctor --card <id>`",
+                      "(CR-1001: https://reviews.example.com/CR-1001)"):
+            self.assertIn(words, text)
 
     def test_task_order_trigger_names_start_next(self):
         line = next(s for s in sentences(self.orch_raw) if "`reference/task-order.md`" in s)

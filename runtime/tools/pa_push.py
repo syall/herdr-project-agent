@@ -56,6 +56,9 @@ if __name__ == "__main__":  # run as pa-push-main: pa_queue's import finds this 
     sys.modules.setdefault("pa_push", sys.modules[__name__])
 import pa  # noqa: E402
 import pa_hooks  # noqa: E402
+if os.path.dirname(os.path.realpath(__file__)) not in sys.path:  # loaded by file path (the tests): pa_reviews is beside it
+    sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+import pa_reviews  # noqa: E402
 
 ALLOW_FILE = "push-allow.json"
 MAX_REPOS = 50
@@ -1623,46 +1626,72 @@ def check_card(directory, space, card_id, env, ancs):
     return report
 
 
-def card_context(push, facts, entry, replaced=None):
-    """The card's context, written by the tool from what it read (never by an agent). replaced: the open card this
-    one replaces (t-052 J5)."""
+def task_words(task_id, job, tasks):
+    """A task as a person reads it: `t-1 "Its title", job j` (the title from the ledger, when it has one)."""
+    title = (tasks.get(task_id) or {}).get("title")
+    return "{}{}{}".format(task_id, ' "{}"'.format(pa_hooks.cut(pa_hooks.clean(title), 60)) if isinstance(title, str) and title else "",
+                           ", job " + job if job and job != "main" else "")
+
+
+def review_refs(directory, task):
+    """The change requests a task names, each `Change request <id>: <url>`."""
+    return ["{}: {}".format(l["label"], l["url"]) for l in review_links(directory, task)]
+
+
+def review_links(directory, task):
+    """The change requests a task names, each {label: `Change request <id>`, url}, read as the Reviews section reads
+    them (the profile's reviewLinks); one with no link is left out."""
+    out = []
+    agent = pa.read_json_safe(os.path.join(directory, "agent.json")) or {}
+    try:
+        profile = pa.load_profile(agent.get("profile") if isinstance(agent.get("profile"), str) else None)
+    except (pa.Problem, OSError, ValueError):
+        profile = {}
+    links = pa_reviews.review_links(profile)
+    for ref in pa_reviews.task_refs(task) if isinstance(task, dict) else ():
+        got = pa_reviews.parse(ref, links)
+        link = got and got[2] and {"label": "Change request " + got[0], "url": got[2]}
+        if link and link not in out:
+            out.append(link)
+    return out
+
+
+def card_context(push, facts, entry, replaced=None, directory=None):
+    """The card's context, written by the tool from what it read (never by an agent), in the card text convention.
+    replaced: the open card this one replaces; directory: the space, for task titles and change requests."""
     branch, c7 = push["branch"], short(push["commit"])
-    lines = ["Repository: {}".format(push["path"]),
-             "Push to: {} branch {} (on your push allowlist{}). The remote {} is at {} now.".format(
-                 push["url"], branch, ": " + pa_hooks.clean(entry["note"]) if entry.get("note") else "", branch, short(push["remoteBefore"])),
-             "Local {} is at {}; {}.".format(branch, short(push["localBefore"]),
-                                             "this card fast-forwards it to {} first".format(c7) if push["merge"] else "it is the gated commit"),
-             "Gated commit: {} on {} (pa-gate review passed at {}).".format(c7, push["taskBranch"], push["gateAt"])]
+    tasks = {t.get("id"): t for t in pa.all_tasks(directory)} if directory else {}
+    lines = ["These commits are merged into local {} and passed their checks. Pushing publishes them to the remote.".format(branch), "",
+             "- Repository: {}".format(push["path"]),
+             "- Remote {} moves from {} to {}, a fast-forward, no force.".format(branch, short(push["remoteBefore"]), c7)]
+    if push["merge"]:
+        lines.append("- Local {} moves from {} to {} first, a fast-forward.".format(branch, short(push["localBefore"]), c7))
+    if entry.get("note"):
+        lines.append("- Your push allowlist says: {}".format(pa_hooks.clean(entry["note"])))
+    froms = [(b["task"], b.get("job"), b["count"]) for b in push.get("batch") or []] or [(push["task"], push.get("job"), None)]
+    for task, job, n in froms:
+        lines.append("- From: {}{}".format(task_words(task, job, tasks), " ({} commit{})".format(n, "" if n == 1 else "s") if n else ""))
+        lines += ["  - " + r for r in (review_refs(directory, tasks.get(task)) if directory else [])]
     if replaced:
         n = len(replaced["push"].get("commits") or [])
-        lines.append("Replaces {}: this card also pushes its {} commit{}.".format(replaced["id"], n, "" if n == 1 else "s"))
-    if push.get("batch"):
-        lines.append("Merged into local {} by the queue ({}), in merge order:".format(branch, len(push["batch"])))
-        for b in push["batch"]:
-            lines.append("- {}{}: {} commit{}, tip {}{}".format(b["task"], " job " + b["job"] if b.get("job") else "", b["count"],
-                                                              "" if b["count"] == 1 else "s", short(b["tip"]),
-                                                              ", suite passed on tree " + short(b["suiteTree"]) if b.get("suiteTree") else ""))
-    lines.append("Commits to push ({}):".format(facts["count"]))
-    queued = any(c.get("queueTask") for c in push["commits"])
-
-    def label(c):
-        if c.get("queueTask"):
-            return " (from {}{})".format(c["queueTask"], " job " + c["queueJob"] if c.get("queueJob") else "")
-        if c["fromTask"] is False:
-            return " (not from a queued task)" if queued else " (not from this task)"
-        return ""
-    for c in push["commits"][:CONTEXT_COMMITS]:
-        lines.append("- {} {} ({}){}".format(short(c["sha"]), c["subject"], c["author"], label(c)))
-    if facts["count"] > CONTEXT_COMMITS:
-        lines.append("- and {} more".format(facts["count"] - CONTEXT_COMMITS))
+        lines.append("- Replaces {}: this card also pushes its {} commit{}.".format(replaced["id"], n, "" if n == 1 else "s"))
     if any(c["fromTask"] is None and not c.get("queueTask") for c in push["commits"]):
-        lines.append("Note: which of these commits are this task's cannot be told: the record of where {} started "
+        lines.append("- Note: which of these commits are this task's cannot be told: the record of where {} started "
                      "(its reflog) is missing; read the list yourself.".format(push["taskBranch"]))
     if facts.get("originUrl") != push["url"]:
-        lines.append("Note: origin of {} is {}, not the allowlist URL; the push goes to the allowlist URL.".format(
+        lines.append("- Note: origin of {} is {}, not the allowlist URL; the push goes to the allowlist URL.".format(
             push["path"], pa_hooks.clean(facts.get("originUrl") or "not set")))
-    lines.append("Will run: " + "; ".join(" ".join(a) for a in commands(facts, entry)))
-    lines.append("The panel checks every fact again when you look, and the push runs only when you answer Push.")
+    lines += ["", "Commits ({}):".format(facts["count"])]
+    queued = any(c.get("queueTask") for c in push["commits"])
+    first = push["commits"][0]["author"] if push["commits"] else None
+    for c in push["commits"][:CONTEXT_COMMITS]:
+        lines.append("- {} {}{}{}".format(short(c["sha"]), pa_hooks.cut(c["subject"], 90), " ({})".format(c["author"]) if c["author"] != first else "",
+                                          (" (not from a queued task)" if queued else " (not from this task)") if c["fromTask"] is False
+                                          and not c.get("queueTask") else ""))
+    if facts["count"] > CONTEXT_COMMITS:
+        lines.append("- and {} more".format(facts["count"] - CONTEXT_COMMITS))
+    lines += ["", "Runs: " + "; ".join(" ".join(a) for a in commands(facts, entry)),
+              "The panel checks every fact again when you look, and the push runs only when you answer Push."]
     return pa_hooks.cut("\n".join(lines), pa_hooks.CONTEXT_MAX)
 
 
@@ -1755,8 +1784,8 @@ def plan_card(directory, space, task_id, path, job=None):
             push["replaces"] = old["id"]
         name, count = os.path.basename(path), facts["count"]
         card = {"id": card_id, "task": task_id, "kind": "push",
-                "question": "Push {} {} to {} ({} commit{})?".format(name, push["branch"], push["url"], count, "" if count == 1 else "s"),
-                "context": card_context(push, facts, entry, old),
+                "question": "Push {} commit{} to {} of {} ({})?".format(count, "" if count == 1 else "s", push["branch"], name, push["url"]),
+                "context": card_context(push, facts, entry, old, directory),
                 "options": [{"label": "Push", "detail": "Fast-forward local {} to {} if needed, then push {}..{}. No force.".format(
                                 push["branch"], short(push["commit"]), short(push["remoteBefore"]), short(push["commit"]))},
                             {"label": "Not now", "detail": "Nothing is pushed. The card closes."}],
@@ -2063,7 +2092,7 @@ def push_exact(s, facts):
 # ---- t-140 Part A: a queue card that also pushes (R1-R9) ---------------------------------------------------
 
 QUEUE_PUSH_SUFFIX = " and push"
-QUEUE_CONTEXT = "Your answer also pushes the merged commits; the panel shows what it would push, read now."
+QUEUE_CONTEXT = "Your answer also pushes the merged commits; the panel shows what it would push."
 
 
 def tool_installed():

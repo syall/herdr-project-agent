@@ -501,6 +501,36 @@ cases["P1-context-lines"] = async () => { // a multi-line context renders one ro
   check(one.length === 1 && one[0].kind === "div", `a one-line context is one row, as before (got ${one.length})`);
 };
 
+cases["P226-card-blocks"] = async () => { // t-226 R4: paragraphs, items at depths 0-2, a numbered item, an option detail with items, links
+  world();
+  const context = "First paragraph.\n\n- one\n  - two\n    - three\n12. numbered\n  continued\n\nThe change: CR-1 (https://reviews.example.com/CR-1).";
+  g.__files[`:${DIR}/decisions/d-b.json`] = JSON.stringify({ id: "d-b", status: "open", question: "Q?", context,
+    options: [{ label: "A", detail: "It happens:\n- first\n- second" }, { label: "B", detail: "one line" }], created: "2026-11-16T09:00:00Z" });
+  g.__ls[`:${DIR}/decisions`] = ["d-b.json"];
+  const v = await mount();
+  const tree = v.render(cx);
+  const row = (text) => { const f = stubs.findText(tree, text); check(f.length === 1, `one row for ${text} (got ${f.length})`); return f[0]; };
+  check(!row("First paragraph.").style?.pl, "a line is not indented");
+  const parentOf = (el) => { let found = null; const walk = (x) => { for (const k of x?.kids ?? []) { if (k === el) found = x; else if (typeof k === "object") walk(k); } }; walk(tree); return found; };
+  for (const [text, depth, mark] of [["one", 0, "•"], ["two", 1, "◦"], ["three", 2, "▪"], ["numbered", 0, "12."]]) {
+    const item = parentOf(row(text));
+    check(item?.kind === "h_flex" && JSON.stringify(item.style?.pl ?? null) === JSON.stringify(depth ? [12 * depth] : null), `${text}: an item row at depth ${depth} (got ${item?.kind} ${JSON.stringify(item?.style)})`);
+    const markEl = item.kids[0];
+    check(markEl.kids.includes(mark) && JSON.stringify(markEl.style?.w) === JSON.stringify([mark === "12." ? 24 : 14]) && markEl.style?.flex_none, `${text}: its mark ${mark} in a fixed column (got ${JSON.stringify(markEl)})`);
+    check(item.kids[1].style?.flex_1, `${text}: its text wraps under itself`);
+  }
+  check(JSON.stringify(row("continued").style?.pl) === "[12]", "an indented line at its depth");
+  const ids = []; const walk = (x) => { if (x?.kind === "textview") ids.push(x.key); for (const k of x?.kids ?? []) if (typeof k === "object") walk(k); }; walk(tree);
+  check(ids.filter((k) => k.startsWith("sel-ctx-d-b-")).length === 7, `each context row selectable (got ${ids.filter((k) => k.startsWith("sel-ctx-d-b-"))})`);
+  const gaps = []; const walkGap = (x) => { if (x?.kind === "div" && JSON.stringify(x.style?.h) === "[6]" && !(x.kids ?? []).length) gaps.push(x); for (const k of x?.kids ?? []) if (typeof k === "object") walkGap(k); }; walkGap(tree);
+  check(gaps.length === 2, `two paragraph breaks drawn as gaps (got ${gaps.length})`);
+  check(stubs.findText(tree, "first").length === 1 && stubs.findText(tree, "second").length === 1, "an option detail's items drawn as items");
+  check(stubs.findText(tree, "one line").length === 1, "a one-line detail as before");
+  check(!ids.some((k) => /first|second/.test(k)), "option text is never selectable");
+  const link = stubs.findText(tree, "https://reviews.example.com/CR-1 ↗");
+  check(link.length === 1 && link[0].key === "card-link-d-b-0" && typeof link[0].click === "function", `the change request's link opens (got ${JSON.stringify(link.map((l) => l.key))})`);
+};
+
 cases["P168-batch-card"] = async () => { // t-168 V10.3: a batch Delete card of 48 worktrees: one indented row each, options in order
   world();
   const rows = Array.from({ length: 48 }, (_, i) => `  t-${100 + i} main · t-${100 + i}-x · 2 commits, 2 merged, 2 pushed · clean`);

@@ -127,8 +127,11 @@ class M1Card(MBase):
                 self.assertEqual(x[k], e[k], k)
             self.assertEqual((x["change"], x["sequence"], x["verify"]), (e["checked"]["change"], e["checked"]["sequence"], e["checked"]["verify"]))
         self.assertIn(LIMITS, c["context"])
-        for t in ("t-A", "t-B", "t-C"):
-            self.assertIn("evidence/{}/".format(t), c["context"])
+        self.assertEqual([l for l in c["context"].split("\n") if not l.startswith("  ")][:4], ["Ready to merge, in this order; each passed its checks:", '1. t-A "T"', '2. t-B "T"',
+                                                         '3. t-C "T"'])
+        self.assertEqual(c["question"], "Merge 3 finished changes into main of proj, in order?")
+        self.assertEqual([o["detail"] for o in c["options"]], ['Merges t-A "T", t-B "T", t-C "T" into main.', 'Merges t-A "T", t-B "T" into main.',
+                                                               'Merges t-A "T" into main.', "Nothing merges."])
         self.assertEqual(len(self.journal("card")), 1)
 
     def test_m1b_limits_must_name_each_task(self):
@@ -149,7 +152,7 @@ class M1Card(MBase):
         self.assertIn("fewer entries", err)
         self.assertIn("--max", err)
         self.assertIn("shorten", err)
-        self.assertIn("by its id", err)
+        self.assertIn("one short line each", err)
         self.assertNotIn("name a file with them", err)
         self.assertEqual(self.queue_cards(), [])
         self.assertEqual(self.journal("card"), [])
@@ -200,6 +203,22 @@ class M1Card(MBase):
         code, out, err = self.queue("card", "--repo", self.proj, "--limits", "Recorded limits: t-B none; t-C none", "--max", "2")
         self.assertEqual(code, 0, out + err)
         self.assertEqual([x["task"] for x in self.card("d-queue-2")["queue"]["entries"]], ["t-B", "t-C"])
+
+    def test_m1l_the_card_carries_its_change_request_links(self):
+        dump({"name": "test", "claude": ["true"], "codex": ["true"], "reviewLinks": {
+            "id": "^CR-[0-9]{6,10}$", "url": "^https://reviews\\.example\\.test/r/(CR-[0-9]{6,10})/?$", "link": "https://reviews.example.test/r/{0}"}},
+            os.path.join(pa.ROOT, "profiles", "test", "profile.json"))
+        self.three()
+        led = self.ledger()
+        for t in led["tasks"]:
+            if t["id"] == "t-B":
+                t["changeRequest"] = {"id": "CR-123456"}
+        self.set_ledger(led)
+        code, out, err = self.make_card()
+        self.assertEqual(code, 0, out + err)
+        c = self.card("d-queue-1")
+        self.assertIn("  - Change request CR-123456: https://reviews.example.test/r/CR-123456", c["context"].split("\n"))
+        self.assertEqual(c["links"], [{"label": "Change request CR-123456", "url": "https://reviews.example.test/r/CR-123456"}])
 
     def test_m1h_a_digestless_approval_does_not_hold_the_card(self):
         """t-109 N-2: an approval naming no content (no digests) can never merge, so it does not count as held: the
@@ -604,7 +623,7 @@ class M9PushCard(MBase):
         self.assertEqual(new["push"]["replaces"], "d-push-t-A-1")
         self.assertEqual([(c["sha"], c.get("queueTask")) for c in new["push"]["commits"]], [(self.tip("t-B"), "t-B"), (a, "t-A")])
         self.assertTrue(set(c["sha"] for c in old["push"]["commits"]) <= set(c["sha"] for c in new["push"]["commits"]))
-        self.assertIn("(from t-A)", new["context"])
+        self.assertIn('- From: t-A "T" (1 commit)', new["context"].split("\n"))
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
         self.assertEqual(self.ref("main"), b)
 

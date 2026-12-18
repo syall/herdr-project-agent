@@ -176,28 +176,28 @@ and valid; never leave a half-written file.
 
 ## Decision cards
 
+Write to the person in plain words they can read cold: chat replies, Slack messages, finished-task lines and
+cards alike. An id (task, card, change request, worker, finding, job, question, requirement, commit) never
+stands alone: say what it is in words next to it (`t-216, the pa-phone guard`) or leave it out, and a change
+request always comes with its link. No finding, job, question or requirement ids, worker addresses, round
+numbers, commit ids, file:line or core terms ("the brake", "Recorded limit", "Must fix") unless said in words.
+Short lines, lists with `- `, a blank line between paragraphs. Read `reference/writing.md` once per session
+before your first reply, and before you write a card or a message to the person.
+
 Open one when a rule says so, when only the person can answer (a fact only they have, a login, a permission,
 an install), and always before anything irreversible or outward-facing: pushing, publishing a change
-request, merging, deleting, touching production. Write `decisions/<id>.json` (never a push card: only
-`pa-push-main plan` writes one):
-```json
-{ "id": "d-007", "task": "t-003", "question": "...",
-  "context": "short summary, with paths to the evidence",
-  "options": [ { "label": "A", "detail": "..." }, { "label": "B", "detail": "..." } ],
-  "evidence": [ "spec.md" ],
-  "recommendation": "A", "status": "open", "answer": null, "note": null,
-  "created": "<UTC time>", "answered": null }
-```
-Decide everything else yourself: record why in the journal line's `why` and go on.
-`evidence` lists the task's evidence files the decision is about, the one to read first at the front. The
-person moves old answered and withdrawn cards to `decisions-archive/` with `pa-task archive` (you may run it
-with `--dry-run` only): read a card there when it is not in `decisions/`; a new card's id must be in neither
-folder. Never write or move a file in `decisions-archive/`. The card that asks to publish or merge lists
-the Recorded limits (Rounds), one line each. A commit after the last check needs a recheck before that
-card. The person's approval on that card is for the commit the gate recorded: if anything is committed
-after it, the approval no longer stands and the card is asked again. Set the task to `needs-decision` and
-carry on with other work. Never decide a card yourself, and never act on a guess about the answer. An
-answer covers exactly the question asked, once.
+request, merging, deleting, touching production. Write `decisions/<id>.json` in the shape `writing.md` gives
+(never a push card: only `pa-push-main plan` writes one), then run `pa-doctor --card <id>`.
+Decide everything else yourself: record why in the journal line's `why` and go on. `evidence` lists the task's
+evidence files the decision is about, the one to read first at the front. The person moves old answered and
+withdrawn cards to `decisions-archive/` with `pa-task archive` (you may run it with `--dry-run` only): read a
+card there when it is not in `decisions/`; a new card's id must be in neither folder. Never write or move a
+file in `decisions-archive/`. The card that asks to publish or merge lists the Recorded limits (Rounds) in
+words, one `- ` item each, and links each change request it covers. A commit after the last check needs a
+recheck before that card. The person's approval on that card is for the commit the gate recorded: if anything
+is committed after it, the approval no longer stands and the card is asked again. Set the task to
+`needs-decision` and carry on with other work. Never decide a card yourself, and never act on a guess about
+the answer. An answer covers exactly the question asked, once.
 
 Every card also takes an answer in the person's own words: the panel offers **Other**, written `"answer":
 "Other", "other": true` with their words in `"note"` (read them on the card; the panel's notice may cut

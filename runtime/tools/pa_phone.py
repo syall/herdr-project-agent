@@ -233,12 +233,28 @@ class Term:
             pass
 
 
+def block_lines(text, width):
+    """Text in the card text convention (pa.card_blocks) as lines of at most `width` columns: an item's and an
+    indented line's continuation lines start under its text. Text with no lines is one empty line."""
+    out = []
+    for b in pa.card_blocks(text):
+        if b["kind"] == "break":
+            out.append("")
+            continue
+        lead = "  " * b["depth"]
+        mark = "\u2022 " if b["kind"] == "item" else b["mark"] + ". " if b["kind"] == "num" else ""
+        hang = lead + " " * len(mark)
+        for i, line in enumerate(wrap(b["text"], max(1, width - len(hang)))):
+            out.append((lead + mark if i == 0 else hang) + line)
+    return out or [""]
+
+
 def pages(body, items, width, height):
     """The screen's lines in pages: each page at most the lines left after the letters line, and at most
     WAIT_ITEMS numbered entries. body: text; items: labels (numbered from 1)."""
     letters = len(wrap(LETTERS + "  " + MORE, width))
     room = max(1, height - 1 - letters)
-    blocks = [([line], False) for t in body for line in wrap(clean(t), width)]
+    blocks = [([line], False) for t in body for line in block_lines(clean(t), width)]
     blocks += [(wrap("{}. {}".format(i + 1, clean(label)), width), True) for i, label in enumerate(items)]
     out, page, numbered = [], [], 0
     for lines, item in blocks:
@@ -567,14 +583,21 @@ def push_notice(card_id, card, label, note, code, out, said):
 
 
 def check_lines(check, said):
+    """The push check's result in words: whether it may push, then the facts it knows (an unknown one is left out)."""
     if not isinstance(check, dict):
-        return ["pa-push-main check gave no result: " + (said or "nothing printed")]
-    lines = ["Read now by pa-push-main check (not from the card file):"]
+        return ["The push check gave no result: " + (said or "nothing printed")]
+    lines = ["Checked just now (not read from the card file):"]
     refusal = pa.as_dict(check.get("refusal"))
-    lines.append("Ready." if check.get("ok") is True else "Refused ({}): {}".format(refusal.get("check"), refusal.get("message")))
-    for k, v in sorted(pa.as_dict(check.get("facts")).items()):
-        if v not in (None, "", [], {}):
-            lines.append("{}: {}".format(k, v if isinstance(v, str) else json.dumps(v)))
+    lines.append("Ready to push." if check.get("ok") is True else "Push is not possible now: {}".format(refusal.get("message") or "no reason given"))
+    facts = pa.as_dict(check.get("facts"))
+    word = lambda k: facts[k] if isinstance(facts.get(k), str) and facts[k] else None  # noqa: E731
+    sha = lambda k: word(k)[:7] if word(k) and re.fullmatch(r"[0-9a-f]{7,64}", word(k)) else word(k)  # noqa: E731
+    for label, value in (("Repository", word("path")), ("Pushes to", " ".join(x for x in (word("url"), word("branch")) if x)),
+                         ("Remote now", sha("remoteNow")), ("Local now", sha("localNow"))):
+        if value:
+            lines.append("{}: {}".format(label, value))
+    if isinstance(facts.get("count"), int) and not isinstance(facts.get("count"), bool):
+        lines.append("Commits to push: {}".format(facts["count"]))
     for o in check.get("options") or []:
         if isinstance(o, dict):
             lines.append("{}: merges now {}".format(o.get("label"), ", ".join(map(str, o.get("mergeNow") or [])) or "nothing"))
@@ -760,9 +783,11 @@ class App:
         c, now = entry["card"], self.now()
         body = ["Card {} ({}), made {}".format(entry["id"], c.get("task") or "no task", ago(c.get("created"), now)),
                 str(c.get("question"))]
-        for key in ("context", "recommendation"):
-            if c.get(key):
-                body.append("{}: {}".format(key.capitalize(), c[key] if isinstance(c[key], str) else json.dumps(c[key])))
+        if c.get("context"):
+            body.append(c["context"] if isinstance(c["context"], str) else json.dumps(c["context"]))
+        if c.get("recommendation"):
+            r = c["recommendation"]
+            body.append("Recommended: {}".format(r if isinstance(r, str) else json.dumps(r)))
         if isinstance(c.get("evidence"), list) and c["evidence"]:
             body.append("Evidence: " + ", ".join(map(str, c["evidence"])))
         return body

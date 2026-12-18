@@ -119,6 +119,114 @@ def reference_line(name):
     return "Read {} before you act on this card or its answer.".format(os.path.join(ROOT, "core", "reference", name))
 
 
+# ---- card text: one line convention for the panel, Slack and pa-phone (mods/project-agent/cardtext.js is the same) --
+# Each line is a break (blank), an item (`- `, `* `, `• `), a numbered item (1 to 3 digits, `. `), an indented line (two
+# or more spaces) or a line drawn as written. Depth is the indent / 2, at most 2; a tab is four spaces. Lines are never
+# joined, so a card written one fact per line draws as before. tests/samples/card-text-cases.json holds the cases.
+CARD_ITEM = re.compile(r"( *)([-*\u2022]) (.*)\Z")
+CARD_NUM = re.compile(r"( *)([0-9]{1,3})\. (.*)\Z")
+
+
+def card_blocks(text):
+    """[{kind: line|break|item|num|indent, depth, text, mark (num only)}] for a card's text; [] for no text."""
+    if not isinstance(text, str):
+        return []
+    out = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = line.replace("\t", "    ")
+        if not line.strip(" "):
+            if out and out[-1]["kind"] != "break":
+                out.append({"kind": "break", "depth": 0, "text": ""})
+            continue
+        m = CARD_ITEM.match(line) or CARD_NUM.match(line)
+        indent = len(line) - len(line.lstrip(" "))
+        if m and m.group(3).strip(" "):
+            block = {"kind": "item" if m.re is CARD_ITEM else "num", "depth": min(len(m.group(1)) // 2, 2)}
+            if m.re is CARD_NUM:
+                block["mark"] = m.group(2)
+            block["text"] = m.group(3)
+            out.append(block)
+        elif indent >= 2:
+            out.append({"kind": "indent", "depth": min(indent // 2, 2), "text": line.lstrip(" ")})
+        else:
+            out.append({"kind": "line", "depth": 0, "text": line})
+    if out and out[-1]["kind"] == "break":
+        out.pop()
+    return out
+
+
+# The readability check (pa-doctor --card): hints only, never a refusal.
+HINT_IDS = [re.compile(p) for p in (r"\b(?:F|J|Q|R|N|RL|MF)-?\d+[a-z]?\b", r"\bt\d+[a-z]+\d*\b", r"\b[Rr]ound \d+\b",
+                                     r"\br\d+\b", r"\b[\w./-]+\.[A-Za-z]\w*:\d+\b")]
+HINT_URL = re.compile(r"https?://\S+")
+HINT_SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
+HINT_TERMS = re.compile(r"recorded limit|must fix|the brake", re.I)
+HINT_REVIEW = re.compile(r"\b(?:CR-\d+|PR ?#?\d+)\b")
+HINT_EACH, HINT_LINES, HINT_WIDTH = 8, 12, 300
+
+
+def card_hints(card):
+    """What makes a card hard to read cold, one line per kind; [] when it reads plainly. Reads the question, the context
+    and each option's detail (what the person sees), never the evidence or the note."""
+    card = card if isinstance(card, dict) else {}
+    texts = [("the question", card.get("question")), ("the context", card.get("context"))]
+    texts += [('option "{}"'.format(o.get("label")), o.get("detail")) for o in card.get("options") or [] if isinstance(o, dict)]
+    texts = [(where, t) for where, t in texts if isinstance(t, str)]
+    ids, terms, unlinked, long = [], [], [], []
+
+    def add(found, word):
+        if word not in found:
+            found.append(word)
+    for where, text in texts:
+        for line in text.split("\n"):
+            spans = [m.span() for m in HINT_URL.finditer(line)]  # a link is not jargon: nothing inside it is an id
+            urls = len(spans)
+            for rx in HINT_IDS:
+                for m in rx.finditer(line):
+                    if not any(a <= m.start() < b for a, b in spans):
+                        spans.append(m.span())
+            spans += [m.span() for m in HINT_SHA.finditer(line) if re.search(r"[0-9]", m.group()) and re.search(r"[a-f]", m.group())
+                      and not any(a <= m.start() < b for a, b in spans[:urls])]
+            for a, b in sorted(spans[urls:]):
+                add(ids, line[a:b])
+            for m in HINT_TERMS.finditer(line):
+                add(terms, m.group())
+            if "https://" not in line and "http://" not in line:
+                for m in HINT_REVIEW.finditer(line):
+                    add(unlinked, m.group())
+            if len(line) > HINT_WIDTH:
+                long.append("long line ({} characters) in {}".format(len(line), where))
+    hints = ["{}: {}".format(what, ", ".join(found[:HINT_EACH])) for what, found in
+             (("bare ids", ids), ("core terms", terms), ("change requests with no link next to them", unlinked)) if found]
+    lines = [x for x in (card.get("context") if isinstance(card.get("context"), str) else "").split("\n") if x.strip()]
+    if len(lines) > HINT_LINES:
+        hints.append("context has {} lines: keep it to about 10".format(len(lines)))
+    return hints + long
+
+
+def hand_written(card):
+    """A card the Project Agent wrote itself: no tool's kind, not a worktree card."""
+    return isinstance(card, dict) and not card.get("kind") and not card.get("worktree")
+
+
+def cmd_card_check(args):
+    """pa-doctor --card <id>: the card's readability hints, or that it reads plainly. Exit 0 either way; 1 no such card."""
+    directory, _agent = space_for_command(args.space)
+    card_id = ident(args.card, "card id")
+    if card_id.startswith("-"):
+        raise Problem("invalid card id: {!r}".format(card_id))
+    path = card_file(directory, card_id)
+    card = read_json_safe(path) if os.path.isfile(path) else None
+    if not isinstance(card, dict):
+        print("no card {}".format(card_id))
+        sys.exit(1)
+    hints = card_hints(card)
+    print("{}: {}".format(card_id, "reads plainly" if not hints else "hints (rewrite what they name)"))
+    for h in hints:
+        print("  " + h)
+    sys.exit(0)
+
+
 def card_file(directory, card_id):
     """Where card `card_id` is: decisions/<id>.json, else decisions-archive/<id>.json if only that exists."""
     live = os.path.join(directory, "decisions", card_id + ".json")
@@ -6046,6 +6154,8 @@ def cmd_doctor(args):
             problems.append("decisions/{}: needs question, options and status open|answered|withdrawn".format(name))
         elif card["status"] == "open":
             open_cards += 1
+            if hand_written(card) and card_hints(card):
+                notes.append("card {0} does not read plainly: run pa-doctor --card {0}".format(name[:-5]))
     notes.append("{} open decision(s)".format(open_cards))
     archived = os.path.join(directory, ARCHIVE)
     if os.path.isdir(archived):
@@ -7043,7 +7153,9 @@ def main():
         return cmd_cleanup(parser.parse_args())
     if kind == "pa-doctor":
         parser.add_argument("--space")
-        return cmd_doctor(parser.parse_args())
+        parser.add_argument("--card", help="one card's readability hints (a warning only)")
+        args = parser.parse_args()
+        return cmd_card_check(args) if args.card is not None else cmd_doctor(args)
     if kind == "pa-task":
         parser.description = ("list: tasks with their evidence size, and the trash. done / park / reopen <id>: change a task's state. "
                               "next <id>: a queued task to in-progress (start it next; no worker is started). pause <id>: an "

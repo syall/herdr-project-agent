@@ -161,12 +161,11 @@ class CheckSide(Batch):
         self.three()
         self.check()
         context = self.dec("d-wt-batch-1")["context"]
-        for tid, job, branch in (("t-003", "main", "t-003-x"), ("t-004", "main", "t-004-x"), ("t-005", "billing", "t-005-billing")):
-            line = [l for l in context.split("\n") if l.startswith("  {} ".format(tid))]
+        for tid, job, branch in (("t-003", "", "t-003-x"), ("t-004", "", "t-004-x"), ("t-005", ", job billing", "t-005-billing")):
+            line = [l for l in context.split("\n") if l.startswith("- {} ".format(tid))]
             self.assertEqual(len(line), 1, context)
-            self.assertIn("{} {} · {} · ".format(tid, job, branch), line[0])
-            self.assertRegex(line[0], r"\d+ commits?, \d+ merged, \d+ pushed")
-        self.assertIn("  t-005 billing · t-005-billing · 1 commit, 1 merged, 0 pushed · clean", context)
+            self.assertIn('{} "Title of {}"{}: branch {}, '.format(tid, tid, job, branch), line[0])
+        self.assertIn('- t-005 "Title of t-005", job billing: branch t-005-billing, 1 commit, all merged, not pushed yet', context.split("\n"))
         item = {"task": "t-009", "job": "main", "branch": "evil\nbranch", "lossless": True, "cost": None,
                 "counts": {"commits": 0, "merged": 0, "pushed": 0, "uncommitted": 0}}
         line = pa_hooks.worktree_line(item)
@@ -180,11 +179,10 @@ class CheckSide(Batch):
         write(os.path.join(self.trees["t-004"], "b.txt"), "x\n")
         self.check()
         lines = self.dec("d-wt-batch-1")["context"].split("\n")
-        lost = lines.index("Deleting loses something (1):")
-        self.assertIn("Nothing is lost (1):", lines)
-        self.assertTrue(lines[lost + 1].startswith("  t-004 main · t-004-x · "), lines)
-        self.assertIn("2 uncommitted", lines[lost + 1])
-        self.assertIn("discarded", lines[lost + 1])
+        lost = lines.index("Deleting these loses something (1):")
+        self.assertIn("Nothing is lost if you delete these (1):", lines)
+        self.assertTrue(lines[lost + 1].startswith('- t-004 "Title of t-004": branch t-004-x, '), lines)
+        self.assertIn("; uncommitted files discarded", lines[lost + 1])
         self.assertEqual((self.items()["t-003"]["lossless"], self.items()["t-004"]["lossless"]), (True, False))
 
     def test_v2_4_each_item_has_its_worktree_md(self):
@@ -202,7 +200,7 @@ class CheckSide(Batch):
         self.assertEqual([(o["label"], o["scope"]) for o in card["options"]],
                          [("Delete the 2 where nothing is lost", "lossless"), ("Delete all 3", "all"), ("Keep all 3", "keep")])
         self.assertEqual(card["recommendation"], "Delete the 2 where nothing is lost")
-        self.assertIn("including the 1 listed under Deleting loses something", card["options"][1]["detail"])
+        self.assertIn("including the 1 that lose something", card["options"][1]["detail"])
         self.assertEqual(card["question"], "Delete 3 worktrees whose jobs are over?")
         os.unlink(self.path("d-wt-batch-1"))
         os.unlink(os.path.join(self.trees["t-004"], "a.txt"))
@@ -336,7 +334,7 @@ class CheckSide(Batch):
         self.assertLessEqual(len(card["context"]), pa_hooks.BATCH_CONTEXT_MAX)
         self.assertEqual(pa_hooks.BATCH_CONTEXT_MAX, 6000)
         self.assertNotIn("more wait", card["context"])
-        self.assertEqual(sum(1 for l in card["context"].split("\n") if l.startswith("  t-")), 48)
+        self.assertEqual(sum(1 for l in card["context"].split("\n") if l.startswith("- t-")), 48)
         sys.stderr.write("[V10.1 check --open-cards with 48 candidates: {:.1f} s] ".format(took))
 
     def test_v10_2_seventy_wait_in_two_cards(self):
@@ -1112,10 +1110,10 @@ class NoteStops(Standing):
 
     def worktree_lines(self, lines, task):
         """The line of `task` on a batch card and the indented lines under it."""
-        at = next(n for n, line in enumerate(lines) if line.startswith("  " + task + " "))
+        at = next(n for n, line in enumerate(lines) if line.startswith("- " + task + " "))
         out = [lines[at]]
         for line in lines[at + 1:]:
-            if not line.startswith("    "):
+            if not line.startswith("  - "):
                 break
             out.append(line)
         return "\n".join(out)
@@ -1715,7 +1713,7 @@ class T192HolderRemove(HolderBase):
         words = ("The test workspace worktree {} is deleted too when everything in it is merged, pushed and clean (holders "
                  "are on in this space); else it stays.".format(os.path.realpath(h)))
         self.assertIn(words, card["context"])
-        self.assertIn("the branch t-021-x-pkg is deleted when every commit is merged and pushed, else kept", card["context"])
+        self.assertIn("The branch t-021-x-pkg is deleted when every commit is merged and pushed, else kept", card["context"])
         md = pa.read_text(os.path.join(self.dir, "evidence", "t-021", next(n for n in os.listdir(os.path.join(self.dir, "evidence", "t-021"))
                                                                           if n.startswith("WORKTREE"))))
         self.assertIn(words, md.replace("\n", " "))

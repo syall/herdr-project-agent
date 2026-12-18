@@ -1587,6 +1587,35 @@ cases["S119-3-load-machines-hung"] = async () => { // R2: a hung call gives up a
   g.__execHang = [];
 };
 
+// The card text convention (cardtext.js): the same cases tests/test_pa_card_text.py runs through pa.card_blocks.
+const cardTextMod = await import(path.join(dst, "cardtext.js")).catch(() => null);
+cases["S226-card-blocks"] = async () => {
+  check(typeof cardTextMod?.cardBlocks === "function", "cardtext.js exports cardBlocks");
+  const doc = JSON.parse(fs.readFileSync(path.join(here, "..", "samples", "card-text-cases.json"), "utf8"));
+  check(doc.version === 1 && doc.cases.length > 30, "the cases file has its cases");
+  for (const c of doc.cases) {
+    const got = cardTextMod.cardBlocks(c.text);
+    check(JSON.stringify(got) === JSON.stringify(c.blocks), `${c.name}: ${JSON.stringify(c.blocks).slice(0, 200)} (got ${JSON.stringify(got).slice(0, 200)})`);
+  }
+  check(JSON.stringify(cardTextMod.cardBlocks(null)) === "[]" && JSON.stringify(cardTextMod.cardBlocks(12)) === "[]", "not text: no blocks");
+};
+
+// Links open only from text the card's author wrote: a hand-written card's context and option details, and any card's
+// own links and changeRequest fields; never from repository text a tool copies into its card.
+cases["S226-card-links"] = async () => {
+  const links = (c) => JSON.stringify(cardTextMod.cardLinks(c));
+  const subject = "- Branch b: 1 commit\n  - abc1234 see https://evil.example/login";
+  check(links({ worktree: "/w/x", context: subject, options: [{ label: "Delete", detail: "https://evil.example/d" }] }) === "[]", "worktree card: no link from its text");
+  for (const kind of ["worktrees", "unrecorded-worktrees", "leftovers", "queue"]) {
+    check(links({ kind, context: subject }) === "[]", `${kind} card: no link from its text`);
+  }
+  check(links({ kind: "queue", context: subject, links: [{ label: "Change request CR-1", url: "https://reviews.example.test/r/CR-1" }, { url: "http://x.example/" }, { url: 5 }, null] })
+    === JSON.stringify(["https://reviews.example.test/r/CR-1"]), "a tool card's own links field");
+  check(links({ worktree: "/w/x", changeRequest: { id: "CR-2", url: "https://reviews.example.test/r/CR-2" } }) === JSON.stringify(["https://reviews.example.test/r/CR-2"]), "a card's changeRequest field");
+  check(links({ context: "The change (CR-3: https://reviews.example.test/r/CR-3).", options: [{ label: "A", detail: "See https://a.example/x." }] })
+    === JSON.stringify(["https://reviews.example.test/r/CR-3", "https://a.example/x"]), "a hand-written card's context and details");
+};
+
 const pick = process.argv.slice(2);
 let failed = 0;
 for (const [name, fn] of Object.entries(cases)) {

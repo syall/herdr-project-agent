@@ -1,0 +1,476 @@
+{
+ "version": 1,
+ "cases": [
+  {
+   "name": "dash no space",
+   "text": "-x",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "-x"
+    }
+   ]
+  },
+  {
+   "name": "double dash",
+   "text": "--",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "--"
+    }
+   ]
+  },
+  {
+   "name": "double dash text",
+   "text": "-- x",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "-- x"
+    }
+   ]
+  },
+  {
+   "name": "rule",
+   "text": "---",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "---"
+    }
+   ]
+  },
+  {
+   "name": "dash space only",
+   "text": "- ",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "- "
+    }
+   ]
+  },
+  {
+   "name": "dash alone",
+   "text": "-",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "-"
+    }
+   ]
+  },
+  {
+   "name": "dash then spaces",
+   "text": "-   ",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "-   "
+    }
+   ]
+  },
+  {
+   "name": "item",
+   "text": "- a",
+   "blocks": [
+    {
+     "kind": "item",
+     "depth": 0,
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "item depth 1",
+   "text": "  - a",
+   "blocks": [
+    {
+     "kind": "item",
+     "depth": 1,
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "item 3 spaces",
+   "text": "   - a",
+   "blocks": [
+    {
+     "kind": "item",
+     "depth": 1,
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "item depth 2",
+   "text": "    - a",
+   "blocks": [
+    {
+     "kind": "item",
+     "depth": 2,
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "item 6 spaces capped",
+   "text": "      - a",
+   "blocks": [
+    {
+     "kind": "item",
+     "depth": 2,
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "item tab",
+   "text": "\t- a",
+   "blocks": [
+    {
+     "kind": "item",
+     "depth": 2,
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "star item",
+   "text": "* a",
+   "blocks": [
+    {
+     "kind": "item",
+     "depth": 0,
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "bullet item",
+   "text": "• a",
+   "blocks": [
+    {
+     "kind": "item",
+     "depth": 0,
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "bold star",
+   "text": "*bold*",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "*bold*"
+    }
+   ]
+  },
+  {
+   "name": "double star",
+   "text": "**a**",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "**a**"
+    }
+   ]
+  },
+  {
+   "name": "num 1",
+   "text": "1. a",
+   "blocks": [
+    {
+     "kind": "num",
+     "depth": 0,
+     "mark": "1",
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "num 12",
+   "text": "12. a",
+   "blocks": [
+    {
+     "kind": "num",
+     "depth": 0,
+     "mark": "12",
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "num 999",
+   "text": "999. a",
+   "blocks": [
+    {
+     "kind": "num",
+     "depth": 0,
+     "mark": "999",
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "num indented",
+   "text": "  2. b",
+   "blocks": [
+    {
+     "kind": "num",
+     "depth": 1,
+     "mark": "2",
+     "text": "b"
+    }
+   ]
+  },
+  {
+   "name": "num no space",
+   "text": "1.a",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "1.a"
+    }
+   ]
+  },
+  {
+   "name": "num paren",
+   "text": "1) a",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "1) a"
+    }
+   ]
+  },
+  {
+   "name": "year",
+   "text": "2026. was a year",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "2026. was a year"
+    }
+   ]
+  },
+  {
+   "name": "num empty",
+   "text": "1. ",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "1. "
+    }
+   ]
+  },
+  {
+   "name": "indented line",
+   "text": "  continued",
+   "blocks": [
+    {
+     "kind": "indent",
+     "depth": 1,
+     "text": "continued"
+    }
+   ]
+  },
+  {
+   "name": "indented deep",
+   "text": "        deep",
+   "blocks": [
+    {
+     "kind": "indent",
+     "depth": 2,
+     "text": "deep"
+    }
+   ]
+  },
+  {
+   "name": "only spaces",
+   "text": "  ",
+   "blocks": []
+  },
+  {
+   "name": "three blanks",
+   "text": "a\n\n\n\nb",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "a"
+    },
+    {
+     "kind": "break",
+     "depth": 0,
+     "text": ""
+    },
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "b"
+    }
+   ]
+  },
+  {
+   "name": "blank spaces between",
+   "text": "a\n   \nb",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "a"
+    },
+    {
+     "kind": "break",
+     "depth": 0,
+     "text": ""
+    },
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "b"
+    }
+   ]
+  },
+  {
+   "name": "leading trailing blanks",
+   "text": "\n \na\n\n ",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "a"
+    }
+   ]
+  },
+  {
+   "name": "crlf",
+   "text": "a\r\nb",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "a"
+    },
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "b"
+    }
+   ]
+  },
+  {
+   "name": "slack mention item",
+   "text": "- <@U123> <!channel>",
+   "blocks": [
+    {
+     "kind": "item",
+     "depth": 0,
+     "text": "<@U123> <!channel>"
+    }
+   ]
+  },
+  {
+   "name": "long line",
+   "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   ]
+  },
+  {
+   "name": "no newline",
+   "text": "one single line of context",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "one single line of context"
+    }
+   ]
+  },
+  {
+   "name": "empty",
+   "text": "",
+   "blocks": []
+  },
+  {
+   "name": "markdown literal",
+   "text": "# x\n`x` and [a](b)",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "# x"
+    },
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "`x` and [a](b)"
+    }
+   ]
+  },
+  {
+   "name": "card",
+   "text": "Intro.\n\n- one\n  - two\n    - three\n1. first\n  more",
+   "blocks": [
+    {
+     "kind": "line",
+     "depth": 0,
+     "text": "Intro."
+    },
+    {
+     "kind": "break",
+     "depth": 0,
+     "text": ""
+    },
+    {
+     "kind": "item",
+     "depth": 0,
+     "text": "one"
+    },
+    {
+     "kind": "item",
+     "depth": 1,
+     "text": "two"
+    },
+    {
+     "kind": "item",
+     "depth": 2,
+     "text": "three"
+    },
+    {
+     "kind": "num",
+     "depth": 0,
+     "mark": "1",
+     "text": "first"
+    },
+    {
+     "kind": "indent",
+     "depth": 1,
+     "text": "more"
+    }
+   ]
+  }
+ ]
+}

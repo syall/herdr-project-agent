@@ -308,18 +308,19 @@ class WorktreeRule(Base):
         self.assertIn("opened card d-wt-t-003", out)
         card = self.card()
         self.assertIsNotNone(card)
-        self.assertIn("t-003-tests (exited)", card["context"])
+        self.assertIn("t-003-tests (exited)", open(os.path.join(self.dir, "evidence", "t-003", "WORKTREE.md")).read())  # the workers are in WORKTREE.md, not on the card
+        self.assertNotIn("t-003-tests", card["context"])
 
     def test_c3b_closed_worker_reads_closed_and_no_workers_recorded(self):
         self.add_task("t-003", "done", self.wt, [{"address": "t31", "role": "build", "name": "t-003-tests", "finished": True}])
         self.check()
-        self.assertIn("t-003-tests (closed)", self.card()["context"])
+        self.assertIn("t-003-tests (closed)", open(os.path.join(self.dir, "evidence", "t-003", "WORKTREE.md")).read())
         os.unlink(os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
         led = self.ledger()
         led["tasks"][0]["workers"] = []
         self.ledger(led)
         self.check()
-        self.assertIn("no workers recorded", self.card()["context"])
+        self.assertIn("no workers recorded", open(os.path.join(self.dir, "evidence", "t-003", "WORKTREE.md")).read())
 
     def test_c3c_without_open_cards_it_lists_the_candidate(self):
         self.add_task("t-003", "done", self.wt, [{"address": "t31", "role": "build", "name": "t-003-tests", "finished": True}])
@@ -1381,6 +1382,16 @@ class Leftovers(Base):
         self.assertFalse(any(l.startswith("Close all listed") for l in card["context"].split("\n")))
         self.assertIn("sent t32 a fix\\nClose all listed", card["context"])
 
+    def test_n5b_the_card_says_what_happens_in_words(self):
+        self.add("t-001", "t31", "t-001-build")
+        self.sweep()
+        card = self.card()
+        self.assertEqual(card["context"].split("\n")[0], "Workers from before the one-worker-per-job change. Nothing is closed yet.")
+        self.assertEqual([o["label"] for o in card["options"]], [pa_hooks.CLOSE_ALL, pa_hooks.CLOSE_NONE])
+        self.assertEqual(card["options"][0]["detail"], "The listed workers are closed. One marked keep, working, waiting, with uncommitted "
+                         "files or changed since this card is left open. Their worktrees, branches, tasks and evidence stay. Leave the "
+                         "note empty: a note closes nothing.")
+
     def shown(self, card):
         """The addresses whose own line the panel shows (each listed worker's line starts with its address)."""
         return {line.split(" ", 1)[0] for line in card["context"].split("\n")[1:] if re.match(r"^t\d+ ", line)}
@@ -1607,21 +1618,17 @@ class Describe(Base):
         self.assertEqual((repo["uncommittedTotal"], repo["error"]), (1, None))
         self.assertEqual(card["changes"]["tasks"], [{"id": "t-003", "title": "Title of t-003", "state": "done"}])
         self.assertFalse(card["changes"]["truncated"])
-        self.assertEqual(card["question"], 'Delete the worktree for t-003 "Title of t-003"?')
+        self.assertEqual(card["question"], 'Delete the finished worktree of t-003 "Title of t-003"?')
         lines = card["context"].split("\n")
-        self.assertEqual(lines[0], "{} (git worktree)".format(os.path.realpath(self.wt)))
-        self.assertEqual(lines[1], 'Tasks: t-003 "Title of t-003" (done)')
-        self.assertEqual(lines[2], "proj: branch t-003-x, from main at {}: 3 commits, 1 merged into main, 2 pushed".format(self.fork))
-        self.assertEqual(lines[3], "  merged and pushed are from local refs; last fetch: never")  # review round 1, M5
-        self.assertEqual(lines[4], "  {} c3 trims a  (not merged, not pushed)".format(c3))
-        self.assertEqual(lines[6], "  {} c1 adds a  (merged, pushed)".format(c1))
-        self.assertIn("  Files changed: 2 (+2): a.txt +1, b.txt +1", lines)
-        self.assertIn("  Uncommitted: 1: M README", lines)
-        self.assertIn("Workers: t-003-tests (closed)", lines)
-        self.assertIn("No other terminal is working in it.", lines)
-        self.assertIn("Deleting: the branch t-003-x is deleted when every commit is merged and pushed, else kept with its commits; "
-                      "the 1 uncommitted files are DISCARDED.", lines)  # t-192 R7.3
-        self.assertEqual(lines[-1], "Full list: WORKTREE.md")
+        self.assertEqual(lines[:4], ['t-003 "Title of t-003" is done. Deleting loses something: see below.', "",
+                                     "- Folder: {}".format(os.path.realpath(self.wt)), "- Branch t-003-x: 3 commits, 1 of 3 merged into main, 2 pushed"])
+        self.assertEqual(lines[4], "  - {} c3 trims a".format(c3))
+        self.assertEqual(lines[6], "  - {} c1 adds a".format(c1))
+        self.assertEqual(lines[7:10], ["- Files changed: 2 (+2)", "- Uncommitted: 1 file", "- No worker or terminal is working in it."])
+        self.assertIn("Deleting removes the folder. The branch t-003-x is deleted when every commit is merged and pushed, else kept with "
+                      "its commits; the 1 uncommitted files are DISCARDED.", lines)  # t-192 R7.3
+        self.assertEqual(lines[-1], "Details: WORKTREE.md")
+        self.assertFalse(any(w in card["context"] for w in ("Workers", "t-003-tests", "a.txt", "last fetch", self.fork)), card["context"])
         self.assertEqual(card["evidence"], ["WORKTREE.md"])
         snap = card["snapshot"]
         self.assertEqual((snap["uncommitted"], snap["unpushed"], snap["commits"]), (1, 1, 3))
@@ -1664,8 +1671,8 @@ class Describe(Base):
         self.assertTrue(card["changes"]["truncated"])
         self.assertLessEqual(len(repo["commits"][0]["subject"]), 72)
         self.assertLessEqual(len(card["context"]), 2000)
-        self.assertIn("  … 8 shown, 22 more", card["context"].split("\n"))
-        self.assertIn(", … 30 more", card["context"])
+        self.assertIn("  - … 8 shown, 22 more", card["context"].split("\n"))
+        self.assertIn("- Files changed: 40 (+40)", card["context"].split("\n"))
         md = self.md()
         self.assertIn("commit 0", md)
         self.assertIn("g10.txt", md)
@@ -1680,19 +1687,19 @@ class Describe(Base):
         self.assertEqual([r["name"] for r in card["changes"]["repos"]], ["A", "B"])
         self.assertEqual(card["changes"]["repos"][1]["commitsTotal"], 2)
         context = card["context"]
-        self.assertIn("{} (custom worktree)".format(os.path.realpath(kind)), context)
-        self.assertIn("A: branch feat, from main at", context)
-        self.assertIn("B: branch feat, from main at", context)
+        self.assertIn("- Folder: {} (custom worktree)".format(os.path.realpath(kind)), context)
+        self.assertIn("- Branch feat in A: 1 commit, ", context)
+        self.assertIn("- Branch feat in B: 2 commits, ", context)
         self.assertNotIn("Outside", context)
-        self.assertIn("Deleting also deletes its branches (A:feat, B:feat)", context)
+        self.assertIn("Deleting removes the folder. Its branches (A:feat, B:feat) are deleted too", context)
 
     def test_d6_profile_script_without_repos(self):
         kind = self.profile_kind()
         card = self.open_card(worktree=kind)
         self.assertEqual(card["changes"]["repos"], [])
         self.assertEqual(card["changes"]["note"], "this kind of worktree lists no repositories; counts only")
-        self.assertIn("this kind of worktree lists no repositories; counts only", card["context"].split("\n"))
-        self.assertIn("Uncommitted files: 2. Commits not on any remote: 1.", card["context"])
+        self.assertIn("- this kind of worktree lists no repositories; counts only", card["context"].split("\n"))
+        self.assertIn("- Uncommitted files: 2. Commits not on any remote: 1.", card["context"].split("\n"))
 
     def test_d7_a_failure_does_not_stop_the_card(self):
         kind = self.profile_kind()
@@ -1702,7 +1709,7 @@ class Describe(Base):
         card = self.open_card(worktree=kind)
         repo = card["changes"]["repos"][0]
         self.assertTrue(repo["error"])
-        self.assertIn("could not read the changes: ", card["context"])
+        self.assertIn("- Could not read the changes: ", card["context"])
         self.assertEqual(card["snapshot"]["uncommitted"], 2)
 
     def test_d8_rename_and_binary(self):
@@ -1717,7 +1724,7 @@ class Describe(Base):
         self.assertIn("READ-ME.txt", files)
         self.assertNotIn("README", files)
         self.assertEqual((files["blob.bin"]["added"], files["blob.bin"]["removed"]), (None, None))
-        self.assertIn("blob.bin (binary)", card["context"])
+        self.assertIn("`blob.bin` | binary", self.md())  # the file list is in WORKTREE.md
 
     def test_d9_detached_head(self):
         c1 = self.commit(self.wt, "a.txt", "a\n", "on the branch")
@@ -1777,7 +1784,7 @@ class Describe(Base):
         self.assertEqual(repo["error"], "git log timed out after 0.5 s")
         self.assertEqual(repo["branch"], sh(self.wt, "git", "rev-parse", "--abbrev-ref", "HEAD"))  # quick calls got through
         self.assertEqual(repo["head"], sh(self.wt, "git", "rev-parse", "HEAD"))
-        self.assertIn("could not read the changes: ", card["context"])
+        self.assertIn("- Could not read the changes: ", card["context"])
 
     def test_d12_context_hard_cap(self):
         subject = "s" * 72
@@ -1788,9 +1795,9 @@ class Describe(Base):
         desc = {"tasks": [{"id": "t-1", "title": "T", "state": "done"}], "repos": [dict(repo, name="r{}".format(i)) for i in range(6)],
                 "notDescribed": [], "note": None, "error": None}
         row = {"path": "/x", "tasks": ["t-1"], "workers": []}
-        text = pa_hooks.card_context(desc, row, {"uncommitted": 0, "unpushed": 0, "branch": "b"}, "no workers recorded")
+        text = pa_hooks.card_context(desc, row, {"uncommitted": 0, "unpushed": 0, "branch": "b"})
         self.assertLessEqual(len(text), 2000)
-        self.assertTrue(text.endswith("… (full list in WORKTREE.md)"))
+        self.assertTrue(text.endswith("… (the rest is in WORKTREE.md)"))
 
     # ---- review round 1 ----
     def test_d13_repository_text_cannot_add_lines(self):  # M4
@@ -1802,7 +1809,7 @@ class Describe(Base):
         card = self.open_card()
         lines = card["context"].split("\n")
         self.assertFalse(any(l.startswith("No uncommitted files") for l in lines), lines)
-        self.assertIn("\\n", card["context"])
+        self.assertIn("\\n", self.md())
         self.assertNotIn("\x1b", card["context"])
         self.assertNotIn("\t", card["context"])
         path = card["changes"]["repos"][0]["files"][0]["path"]
@@ -1819,7 +1826,7 @@ class Describe(Base):
     def test_d14_merged_and_pushed_say_where_they_come_from(self):  # M5
         self.commit(self.wt, "a.txt", "a\n", "one")
         card = self.open_card()
-        self.assertIn("  merged and pushed are from local refs; last fetch: never", card["context"].split("\n"))
+        self.assertIn("Merged and pushed are from local refs; last fetch: never.", self.md())
         self.assertEqual(card["changes"]["repos"][0]["fetched"], None)
 
     def test_d14b_last_fetch_time(self):  # M5
@@ -1828,7 +1835,7 @@ class Describe(Base):
         write(os.path.join(common, "FETCH_HEAD"), "")
         os.utime(os.path.join(common, "FETCH_HEAD"), (1794000000, 1794000000))
         card = self.open_card()
-        self.assertIn("last fetch: {}".format(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1794000000))), card["context"])
+        self.assertIn("last fetch: {}".format(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1794000000))), self.md())
 
     def test_d14c_squash_note_also_when_branches_go(self):  # M5
         kind = self.profile_kind()
@@ -2459,12 +2466,12 @@ class JobCards(Base):
         card = self.card()
         self.assertEqual((card["id"], card["task"], card["job"], card["main"], card["rule"], card["worktree"]),
                          ("d-wt-t-003-billing", "t-003", "billing", False, "b", os.path.realpath(self.bill)))
-        self.assertEqual(card["question"], 'Delete the worktree for t-003 "Title of t-003", job billing?')
+        self.assertEqual(card["question"], 'Delete the finished worktree of t-003 "Title of t-003", job billing?')
         lines = card["context"].split("\n")
-        self.assertEqual(lines[1], 'Tasks: t-003 "Title of t-003" (in-progress)')
-        self.assertEqual(lines[2], "Job: billing")
-        self.assertEqual(lines[3], "Task still in-progress; this job's commits are all merged")
-        self.assertEqual(lines[-1], "Full list: WORKTREE-billing.md")
+        self.assertEqual(lines[0], 't-003 "Title of t-003" is in-progress. Nothing is lost if you delete it.')
+        self.assertEqual(lines[3], "- Job: billing")
+        self.assertEqual(lines[4], "- Task still in-progress; this job's commits are all merged")
+        self.assertEqual(lines[-1], "Details: WORKTREE-billing.md")
         self.assertEqual((card["recommendation"], card["status"], card["evidence"]), ("Delete", "open", ["WORKTREE-billing.md"]))
         self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", "t-003", "WORKTREE-billing.md")))
         self.assertFalse(os.path.exists(os.path.join(self.dir, "evidence", "t-003", "WORKTREE.md")))
@@ -2537,7 +2544,7 @@ class JobCards(Base):
         self.ledger(led)
         self.assertIn("opened card d-wt-t-003-billing", self.check("--open-cards")[1])
         self.assertEqual(self.card()["rule"], "a")
-        self.assertIn("(not merged, pushed)", self.card()["context"])
+        self.assertIn("1 commit, 0 of 1 merged into main, all pushed", self.card()["context"])
 
     def test_b5_a_terminal_inside_blocks_a_sibling_worker_does_not(self):
         self.billing_task(workers=[{"address": "t31", "role": "build", "name": "t-003-main"}])
@@ -2599,10 +2606,10 @@ class JobCards(Base):
         self.assertIn("t-003: opened card d-wt-t-003 (recommends Delete)", out)
         card = self.card("d-wt-t-003")
         self.assertEqual((card["job"], card["main"], card["rule"]), ("main", True, "b"))
-        self.assertEqual(card["question"], 'Delete the worktree for t-003 "Title of t-003", job main?')
-        self.assertIn("Task still in-progress; this job's commits are all merged", card["context"].split("\n"))
+        self.assertEqual(card["question"], 'Delete the finished worktree of t-003 "Title of t-003", job main?')
+        self.assertIn("- Task still in-progress; this job's commits are all merged", card["context"].split("\n"))
         self.assertEqual(card["evidence"], ["WORKTREE.md"])
-        self.assertEqual(card["context"].split("\n")[-1], "Full list: WORKTREE.md")
+        self.assertEqual(card["context"].split("\n")[-1], "Details: WORKTREE.md")
 
     def test_b8_card_ids_and_md_names_per_job_old_d_wt_card_still_valid(self):
         self.assertEqual(pa_hooks.card_id("t-003", "billing", False), "d-wt-t-003-billing")
@@ -2628,8 +2635,8 @@ class JobCards(Base):
         self.merged_commit(legacy)
         self.assertIn("t-007: opened card d-wt-t-007-t-007b-tool", self.check("--open-cards")[1])
         card = self.card("d-wt-t-007-t-007b-tool")
-        self.assertEqual(card["question"], 'Delete the worktree for t-007 "Title of t-007", job t-007b-tool?')
-        self.assertIn("Job: t-007b-tool (named from its folder; not recorded)", card["context"].split("\n"))
+        self.assertEqual(card["question"], 'Delete the finished worktree of t-007 "Title of t-007", job t-007b-tool?')
+        self.assertIn("- Job: t-007b-tool (named from its folder; not recorded)", card["context"].split("\n"))
         self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", "t-007", "WORKTREE-t-007b-tool.md")))
         # two tasks on one job worktree, both unfinished
         self.ledger({"version": 1, "tasks": []})
@@ -2647,8 +2654,8 @@ class JobCards(Base):
         self.add_task("t-005", "done", self.wt, [])
         self.check("--open-cards")
         card = self.card("d-wt-t-005")
-        self.assertEqual((card["question"], card["rule"], card["job"], card["main"]), ('Delete the worktree for t-005 "Title of t-005"?', "a", "main", True))
-        self.assertFalse(any(l.startswith("Job: ") for l in card["context"].split("\n")))
+        self.assertEqual((card["question"], card["rule"], card["job"], card["main"]), ('Delete the finished worktree of t-005 "Title of t-005"?', "a", "main", True))
+        self.assertFalse(any(l.startswith("- Job: ") for l in card["context"].split("\n")))
 
     def test_b10_remove_job_refusals(self):
         self.billing_task()
@@ -2864,7 +2871,7 @@ class JobCards(Base):
         self.assertIn("t-003: opened card d-wt-t-003", self.check("--open-cards")[1])
         card = self.card("d-wt-t-003")
         self.assertEqual((card["rule"], card["tasks"]), ("a", ["t-003", "t-009"]))
-        self.assertEqual(card["question"], 'Delete the worktree for t-003 "Title of t-003", t-009 "Title of t-009"?')
+        self.assertEqual(card["question"], 'Delete the finished worktree of t-003 "Title of t-003", t-009 "Title of t-009"?')
         self.answer("d-wt-t-003")
         code, out, err = self.remove("t-003")
         self.assertEqual(code, 0, err)
@@ -3051,26 +3058,28 @@ class JobCards(Base):
         self.package(kind, "B", 2, merged=False)
         card, _ = self.kind_card(kind)
         lines = card["context"].split("\n")
-        self.assertIn("  kept if deleted: all 1 commits merged or pushed", lines)
-        self.assertIn("  LOST if deleted: 2 of 2 commits neither merged nor on a remote", lines)
-        self.assertLess(lines.index("  kept if deleted: all 1 commits merged or pushed"), lines.index("  LOST if deleted: 2 of 2 commits neither merged nor on a remote"))
-        self.assertIn("Deleting also deletes its branches (A:feat, B:feat); 2 commits (B) are neither merged nor on a remote and would be LOST; "
-                      "the 2 uncommitted files are DISCARDED.", lines)
+        self.assertIn("  - kept if deleted: all 1 commits merged or pushed", lines)
+        self.assertIn("  - LOST if deleted: 2 of 2 commits neither merged nor on a remote", lines)
+        self.assertLess(lines.index("  - kept if deleted: all 1 commits merged or pushed"), lines.index("  - LOST if deleted: 2 of 2 commits neither merged nor on a remote"))
+        self.assertIn("Deleting removes the folder. Its branches (A:feat, B:feat) are deleted too; 2 commits (B) are neither merged nor on a "
+                      "remote and would be LOST; the 2 uncommitted files are DISCARDED.", lines)
         self.assertEqual(card["recommendation"], "Keep")
         self.assertIn("would be LOST", self.md_text("t-003", "WORKTREE.md"))
         # every commit merged (locally): kept, Delete recommended although the script counts 1 commit on no remote
         kind = self.kind_profile(["A"])
         card, _ = self.kind_card(kind)
-        self.assertIn("  kept if deleted: all 1 commits merged or pushed", card["context"].split("\n"))
-        self.assertIn("Deleting also deletes its branches (A:feat, B:feat); all their commits are merged or pushed.", card["context"].split("\n"))
+        self.assertIn("  - kept if deleted: all 1 commits merged or pushed", card["context"].split("\n"))
+        self.assertIn("Deleting removes the folder. Its branches (A:feat, B:feat) are deleted too; all their commits are merged or pushed.",
+                      card["context"].split("\n"))
         self.assertEqual(card["recommendation"], "Delete")
         # a package that cannot be read: unknown, Keep
         os.makedirs(os.path.join(kind, "src", "Broken"))
         kind = self.kind_profile(["A", "Broken"])
         card, _ = self.kind_card(kind)
         lines = card["context"].split("\n")
-        self.assertTrue(any(l.startswith("  unknown if deleted: ") and l.endswith("; Keep is recommended") for l in lines), lines)
-        self.assertIn("Deleting also deletes its branches (A:feat, B:feat); whether every commit is merged or pushed is unknown.", lines)
+        self.assertTrue(any(l.startswith("  - unknown if deleted: ") and l.endswith("; Keep is recommended") for l in lines), lines)
+        self.assertIn("Deleting removes the folder. Its branches (A:feat, B:feat) are deleted too; whether every commit is merged or pushed "
+                      "is unknown.", lines)
         self.assertEqual(card["recommendation"], "Keep")
         # rule (b) on a worktree whose delete takes its branches: offered only with every package's commits merged
         shutil.rmtree(os.path.join(kind, "src", "Broken"))
@@ -3151,7 +3160,7 @@ class CardPerWorktree(Base):
                 item = items[task]
                 self.assertEqual((item["path"], item["job"], item["main"], item["rule"], item["md"]),
                                  (os.path.realpath(path), "main", True, "b", "WORKTREE-main.md"))
-                self.assertIn("  {} main · ".format(task), card["context"])
+                self.assertIn('- {} "Title of {}": branch '.format(task, task), card["context"])
                 self.assertIsNone(self.card("d-wt-{}-main".format(task)))
                 self.assertEqual(raw(self.dec("d-wt-" + task)), before, "the old card is never touched")
         self.assertIn("card d-wt-batch-1 is open (4 worktrees)", self.check("--open-cards")[1])
@@ -4394,9 +4403,9 @@ class Unrecorded(Base):
                                           "pushed": 0, "uncommitted": 0, "terminals": ["t77"], "guess": "t-017", "job": "timing-test"}])
         self.assertEqual(card["question"], "Record these worktrees no task records under the tasks they seem to belong to?")
         self.assertEqual(card["context"].split("\n"), [
-            "Worktrees under {} that no task records. Nothing on this card deletes anything.".format(self.folder),
-            "{} (git worktree): branch t-017-timing-test, 1 commits (0 merged, 0 pushed), 0 uncommitted; terminals in it: t77; "
-            "guess: t-017, job timing-test".format(timing),
+            "These worktree folders belong to no task the agent knows of. Nothing on this card deletes anything.", "",
+            "- {}: branch t-017-timing-test, 1 commit (0 of 1 merged, not pushed yet), nothing uncommitted; looks like t-017, "
+            "job timing-test".format(timing), "",
             'In the note you can say per folder: "t-017-timing-test: t-017" or "t-017-timing-test: leave".'])
         self.assertEqual(card["options"], [
             {"label": "Record as guessed", "detail": "Add each to its guessed task's worktrees with that job; it then gets its own "
@@ -4552,8 +4561,7 @@ class Unrecorded(Base):
         item = card["items"][0]
         self.assertEqual((item["kind"], item["branch"], item["commits"], item["guess"], item["job"]),
                          ("workspace worktree", "A:feat", 1, "t-017", "pkg"))
-        self.assertEqual(card["context"].split("\n")[0],
-                         "Worktrees under {} that no task records. Nothing on this card deletes anything.".format(os.path.realpath(ws)))
+        self.assertEqual(card["context"].split("\n")[2][:2 + len(theirs)], "- " + theirs)
 
     def test_u9_cap_20_and_more_line(self):
         self.add_task("t-017", "in-progress")
@@ -4564,7 +4572,7 @@ class Unrecorded(Base):
         self.assertEqual(card["paths"], paths[:20])
         self.assertEqual(len(card["items"]), 20)
         lines = card["context"].split("\n")
-        self.assertIn("… and 2 more (more than 20; listed on the next card)", lines)
+        self.assertIn("- … and 2 more (more than 20; listed on the next card)", lines)
         self.assertEqual(lines[-1], 'In the note you can say per folder: "t-017-j01: t-017" or "t-017-j01: leave".')
         self.answer(1, "Leave them alone")
         self.assertEqual(self.check("--open-cards")[0], 0)

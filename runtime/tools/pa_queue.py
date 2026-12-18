@@ -1900,9 +1900,11 @@ def cmd_card(args):
         cid = next_card_id(ctx.directory)
         main_tip = ctx.tip(rec["main"])
         entries = []
-        context = ["Main {} of {} is at {}. In merge order, each stacked on the one ahead; an entry merges only after every "
-                   "entry ahead of it merged:".format(rec["main"], ctx.repo, short(main_tip))]
+        context = ["Ready to merge, in this order; each passed its checks:" if len(chosen) > 1 else "Ready to merge; it passed its checks:"]
+        tasks_by_id = {t.get("id"): t for t in pa.all_tasks(ctx.directory)}
+        words = [pa_push.task_words(e["task"], e.get("job"), tasks_by_id) for e, _n in chosen]
         reviews = []  # t-192 round 3 (RL1): the card's evidence, each entry's own review file
+        links = []
         for i, (e, n) in enumerate(chosen, 1):
             c = e["checked"]
             entries.append({"task": e["task"], "job": e.get("job"), "branch": e["branch"], "tip": n["tip"], "onto": e["onto"],
@@ -1912,39 +1914,33 @@ def cmd_card(args):
             cfiles = entry_files(ctx, e["task"], e.get("job")) or pa_hooks.check_files(None)
             if cfiles[1] not in reviews:
                 reviews.append(cfiles[1])
-            context.append("{}. {} {} on {}: tip {}, content {} (as checked at {}: {} {}, {} {}), state {}{}; "
-                           "evidence/{}/".format(i, label(e), e["branch"], e["onto"], short(n["tip"]), n["content"], short(c["commit"]),
-                                                 cfiles[0], short(c.get("verify")), cfiles[1], short(c.get("review")), n["state"],
-                                                 " ({})".format(n["why"]) if n["why"] else "", e["task"]))
+            context.append("{}. {}".format(i, words[i - 1]))
+            context += ["  - " + n["why"]] if n["why"] else []
+            refs = pa_push.review_links(ctx.directory, tasks_by_id.get(e["task"]))
+            context += ["  - {}: {}".format(l["label"], l["url"]) for l in refs]
+            links += [l for l in refs if l not in links]
         pushing = pa_push.queue_card_push(ctx.directory, ctx.repo)  # t-140 R1: None where pushing is not set up
-        context.append("At merge time pa-queue merge reads again, for each: the content is the one checked, every rebase "
-                       "since was clean (or moved or union with its short review), the gate passes at its tip, and its own "
-                       "suite passed on its tree. " + (pushing["contextLine"] if pushing else "Nothing is pushed: the push card follows."))
-        context.append(args.limits.strip())
+        context += ["", "Just before each merge the tool checks again that it is the change that was checked and that its tests "
+                        "passed.", pushing["contextLine"] if pushing else "Nothing is pushed yet: a push card follows.",
+                    "", args.limits.strip()]
         text = "\n".join(context)
         if len(text) > pa_hooks.CONTEXT_MAX:  # t-109 MF-1, AC10.3: a Recorded limit is never cut from the card
             raise Refused("the card's facts and --limits come to {} characters, over the card's {}: list fewer entries "
-                          "(--max N, now {}) or shorten the limits: name each limit by its id in one line and point at a "
-                          "file for the detail; no limit is cut".format(len(text), pa_hooks.CONTEXT_MAX, len(chosen)))
+                          "(--max N, now {}) or shorten the limits: one short line each, and point at a file for the "
+                          "detail; no limit is cut".format(len(text), pa_hooks.CONTEXT_MAX, len(chosen)))
         tasks = [label(e) for e, _n in chosen]
         main = rec["main"]
-        if pushing:
-            detail = lambda names: ("Merges {} into local {} in order, then pushes {} to {} as a fast-forward of exactly those "
-                                    "commits. No force.").format(", ".join(names), main, main, pushing["url"])
-            options = [{"label": ALL + pushing["suffix"], "detail": detail(tasks), "count": len(tasks)}]
-            options += [{"label": "Merge up to " + tasks[k - 1] + pushing["suffix"], "detail": detail(tasks[:k]), "count": k}
-                        for k in range(len(tasks) - 1, 0, -1)]
-            options.append({"label": NOT_NOW, "detail": "Nothing merges or is pushed.", "count": 0})
-            question = "Merge {} queued change{} into {} of {}, in order, and push {}?".format(
-                len(tasks), "" if len(tasks) == 1 else "s", main, os.path.basename(ctx.repo), main)
-        else:
-            options = [{"label": ALL, "detail": ", ".join(tasks), "count": len(tasks)}]
-            options += [{"label": "Merge up to " + tasks[k - 1], "detail": ", ".join(tasks[:k]), "count": k} for k in range(len(tasks) - 1, 0, -1)]
-            options.append({"label": NOT_NOW, "detail": "Nothing merges.", "count": 0})
-            question = "Merge {} queued change{} into {} of {}, in order?".format(len(tasks), "" if len(tasks) == 1 else "s",
-                                                                              main, os.path.basename(ctx.repo))
+        n = len(tasks)
+        then = ", then push {}".format(main) if pushing else ""
+        question = "Merge {} finished change{} into {} of {}{}{}?".format(n, "" if n == 1 else "s", main, os.path.basename(ctx.repo),
+                                                                          ", in order" if n > 1 else "", then)
+        detail = ["Merges {} into {}{}.".format(", ".join(words[:k]), main, ", then pushes " + main if pushing else "") for k in range(n + 1)]
+        suffix = pushing["suffix"] if pushing else ""
+        options = [{"label": ALL + suffix, "detail": detail[n], "count": n}]
+        options += [{"label": "Merge up to " + tasks[k - 1] + suffix, "detail": detail[k], "count": k} for k in range(n - 1, 0, -1)]
+        options.append({"label": NOT_NOW, "detail": "Nothing merges or is pushed." if pushing else "Nothing merges.", "count": 0})
         card = {"id": cid, "task": chosen[0][0]["task"], "kind": "queue", "question": question,
-                "context": text, "options": options,
+                "context": text, "options": options, "links": links,
                 "evidence": reviews, "recommendation": options[0]["label"], "status": "open", "answer": None, "note": None,
                 "created": now(), "answered": None,
                 "queue": {"version": 1, "repo": ctx.repo, "common": rec["common"], "mainBefore": main_tip, "entries": entries}}

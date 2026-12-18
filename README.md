@@ -464,7 +464,8 @@ thread that is not its space's. The listener keeps the last 500 such messages (3
 `state.json`; it reads no history from Slack.
 
 Cards: every open card of every space is posted once, to its space's channel, else the DM: the question, the
-options, the recommendation (a push card: the facts `pa-push-main check` reads now), a button per option and
+context (cut on a line end when long; the rest is in the panel), the options, the recommendation (a push card:
+the facts `pa-push-main check` reads now, in words, instead of the context), a button per option and
 **Other…**. One click answers it as the panel does, push, merge and worktree delete included; **Other…** opens a box
 for your own words. The message follows the card file within 5 seconds: changed, it is shown again; answered or
 withdrawn anywhere, it says so and loses its buttons. A click is acted on only when it is yours, in this workspace,
@@ -766,6 +767,13 @@ request, worktrees, merge-queue entries and live workers). Nothing moves a task 
 gate) or into Needs decision, and a Needs decision task with an open card offers only Delete…: `Answer
 d-xxx first, or ask the Project Agent to withdraw it.` A category move from the panel never passes a
 gate, never answers or withdraws a card, and never starts or stops a worker by itself.
+
+**Card text.** A card's context and option details are drawn the same way in the panel, Slack and `pa-phone`
+(and Slack draws the Project Agent's messages so): a blank line is a paragraph break, `- ` (or `* `, `• `) starts
+an item, two more spaces of indent nest it, `1. ` starts a numbered item, and any other line is drawn as written;
+nothing else is formatting. The panel opens each `https://` link in a card. `pa-doctor --card <id>` names what
+makes a card hard to read cold (bare ids, core terms, a change request without its link, long lines); it only
+warns, and plain `pa-doctor` notes each open card the Project Agent wrote that has such hints.
 
 **Old cards: the archive.** `pa-task archive` (yours; an agent may only run `pa-task archive --dry-run`, which
 lists and moves nothing) moves answered and withdrawn decision cards older than 14 days (`--days N`) from

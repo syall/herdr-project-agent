@@ -543,7 +543,7 @@ class Flows(unittest.TestCase):
             row = self.row()
             app.card_screen(row, row["cards"][0])
         self.assertEqual([c[0] for c in calls], ["check"])
-        self.assertIn("Refused (C5): moved", f.out.getvalue())
+        self.assertIn("Push is not possible now: moved", f.out.getvalue())
         ok = lambda argv, timeout: calls.append(argv) or (0, {"ok": True, "seen": "S", "caller": {"ok": True}}, "")  # noqa: E731
         calls.clear()
         app, f = self.app(["1", "9999"], Recorder())
@@ -1000,7 +1000,7 @@ class PushFactsShown(unittest.TestCase):
                 n = len([c for c in calls if c[0] == "check"])
                 k = checks[min(n, len(checks)) - 1]
                 return 0, {"ok": True, "done": False, "seen": "S{}".format(k), "caller": {"ok": True},
-                           "facts": {"commits": "{} commit(s)".format(k)}}, ""
+                           "facts": {"count": k}}, ""
             return 0, {"ok": True, "done": True, "answer": argv[3], "result": {}, "message": "d-p: pushed"}, ""
         return tool
 
@@ -1023,18 +1023,70 @@ class PushFactsShown(unittest.TestCase):
         runs = [c for c in calls if c[0] == "run"]
         self.assertEqual(runs, [["run", "d-p", "--answer", "Push", "--space", SPACE, "--seen", "S2", "--json"]])
         self.assertEqual(len(confirms), 2)
-        self.assertLess(out.index("2 commit(s)"), out.rindex("type this code"))
+        self.assertLess(out.index("Commits to push: 2"), out.rindex("type this code"))
 
     def test_no_run_without_a_second_code(self):
         calls, confirms, out = self.run_screen(["1", "1234", "0000"], [1, 2])
         self.assertEqual([c[0] for c in calls], ["check", "check"])
-        self.assertIn("2 commit(s)", out)
+        self.assertIn("Commits to push: 2", out)
 
     def test_numbers_count_only_after_the_last_page(self):
         f = Fake(["1"] + [""] * 30 + ["1"], (20, 6))
         got = pa_phone.choose(f.term(), ["fact " * 40], ["Push"])
         self.assertEqual(got, 0)
         self.assertIn("the rest first", " ".join(f.out.getvalue().split()))
+
+
+class CardText(unittest.TestCase):
+    """Card text drawn in the card text convention (t-226 R6, R8)."""
+
+    def test_block_lines_hang_under_the_text(self):
+        text = "Intro line.\n\n- " + "word " * 20 + "\n  - nested " + "deep " * 10 + "\n12. numbered " + "n " * 30 + "\n  continued"
+        lines = pa_phone.block_lines(text, 40)
+        self.assertEqual(lines[:2], ["Intro line.", ""])
+        self.assertTrue(lines[2].startswith("\u2022 word"))
+        k = 3
+        while lines[k].startswith("  word") or lines[k] == "  word":
+            k += 1
+        self.assertGreater(k, 3, lines)
+        self.assertTrue(lines[k].startswith("  \u2022 nested"), lines[k])
+        self.assertTrue(lines[k + 1].startswith("    deep"), lines)
+        num = next(i for i, l in enumerate(lines) if l.startswith("12. "))
+        self.assertTrue(lines[num + 1].startswith("    n"), lines[num + 1])
+        self.assertEqual(lines[-1], "  continued")
+        for line in lines:
+            self.assertLessEqual(pa_phone.display_width(line), 40, line)
+
+    def test_block_lines_old_text(self):
+        self.assertEqual(pa_phone.block_lines("", 40), [""])
+        self.assertEqual(pa_phone.block_lines("a\nb", 40), ["a", "b"])
+        self.assertEqual(pa_phone.block_lines("x" * 50, 20), ["x" * 20, "x" * 20, "x" * 10])
+
+    def test_card_body_has_no_context_prefix(self):
+        app = pa_phone.App(Fake([]).term())
+        entry = {"id": "d-1", "card": {"question": "Q?", "context": "- one\n- two", "recommendation": "A", "evidence": ["spec.md"],
+                                        "created": "2026-12-18T00:00:00Z"}}
+        body = app.card_body(entry)
+        self.assertEqual(body[1:], ["Q?", "- one\n- two", "Recommended: A", "Evidence: spec.md"])
+        lines = [l for t in body for l in pa_phone.block_lines(t, 40)]
+        self.assertIn("\u2022 one", lines)
+        self.assertFalse(any(l.startswith("Context") for l in lines))
+
+    def test_check_lines_in_words(self):
+        push = {"ok": True, "facts": {"path": "/r", "url": "https://example.com/r.git", "branch": "main", "remoteNow": "a" * 40,
+                                      "localNow": "b" * 40, "count": 3, "commits": [{"sha": "c" * 40}], "allow": {"entry": {"x": 1}},
+                                      "commands": [["git", "push"]], "gate": {"x": [1]}}}
+        lines = pa_phone.check_lines(push, "")
+        self.assertEqual(lines[1:], ["Ready to push.", "Repository: /r", "Pushes to: https://example.com/r.git main",
+                                     "Remote now: aaaaaaa", "Local now: bbbbbbb", "Commits to push: 3"])
+        queue = {"ok": False, "refusal": {"check": "Q3", "message": "main moved"}, "facts": {"path": "/r", "remoteNow": None, "allow": {}},
+                 "options": [{"label": "Merge 2", "mergeNow": ["t-1", "t-2"]}, {"label": "Not now", "mergeNow": []}]}
+        lines = pa_phone.check_lines(queue, "")
+        self.assertEqual(lines[1:], ["Push is not possible now: main moved", "Repository: /r", "Merge 2: merges now t-1, t-2",
+                                     "Not now: merges now nothing"])
+        for line in pa_phone.check_lines(push, "") + lines:
+            self.assertNotIn("{", line)
+            self.assertNotIn("[", line)
 
 
 class OwnAddresses(unittest.TestCase):
