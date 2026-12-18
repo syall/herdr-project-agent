@@ -438,19 +438,23 @@ Set it up once (you click; nothing here is done by an agent):
    ```yaml
    display_information: {name: "herdr-me"}
    features:
-     app_home: {home_tab_enabled: false, messages_tab_enabled: true, messages_tab_read_only_enabled: false}
+     app_home: {home_tab_enabled: true, messages_tab_enabled: true, messages_tab_read_only_enabled: false}
      bot_user: {display_name: "herdr-me", always_online: false}
-   oauth_config: {scopes: {bot: [im:history, groups:history, chat:write]}}
+   oauth_config: {scopes: {bot: [im:history, groups:history, chat:write, chat:write.customize]}}
    settings:
-     event_subscriptions: {bot_events: [message.im, message.groups]}
+     event_subscriptions: {bot_events: [message.im, message.groups, app_home_opened]}
      interactivity: {is_enabled: true}
      org_deploy_enabled: false
      socket_mode_enabled: true
      token_rotation_enabled: false
    ```
-   Three bot scopes only (`im:history`, `groups:history` for the private channels it is invited to, `chat:write`):
-   it never opens a DM, lists, joins or looks up a channel, or looks a user up. Interactivity comes over the same
-   Socket Mode connection, so there is no Request URL.
+   Four bot scopes only (`im:history`, `groups:history` for the private channels it is invited to, `chat:write`,
+   and `chat:write.customize` so each agent's message shows the agent's own name and emoji as its sender): it never
+   opens a DM, lists, joins or looks up a channel, or looks a user up. Interactivity comes over the same Socket Mode
+   connection, so there is no Request URL. The Home tab and its `app_home_opened` event need no scope of their own.
+   `chat:write.customize` is optional: without it each agent message carries a header line with the agent's name
+   instead (the listener reads which scopes the token has from Slack's replies). Adding it later is a scope change:
+   reinstall the app, which gives a new bot token (`pa-slack-live setup` again).
 3. **Settings → Socket Mode**: on; an app-level token with scope `connections:write` (`xapp-…`).
 4. **OAuth & Permissions → Install to Workspace** (`xoxb-…`).
 5. Your profile in that workspace → **⋮** → **Copy member ID** (`U…`).
@@ -475,8 +479,10 @@ In the DM, one command per message: `<agent>: <text>` (sent with `hc send`, pref
 `answer <agent> <id> <option> [-- <note>]`, `other <agent> <id> <words>`, `alias <alias> <agent>`,
 `link <agent> <channel-id>`, `unlink <agent>`. An agent is its registry name or a saved alias. `agents` names a
 space's linked channel as Slack's link to it (`<#C…>`, shown as `#name`). `card` posts that card again in the DM as
-a message with its buttons; `cards` posts the newest open cards that way, 5 at most, and then one line naming the
-rest (and any card file it cannot read). An `answer` is accepted only for a card `card` or `cards` showed in the DM
+a message with its buttons; `cards` posts the newest open cards that way, 25 at most per machine, and then one line
+naming the rest (and any card file it cannot read). `show me <card-id>` posts that card from whichever space has it
+(the id matched exactly against the file names), with its buttons when it is open, else how it ended; an id no
+machine has gets one line. An `answer` is accepted only for a card `card` or `cards` showed in the DM
 in this run and unchanged since (a push card: its check's facts too); it is then written at once, as in the panel. In
 a linked channel there is no grammar: every message you write goes to that space's agent (a failure is answered there;
 success is silent, the agent answers in the channel). A reply in a message's thread, in the DM or a linked channel,
@@ -502,15 +508,35 @@ agent asked in its channel) has one live message, the newest: the one before it 
 newer message.` and loses its buttons, and a click or an Other box from it is refused. When Slack refuses the new
 post, the earlier message keeps its buttons and you are told. Every time is UTC.
 
-Project Agents post with `pa-slack-say --space <id> [--copy]` (text on stdin, their own space only): in the space's
-channel the text alone, in the DM `[<agent>] <text>`; `--copy` posts `To copy, the next message:` and then the text
-alone. Asked in its channel for a card again, an agent runs `pa-slack-say --space <id> --card <card-id>` (nothing on
-stdin, a card file of its own space only): the listener posts that card again, with its buttons, where the space's
-texts go (an answered or withdrawn card: how it ended). A channel that refuses the post (the app left it, it was
-archived) sends it to the DM with the reason; the link stays until you unlink it. Every Slack post and update is at
-least 1.1 seconds after the one before. The worker guard refuses workers every line that runs, stops or signals the
-listener, every line that names its folder `slack-live/` in any spelling (globs, links, `..`) and every recursive read
-of a folder that holds it.
+The app's **Home tab** starts with **Needs you**: from this machine and each other one seen in the last 11 minutes,
+the agents blocked on a prompt (name, machine, status) and the cards you can answer there, newest first, each with
+its buttons and shown only there (else `Nothing needs you.`). Then it shows every Project Agent, one section per
+machine (offline machines with their last check-in, and no buttons), each running agent with **Message** (a box;
+your words are posted in the DM as `<agent>: <words>` and sent to it, and a reply under that message goes to it too)
+and **Start thread** (posts `<agent>: reply here`; reply under it). Below them the open cards, newest first, with a
+button per option, Other… and **Show in DM** (push cards and cards with more than 23 options: Show in DM only). A
+Home button is acted on by the machine that holds the agent, under the same checks as a card message's; an answer
+there closes the card's DM message too, and an answer anywhere else drops the card from Home within seconds. The
+primary machine publishes the tab, at once when you open it and whenever it changes; past 100 blocks or about 240
+KB, the last ones give way to a line saying how many are not shown.
+
+Project Agents post with `pa-slack-say --space <id> [--copy] [--task <id>] [--status]` (text on stdin, their own
+space only). A status line (`--status`: a task started, still working, nothing new) is posted nowhere: Home shows
+the latest one on the agent's row with the time it was written (UTC), and the roster carries it to the other machine
+while it fits. Everything else is posted: in the space's channel the text alone, in the DM the agent's message: a
+colour bar, the text with its Markdown drawn as Slack's (bold, italics, lists, code, tables as code, links), and a
+grey line naming the machine and the task; with `chat:write.customize` it is sent under the agent's name and emoji,
+else under a header line naming the agent. `--copy` posts `To copy, the next message:` and then the text alone. Each
+agent's emoji and colour are picked from its space id; to choose your own, and each machine's name on the Home tab,
+write `~/.config/herdr-pa/slack-look.json` on that machine: `{"agents": {"<agent name>": {"emoji": ":rocket:",
+"color": "#2eb67d"}}, "machines": {"<machine>": "<label>"}}` (read every 30 seconds; a value that is not an emoji
+code, a `#rrggbb` colour or a label of up to 60 characters is ignored). Asked in its channel for a card again, an
+agent runs `pa-slack-say --space <id> --card <card-id>` (nothing on stdin, a card file of its own space only): the
+listener posts that card again, with its buttons, where the space's texts go (an answered or withdrawn card: how it
+ended). A channel that refuses the post (the app left it, it was archived) sends it to the DM with the reason; the
+link stays until you unlink it. Every Slack post and update is at least 1.1 seconds after the one before. The worker
+guard refuses workers every line that runs, stops or signals the listener, every line that names its folder
+`slack-live/` in any spelling (globs, links, `..`) and every recursive read of a folder that holds it.
 
 Rotate the tokens every 90 days: regenerate the app-level token under Socket Mode, reinstall the app for a new bot
 token, run `pa-slack-live setup` again (it replaces the file) and restart the listener. From day 80 it reminds you

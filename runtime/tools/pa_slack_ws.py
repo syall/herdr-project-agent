@@ -20,6 +20,7 @@ IDLE = 120  # seconds with no frame before the connection is dropped
 MAX_MESSAGE = 1 << 20  # bytes of one WebSocket message
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 OTHER_MAX = 2000  # characters of the person's own words in the Other box (pa.OTHER_MAX)
+MESSAGE_MAX = 3000  # characters of the Message box: Slack's plain-text input maximum
 
 
 # ---- Slack's Web API (HTTPS, the token only in the Authorization header) -----------------------------------------
@@ -80,7 +81,12 @@ def call_api(method, token, body=None, timeout=30):
         reply = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, AttributeError):
         return {"ok": False, "error": "bad_response"}
-    return reply if isinstance(reply, dict) else {"ok": False, "error": "bad_response"}
+    if not isinstance(reply, dict):
+        return {"ok": False, "error": "bad_response"}
+    scopes = {k.lower(): v for k, v in headers.items()}.get("x-oauth-scopes")
+    if isinstance(scopes, str):
+        reply["_scopes"] = scopes  # the token's granted scopes, as Slack's header names them
+    return reply
 
 
 # ---- the WebSocket client (RFC 6455, client side) ----------------------------------------------------------------
@@ -251,12 +257,17 @@ def escape(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def box_view(context, token):
-    """The Other box: a modal whose private_metadata is the token, with context (escaped here) above the field."""
-    return {"type": "modal", "callback_id": "pa-other", "private_metadata": token,
-            "title": {"type": "plain_text", "text": "Your answer"}, "submit": {"type": "plain_text", "text": "Answer"},
-            "close": {"type": "plain_text", "text": "Cancel"},
-            "blocks": [{"type": "context", "elements": [{"type": "mrkdwn", "text": escape(context)}]},
-                       {"type": "input", "block_id": "words", "label": {"type": "plain_text", "text": "In your own words"},
-                        "element": {"type": "plain_text_input", "action_id": "w", "multiline": True,
-                                    "max_length": OTHER_MAX}}]}
+BOXES = {"other": ("pa-other", "Your answer", "Answer", "In your own words", OTHER_MAX),
+         "message": ("pa-message", "Message", "Send", "Your message", MESSAGE_MAX)}
+
+
+def box_view(context, token, kind="other"):
+    """The Other box or the Message box: a modal whose private_metadata is the token, with context (escaped here)
+    above the field; no context block when context is empty (Slack refuses an empty element)."""
+    callback, title, submit, label, most = BOXES[kind]
+    blocks = [{"type": "context", "elements": [{"type": "mrkdwn", "text": escape(context)}]}] if context else []
+    blocks.append({"type": "input", "block_id": "words", "label": {"type": "plain_text", "text": label},
+                   "element": {"type": "plain_text_input", "action_id": "w", "multiline": True, "max_length": most}})
+    return {"type": "modal", "callback_id": callback, "private_metadata": token,
+            "title": {"type": "plain_text", "text": title}, "submit": {"type": "plain_text", "text": submit},
+            "close": {"type": "plain_text", "text": "Cancel"}, "blocks": blocks}

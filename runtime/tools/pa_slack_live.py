@@ -78,8 +78,8 @@ TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", re.ASCII)
 ALIAS = re.compile(r"[a-z][a-z0-9-]{1,31}", re.ASCII)
 DM_ID = re.compile(r"D[A-Z0-9]{2,20}", re.ASCII)
 CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{8,11}", re.ASCII)
-WORDS = ("help", "agents", "cards", "card", "answer", "other", "alias", "link", "unlink")
-CARD_WORDS = ("card", "answer", "other")
+WORDS = ("help", "agents", "cards", "card", "answer", "other", "alias", "link", "unlink", "show")
+CARD_WORDS = ("card", "answer", "other", "show")
 NUMBER_MAX = 2 ** 53
 SHA12 = re.compile(r"[0-9a-f]{12}", re.ASCII)
 OPTION_ACTION = re.compile(r"opt-(0|[1-9][0-9]?)", re.ASCII)
@@ -99,7 +99,7 @@ MAX_BUTTONS = 24  # option buttons on one card message: an actions block holds 2
 OUTBOX_CAP = 30  # files waiting per space
 CODE_EVERY = 30  # seconds between reads of the code set (monotonic)
 CODE_SETTLE = 60  # seconds a changed code id must stay the same before a reload (monotonic)
-CARDS_SHOWN = 5  # card messages one cards command posts
+CARDS_SHOWN = 25  # card messages one cards command posts, per machine
 THREADS_KEPT, QUOTE_MAX = 500, 300  # messages a thread reply can answer, and the characters of each kept
 POST_GAP = 1.1  # seconds between Slack writes
 ROTATE_DAYS, ROTATE_LIMIT = 80, 90
@@ -123,6 +123,27 @@ NOTICE_EVERY = 600  # seconds between not-seen notices per machine (monotonic)
 BODY_MAX = 256 * 1024  # bytes of one queue message's body
 QUEUE_TELL_AFTER, QUEUE_TELL_EVERY = 300, 6 * 3600  # seconds the queue fails before the DM, and between DMs (monotonic)
 FOREIGN_KEPT = 100  # Other-box tokens of the other machine's cards
+TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", re.ASCII)  # pa-slack-say --task
+# An agent's DM look: a colour bar and an emoji by sha(space), unless the person's look file names others
+COLORS = ("#e01e5a", "#36c5f0", "#2eb67d", "#ecb22e", "#7c3aed", "#f97316", "#0ea5e9", "#14b8a6", "#db2777", "#84cc16",
+          "#6366f1", "#a16207")
+EMOJI = (":robot_face:", ":rocket:", ":owl:", ":fox_face:", ":octopus:", ":hammer_and_wrench:", ":seedling:",
+         ":satellite:", ":compass:", ":gear:", ":zap:", ":telescope:")
+LOOK_EMOJI = re.compile(r":[a-z0-9_+'-]{1,60}:", re.ASCII)
+LOOK_COLOR = re.compile(r"#[0-9A-Fa-f]{6}", re.ASCII)
+LOOK_EVERY = 30  # seconds between reads of the look file (monotonic)
+CUSTOMIZE = "chat:write.customize"  # the scope that lets a post carry the agent's own name and emoji
+# The Home tab: button values name the machine that acts ("-": the socket transport) and the agent's registry name
+HOME_AGENT = re.compile(r"((?:[a-z][a-z0-9-]{0,15}|-)):([A-Za-z0-9][A-Za-z0-9_.-]{0,63})", re.ASCII)
+HOME_CARD = re.compile(HOME_AGENT.pattern + r":([A-Za-z0-9][A-Za-z0-9_-]{0,79}):([0-9a-f]{12})", re.ASCII)
+HOME_OPTION = re.compile(r"home-opt-(0|[1-9][0-9]?)", re.ASCII)
+HOME_BUTTONS = 23  # option buttons of a Home card: an actions block holds 25 elements, two are Other… and Show in DM
+HOME_BLOCKS = 100  # blocks of one Home view
+HOME_BYTES = 240000  # JSON of one Home view, under views.publish's 250 KB with room for the "more" line
+HOME_RETRY = 60  # seconds after a failed views.publish before the next (monotonic)
+STATUS_WORDS = ("running", "blocked", "done", "stopped", "unknown", "unreadable")
+CARD_Q = 150  # characters of a card's question line on Home
+LINE_MAX = 150  # characters of an agent's status line on Home (and "…" when cut)
 QUEUE_DOWN = ("Slack messages for {host} are waiting: this machine cannot read its queue ({code}). Sign in again on "
               "{host} as your queue's README says. Messages wait in the queue; ones older than 10 minutes when they "
               "arrive are not delivered, and you are asked to resend them.")
@@ -268,10 +289,43 @@ def linked_channels(config, dm=None):
     return {s: ch for s, ch in good.items() if ch not in twice}, twice
 
 
+def look_path():
+    """The person's look file: per agent an emoji and a colour, per machine a label (outside slack-live/)."""
+    return os.path.join(pa.ROOT, "slack-look.json")
+
+
+def read_look():
+    """{"agents": {name: {"emoji", "color"}}, "machines": {machine: label}} from the look file, each value kept only
+    when it fits (an emoji shortcode, #rrggbb, a label of 1 to 60 characters with no control character); {} parts
+    when there is no file or it is not JSON."""
+    p = look_path()
+    raw = pa.read_json_safe(p) if not os.path.islink(p) and os.path.isfile(p) else None
+    raw = raw if isinstance(raw, dict) else {}
+    agents = {}
+    for name, v in (raw.get("agents") if isinstance(raw.get("agents"), dict) else {}).items():
+        if isinstance(v, dict):
+            got = {k: v[k] for k, rx in (("emoji", LOOK_EMOJI), ("color", LOOK_COLOR))
+                   if isinstance(v.get(k), str) and rx.fullmatch(v[k])}
+            if got:
+                agents[name] = got
+    machines = {m: label for m, label in (raw.get("machines") if isinstance(raw.get("machines"), dict) else {}).items()
+                if isinstance(label, str) and 0 < len(label.strip()) <= 60 and not any(pa_phone.is_control(c) for c in label)}
+    return {"agents": agents, "machines": machines}
+
+
 def is_number(v):
     """A JSON number a float holds exactly: not a bool, NaN or Infinity, and within 2**53 (a JSON integer can be any
     size; converting a larger one raises)."""
     return isinstance(v, (int, float)) and not isinstance(v, bool) and -NUMBER_MAX <= v <= NUMBER_MAX
+
+
+def line_of(v):
+    """An agent's status line {text, at: UTC epoch it was written, task} as kept and sent in a roster, else None."""
+    if not isinstance(v, dict) or not isinstance(v.get("text"), str) or text_refusal(v["text"], LINE_MAX + 1) \
+            or "\n" in v["text"] or not is_number(v.get("at")) \
+            or not (v.get("task") is None or isinstance(v["task"], str) and TASK.fullmatch(v["task"])):
+        return None
+    return {"text": v["text"], "at": v["at"], "task": v.get("task")}
 
 
 def read_state():
@@ -297,8 +351,10 @@ def read_state():
             threads[ts] = {k: r[k] for k in ("channel", "space", "text")}
             if r.get("lent") is True:
                 threads[ts]["lent"] = True
+    lines = {k: line_of(v) for k, v in s["lines"].items() if isinstance(k, str) and pa.CARD_ID.match(k) and line_of(v)} \
+        if isinstance(s.get("lines"), dict) else {}
     return {"dm": dm, "highWater": high, "seen": seen, "cards": cards,
-            "threads": dict(list(threads.items())[-THREADS_KEPT:])}
+            "threads": dict(list(threads.items())[-THREADS_KEPT:]), "home": s.get("home") is True, "lines": lines}
 
 
 def log(kind, detail=""):
@@ -502,8 +558,23 @@ def roster_of(entry, now):
         if isinstance(a, dict) and isinstance(a.get("name"), str) and ROSTER_NAME.fullmatch(a["name"]) \
                 and isinstance(aliases, list) and all(isinstance(x, str) and ROSTER_NAME.fullmatch(x) for x in aliases) \
                 and (a.get("channel") is None or isinstance(a["channel"], str) and ROSTER_CHANNEL.fullmatch(a["channel"])):
-            agents.append({"name": a["name"], "aliases": list(aliases), "channel": a.get("channel")})
-    return {"machine": m, "host": r["host"], "modified": at, "agents": agents}
+            agents.append({"name": a["name"], "aliases": list(aliases), "channel": a.get("channel"),
+                           "status": a.get("status") if a.get("status") in STATUS_WORDS else None,
+                           "emoji": a["emoji"] if isinstance(a.get("emoji"), str) and LOOK_EMOJI.fullmatch(a["emoji"]) else None})
+            if line_of(a.get("line")):
+                agents[-1]["line"] = line_of(a["line"])
+    names, cards = {a["name"] for a in agents}, []
+    for c in r.get("cards") if isinstance(r.get("cards"), list) else []:
+        opts = c.get("opts") if isinstance(c, dict) else None
+        if isinstance(c, dict) and c.get("agent") in names and isinstance(c.get("id"), str) and pa.CARD_ID.match(c["id"]) \
+                and isinstance(c.get("sha"), str) and SHA12.fullmatch(c["sha"]) and isinstance(c.get("q"), str) \
+                and len(c["q"]) <= CARD_Q and (c.get("created") is None or is_number(c["created"])) \
+                and (opts is None or isinstance(opts, list) and 0 < len(opts) <= HOME_BUTTONS
+                     and all(isinstance(o, str) and 0 < len(o) <= 75 for o in opts)):
+            cards.append({k: c.get(k) for k in ("agent", "id", "q", "created", "sha", "opts")})
+    left = r.get("cardsLeft")
+    return {"machine": m, "host": r["host"], "modified": at, "agents": agents, "home": type(r.get("home")) is int
+            and r["home"] == 1, "cards": cards, "cardsLeft": left if type(left) is int and 0 <= left <= 10 ** 6 else 0}
 
 
 def switch_workspace(old, team):
@@ -564,15 +635,133 @@ SLACK_BULLETS = ("\u2022", "\u25e6", "\u25aa")
 EM = "\u2003"  # Slack drops plain leading spaces; an em space keeps an item's indent
 
 
-def to_mrkdwn(text):
-    """Text in the card text convention (pa.card_blocks) as Slack draws it: items with a bullet by depth, numbers
-    kept, indents as em spaces, one blank line per paragraph break. Not escaped: escape() comes after."""
+MD_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+MD_RULE = re.compile(r" {0,3}([-*_])(?: *\1){2,} *\Z")
+MD_HEADING = re.compile(r" {0,3}#{1,6} +(.*?)[ #]*\Z")
+MD_QUOTE = re.compile(r" {0,3}> ?(.*)\Z")
+MD_TABLE_RULE = re.compile(r" *\|? *:?-+:? *(\| *:?-+:? *)*\|? *\Z")
+MD_INLINE = re.compile(r"(`+)(.+?)\1|\[([^\[\]]*)\]\(([^()\s]*)\)")
+MD_URL = re.compile(r"https?://[^\s|<>]+", re.ASCII)
+RULE_LINE = "\u2014" * 3
+BACKTICK_RUN = re.compile(r"`{3,}")
+
+
+def emphasis(text):
+    """Markdown emphasis in escaped text as Slack's: bold *x*, italic _x_, strike ~x~; a lone ** is dropped."""
+    text = re.sub(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*", "\x01_\\1_\x01", text)
+    text = re.sub(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1", "\x01\\2\x01", text)
+    text = re.sub(r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])", "_\\1_", text)
+    text = re.sub(r"~~(?=\S)(.+?)(?<=\S)~~", "~\\1~", text)
+    return text.replace("**", "").replace("\x01", "*")
+
+
+def inline(text):
+    """One line of Markdown as mrkdwn: code spans kept, links only to http(s), the rest escaped and emphasised."""
+    out, at = [], 0
+    for m in MD_INLINE.finditer(text):
+        out.append(emphasis(escape(text[at:m.start()])))
+        at = m.end()
+        if m.group(1):
+            out.append("`" + escape(m.group(2)) + "`")
+        elif m.group(3).strip() and MD_URL.fullmatch(m.group(4)):
+            out.append("<{}|{}>".format(escape(m.group(4)), emphasis(escape(m.group(3).replace("|", "\u00a6")))))
+        else:
+            out.append(emphasis(escape(m.group(3))) + " (" + escape(m.group(4)) + ")")
+    out.append(emphasis(escape(text[at:])))
+    return "".join(out)
+
+
+def prose(lines):
+    """Lines outside code as mrkdwn: the card text convention's items, numbers and indents (pa.card_blocks, + items
+    too), headings bold, rules a line, quotes kept."""
+    lines = [RULE_LINE if MD_RULE.match(line) else re.sub(r"\A( *)\+ ", "\\1- ", line) for line in lines]
     out = []
-    for b in pa.card_blocks(text):
-        lead = EM * 2 * b["depth"]
-        out.append("" if b["kind"] == "break" else lead + SLACK_BULLETS[b["depth"]] + " " + b["text"] if b["kind"] == "item"
-                   else lead + b["mark"] + ". " + b["text"] if b["kind"] == "num" else lead + b["text"])
-    return "\n".join(out)
+    for b in pa.card_blocks("\n".join(lines)):
+        lead, t = EM * 2 * b["depth"], b["text"]
+        heading, quote = MD_HEADING.match(t), MD_QUOTE.match(t)
+        if b["kind"] == "break":
+            out.append("")
+        elif b["kind"] == "item":
+            out.append(lead + SLACK_BULLETS[b["depth"]] + " " + inline(t))
+        elif b["kind"] == "num":
+            out.append(lead + b["mark"] + ". " + inline(t))
+        elif b["kind"] == "indent":
+            out.append(lead + inline(t))
+        elif heading:
+            words = heading.group(1).replace("**", "").replace("__", "").strip()
+            out.append("*" + inline(words) + "*" if words else "")
+        elif quote:
+            out.append("> " + inline(quote.group(1)))
+        else:
+            out.append(inline(t))
+    return out
+
+
+def unfence(text):
+    """text with each run of 3 or more backticks split by zero-width spaces: Slack opens or ends a code block at
+    one, so the only fences are those md_to_mrkdwn makes."""
+    return BACKTICK_RUN.sub(lambda m: "\u200b".join(m.group()), text)
+
+
+def md_to_mrkdwn(text):
+    """An agent's or a card's Markdown as Slack mrkdwn, escaped first so the only markup in it is what this made.
+    Fenced code (to its closing fence, else the end) and pipe tables become code blocks; nothing in code changes."""
+    if not isinstance(text, str):
+        return ""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ").split("\n")
+    out, plain, i = [], [], 0
+    while i < len(lines):
+        fence = MD_FENCE.match(lines[i])
+        table = lines[i].strip().startswith("|") and i + 1 < len(lines) and "-" in lines[i + 1] \
+            and MD_TABLE_RULE.match(lines[i + 1])
+        if not (fence or table):
+            plain.append(lines[i])
+            i += 1
+            continue
+        out.extend(unfence(line) for line in prose(plain))
+        plain = []
+        if fence:
+            end = next((j for j in range(i + 1, len(lines)) if lines[j].strip().startswith(fence.group(1))), len(lines))
+            code, i = lines[i + 1:end], end + 1
+        else:
+            end = next((j for j in range(i, len(lines)) if not lines[j].strip().startswith("|")), len(lines))
+            code, i = lines[i:end], end
+        out.append("```\n" + unfence(escape("\n".join(code))) + "\n```")
+    out.extend(unfence(line) for line in prose(plain))
+    return "\n".join(out).strip("\n")
+
+
+def safe_cut(line, most):
+    """Where to cut a line of at most most characters, before an entity or a <link> it would break."""
+    head = line[:most]
+    cut = most
+    if head.rfind("&") > head.rfind(";"):
+        cut = head.rfind("&")
+    if head.rfind("<") > head.rfind(">"):
+        cut = min(cut, head.rfind("<"))
+    return cut if cut > 0 else most
+
+
+def split_sections(text, limit=SECTION_MAX):
+    """mrkdwn in pieces of at most limit characters, cut at line ends (a longer line where no entity or link
+    breaks); a code block cut in two is closed and opened again."""
+    lines = []
+    for line in text.split("\n"):
+        while len(line) > limit - 8:
+            k = safe_cut(line, limit - 8)
+            lines.append(line[:k])
+            line = line[k:]
+        lines.append(line)
+    pieces, cur, code = [], [], False
+    for line in lines:
+        if cur and len("\n".join(cur + [line])) + (4 if code else 0) > limit:
+            pieces.append("\n".join(cur + (["```"] if code else [])))
+            cur = ["```"] if code else []
+        cur.append(line)
+        if line == "```":
+            code = not code
+    pieces.append("\n".join(cur))
+    return pieces
 
 
 def parse_ts(value):
@@ -589,6 +778,11 @@ def shown_time(epoch, now):
     day = time.strftime("%Y-%m-%d", time.gmtime(epoch))
     clock = time.strftime("%H:%MZ", time.gmtime(epoch))
     return clock if day == time.strftime("%Y-%m-%d", time.gmtime(now)) else "{} {}".format(day, clock)
+
+
+def full_time(epoch):
+    """`2026-12-17 10:00Z` (UTC), the date always: a Home view holds no now; `unknown time` when there is none."""
+    return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(epoch)) if is_number(epoch) else "unknown time"
 
 
 def first_word(text):
@@ -814,6 +1008,10 @@ class Listener:
         self.thread = None  # the thread of the message being answered (its first message's ts), else None
         self.event_ts = None  # the ts of the person's message being answered
         self.kept = False  # a thread was kept since state.json was last written
+        self.looks, self.look_at = {"agents": {}, "machines": {}}, None  # the look file, read every LOOK_EVERY s
+        self.customize = None  # whether the bot token has CUSTOMIZE; None until Slack's scopes header was read
+        self.statuses, self.statuses_at = {}, None  # space -> status word, read every ROSTER_READ_EVERY s (monotonic)
+        self.home_sent = self.home_failed_at = self.home_check_at = None  # the Home view last published; monotonic
         self.stop, self.events = threading.Event(), Events()
         self.intake = threading.Lock()  # the reader holds it from an ack until the envelope is queued or done
         self.status = {"pid": os.getpid(), "host": config.get("host"), "connectedSince": None, "lastEvent": None,
@@ -844,20 +1042,26 @@ class Listener:
                     self.sleep(reply.get("retry_after") or 30)
                     continue
                 break
+        if isinstance(reply.get("_scopes"), str):
+            self.customize = CUSTOMIZE in [s.strip() for s in reply["_scopes"].split(",")]
         if not reply.get("ok"):
             self.status["lastError"] = error_code(reply)
             log(method + "-failed", error_code(reply))
         return reply
 
-    def post(self, text, copy=False, channel=None, blocks=None, raw=False, thread=None):
+    def post(self, text, copy=False, channel=None, blocks=None, raw=False, thread=None, extra=None):
         """One message to channel (default: the conversation being answered, else the saved DM), in thread (default:
         the thread being answered, in its conversation; False: not in a thread); its ts (a string), or None with
-        Slack's error in last_code. raw: text is already escaped by the caller."""
+        Slack's error in last_code. raw: text is already escaped by the caller; text None: none (extra carries the
+        attachments). extra: more fields of the post."""
         channel = channel or self.here or self.state.get("dm")
         if not channel:
             self.last_code = "no_conversation"
             return None
-        body = {"channel": channel, "text": text if raw else escape(text)}
+        body = {"channel": channel}
+        if text is not None:
+            body["text"] = text if raw else escape(text)
+        body.update(extra or {})
         if thread is None and channel == self.here:
             thread = self.thread
         if thread:
@@ -940,7 +1144,7 @@ class Listener:
         """With another machine's roster in use, whether this machine answers the person's DM message: True, False
         (another machine does, or no one), or the one reply that answers it."""
         word, words = first_word(text), text.split()
-        if word == "agents" or (word == "cards" and len(words) == 1):
+        if word in ("agents", "show") or (word == "cards" and len(words) == 1):
             return True  # each machine its own part
         target = None
         if word in ("card", "answer", "other", "link", "unlink", "cards") and len(words) > 1:
@@ -979,17 +1183,65 @@ class Listener:
         self.reply("{} is on {}, not seen since {}. It gets this when {} is back; if that is more than 10 min from now, it "
                    "will tell you to resend.".format(name, m, shown_time(r["modified"], self.now()), m), channel)
 
-    def roster(self):
-        """This machine's roster as JSON text (at most ROSTER_MAX bytes) and how many agents did not fit."""
-        aliases = self.config.get("aliases") or {}
+    def status_words(self):
+        """{space: status word of STATUS_WORDS}, read with the registry's hc calls at most every ROSTER_READ_EVERY s."""
+        now = self.mono()
+        if self.statuses_at is None or now - self.statuses_at >= ROSTER_READ_EVERY:
+            self.statuses_at = now
+            self.statuses = {r["space"]: "running" if r["status"] in ("idle", "working") else
+                             r["status"] if r["status"] in STATUS_WORDS else "unknown" for r in self.rows()}
+        return self.statuses
+
+    def section(self):
+        """This machine's part of the Home tab: {agents: [{name, aliases, channel, status, emoji[, line]}], cards: [{agent,
+        id, q, created, sha, opts}] newest first}; opts None when Home shows the card with Show in DM only."""
+        aliases, words = self.config.get("aliases") or {}, self.status_words()
         linked = linked_channels(self.config, self.state.get("dm"))[0]
-        r, left = {"v": 1, "machine": self.machine, "host": self.config["host"], "agents": []}, 0
-        for space, name, _d in self.spaces():
-            r["agents"].append({"name": name, "aliases": sorted(a for a, s in aliases.items() if s == space),
-                                "channel": linked.get(space)})
+        agents, cards = [], []
+        for space, name, d in self.spaces():
+            agents.append({"name": name, "aliases": sorted(a for a, s in aliases.items() if s == space),
+                           "channel": linked.get(space), "status": words.get(space, "unknown"),
+                           "emoji": self.agent_look(space, name)[0], "space": space})
+            if (self.state.get("lines") or {}).get(space):
+                agents[-1]["line"] = self.state["lines"][space]
+            for e in pa_phone.open_cards(d):
+                c = e["card"]
+                if c is None:
+                    continue
+                options = self.options(c)
+                created = pa.parse_stamp(c.get("created"))
+                cards.append({"agent": name, "id": e["id"], "q": one_line(str(c.get("question") or "").split("\n")[0])[:CARD_Q],
+                              "created": created if is_number(created) else None, "sha": sha(e["text"])[:12],
+                              "opts": None if e["why"] or pa.is_push(c) or not options or len(options) > HOME_BUTTONS
+                              else [one_line(label)[:75] or "?" for label, _d in options]})
+        cards.sort(key=lambda c: c["created"] or 0, reverse=True)
+        return {"agents": agents, "cards": cards}
+
+    def roster(self):
+        """This machine's roster as JSON text (at most ROSTER_MAX bytes) and how many agents did not fit: its agents,
+        then its cards newest first while they fit (cardsLeft: how many did not), then each agent's status line
+        while it fits."""
+        sec = self.section()
+        r, left = {"v": 1, "machine": self.machine, "host": self.config["host"], "agents": [], "home": 1, "cards": [],
+                   "cardsLeft": 0}, 0
+        lines = []
+        for a in sec["agents"]:
+            r["agents"].append({k: v for k, v in a.items() if k not in ("space", "line")})
             if len(json.dumps(r, sort_keys=True).encode("utf-8")) > ROSTER_MAX:
                 r["agents"].pop()
                 left += 1
+            elif a.get("line"):
+                lines.append((r["agents"][-1], a["line"]))
+        names = {a["name"] for a in r["agents"]}
+        for c in sec["cards"]:
+            r["cards"].append(c)
+            if c["agent"] not in names or len(json.dumps(r, sort_keys=True).encode("utf-8")) > ROSTER_MAX:
+                r["cards"].pop()
+                r["cardsLeft"] += 1
+        for entry, line in lines:
+            entry["line"] = line
+            if len(json.dumps(r, sort_keys=True).encode("utf-8")) > ROSTER_MAX:
+                del entry["line"]
         return json.dumps(r, sort_keys=True), left
 
     def roster_due(self):
@@ -1032,6 +1284,151 @@ class Listener:
                 clash = r["host"]
         self.rosters, self.roster_clash, self.rosters_at = rosters, clash, self.mono()
 
+    # -- the Home tab: one section per machine, published by the primary --
+
+    def home_view(self):
+        """The Home tab's blocks: Needs you (each fresh machine's blocked agents, then the cards with option buttons,
+        newest first), then one section per machine sorted by machine, this machine's from section() and each
+        other's from its roster. Buttons only where the machine is fresh and its roster has home: 1; each card shown
+        once; every text escaped or plain_text; at most HOME_BLOCKS blocks and HOME_BYTES of JSON, agents kept before
+        cards; no time but written ones (no now)."""
+        mine = self.machine if self.queue else self.config.get("host") or "?"
+        sec = self.section()
+        parts = [(mine, sec["agents"], sec["cards"], 0, None, True, True)]
+        for m, r in self.others().items():
+            fresh = self.fresh(r)
+            note = None if fresh else "offline, last check-in " + full_time(r["modified"])
+            if fresh and not r["home"]:
+                note = "update this machine for buttons"
+            parts.append((m, r["agents"], r["cards"], r["cardsLeft"], note, fresh, fresh and r["home"]))
+        n = [0]
+
+        def block_id():
+            n[0] += 1
+            return "h{}".format(n[0])
+
+        def card_unit(token, c, live):
+            text = escape("Card {} \u00b7 {} \u00b7 {}".format(c["id"], c["agent"], full_time(c["created"])))
+            unit = [{"type": "section", "block_id": block_id(), "text": {"type": "mrkdwn", "text": text + "\n" + (
+                md_to_mrkdwn(pa_phone.clean(c["q"]))[:SECTION_MAX - len(text) - 1] or " ")}}]
+            if live and ROSTER_NAME.fullmatch(c["agent"]):
+                value = "{}:{}:{}:{}".format(token, c["agent"], c["id"], c["sha"])
+                buttons = [{"type": "button", "action_id": "home-opt-{}".format(i), "value": value,
+                            "text": {"type": "plain_text", "text": cut(one_line(label), 72)}}
+                           for i, label in enumerate(c["opts"] or [])]
+                if c["opts"]:
+                    buttons.append({"type": "button", "action_id": "home-other", "value": value,
+                                    "text": {"type": "plain_text", "text": "Other\u2026"}})
+                buttons.append({"type": "button", "action_id": "home-show", "value": value,
+                                "text": {"type": "plain_text", "text": "Show in DM"}})
+                unit.append({"type": "actions", "block_id": block_id(), "elements": buttons})
+            return unit
+
+        def agent_text(a, *words):
+            return "{}*{}* \u00b7 {}".format(a["emoji"] + " " if a.get("emoji") else "", escape(a["name"]),
+                                             " \u00b7 ".join(escape(w) for w in words))
+
+        def line_text(a):
+            line = a.get("line")
+            return "\n" + escape(" \u00b7 ".join([full_time(line["at"])] + ([line["task"]] if line["task"] else []) +
+                                                 [line["text"]])) if line else ""
+        fixed = [[{"type": "header", "text": {"type": "plain_text", "text": "Needs you"}}]]
+        units, blocked, asked = [], [], []  # units: (kind, index in fixed, blocks)
+        for m, agent_list, card_list, left, note, fresh, live in sorted(parts, key=lambda p: p[0]):
+            token = m if self.queue else "-"
+            head = [{"type": "header", "text": {"type": "plain_text", "text": cut(self.machine_label(m), 140)}}]
+            if note:
+                head.append({"type": "context", "elements": [{"type": "mrkdwn", "text": escape(note)}]})
+            fixed.append(head)
+            i = len(fixed) - 1
+            for a in agent_list:
+                status = a.get("status") or "unknown"
+                unit = [{"type": "section", "block_id": block_id(), "text": {"type": "mrkdwn",
+                                                                              "text": agent_text(a, status) + line_text(a)}}]
+                if live and status in ("running", "blocked") and ROSTER_NAME.fullmatch(a["name"]):
+                    value = "{}:{}".format(token, a["name"])
+                    unit.append({"type": "actions", "block_id": block_id(), "elements": [
+                        {"type": "button", "action_id": "home-msg", "text": {"type": "plain_text", "text": "Message"},
+                         "value": value},
+                        {"type": "button", "action_id": "home-thread", "text": {"type": "plain_text", "text": "Start thread"},
+                         "value": value}]})
+                units.append(("agent", i, unit))
+                if fresh and status == "blocked":
+                    blocked.append(("agent", 0, [{"type": "section", "block_id": block_id(), "text": {
+                        "type": "mrkdwn", "text": agent_text(a, cut(self.machine_label(m), 60), status)}}]))
+            for c in card_list:
+                if live and c["opts"] and ROSTER_NAME.fullmatch(c["agent"]):
+                    asked.append((c["created"] or 0, token, c))
+                else:
+                    units.append(("card", i, card_unit(token, c, live)))
+            if left:
+                units.append(("card", i, [{"type": "context", "elements": [{"type": "mrkdwn", "text": escape(
+                    "and {} more cards: send `cards` in the DM".format(left))}]}]))
+        asked.sort(key=lambda x: x[0], reverse=True)
+        needs = blocked + [("card", 0, card_unit(token, c, True)) for _at, token, c in asked]
+        if not needs:
+            fixed[0].append({"type": "context", "elements": [{"type": "mrkdwn", "text": "Nothing needs you."}]})
+        order = [u for u in needs + units if u[0] == "agent"] + [u for u in needs + units if u[0] == "card"]
+        room = HOME_BLOCKS - sum(len(h) for h in fixed)
+        if sum(len(u[2]) for u in order) > room:
+            room -= 1  # the line that says how many are not shown
+        kept = []
+        for u in order:
+            if len(u[2]) <= room:
+                room -= len(u[2])
+                kept.append(u)
+        size = len(json.dumps({"type": "home", "blocks": [b for h in fixed for b in h]})) + sum(
+            len(json.dumps(b)) + 2 for u in kept for b in u[2])
+        while kept and size > HOME_BYTES:
+            size -= sum(len(json.dumps(b)) + 2 for b in kept.pop()[2])
+        ids = {id(u) for u in kept}
+        cut_agents = len([u for u in order if u[0] == "agent" and id(u) not in ids])
+        cut_cards = len(order) - len(kept) - cut_agents
+        blocks = []
+        for i, head in enumerate(fixed):
+            blocks += head
+            for u in kept:
+                if u[1] == i:
+                    blocks += u[2]
+        if cut_agents or cut_cards:
+            blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": "{} more not shown: send {}`cards` in the DM".format(
+                cut_agents + cut_cards, "`agents all` or " if cut_agents else "")}]})
+        return blocks
+
+    def home_due(self, force=False):
+        """The primary publishes the Home view to the person: at once when forced (the tab was opened), else every
+        SCAN_EVERY s when it differs from the last published, once the tab was opened at least once; a failure waits
+        HOME_RETRY s."""
+        now = self.mono()
+        if not force and (not self.state.get("home") or self.home_check_at is not None and now - self.home_check_at < SCAN_EVERY):
+            return
+        self.home_check_at = now
+        if not self.primary() or self.home_failed_at is not None and now - self.home_failed_at < HOME_RETRY:
+            return
+        view = {"type": "home", "blocks": self.home_view()}
+        text = json.dumps(view, sort_keys=True)
+        if text == self.home_sent and not force:
+            return
+        reply = self.call("views.publish", {"user_id": self.config["user"], "view": view})
+        if reply.get("ok"):
+            self.home_sent, self.home_failed_at = text, None
+        else:
+            self.home_failed_at = self.mono()
+
+    def home_opened(self, event_id, ev):
+        """app_home_opened from the person: a DM channel saved when none is (silently, on every machine); the Home tab
+        marked opened and, on the primary, published at once."""
+        if ev.get("user") != self.config["user"]:
+            return self.drop("sender")
+        channel = ev.get("channel")
+        if not self.state.get("dm") and isinstance(channel, str) and DM_ID.fullmatch(channel):
+            self.state["dm"] = channel
+        if ev.get("tab") == "home":
+            self.state["home"] = True
+        self.remember(event_id, None)
+        if ev.get("tab") == "home":
+            self.home_due(force=True)
+
     # -- envelopes and events --
 
     def drop(self, why):
@@ -1064,6 +1461,8 @@ class Listener:
         event_id, ev = p.get("event_id"), p.get("event")
         if not isinstance(event_id, str) or not event_id or event_id in self.seen:
             return self.drop("event id")
+        if isinstance(ev, dict) and ev.get("type") == "app_home_opened":
+            return self.home_opened(event_id, ev)
         if not isinstance(ev, dict) or ev.get("type") != "message":
             return self.drop("not a message")
         channel, dm, space = ev.get("channel"), self.state.get("dm"), None
@@ -1162,7 +1561,11 @@ class Listener:
     def dispatch(self, text, ts, now):
         word, words = first_word(text), text.split()
         if word in CARD_WORDS and now - ts > CARD_AGE:
+            if word == "show" and not self.primary():
+                return None  # every machine reads show; one says it is too old
             return self.reply("Not acted on (sent {}, older than 2 min): send it again.".format(shown_time(ts, now)))
+        if word == "show":
+            return self.cmd_show(words)
         if word == "help":
             return self.reply(HELP)
         if word == "agents":
@@ -1373,6 +1776,37 @@ class Listener:
             self.reply(cut("{}{} more: {}; card <agent> <id> shows one.".format(head, len(rest), ", ".join(rest)), CHUNK - 1))
         elif head:
             self.reply("{}{} open card{} shown.".format(head, len(shown), "" if len(shown) == 1 else "s"))
+
+    def cmd_show(self, words):
+        """show me <card-id>: each machine posts that card from every space that has its file (an exact name in
+        decisions/, never a path built from the id), open with its buttons, else how it ended; an id no machine has
+        gets one line from the primary."""
+        primary = self.primary()
+        if len(words) != 3 or words[1].lower() != "me":
+            return self.reply("Write: show me <card-id>.") if primary else None
+        cid = words[2]
+        if not pa.CARD_ID.match(cid):
+            return self.reply("{} is not a card id.".format(cid[:80])) if primary else None
+        found = []
+        for space, name, d in self.spaces():
+            folder = os.path.join(d, "decisions")
+            if not os.path.islink(folder) and os.path.isdir(folder) and cid + ".json" in os.listdir(folder):
+                found.append((space, name, os.path.join(folder, cid + ".json")))
+        for space, name, p in found:
+            if not os.path.islink(p) and not os.path.isfile(p):
+                self.reply("Card {} of {} cannot be shown: it is not a file.".format(cid, name))
+            else:
+                self.repost(space, cid, self.here)
+        if found or not primary:
+            return None
+        others = sorted(self.others().items())
+        if any(c["id"] == cid for _m, r in others for c in r["cards"]):
+            return None  # the machine that has it open posts it
+        if not others:
+            return self.reply("No card {}.".format(cid))
+        there = " or ".join("{}{}".format(m, "" if self.fresh(r) else " ({} is offline, last check-in {})".format(
+            m, shown_time(r["modified"], self.now()))) for m, r in others)
+        self.reply("No card {} on {}, and no open card {} on {}.".format(cid, self.machine, cid, there))
 
     def find_card(self, target, cid):
         """(row, entry, why) for an open, answerable card of an agent."""
@@ -1715,7 +2149,7 @@ class Listener:
         if c.get("task"):
             head.append(one_line(c["task"]))
         head.append(shown_time(pa.parse_stamp(c.get("created")), self.now()))
-        top = escape(pa_phone.clean("\n".join([" · ".join(head), cut(c.get("question") or "", 600)])))
+        top = escape(pa_phone.clean(" · ".join(head))) + "\n" + md_to_mrkdwn(pa_phone.clean(cut(c.get("question") or "", 600)))
         options = [] if entry["why"] else self.options(c)
         lines = ["• {}{}".format(label, ": " + cut(detail, 300) if detail else "") for label, detail in options]
         if isinstance(c.get("recommendation"), str) and c["recommendation"].strip():
@@ -1724,7 +2158,7 @@ class Listener:
         why = entry["why"] or ("too many options" if len(options) > MAX_BUTTONS else None)
         tail = escape("\nAnswer it in the panel: {}.".format(why)) if why else ""
         rest = escape(pa_phone.clean("\n".join(lines)))
-        context = escape(pa_phone.clean(to_mrkdwn(c.get("context")))) if isinstance(c.get("context"), str) and not pa.is_push(c) else ""
+        context = md_to_mrkdwn(pa_phone.clean(c["context"])) if isinstance(c.get("context"), str) and not pa.is_push(c) else ""
         room = SECTION_MAX - len(tail) - len(top) - len(rest) - 4  # the blank lines around the context
         marker = "… (the rest is in the panel)"
         if len(context) > room:  # the context gives way first, cut at a line end; options and facts stay whole
@@ -1769,6 +2203,12 @@ class Listener:
         if not isinstance(p, dict) or p.get("type") != "block_actions":
             return True
         got = self.click_check(p)
+        if got[0] == "home" and got[1] in ("msg", "other"):
+            if self.queue:
+                self.drop("box not from relay")  # the relay opens these boxes and sends a relay_box
+            else:
+                self.open_home_box(got)
+            return False
         if got[0] != "other":
             return True
         self.open_box(*got[1:])
@@ -1792,7 +2232,16 @@ class Listener:
                 return None
             self.envelopes = (self.envelopes + ["box:" + token])[-SEEN_KEPT:]
         got, now = self.click_check(p), self.mono()
-        if got[0] == "other" and env.get("error") is None:
+        if got[0] == "home" and got[1] in ("msg", "other"):
+            box, why = self.home_box(got)
+            if box is None:
+                self.events.put(("tell", None, why))
+            elif env.get("error") is None:
+                self.keep_box(token, box)
+            else:
+                code = env["error"] if isinstance(env["error"], str) and SLACK_ERROR.fullmatch(env["error"]) else "unknown_error"
+                self.events.put(("tell", None, "Could not open the box ({}); click again.".format(code)))
+        elif got[0] == "other" and env.get("error") is None:
             with self.lock:
                 self.boxes = {t: b for t, b in self.boxes.items() if now - b["issued"] <= BOX_LIFE}
                 self.boxes[token] = {"key": got[1], "channel": got[2], "ts": got[3], "sha12": got[4], "issued": now}
@@ -1801,7 +2250,7 @@ class Listener:
             self.events.put(("tell", got[2], "Could not open the box ({}); click Other again.".format(code)))
         elif got[0] == "tell":
             self.events.put(got)
-        elif got == ("drop", "not a card message"):
+        elif got in (("drop", "not a card message"), ("drop", "not mine")):
             with self.lock:
                 self.foreign = {t: at for t, at in self.foreign.items() if now - at <= BOX_LIFE}
                 self.foreign[token] = now
@@ -1830,12 +2279,16 @@ class Listener:
             return ("drop", "sender")
         if kind == "view_submission":
             view = p.get("view") if isinstance(p.get("view"), dict) else {}
-            if view.get("callback_id") != "pa-other":
+            callback = view.get("callback_id")
+            if callback not in ("pa-other", "pa-message"):
                 return ("drop", "view")
             token = view.get("private_metadata")
             with self.lock:
                 if token in self.used:
                     return ("drop", "used token")
+                box = self.boxes.get(token) if isinstance(token, str) else None
+                if box is not None and pa_slack_ws.BOXES[box.get("kind", "other")][0] != callback:
+                    return ("drop", "view")
                 box = self.boxes.pop(token, None) if isinstance(token, str) else None
                 if box is not None:
                     self.used = (self.used + [token])[-SEEN_KEPT:]
@@ -1845,7 +2298,8 @@ class Listener:
             if box is None and not self.primary():
                 return ("drop", "box not here")
             if box is None or self.mono() - box["issued"] > BOX_LIFE:
-                return ("tell", None, "The box expired; click Other again.")
+                return ("tell", None, "The box expired; click {} again.".format(
+                    "Message" if callback == "pa-message" else "Other"))
             return ("submit", box, view)
         actions = p.get("actions")
         if not isinstance(actions, list) or len(actions) != 1 or not isinstance(actions[0], dict):
@@ -1854,6 +2308,9 @@ class Listener:
         aid, value = a.get("action_id"), a.get("value")
         if not isinstance(aid, str) or not isinstance(value, str):
             return ("drop", "action")
+        in_view = isinstance(p.get("container"), dict) and p["container"].get("type") == "view"
+        if in_view or aid.startswith("home-"):
+            return self.home_check(p, a, aid, value) if in_view and aid.startswith("home-") else ("drop", "action")
         m = OPTION_ACTION.fullmatch(aid)
         v = OPTION_VALUE.fullmatch(value) if m else None
         if m and v and v.group(2) == m.group(1):
@@ -1879,6 +2336,70 @@ class Listener:
         if index is None:
             return ("other", key, channel, ts, sha12, p.get("trigger_id"))
         return ("opt", key, channel, index, sha12)
+
+    def home_check(self, p, a, aid, value):
+        """A Home button, after click_check's member checks: ("home", kind, agent, card id, sha12, index, trigger_id)
+        with kind msg, thread, show, other or opt; dropped unless the view is the Home tab, the value fits its
+        grammar and names this machine; told when the click is older than CARD_AGE."""
+        view = p.get("view") if isinstance(p.get("view"), dict) else {}
+        if view.get("type") != "home":
+            return ("drop", "view")
+        opt = HOME_OPTION.fullmatch(aid)
+        if aid in ("home-msg", "home-thread"):
+            v = HOME_AGENT.fullmatch(value)
+        elif aid in ("home-show", "home-other") or opt:
+            v = HOME_CARD.fullmatch(value)
+        else:
+            return ("drop", "action")
+        if v is None:
+            return ("drop", "action")
+        if v.group(1) != (self.machine if self.queue else "-"):
+            return ("drop", "not mine")
+        at, now = parse_ts(a.get("action_ts")), self.now()
+        if at is None:
+            return ("drop", "action_ts")
+        if now - at > CARD_AGE:
+            return ("tell", None, "Not acted on: the click is from {}; click again.".format(shown_time(at, now)))
+        kind = "opt" if opt else aid[len("home-"):]
+        card = (v.group(3), v.group(4)) if v.re is HOME_CARD else (None, None)
+        return ("home", kind, v.group(2), card[0], card[1], int(opt.group(1)) if opt else None, p.get("trigger_id"))
+
+    def home_box(self, got):
+        """(box, context) for a Home Message or Other click on this machine, or (None, why) when its agent is not
+        exactly one registry name here."""
+        _h, kind, name, cid, sha12 = got[:5]
+        found = [(s, n) for s, n, _d in self.spaces() if n == name]
+        if len(found) != 1:
+            return None, "Not done: {}.".format("{} names more than one agent".format(name) if found else
+                                                 "no agent is named {}".format(name))
+        space = found[0][0]
+        if kind == "msg":
+            return {"kind": "message", "space": space, "name": name, "issued": self.mono()}, "To " + name
+        return ({"kind": "other", "home": True, "key": "{}/{}".format(space, cid), "name": name, "sha12": sha12,
+                 "channel": None, "ts": None, "issued": self.mono()}, "Card {} · {}".format(cid, name))
+
+    def keep_box(self, token, box):
+        now = self.mono()
+        with self.lock:
+            self.boxes = {t: b for t, b in self.boxes.items() if now - b["issued"] <= BOX_LIFE}
+            self.boxes[token] = box
+
+    def open_home_box(self, got):
+        """views.open for a Home Message or Other click on the socket transport (the reader thread, after the ack)."""
+        box, context = self.home_box(got)
+        if box is None:
+            return self.events.put(("tell", None, context))
+        token = secrets.token_hex(16)
+        self.keep_box(token, box)
+        view = box_view(context, token, box["kind"])
+        trigger = got[6]
+        reply = self.api("views.open", self.tokens["bot"], {"trigger_id": trigger, "view": view}, timeout=BOX_TIMEOUT) \
+            if isinstance(trigger, str) and trigger else {"ok": False, "error": "invalid_trigger_id"}
+        if not reply.get("ok"):
+            with self.lock:
+                self.boxes.pop(token, None)
+            log("views.open-failed", error_code(reply))
+            self.events.put(("tell", None, "Could not open the box ({}); click again.".format(error_code(reply))))
 
     def open_box(self, key, channel, ts, sha12, trigger):
         """views.open for an Other click (the reader thread, after the ack): a box whose token, kept in memory for
@@ -1906,23 +2427,37 @@ class Listener:
             return self.reply(got[2], got[1])
         if got[0] == "other":
             return self.drop("other click")  # its box is opened by the reader thread
+        home = got[0] == "home" or got[0] == "submit" and (got[1].get("kind") == "message" or got[1].get("home"))
+        if home and not self.state.get("dm"):
+            return self.drop("no dm")
         self.status["lastEvent"] = pa.now()
         self.answering = True
-        if got[0] == "opt":
+        if got[0] == "home":
+            self.here = self.state["dm"]
+            self.home_action(got)
+        elif got[0] == "opt":
             _kind, key, self.here, index, sha12 = got
             self.click(key, sha12, index, None)
         else:
             box, view = got[1], got[2]
-            self.here = box["channel"]
+            self.here = box.get("channel") or self.state["dm"]
             state = view.get("state") if isinstance(view.get("state"), dict) else {}
             values = state.get("values") if isinstance(state.get("values"), dict) else {}
             block = values.get("words") if isinstance(values.get("words"), dict) else {}
             field = block.get("w") if isinstance(block.get("w"), dict) else {}
-            words = field.get("value").strip() if isinstance(field.get("value"), str) else ""
+            raw = field.get("value") if isinstance(field.get("value"), str) else ""
+            words = raw.strip()
             why = text_refusal(words, pa.OTHER_MAX) if words else "no words were given"
             with self.lock:
-                tracked = self.state["cards"].get(box["key"])
-            if tracked and (tracked["channel"], tracked["ts"]) != (box["channel"], box["ts"]):
+                tracked = self.state["cards"].get(box.get("key"))
+            if box.get("kind") == "message":
+                self.home_message(box, raw)
+            elif box.get("home"):
+                if why:
+                    self.reply("Not answered: your words: {}; click Other again.".format(why))
+                else:
+                    self.home_answer(box["name"], box["key"].partition("/")[2], box["sha12"], None, words)
+            elif tracked and (tracked["channel"], tracked["ts"]) != (box["channel"], box["ts"]):
                 self.reply("Not answered: card {} was shown again; answer it on its newest message.".format(
                     box["key"].partition("/")[2]))
             elif why:
@@ -1952,6 +2487,79 @@ class Listener:
             return self.reply("Not answered: card {} has no option {}.".format(cid, index))
         label = pa.OTHER if index is None else options[index][0]
         self.answer({"space": space, "name": name, "directory": d}, entry, label, words, tracked.get("seen"), click=True)
+
+    # -- the Home tab's buttons and boxes: acted on in the DM by the machine their value names --
+
+    def home_row(self, name):
+        """(row, None) of the one registry row named exactly name (no alias, no case folding), else (None, why)."""
+        found = [r for r in self.rows() if r["name"] == name]
+        if len(found) == 1:
+            return found[0], None
+        return None, "{} names more than one agent".format(name) if found else "no agent is named {}".format(name)
+
+    def home_action(self, got):
+        _h, kind, name, cid, sha12, index, _trigger = got
+        row, why = self.home_row(name)
+        if row is None:
+            return self.reply("Not done: {}.".format(why))
+        if kind == "thread":
+            return self.home_thread(row)
+        if kind == "show":
+            return self.repost(row["space"], cid, self.here)
+        if kind == "opt":
+            return self.home_answer(name, cid, sha12, index, None)
+        self.drop("home " + kind)
+
+    def home_root(self, row, text):
+        """A top-level DM message of the listener's that a reply under goes to row's agent; its ts, or None."""
+        ts = self.post(text, channel=self.here, thread=False)
+        if ts is not None:
+            self.keep_thread(ts, self.here, row["space"], text)
+        return ts
+
+    def home_thread(self, row):
+        """Start thread: `<agent>: reply here` top level in the DM, kept for that agent; nothing is handed."""
+        if not running(row) or not row.get("terminal"):
+            return self.reply("Not started: {} is {}.".format(row["name"], row["status"]))
+        if self.home_root(row, "{}: reply here".format(row["name"])) is None:
+            self.reply("Not started: {}.".format(self.last_code))
+
+    def home_message(self, box, text):
+        """The Message box's text: `<agent>: <text>` top level in the DM, kept for that agent, then handed to it
+        (sent time: now, as the submission was read) and the result said in the DM."""
+        now = self.now()
+        why = text_refusal(text.strip(), pa_slack_ws.MESSAGE_MAX) if text.strip() else "it is empty"
+        if why:
+            return self.reply("Not sent: your message: {}; click Message again.".format(why))
+        body = text.strip()
+        row, why = self.home_row(box["name"])
+        if row is None or row["space"] != box["space"]:
+            return self.reply("Not sent: {}.".format(why or "{} is another agent now".format(box["name"])))
+        ts = self.home_root(row, "{}: {}".format(row["name"], body))
+        if ts is None:
+            return self.reply("Not sent: {}.".format(self.last_code))
+        self.thread, self.event_ts = None, ts
+        why = self.hand(row, body, now, now)
+        self.reply(why or "Sent to {}.{}".format(row["name"], command_note(body)))
+
+    def home_answer(self, name, cid, sha12, index, words):
+        """A Home option button (index) or the Home Other box (words): answered through answer() only when the card
+        is open and answerable here, its file is the text the view was made from, and the index is an option."""
+        row, why = self.home_row(name)
+        if row is None:
+            return self.reply("Not answered: {}.".format(why))
+        entry = next((e for e in pa_phone.open_cards(row["directory"]) if e["id"] == cid), None) if row["directory"] else None
+        if entry is None or entry["card"] is None:
+            return self.reply("Not answered: card {} is no longer open.".format(cid))
+        if entry["why"] or pa.is_push(entry["card"]):
+            return self.reply("Not answered: card {} is answered in the DM; Show in DM shows it.".format(cid))
+        if sha(entry["text"])[:12] != sha12:
+            return self.reply("Not answered: card {} changed; Show in DM shows it as it is now.".format(cid))
+        options = self.options(entry["card"])
+        if index is not None and index >= len(options):
+            return self.reply("Not answered: card {} has no option {}.".format(cid, index))
+        label = pa.OTHER if index is None else options[index][0]
+        self.answer(row, entry, label, words, None, click=True)
 
     # -- aliases --
 
@@ -2019,14 +2627,27 @@ class Listener:
                 self.repost(item["space"], item["card"], self.linked().get(item["space"]) or dm)
                 self.discard(box, n)  # asked once: a refused post is told, not tried again
                 continue
+            if isinstance(item, dict) and item.get("status") is True:
+                text, ns = item.get("text"), n.split("-", 1)[0]
+                line = line_of({"text": cut(one_line(text), LINE_MAX), "at": int(ns) / 1e9, "task": item.get("task")}) \
+                    if m and len(ns) <= 19 and isinstance(text, str) and not text_refusal(text, SAY_MAX) else None
+                if line is None or item.get("space") != m.group(1) or "thread" in item or item.get("copy") is True:
+                    self.discard(box, n, bad=True)
+                    continue
+                self.state.setdefault("lines", {})[item["space"]] = line  # Home only: nothing is posted
+                self.kept = True
+                self.discard(box, n)
+                continue
             thread = item.get("thread") if isinstance(item, dict) else None
+            task = item.get("task") if isinstance(item, dict) else None
             if not (isinstance(item, dict) and isinstance(item.get("text"), str) and isinstance(item.get("space"), str)
                     and not text_refusal(item["text"], SAY_MAX)
+                    and (task is None or isinstance(task, str) and TASK.fullmatch(task))
                     and (thread is None or self.thread_channel(item["space"], thread))):
                 self.discard(box, n, bad=True)
                 continue
             rows = rows if rows is not None else self.rows()
-            posted = self.say_item(item["space"], item["text"], item.get("copy") is True, rows, thread)
+            posted = self.say_item(item["space"], item["text"], item.get("copy") is True, rows, thread, task)
             if posted is False:
                 continue  # nowhere to post it yet
             if posted is None and self.last_code in TRANSIENT:
@@ -2040,15 +2661,58 @@ class Listener:
         return r["channel"] if r and r["space"] == space and r["channel"] in (self.linked().get(space), self.state.get("dm")) \
             else None
 
-    def say_item(self, space, text, copy, rows, thread=None):
+    def look(self):
+        if self.look_at is None or self.mono() - self.look_at >= LOOK_EVERY:
+            self.looks, self.look_at = read_look(), self.mono()
+        return self.looks
+
+    def agent_look(self, space, name):
+        """(emoji, colour) of an agent: the look file's for its registry name, else the defaults by sha(space)."""
+        mine = self.look()["agents"].get(name) or {}
+        h = sha(str(space))
+        return (mine.get("emoji") or EMOJI[int(h[:8], 16) % len(EMOJI)],
+                mine.get("color") or COLORS[int(h[8:16], 16) % len(COLORS)])
+
+    def machine_label(self, machine):
+        return self.look()["machines"].get(machine) or machine
+
+    def agent_post(self, space, name, text, channel, thread, task=None, note=""):
+        """An agent's message in the DM: one attachment with its colour, the body (md_to_mrkdwn, in sections) and a
+        grey `machine · task` line. With CUSTOMIZE the post carries the agent's name and emoji as its sender; without
+        it (or until Slack's scopes header says so) a header line names the agent. Its ts, or None."""
+        if self.customize is None:
+            self.call("auth.test", {})
+            self.customize = bool(self.customize)
+        emoji, color = self.agent_look(space, name)
+        body = md_to_mrkdwn(pa_phone.clean(text)) or escape(text.strip())
+        sections = [{"type": "section", "text": {"type": "mrkdwn", "text": p}} for p in split_sections(body + escape(note))]
+        where = (self.machine or self.config.get("host") or "?") + (" \u00b7 " + task if task else "")
+        foot = {"type": "context", "block_id": "foot", "elements": [{"type": "mrkdwn", "text": escape(where)}]}
+        first = cut(one_line(text.strip().split("\n")[0]), 150)
+        for customize in ((True, False) if self.customize else (False,)):
+            head = [] if customize else [{"type": "section", "block_id": "head", "text": {
+                "type": "plain_text", "text": "{} {}".format(emoji, name), "emoji": True} if re.search(r"[*_~`]", name)
+                else {"type": "mrkdwn", "text": "{} *{}*".format(emoji, escape(name))}}]
+            extra = {"attachments": [{"color": color, "fallback": escape("[{}] {}".format(name, first)),
+                                      "blocks": head + sections + [foot]}]}
+            if customize:
+                extra.update(username=cut(name, 79), icon_emoji=emoji)
+            ts = self.post(None, channel=channel, thread=thread, extra=extra)
+            if ts is not None or self.last_code != "missing_scope":
+                return ts
+            self.customize = False
+        return ts
+
+    def say_item(self, space, text, copy, rows, thread=None, task=None):
         """One outbox text (in thread, when given, in that thread's conversation): in the space's channel the text
-        alone; in the DM `[<name>] text`, with the channel's refusal when that channel refused it. The last ts, None
-        when Slack refused, False when there is nowhere."""
+        alone; in the DM the agent's message (agent_post), with the channel's refusal when that channel refused it.
+        The last ts, None when Slack refused, False when there is nowhere."""
         dm, note = self.state.get("dm"), ""
         channel = self.thread_channel(space, thread) if thread else self.linked().get(space)
         if channel and channel != dm:
             head = self.post("To copy, the next message:", channel=channel, thread=thread) if copy else None
-            ts = self.post(text if copy else to_mrkdwn(text), copy=copy, channel=channel, thread=thread) if head or not copy else None
+            ts = self.post(text if copy else md_to_mrkdwn(pa_phone.clean(text)) or escape(text), copy=copy, channel=channel,
+                           thread=thread, raw=not copy) if head or not copy else None
             if ts is not None and not thread:
                 self.keep_thread(ts, channel, space, text)
             if ts is not None or self.last_code in TRANSIENT:
@@ -2064,7 +2728,7 @@ class Listener:
             ts = self.post("[{}] to copy, the next message:{}".format(name, note), channel=dm, thread=thread) and \
                 self.post(text, copy=True, channel=dm, thread=thread)
         else:
-            ts = self.post("[{}] {}{}".format(name, to_mrkdwn(text), note), channel=dm, thread=thread)
+            ts = self.agent_post(space, name, text, dm, thread, task, note)
         if ts and not thread:
             self.keep_thread(ts, dm, space, text)
         return ts
@@ -2148,7 +2812,7 @@ class Listener:
         """One queued item (or None), then the outbox, the card scan and the rotation reminder. An error is logged;
         when it stopped a message or click of the person's, they are told (the error's kind only)."""
         for step in (self.roster_due, (lambda: self.handle_item(item)) if item is not None else None, self.flush_outbox,
-                     self.scan_due, self.rotation):
+                     self.scan_due, self.home_due, self.rotation):
             try:
                 if step:
                     step()
@@ -2306,13 +2970,15 @@ def run_push_tool(argv, timeout):
 HELP = """Commands (one per message, in this DM):
 <agent>: <text>  send text to that agent
 agents  the running agents (agents all: every one)
-cards [<agent>]  the newest open cards (5 at most), each with its buttons
+cards [<agent>]  the newest open cards (25 at most per machine), each with its buttons
 card <agent> <card-id>  one card again, with its buttons
+show me <card-id>  one card (its answer if it is closed)
 answer <agent> <card-id> <option> [-- <note>]  answer a card card or cards showed you here
 other <agent> <card-id> <your words>  answer in your own words
 alias <alias> <agent>  a short name for an agent
 link <agent> <channel-id>  that agent's private channel (invite the app to it first)
 unlink <agent>  its messages come to this DM again
+the app's Home tab shows every agent and card, with buttons
 Each open card is posted with a button per option and Other…; one click answers it. Only its newest message has
 live buttons. In a linked channel every message goes to its agent. A reply in a message's thread goes to the agent
 the message is from, with it quoted, and the agent answers in that thread (a command word there is still a
@@ -2361,15 +3027,20 @@ def set_channel(space, channel):
 
 # ---- pa-slack-say -----------------------------------------------------------------------------------------------
 
-def say(space, text, copy=False, card=None, thread=None):
-    """Writes one outbox file for the listener (text, in thread when given, or a request to post card again);
-    returns its path. Refused when the space, text, thread or card is not right."""
+def say(space, text, copy=False, card=None, thread=None, task=None, status=False):
+    """Writes one outbox file for the listener (text, in thread when given, with the task it is about, or a request
+    to post card again; status: a status line for Home, posted nowhere); returns its path. Refused when the space,
+    text, thread, task or card is not right."""
     if not isinstance(space, str) or not pa.CARD_ID.match(space) or pa_phone.space_folder(space) is None:
         raise Refused("--space must name a space on this machine")
+    if task is not None and (not isinstance(task, str) or not TASK.fullmatch(task) or card is not None):
+        raise Refused("--task must be a letter or digit and then up to 31 letters, digits, _ . or -, with a text")
     if thread is not None:
         r = read_state()["threads"].get(thread) if parse_ts(thread) is not None else None
         if not r or r["space"] != space:
             raise Refused("--thread must name a thread of space {}'s conversation".format(space))
+    if status and (card is not None or copy or thread is not None):
+        raise Refused("--status is for a text, not with --card, --copy or --thread")
     if card is not None:
         if copy:
             raise Refused("--copy is for a text, not with --card")
@@ -2384,6 +3055,10 @@ def say(space, text, copy=False, card=None, thread=None):
         value = {"space": space, "text": text, "copy": bool(copy)}
         if thread is not None:
             value["thread"] = thread
+        if task is not None:
+            value["task"] = task
+        if status:
+            value["status"] = True
     ensure_folder()
     box = path("outbox")
     if os.path.islink(box):
@@ -2401,10 +3076,21 @@ def main_say(argv=None, stdin=None):
     p.add_argument("--copy", action="store_true", help="the text alone, to copy (no [name], no formatting)")
     p.add_argument("--card", help="post this card of the space again, with its buttons (stdin is not read)")
     p.add_argument("--thread", help="the text as a reply in this thread (the ts a [Slack] reply names)")
+    p.add_argument("--task", help="the task the text is about, shown under it")
+    p.add_argument("--status", action="store_true",
+                   help="a status line (a task started, still working, nothing new): shown on Home, not posted")
     args = p.parse_args(argv)
     why = own_space_refusal(args.space)
     if why:
         print("pa-slack-say: {}; nothing was written".format(why), file=sys.stderr)
+        return 1
+    if args.task is not None and (args.card is not None or not TASK.fullmatch(args.task)):
+        print("pa-slack-say: --task must be a letter or digit and then up to 31 letters, digits, _ . or -, with a "
+              "text; nothing was written", file=sys.stderr)
+        return 1
+    if args.status and (args.card is not None or args.copy or args.thread is not None):
+        print("pa-slack-say: --status is for a text, not with --card, --copy or --thread; nothing was written",
+              file=sys.stderr)
         return 1
     if args.card is not None and args.thread is not None:
         print("pa-slack-say: --thread is for a text, not with --card; nothing was written", file=sys.stderr)
@@ -2428,7 +3114,7 @@ def main_say(argv=None, stdin=None):
         return 1
     text = text[:-1] if text.endswith("\n") else text
     try:
-        say(args.space, text, args.copy, thread=args.thread)
+        say(args.space, text, args.copy, thread=args.thread, task=args.task, status=args.status)
     except Refused as e:
         print("pa-slack-say: {}; nothing was written".format(e), file=sys.stderr)
         return 1

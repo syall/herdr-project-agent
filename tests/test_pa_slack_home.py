@@ -1,0 +1,1060 @@
+"""pa-slack-live's Home tab, the DM look and Markdown, and cards on demand (runtime/tools/pa_slack_live.py,
+pa_slack_ws.py): md_to_mrkdwn, the agent message attachment and the sender name, pa-slack-say --task, the roster's
+Home fields, home_view, views.publish, the Home buttons and boxes, cards and show me.
+
+Run: python3 -m unittest -v tests/test_pa_slack_home.py
+The fakes are tests/test_pa_slack_live.py's (temp homes, a Slack API recorder, hc and pa-push-main recorders).
+"""
+import json
+import os
+import sys
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_pa_slack_live as T  # noqa: E402
+
+sl, pa, pa_phone = T.sl, T.pa, T.pa_phone
+SPACE, SPACE2, DM, OWNER, TEAM, ENT, NOW = T.SPACE, T.SPACE2, T.DM, T.OWNER, T.TEAM, T.ENT, T.NOW
+
+
+def tearDownModule():
+    T.tearDownModule()
+
+
+# ---- D12: md_to_mrkdwn (R19, H18, H19) ---------------------------------------------------------------------------
+
+class Markdown(unittest.TestCase):
+    def md(self, text):
+        return sl.md_to_mrkdwn(text)
+
+    def test_r19_each_conversion(self):
+        for text, want in (
+                ("**bold** and __bold__", "*bold* and *bold*"),
+                ("*it* and _it_", "_it_ and _it_"),
+                ("~~gone~~", "~gone~"),
+                ("***both***", "*_both_*"),
+                ("# Title", "*Title*"),
+                ("###### Six **x** ##", "*Six x*"),
+                ("- a\n  * b\n    + c", "\u2022 a\n\u2003\u2003\u25e6 b\n\u2003\u2003\u2003\u2003\u25aa c"),
+                ("1. one\n2. two", "1. one\n2. two"),
+                ("use `a **b** <c>` here", "use `a **b** &lt;c&gt;` here"),
+                ("```python\nx = **y** <!here>\n```", "```\nx = **y** &lt;!here&gt;\n```"),
+                ("> quoted *x*", "> quoted _x_"),
+                ("---", "\u2014\u2014\u2014"),
+                ("* * *", "\u2014\u2014\u2014"),
+                ("| a | b |\n|---|:-:|\n| 1 | 2 |", "```\n| a | b |\n|---|:-:|\n| 1 | 2 |\n```"),
+                ("[site](https://x.example/a?b=1&c=2)", "<https://x.example/a?b=1&amp;c=2|site>"),
+                ("[site](http://x.example)", "<http://x.example|site>"),
+                ("a\n\n\nb", "a\n\nb")):
+            with self.subTest(text=text):
+                self.assertEqual(self.md(text), want)
+
+    def test_h18_markup_shows_as_typed(self):
+        for text, want in (
+                ("<!channel> <@U123> <https://x|y> &amp;", "&lt;!channel&gt; &lt;@U123&gt; &lt;https://x|y&gt; &amp;amp;"),
+                ("[a](javascript:alert(1))", "[a](javascript:alert(1))"),
+                ("[a](https://x|y)", "a (https://x|y)"),
+                ("[a](https://x>y)", "a (https://x&gt;y)"),
+                ("[a](<https://x>)", "a (&lt;https://x&gt;)"),
+                ("[](https://x)", " (https://x)"),
+                ("[a](https://x) ](b)", "<https://x|a> ](b)")):
+            with self.subTest(text=text):
+                got = self.md(text)
+                self.assertEqual(got, want)
+                made = [m for m in __import__("re").findall(r"<[^>]*>", got)]
+                self.assertTrue(all(m.startswith("<http") and "|" in m for m in made), made)
+
+    def test_h19_odd_inputs(self):
+        cases = ["**x", "***x***", "#hashtag", "# ", "* ", "2 * 3 * 4", "_snake_case_name_", "```\nopen fence **x**",
+                 "a\r\nb\r\n", "a\tb", "y" * 4000, "|" + "|".join("c" * 3 for _ in range(60)) + "|\n|" + "---|" * 60]
+        for text in cases:
+            with self.subTest(text=text[:20]):
+                got = self.md(text)
+                outside = __import__("re").sub(r"```.*?(```|\Z)", "", got, flags=__import__("re").S)
+                self.assertNotIn("**", outside)
+                self.assertFalse(any(line.startswith("#") and line != "#hashtag" for line in outside.split("\n")), got)
+                for piece in sl.split_sections(got):
+                    self.assertLessEqual(len(piece), sl.SECTION_MAX)
+        self.assertEqual(self.md("#hashtag"), "#hashtag")
+        self.assertEqual(self.md("2 * 3 * 4"), "2 * 3 * 4")
+        self.assertEqual(self.md("_snake_case_name_"), "_snake_case_name_")
+        self.assertEqual(self.md("```\nopen fence **x**"), "```\nopen fence **x**\n```")
+        self.assertEqual(self.md("a\r\nb"), "a\nb")
+        self.assertEqual(self.md("**x"), "x")
+
+    def test_fences_holding_backtick_runs_stay_one_block(self):
+        for text in ("~~~\n```\n<b>\n~~~\nafter **bold**", "````\n```\nx\n````\nafter **bold**",
+                     "```\na ``` b\n```\nafter **bold**", "~~~\n``````\n~~~\nafter **bold**",
+                     "| a ``` |\n|---|\n| 1 |\n\nafter **bold**"):
+            with self.subTest(text=text):
+                got = self.md(text)
+                self.assertEqual(got.count("```"), 2, repr(got))
+                self.assertTrue(got.endswith("```\nafter *bold*"), repr(got))
+                big = self.md(text.replace("\n", "\n" + "\n".join(["z" * 50] * 4) + "\n", 1))
+                for piece in sl.split_sections(big, limit=100):
+                    self.assertEqual(piece.count("```") % 2, 0, repr(piece))
+
+    def test_sections_keep_entities_links_and_code_whole(self):
+        text = self.md("&" * 2000)  # 10000 characters of &amp;
+        pieces = sl.split_sections(text)
+        self.assertEqual("".join(pieces), text)
+        self.assertTrue(all(p.endswith(";") for p in pieces), [p[-6:] for p in pieces])
+        link = "x" * 2990 + " [a](https://example.com/" + "p" * 40 + ")"
+        pieces = sl.split_sections(self.md(link))
+        self.assertTrue(pieces[1].startswith("<https://example.com/"), pieces[1][:30])
+        code = self.md("```\n" + "\n".join(["y" * 100] * 70) + "\n```")
+        pieces = sl.split_sections(code)
+        self.assertGreater(len(pieces), 1)
+        for p in pieces:
+            self.assertTrue(p.startswith("```") and p.endswith("```"), (p[:5], p[-5:]))
+            self.assertLessEqual(len(p), sl.SECTION_MAX)
+
+
+# ---- D16: status lines on Home, not in the DM (R24) -------------------------------------------------------------
+
+def written(p):
+    """The UTC epoch an outbox file's name says it was written at."""
+    return int(os.path.basename(p).split("-", 1)[0]) / 1e9
+
+
+class StatusLines(T.Inbox):
+    def row(self, lst=None, name="Proj"):
+        return next(x for x in texts((lst or self.lst).home_view()) if ("*{}* \u00b7 ".format(name)) in x
+                    and "box.example \u00b7" not in x)
+
+    def test_r24_status_line_on_home_not_in_the_dm(self):
+        before = len(self.api.bodies())
+        p = sl.say(SPACE, "started **t-12**: <!here> the build", status=True, task="t-12")
+        self.lst.flush_outbox()
+        self.assertEqual(len(self.api.bodies()), before)  # nothing posted
+        self.assertEqual(os.listdir(sl.path("outbox")), [])
+        when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(written(p)))
+        self.assertEqual(self.row().split("\n", 1)[1],
+                         "{} \u00b7 t-12 \u00b7 started **t-12**: &lt;!here&gt; the build".format(when))
+        self.assertNotIn("\n", self.row(name="Other"))  # no line yet
+        p = sl.say(SPACE, "still working\non it", status=True)
+        self.lst.flush_outbox()
+        when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(written(p)))
+        self.assertEqual(self.row().split("\n", 1)[1], when + " \u00b7 still working on it")  # the latest only
+        self.lst.save_kept()
+        again = self.listener(state=sl.read_state())
+        self.assertEqual(self.row(again).split("\n", 1)[1], when + " \u00b7 still working on it")
+        sl.say(SPACE, "t-12 finished: merged", task="t-12")  # unmarked: the DM as before
+        self.lst.flush_outbox()
+        self.assertEqual(len(self.api.bodies()), before + 1)
+        self.assertEqual(self.row().split("\n", 1)[1], when + " \u00b7 still working on it")
+
+    def test_r24_hostile_status_lines(self):
+        sl.say(SPACE, "x" * 400, status=True)
+        self.lst.flush_outbox()
+        line = self.row().split("\n", 1)[1]
+        self.assertTrue(line.endswith(" \u00b7 " + "x" * sl.LINE_MAX + "\u2026"), line)
+        box = sl.path("outbox")
+        for bad in ({"space": SPACE, "text": "a\x1bb", "status": True}, {"space": SPACE, "text": "", "status": True},
+                    {"space": SPACE, "text": "a", "status": True, "task": "../x"},
+                    {"space": SPACE, "text": "a", "status": True, "copy": True},
+                    {"space": SPACE2, "text": "a", "status": True}):
+            sl.write_private(os.path.join(box, "{}-{}-{}.json".format(time.time_ns(), SPACE, "0" * 8)), bad)
+            self.lst.flush_outbox()
+            self.assertTrue(self.row().split("\n", 1)[1].endswith("\u2026"), bad)
+        self.assertNotIn("\n", self.row(name="Other"))  # a file of Proj's cannot set Other's line
+        for name in ("9" * 200 + "-" + SPACE + "-00000000.json", "x.json", "1-" + SPACE + "-0000000g.json"):
+            sl.write_private(os.path.join(box, name), {"space": SPACE, "text": "odd name", "status": True})
+            self.lst.flush_outbox()
+            self.assertNotIn("odd name", self.row(), name)
+
+    def test_r24_say_refuses_status_with_card_copy_or_thread(self):
+        err = T.io.StringIO()
+        for extra in (["--card", "d-1"], ["--copy"], ["--thread", "1.1"]):
+            with self.subTest(extra=extra), T.contextlib.redirect_stderr(err), \
+                    T.contextlib.redirect_stdout(T.io.StringIO()), T.mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}):
+                self.assertEqual(sl.main_say(["--space", SPACE, "--status"] + extra, T.io.BytesIO(b"hi\n")), 1)
+        self.assertRaises(sl.Refused, sl.say, SPACE, "hi", copy=True, status=True)
+        self.assertRaises(sl.Refused, sl.say, SPACE, None, card="d-1", status=True)
+        self.assertFalse(os.path.isdir(sl.path("outbox")) and os.listdir(sl.path("outbox")))
+        with T.contextlib.redirect_stdout(T.io.StringIO()), T.mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}):
+            self.assertEqual(sl.main_say(["--space", SPACE, "--status", "--task", "t-1"], T.io.BytesIO(b"hi\n")), 0)
+        p = os.path.join(sl.path("outbox"), os.listdir(sl.path("outbox"))[0])
+        self.assertEqual(json.load(open(p)), {"space": SPACE, "text": "hi", "copy": False, "task": "t-1", "status": True})
+
+
+# ---- D11, D13: the agent's look in the DM, its own sender name (R18, R20, H17, H20) -----------------------------
+
+def scoped(api, scopes):
+    """api with Slack's X-OAuth-Scopes header on every reply (call_api's _scopes)."""
+    def call(method, token, body=None, timeout=None):
+        return dict(api(method, token, body, timeout), _scopes=scopes)
+    return call
+
+
+class Look(T.Inbox):
+    def agent_posts(self):
+        return [b for b in self.api.bodies() if "attachments" in b]
+
+    def say(self, text, **kw):
+        sl.say(SPACE, text, **kw)
+        self.lst.flush_outbox()
+        return self.agent_posts()[-1]
+
+    def test_r18_one_attachment_with_header_body_and_context(self):
+        b = self.say("hello **x** <!here>", task="t-12")
+        self.assertNotIn("text", b)
+        self.assertNotIn("username", b)
+        att = b["attachments"][0]
+        emoji, color = self.lst.agent_look(SPACE, "Proj")
+        self.assertIn(color, sl.COLORS)
+        self.assertIn(emoji, sl.EMOJI)
+        self.assertEqual(att["color"], color)
+        self.assertEqual(att["fallback"], "[Proj] hello **x** &lt;!here&gt;")
+        head, body, foot = att["blocks"]
+        self.assertEqual(head["text"], {"type": "mrkdwn", "text": emoji + " *Proj*"})
+        self.assertEqual(body["text"]["text"], "hello *x* &lt;!here&gt;")
+        self.assertEqual((foot["type"], foot["elements"][0]["text"]), ("context", "box.example \u00b7 t-12"))
+        self.assertEqual(self.say("again")["attachments"][0]["blocks"][-1]["elements"][0]["text"], "box.example")
+        self.assertEqual([c[0] for c in self.api.calls].count("auth.test"), 1)  # the scopes are read once
+
+    def test_r18_same_look_on_two_listeners_and_long_text_in_sections(self):
+        other = self.listener(state=dict(self.lst.state))
+        self.assertEqual(other.agent_look(SPACE, "Proj"), self.lst.agent_look(SPACE, "Proj"))
+        self.assertEqual(self.lst.agent_look(SPACE, "Proj"), self.lst.agent_look(SPACE, "Proj"))
+        b = self.say("&" * 3800)
+        sections = [x for x in b["attachments"][0]["blocks"] if x["type"] == "section" and x.get("block_id") != "head"]
+        self.assertGreater(len(sections), 1)
+        self.assertTrue(all(len(x["text"]["text"]) <= sl.SECTION_MAX for x in sections))
+
+    def test_u3_the_look_file(self):
+        pa.write_json(sl.look_path(), {"agents": {"Proj": {"emoji": ":tada:", "color": "#123456"},
+                                                  "Other": {"emoji": "<!here>", "color": "red"}},
+                                       "machines": {"box": "My box", "bad": "\x1b", "long": "x" * 61}})
+        self.lst.look_at = None
+        self.assertEqual(self.lst.agent_look(SPACE, "Proj"), (":tada:", "#123456"))
+        emoji, color = self.lst.agent_look(SPACE2, "Other")
+        self.assertIn(emoji, sl.EMOJI)
+        self.assertIn(color, sl.COLORS)
+        self.assertEqual([self.lst.machine_label(m) for m in ("box", "bad", "long", "mac")], ["My box", "bad", "long", "mac"])
+        self.assertEqual(self.say("hi")["attachments"][0]["color"], "#123456")
+        with open(sl.look_path(), "w") as f:
+            f.write("not json")
+        self.lst.look_at = None
+        self.assertIn(self.lst.agent_look(SPACE, "Proj")[0], sl.EMOJI)
+        os.unlink(sl.look_path())
+
+    def test_h20_names_with_markup(self):
+        make = T.make_space
+        make(name="a*b_<c>&d")
+        b = self.say("hi")
+        head = b["attachments"][0]["blocks"][0]["text"]
+        self.assertEqual((head["type"], head["text"].split(" ", 1)[1]), ("plain_text", "a*b_<c>&d"))
+        self.assertIn(head["text"].split(" ", 1)[0], sl.EMOJI)
+        make(name="x<y>&z")
+        head = self.say("hi")["attachments"][0]["blocks"][0]["text"]
+        self.assertEqual(head["text"].split(" ", 1)[1], "*x&lt;y&gt;&amp;z*")
+
+    def test_r20_granted_scope_names_the_sender(self):
+        self.lst.api = scoped(self.api, "im:history,chat:write,chat:write.customize")
+        b = self.say("hi")
+        emoji = self.lst.agent_look(SPACE, "Proj")[0]
+        self.assertEqual((b["username"], b["icon_emoji"]), ("Proj", emoji))
+        blocks = b["attachments"][0]["blocks"]
+        self.assertEqual([x.get("block_id") for x in blocks], [None, "foot"])  # no header; the context stays
+        self.assertTrue(b["attachments"][0]["color"].startswith("#"))
+
+    def test_r20_no_scope_keeps_the_header_and_missing_scope_falls_back_once(self):
+        self.lst.api = scoped(self.api, "im:history,chat:write")
+        b = self.say("hi")
+        self.assertNotIn("username", b)
+        self.assertEqual(b["attachments"][0]["blocks"][0]["block_id"], "head")
+        self.lst.customize = True  # granted, then taken away: Slack refuses the fields once
+        api = self.api
+
+        def refuse(method, token, body=None, timeout=None):
+            if method == "chat.postMessage" and "username" in (body or {}):
+                api.calls.append((method, token, body))
+                return {"ok": False, "error": "missing_scope"}
+            return api(method, token, body, timeout)
+        self.lst.api = refuse
+        before = len(self.api.calls)
+        b = self.say("again")
+        self.assertEqual(b["attachments"][0]["blocks"][0]["block_id"], "head")
+        self.assertEqual(len(self.api.calls) - before, 2)
+        before = len(self.api.calls)
+        self.say("third")
+        self.assertEqual(len(self.api.calls) - before, 1)
+        self.assertFalse(self.lst.customize)
+
+    def test_r18_channel_gets_the_body_without_header_and_copy_is_plain(self):
+        self.link()
+        sl.say(SPACE, "**bold** <!here>")
+        sl.say(SPACE, "**raw**", copy=True)
+        self.lst.flush_outbox()
+        chan = [b for b in self.api.bodies() if b["channel"] == T.CH]
+        self.assertEqual(chan[-3]["text"], "*bold* &lt;!here&gt;")
+        self.assertNotIn("attachments", chan[-3])
+        self.assertEqual((chan[-1]["text"], chan[-1]["mrkdwn"]), ("**raw**", False))
+
+    def test_h17_task_refused(self):
+        err = T.io.StringIO()
+        for task in ("../x", "-x", "", "x" * 33, "t 1", "<!here>", "t\u00e9"):
+            with self.subTest(task=task), T.contextlib.redirect_stderr(err), \
+                    T.contextlib.redirect_stdout(T.io.StringIO()), T.mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}):
+                self.assertEqual(sl.main_say(["--space", SPACE, "--task=" + task], T.io.BytesIO(b"hi\n")), 1)
+                self.assertRaises(sl.Refused, sl.say, SPACE, "hi", task=task)
+        self.assertFalse(os.path.isdir(sl.path("outbox")) and os.listdir(sl.path("outbox")))
+        with T.contextlib.redirect_stdout(T.io.StringIO()), T.mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}):
+            self.assertEqual(sl.main_say(["--space", SPACE, "--task", "t-239.b_1"], T.io.BytesIO(b"hi\n")), 0)
+        p = os.path.join(sl.path("outbox"), os.listdir(sl.path("outbox"))[0])
+        self.assertEqual(json.load(open(p))["task"], "t-239.b_1")
+        bad = dict(json.load(open(p)), task="../x")
+        with open(p, "w") as f:
+            json.dump(bad, f)
+        before = len(self.api.bodies())
+        self.lst.flush_outbox()
+        self.assertEqual(self.api.bodies()[before:], [])
+        self.assertEqual(os.listdir(sl.path("outbox")), [])  # discarded as bad
+
+
+# ---- the Home tab on the socket transport (machine "-") ----------------------------------------------------------
+
+def home_env(aid, value, at, user=OWNER, team=TEAM, vtype="home", ctype="view", actions=None, n=[0]):
+    n[0] += 1
+    a = {"type": "button", "action_id": aid, "value": value, "block_id": "h2"}
+    if at is not None:
+        a["action_ts"] = at if isinstance(at, str) else "{:.6f}".format(at)
+    p = {"type": "block_actions", "user": {"id": user, "team_id": team}, "team": {"id": team}, "enterprise": {"id": ENT},
+         "container": {"type": ctype, "view_id": "V1"}, "view": {"type": vtype, "id": "V1", "blocks": []},
+         "trigger_id": "trig-h{}".format(n[0]), "actions": [a] if actions is None else actions}
+    if ctype == "message":
+        p["container"] = {"type": "message", "channel_id": T.CH, "message_ts": "1.1"}
+    return {"envelope_id": "henv-{}".format(n[0]), "type": "interactive", "payload": p}
+
+
+def opened_env(n, user=OWNER, channel=DM, tab="home", team=TEAM, eid=None):
+    return {"envelope_id": "oenv-{}".format(n), "type": "events_api", "payload": {
+        "type": "event_callback", "team_id": team, "enterprise_id": ENT, "event_id": eid or "EvH{:05d}".format(n),
+        "event": {"type": "app_home_opened", "user": user, "channel": channel, "tab": tab, "view": {}}}}
+
+
+def texts(blocks):
+    out = []
+    for b in blocks:
+        if b["type"] in ("section", "header"):
+            out.append(b["text"]["text"])
+        elif b["type"] == "context":
+            out.append(b["elements"][0]["text"])
+    return out
+
+
+def buttons(blocks):
+    return [(e["action_id"], e["value"]) for b in blocks if b["type"] == "actions" for e in b["elements"]]
+
+
+class HomeBase(T.ClickBase):
+    def cards(self):
+        return super().cards() + [T.card("d-new", created="2026-12-17T11:00:00Z", question="<!here> **new**\nsecond line"),
+                                  T.card("d-p", created="2026-12-17T09:00:00Z", kind="push")]
+
+    def setUp(self):
+        super().setUp()
+        self.pushes_before = len(self.push.calls)
+
+    def at(self, age=0):
+        return self.clock.t - age
+
+    def press(self, aid, value, age=0, **kw):
+        return self.deliver(home_env(aid, value, self.at(age), **kw))
+
+    def value(self, cid="d-1", agent="Proj", machine="-", space=SPACE):
+        return "{}:{}:{}:{}".format(machine, agent, cid, T.sha(T.card_text(cid, space))[:12])
+
+    def submit(self, token, words, callback):
+        self.n += 1
+        env = {"envelope_id": "hsub-{}".format(self.n), "type": "interactive", "payload": {
+            "type": "view_submission", "user": {"id": OWNER, "team_id": TEAM}, "team": {"id": TEAM},
+            "enterprise": {"id": ENT}, "view": {"callback_id": callback, "private_metadata": token,
+                                                "state": {"values": {"words": {"w": {"value": words}}}}}}}
+        return self.deliver(env)
+
+    def opened_box(self, aid, value):
+        before = len(self.api.calls)
+        self.press(aid, value)
+        calls = [c for c in self.api.calls[before:] if c[0] == "views.open"]
+        self.assertEqual(len(calls), 1, self.api.calls[before:])
+        return calls[0][2]["view"]
+
+    def nothing_written(self):
+        for cid in ("d-1", "d-new", "d-p", "d-wt", "d-r"):
+            self.assertEqual(T.card_json(cid)["status"], "open", cid)
+
+
+class HomeView(HomeBase):
+    def test_d1_sections_agents_cards_buttons_escaped_and_no_now(self):
+        blocks = self.lst.home_view()
+        t = texts(blocks)
+        self.assertEqual(t[0], "Needs you")
+        self.assertIn("box.example", t)
+        self.assertTrue(any(x.endswith("*Proj* \u00b7 running") for x in t), t)
+        self.assertTrue(any(x.endswith("*Other* \u00b7 running") for x in t), t)
+        cards = [x for x in t if x.startswith("Card ")]
+        self.assertTrue(cards[0].startswith("Card d-new \u00b7 Proj \u00b7 2026-12-17 11:00Z\n&lt;!here&gt; *new*"), cards[0])
+        self.assertNotIn("second line", cards[0])
+        order = [c.split(" ")[1] for c in cards]
+        self.assertEqual((order[:2], sorted(order[2:4]), order[4]), (["d-new", "d-1"], ["d-r", "d-wt"], "d-p"))
+        b = buttons(blocks)
+        self.assertIn(("home-msg", "-:Proj"), b)
+        self.assertIn(("home-thread", "-:Other"), b)
+        v = self.value()
+        self.assertEqual([x for x in b if x[1] == v], [("home-opt-0", v), ("home-opt-1", v), ("home-other", v), ("home-show", v)])
+        vp = self.value("d-p")
+        self.assertEqual([x for x in b if x[1] == vp], [("home-show", vp)])  # a push card: Show in DM only
+        dumped = json.dumps(blocks)
+        self.assertNotIn("<!here>", dumped)
+        self.clock.t += 3 * 86400
+        self.assertEqual(self.lst.home_view(), blocks)  # nothing in it is now
+
+    def test_d1_statuses_and_no_buttons_for_stopped(self):
+        self.hc.status = "blocked"
+        self.lst.statuses_at = None
+        blocks = self.lst.home_view()
+        self.assertTrue(any(x.endswith("*Proj* \u00b7 blocked") for x in texts(blocks)))
+        self.assertIn(("home-msg", "-:Proj"), buttons(blocks))
+        self.lst.statuses = {SPACE: "stopped", SPACE2: "done"}
+        self.lst.statuses_at = self.clock.m
+        b = buttons(self.lst.home_view())
+        self.assertFalse([x for x in b if x[0] in ("home-msg", "home-thread")], b)
+
+    def test_h13_forty_agents_sixty_cards(self):
+        sec = {"agents": [{"name": "a{}".format(k), "status": "running", "emoji": ":gear:"} for k in range(40)],
+               "cards": [{"agent": "a1", "id": "c-{}".format(k), "q": "q", "created": NOW - k, "sha": "0" * 12,
+                          "opts": ["x"]} for k in range(60)]}
+        self.lst.section = lambda: sec
+        blocks = self.lst.home_view()
+        self.assertLessEqual(len(blocks), 100)
+        last = texts(blocks)[-1]
+        shown = len([x for x in texts(blocks) if x.startswith("Card ")])
+        self.assertEqual(last, "{} more not shown: send `cards` in the DM".format(60 - shown))
+        self.assertEqual(len([x for x in texts(blocks) if "\u00b7 running" in x]), 40)  # agents before cards
+
+    def test_r23_view_within_the_publish_size(self):
+        name = "A" * 64
+        sec = {"agents": [{"name": name, "status": "running", "emoji": ":gear:"}],
+               "cards": [{"agent": name, "id": "c{:02d}".format(k) + "x" * 76, "q": "&" * 150, "created": NOW - k,
+                          "sha": "0" * 12, "opts": ["o{:02d}".format(i) + "y" * 69 for i in range(23)]} for k in range(49)]}
+        self.lst.section = lambda: sec
+        blocks = self.lst.home_view()
+        size = len(json.dumps({"type": "home", "blocks": blocks}, sort_keys=True).encode("utf-8"))
+        self.assertLessEqual(size, 250000)
+        self.assertLessEqual(len(blocks), 100)
+        shown = len([x for x in texts(blocks) if x.startswith("Card ")])
+        self.assertGreater(shown, 0)
+        self.assertEqual(texts(blocks)[-1], "{} more not shown: send `cards` in the DM".format(49 - shown))
+
+    def test_r22_needs_you_cards_once_and_blocked_agents(self):
+        self.hc.status = "blocked"
+        self.lst.statuses_at = None
+        blocks = self.lst.home_view()
+        t = texts(blocks)
+        self.assertEqual(t[0], "Needs you")
+        head = t.index("box.example")
+        needs, machine = t[1:head], t[head + 1:]
+        self.assertTrue(any(x.endswith("*Proj* \u00b7 box.example \u00b7 blocked") for x in needs), needs)
+        self.assertTrue(any(x.endswith("*Other* \u00b7 box.example \u00b7 blocked") for x in needs), needs)
+        self.assertTrue(any(x.endswith("*Proj* \u00b7 blocked") for x in machine), machine)  # still in its section
+        asked = [x.split(" ")[1] for x in needs if x.startswith("Card ")]
+        self.assertEqual(asked[:2], ["d-new", "d-1"])
+        self.assertNotIn("d-p", asked)  # a push card is not answered on Home
+        self.assertEqual([x.split(" ")[1] for x in machine if x.startswith("Card ")], ["d-p"])
+        b = buttons(blocks)
+        for cid in asked:
+            v = self.value(cid)
+            self.assertEqual(len([x for x in b if x == ("home-opt-0", v)]), 1, cid)
+            self.assertEqual(len([x for x in b if x == ("home-show", v)]), 1, cid)
+        self.assertEqual(len([x for x in b if x == ("home-msg", "-:Proj")]), 1)
+        self.assertEqual(self.press("home-opt-1", self.value("d-new")), [])
+        self.assertEqual(T.card_json("d-new")["answer"], "Beta")
+        self.assertNotIn("d-new", " ".join(texts(self.lst.home_view())))
+
+    def test_r22_nothing_needs_you(self):
+        sec = {"agents": [{"name": "Proj", "status": "running", "emoji": None}],
+               "cards": [{"agent": "Proj", "id": "d-p", "q": "push?", "created": NOW, "sha": "0" * 12, "opts": None}]}
+        self.lst.section = lambda: sec
+        t = texts(self.lst.home_view())
+        self.assertEqual(t[:3], ["Needs you", "Nothing needs you.", "box.example"])
+        self.assertTrue(t[-1].startswith("Card d-p"), t)
+
+    def test_r22_needs_you_within_the_caps(self):
+        sec = {"agents": [{"name": "a{}".format(k), "status": "blocked", "emoji": None} for k in range(40)],
+               "cards": [{"agent": "a1", "id": "c-{}".format(k), "q": "q", "created": NOW - k, "sha": "0" * 12,
+                          "opts": ["x"]} for k in range(60)]}
+        self.lst.section = lambda: sec
+        blocks = self.lst.home_view()
+        t = texts(blocks)
+        self.assertLessEqual(len(blocks), 100)
+        self.assertEqual(t[0], "Needs you")
+        listed = len([x for x in t if x.endswith("\u00b7 blocked")])
+        cards = len([x for x in t if x.startswith("Card ")])
+        self.assertEqual(len([x for x in t if x.endswith("\u00b7 box.example \u00b7 blocked")]), 40)
+        self.assertEqual(t[-1], "{} more not shown: send `agents all` or `cards` in the DM".format(80 + 60 - listed - cards))
+
+
+class HomePublish(HomeBase):
+    def publishes(self):
+        return [b for m, _t, b in self.api.calls if m == "views.publish"]
+
+    def test_d2_opened_publishes_once_then_on_change_and_waits_after_failure(self):
+        self.lst.handle_envelope(opened_env(1))
+        p = self.publishes()
+        self.assertEqual(len(p), 1)
+        self.assertEqual((p[0]["user_id"], p[0]["view"]["type"]), (OWNER, "home"))
+        self.assertTrue(sl.read_state()["home"])
+        self.clock.m += sl.SCAN_EVERY
+        self.lst.home_due()
+        self.assertEqual(len(self.publishes()), 1)  # unchanged: nothing
+        T.make_space(cards=self.cards() + [T.card("d-9", created="2026-12-17T12:00:00Z")])
+        self.clock.m += sl.SCAN_EVERY
+        self.lst.home_due()
+        self.assertEqual(len(self.publishes()), 2)
+        self.api.errors[("views.publish", None)] = "not_enabled"
+        T.make_space(cards=self.cards())
+        self.clock.m += sl.SCAN_EVERY
+        self.lst.home_due()
+        self.assertEqual(len(self.publishes()), 3)
+        for _k in range(5):
+            self.clock.m += sl.SCAN_EVERY
+            self.lst.home_due()
+        self.assertEqual(len(self.publishes()), 3)  # no sooner than 60 s
+        self.clock.m += 60
+        self.lst.home_due()
+        self.assertEqual(len(self.publishes()), 4)
+
+    def test_d2_no_publish_before_the_tab_was_opened(self):
+        self.clock.m += sl.SCAN_EVERY
+        self.lst.home_due()
+        self.assertEqual(self.publishes(), [])
+
+    def test_h15_events_that_do_not_publish_or_save(self):
+        lst = self.listener()  # no DM saved
+        self.lst = lst
+        for n, env in enumerate([opened_env(10, user=T.OTHER_USER), opened_env(11, team="T0OTHER1"),
+                                 opened_env(12, tab="messages", channel="C0CHAN0001")], 10):
+            lst.handle_envelope(env)
+        self.assertEqual(self.publishes(), [])
+        self.assertIsNone(lst.state["dm"])
+        for bad in ("C0CHAN0001", "G0GROUP001", "../D1", ""):
+            lst.handle_envelope(opened_env(100 + len(bad), tab="messages", channel=bad))
+            self.assertIsNone(lst.state["dm"], bad)
+        before = len(self.api.posts())
+        lst.handle_envelope(opened_env(30, tab="messages", channel="D0DMNEW01"))
+        self.assertEqual(lst.state["dm"], "D0DMNEW01")  # learnt silently
+        self.assertEqual(len(self.api.posts()), before)
+        lst.handle_envelope(opened_env(31, channel="D0DMOTHER"))
+        self.assertEqual(lst.state["dm"], "D0DMNEW01")  # never replaced
+        self.assertEqual(len(self.publishes()), 1)
+        lst.handle_envelope(opened_env(32, eid="EvH00031"))  # repeated event id
+        self.assertEqual(len(self.publishes()), 1)
+
+    def test_h16_ratelimited_waits_as_call_does(self):
+        self.api.replies = [{"ok": False, "error": "ratelimited", "retry_after": 9}]
+        self.lst.handle_envelope(opened_env(40))
+        self.assertIn(9, self.clock.slept)
+        self.assertEqual(len(self.publishes()), 2)  # the first refused, then sent
+
+
+class HomeButtons(HomeBase):
+    def test_d3_message_box_posts_keeps_and_hands(self):
+        view = self.opened_box("home-msg", "-:Proj")
+        self.assertEqual((view["callback_id"], view["title"]["text"], view["submit"]["text"]), ("pa-message", "Message", "Send"))
+        self.assertEqual(view["blocks"][-1]["element"]["max_length"], 3000)
+        token = view["private_metadata"]
+        got = self.submit(token, "hello <!channel> &lt; <@U1>", "pa-message")
+        self.assertEqual(got, ["Proj: hello <!channel> &lt; <@U1>", "Sent to Proj."])
+        root = [b for b in self.api.bodies() if b["text"].startswith("Proj: hello")][0]
+        self.assertEqual(root["text"], "Proj: hello &lt;!channel&gt; &amp;lt; &lt;@U1&gt;")
+        self.assertNotIn("thread_ts", root)
+        send = self.hc.sends()[-1]
+        self.assertEqual(send[:3], ["send", "t9", "--"])
+        self.assertRegex(send[3], r"^\[Slack\] \(sent \d\d:\d\dZ\) hello <!channel> &lt; <@U1>$")
+        ts = [t for t, r in self.lst.state["threads"].items()
+              if r["text"].startswith("hello <!channel>") and r["space"] == SPACE][0]
+        before = len(self.hc.sends())
+        self.assertEqual(self.send("more words", thread_ts=ts), ["Sent to Proj."])
+        self.assertEqual(len(self.hc.sends()), before + 1)
+        self.assertIn("(reply in thread {}".format(ts), self.hc.sends()[-1][3])
+        self.assertEqual(self.submit(token, "again", "pa-message"), [])  # used once
+
+    def test_r9_socket_box_open_failure_is_told(self):
+        self.api.errors[("views.open", None)] = "expired_trigger_id"
+        self.assertEqual(self.press("home-msg", "-:Proj"), ["Could not open the box (expired_trigger_id); click again."])
+        self.assertEqual(self.lst.boxes, {})
+
+    def test_d3_start_thread(self):
+        before = len(self.hc.sends())
+        got = self.press("home-thread", "-:Other")
+        self.assertEqual(got, ["Other: reply here"])
+        self.assertEqual(len(self.hc.sends()), before)
+        ts = [t for t, r in self.lst.state["threads"].items() if r["text"] == "Other: reply here"][0]
+        self.assertEqual(self.lst.state["threads"][ts]["space"], SPACE2)
+        self.assertEqual(self.send("plain", thread_ts=ts), ["Sent to Other."])
+        self.assertEqual(self.hc.sends()[-1][1], "t8")
+        self.assertEqual(len(self.press("home-thread", "-:Other")), 1)  # each click a new message
+
+    def test_h8_bad_submissions(self):
+        token = self.opened_box("home-msg", "-:Proj")["private_metadata"]
+        self.assertEqual(self.submit(token, "x", "pa-other"), [])  # the other kind's callback: dropped, box kept
+        for words in ("", "   ", "x" * 3001):
+            got = self.submit(token, words, "pa-message")
+            self.assertTrue(got and got[0].startswith("Not sent: your message: "), got)
+            token = self.opened_box("home-msg", "-:Proj")["private_metadata"]
+        self.clock.m += sl.BOX_LIFE + 1
+        self.assertEqual(self.submit(token, "late", "pa-message"), ["The box expired; click Message again."])
+        self.assertEqual(self.submit("f" * 32, "x", "pa-message"), ["The box expired; click Message again."])
+        token = self.opened_box("home-other", self.value())["private_metadata"]
+        self.assertEqual(self.submit(token, "x", "pa-message"), [])
+        self.nothing_written()
+
+    def test_h11_blocked_and_stopped(self):
+        self.hc.status = "blocked"
+        token = self.opened_box("home-msg", "-:Proj")["private_metadata"]
+        got = self.submit(token, "hi", "pa-message")
+        self.assertEqual(got, ["Proj: hi", "Not sent: Proj is waiting on a prompt."])
+        real = self.lst.rows
+        self.lst.rows = lambda: [dict(r, status="stopped") for r in real()]
+        self.assertEqual(self.press("home-thread", "-:Proj"), ["Not started: Proj is stopped."])
+
+    def test_d4_option_other_and_show(self):
+        got = self.press("home-opt-1", self.value())
+        c = T.card_json()
+        self.assertEqual((c["status"], c["answer"], c["answeredBy"]), ("answered", "Beta", "person, in Slack (herdr-me)"))
+        self.assertEqual(self.hc.sends()[-1], ["send", "t9", "--", "decision d-1 answered"])
+        self.assertTrue(self.api.updates()[-1]["text"].startswith("Card d-1 · answered Beta"))  # its message closed
+        self.assertEqual(got, [])
+        self.assertNotIn("Card d-1 \u00b7", " ".join(texts(self.lst.home_view())))
+        self.assertEqual(self.press("home-opt-0", self.value("d-new")), [])
+        self.assertEqual(T.card_json("d-new")["answer"], "Alpha")
+        token = self.opened_box("home-other", self.value("d-wt"))["private_metadata"]
+        self.assertEqual(self.submit(token, "  my words  ", "pa-other"), [])
+        self.assertEqual((T.card_json("d-wt")["answer"], T.card_json("d-wt")["note"]), ("Other", "my words"))
+        got = self.press("home-show", self.value("d-r"))
+        self.assertEqual(got, ["Card d-r · Proj: Which one?"])
+        self.assertEqual(self.api.bodies()[-1]["channel"], DM)
+
+    def test_h10_stale_or_unanswerable_cards_write_nothing(self):
+        old = self.value()
+        c = T.card_json()
+        c["question"] = "Changed?"
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        self.assertEqual(self.press("home-opt-0", old), ["Not answered: card d-1 changed; Show in DM shows it as it is now."])
+        self.assertEqual(self.press("home-opt-0", self.value("d-p")),
+                         ["Not answered: card d-p is answered in the DM; Show in DM shows it."])
+        self.assertEqual(self.press("home-opt-5", self.value()), ["Not answered: card d-1 has no option 5."])
+        v = self.value("d-wt")
+        c = T.card_json("d-wt")
+        c.update(status="answered", answer="Keep")
+        pa.write_json(os.path.join(self.d, "decisions", "d-wt.json"), c)
+        self.assertEqual(self.press("home-opt-0", v), ["Not answered: card d-wt is no longer open."])
+        v = self.value("d-r")
+        with open(os.path.join(self.d, "decisions", "d-r.json"), "w") as f:
+            f.write("broken")
+        self.assertEqual(self.press("home-opt-0", v), ["Not answered: card d-r is no longer open."])
+        self.assertEqual(T.card_json("d-1")["status"], "open")
+        self.assertEqual(T.card_json("d-p")["status"], "open")
+        self.assertEqual(len(self.push.calls), self.pushes_before)
+
+    def test_d4b_answered_in_the_dm_then_clicked_on_home(self):
+        v = self.value()
+        self.assertEqual(self.click("d-1", "opt-0"), [])
+        self.assertEqual(T.card_json()["answer"], "Alpha")
+        self.assertNotIn("Card d-1 \u00b7", " ".join(texts(self.lst.home_view())))
+        self.assertEqual(self.press("home-opt-1", v), ["Not answered: card d-1 is no longer open."])
+        self.assertEqual(T.card_json()["answer"], "Alpha")
+
+    def test_home_action_acts_only_on_its_own_kinds(self):
+        sha12 = T.sha(T.card_text("d-1", SPACE))[:12]
+        for kind in ("msg", "other", "opt-0", "x"):
+            with self.subTest(kind=kind):
+                self.lst.home_action(("home", kind, "Proj", "d-1", sha12, None, None))
+                self.nothing_written()
+
+
+class HomeRefusals(HomeBase):
+    def silent(self, env):
+        before_api, before_hc = len(self.api.calls), len(self.hc.sends())
+        self.assertEqual(self.deliver(env), [])
+        self.assertEqual(len(self.api.calls), before_api)
+        self.assertEqual(len(self.hc.sends()), before_hc)
+        self.nothing_written()
+
+    def test_h1_not_the_person(self):
+        v = self.value()
+        for kw in ({"user": T.OTHER_USER}, {"team": "T0OTHER1"}):
+            self.silent(home_env("home-opt-0", v, self.at(), **kw))
+            self.silent(home_env("home-msg", "-:Proj", self.at(), **kw))
+        env = home_env("home-opt-0", v, self.at())
+        env["payload"]["enterprise"] = {"id": "E0OTHER01"}
+        self.silent(env)
+        env = home_env("home-opt-0", v, self.at())
+        del env["payload"]["team"]
+        env["payload"]["user"]["team_id"] = "T0WRONG01"
+        self.silent(env)
+
+    def test_h2_h4_values_that_do_not_fit_or_name_another_machine(self):
+        sha12 = T.sha(T.card_text())[:12]
+        for machine in ("Desktop", "desktop ", "desk top", "desktop\n", "", "--", "desktop", "mac"):
+            self.silent(home_env("home-msg", machine + ":Proj", self.at()))
+            self.silent(home_env("home-opt-0", "{}:Proj:d-1:{}".format(machine, sha12), self.at()))
+        for value in ("-:Proj:../x:" + sha12, "-:Proj:-x:" + sha12, "-:Proj:d/1:" + sha12, "-:Proj:d:1:" + sha12,
+                      "-:Proj:" + "d" * 81 + ":" + sha12, "-:Proj:d-1:" + sha12.upper(), "-:Proj:d-1:" + sha12[:11],
+                      "-:Proj:d-1:" + sha12 + "0", "-:Proj:d-1:" + "g" * 12, "-:Proj:d-1:" + sha12 + ":x",
+                      "-:Proj:d-1:" + sha12 + "x" * 2000):
+            self.silent(home_env("home-opt-0", value, self.at()))
+        v = self.value()
+        for aid in ("home-opt-01", "home-opt-100", "home-opt--1", "home-opt-", "home-nope"):
+            self.silent(home_env(aid, v, self.at()))
+
+    def test_h3_agent_parts(self):
+        for agent in ("..", "../x", "/abs", "-x", "", "x" * 65, "Pr\u00f3j"):
+            self.silent(home_env("home-msg", "-:" + agent, self.at()))
+            self.silent(home_env("home-thread", "-:" + agent, self.at()))
+        self.lst.config["aliases"] = {"pj": SPACE}
+        for agent in ("pj", "proj", "PROJ", "Nobody"):
+            self.assertEqual(self.press("home-thread", "-:" + agent), ["Not done: no agent is named {}.".format(agent)])
+            self.assertEqual(self.press("home-msg", "-:" + agent), ["Not done: no agent is named {}.".format(agent)])
+        T.make_space("sp3cccccccccccc", name="Proj", terminal="t7")
+        self.assertEqual(self.press("home-thread", "-:Proj"), ["Not done: Proj names more than one agent."])
+        self.assertEqual(self.press("home-opt-0", self.value()), ["Not done: Proj names more than one agent."])
+        self.nothing_written()
+        self.assertFalse([c for c in self.api.calls if c[0] == "views.open"])
+
+    def test_h5_containers_and_views(self):
+        v = self.value()
+        self.silent(home_env("home-opt-0", v, self.at(), ctype="message"))
+        self.silent(home_env("opt-0", T.sha(T.card_text())[:12] + ":0", self.at()))
+        self.silent(home_env("other", T.sha(T.card_text())[:12], self.at()))
+        self.silent(home_env("home-opt-0", v, self.at(), vtype="modal"))
+        a = {"type": "button", "action_id": "home-opt-0", "value": v, "action_ts": "{:.6f}".format(self.at())}
+        self.silent(home_env("home-opt-0", v, self.at(), actions=[a, a]))
+
+    def test_h6_ages(self):
+        v = self.value()
+        self.assertTrue(self.press("home-opt-0", v, age=121)[0].startswith("Not acted on: the click is from "))
+        self.silent(home_env("home-opt-0", v, None))
+        self.silent(home_env("home-opt-0", v, "soon"))
+        self.nothing_written()
+
+    def test_h7_twice(self):
+        env = home_env("home-thread", "-:Proj", self.at())
+        self.assertEqual(self.deliver(env), ["Proj: reply here"])
+        self.assertEqual(self.deliver(json.loads(json.dumps(env))), [])
+
+
+# ---- two machines on the queue transport -------------------------------------------------------------------------
+
+class HomeTwo(T.Two):
+    def setUp(self):
+        super().setUp()
+        for lst in self.m.values():
+            lst.scan_cards()
+        self.sync()
+
+    def value(self, machine, agent, cid, space):
+        return "{}:{}:{}:{}".format(machine, agent, cid, T.sha(T.card_text(cid, space))[:12])
+
+    def relay_box(self, env, token):
+        return {"type": "relay_box", "token": token, "error": None, "envelope": env}
+
+    def test_d1_both_sections_sorted_with_labels(self):
+        pa.write_json(sl.look_path(), {"machines": {"desktop": "Big box", "mac": "Mac"}})
+        lst = self.m["desktop"]
+        lst.look_at = None
+        blocks = lst.home_view()
+        t = texts(blocks)
+        self.assertEqual([x for x in t if x in ("Big box", "Mac")], ["Big box", "Mac"])
+        self.assertLess(t.index("Big box"), t.index("Mac"))
+        self.assertTrue(any(x.startswith("Card d-9 \u00b7 MacAgent") for x in t), t)
+        b = buttons(blocks)
+        self.assertIn(("home-msg", "mac:MacAgent"), b)
+        self.assertIn(("home-msg", "desktop:Proj"), b)
+        self.assertIn(("home-opt-0", self.value("mac", "MacAgent", "d-9", T.MAC_SPACE)), b)
+        os.unlink(sl.look_path())
+
+    def test_r22_needs_you_from_every_fresh_roster(self):
+        lst = self.m["desktop"]
+        t = texts(lst.home_view())
+        head = t.index("desktop")
+        self.assertIn("Card d-9", " ".join(t[:head]))
+        self.assertNotIn("Card d-9", " ".join(t[head:]))
+        v = self.value("mac", "MacAgent", "d-9", T.MAC_SPACE)
+        self.assertEqual(len([x for x in buttons(lst.home_view()) if x == ("home-opt-0", v)]), 1)
+        r = json.loads(self.rosters["mac"][0])
+        r["agents"][0]["status"] = "blocked"
+        self.rosters["mac"] = (json.dumps(r), self.clock.t)
+        self.sync("desktop")
+        t = texts(lst.home_view())
+        self.assertTrue(any(x.endswith("*MacAgent* \u00b7 mac \u00b7 blocked") for x in t[:t.index("desktop")]), t)
+        self.age("mac", 700)
+        self.sync("desktop")
+        t = texts(lst.home_view())
+        self.assertNotIn("MacAgent", " ".join(t[:t.index("desktop")]))  # not fresh: its own section only
+        self.assertIn("Card d-9", " ".join(t[t.index("mac"):]))
+
+    def test_r24_status_lines_in_the_roster(self):
+        p = sl.say(SPACE, "started t-5", status=True, task="t-5")
+        self.m["desktop"].flush_outbox()
+        text, _left = self.m["desktop"].roster()
+        a = json.loads(text)["agents"][0]
+        self.assertEqual(a["line"], {"text": "started t-5", "at": written(p), "task": "t-5"})
+        self.rosters["desktop"] = (text, self.clock.t)
+        self.sync("mac")
+        when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(written(p)))
+        rows = [x for x in texts(self.m["mac"].home_view()) if "*Proj* \u00b7 running" in x]
+        self.assertEqual(rows, ["{}*Proj* \u00b7 running\n{} \u00b7 t-5 \u00b7 started t-5".format(
+            a["emoji"] + " ", when)])
+        good = json.loads(self.rosters["mac"][0])
+        for line in ("x", {"text": 3, "at": 1.0, "task": None}, {"text": "a\x1b", "at": 1.0, "task": None},
+                     {"text": "y" * 152, "at": 1.0, "task": None}, {"text": "a", "at": "1", "task": None},
+                     {"text": "a", "at": True, "task": None}, {"text": "a", "at": 1.0, "task": "../x"},
+                     {"text": "", "at": 1.0, "task": None}):
+            with self.subTest(line=line):
+                r = dict(good, agents=[dict(good["agents"][0], line=line)])
+                self.rosters["mac"] = (json.dumps(r), self.clock.t)
+                self.sync("desktop")
+                agents = self.m["desktop"].others()["mac"]["agents"]
+                self.assertEqual((agents[0]["name"], agents[0].get("line")), ("MacAgent", None))
+        sl.say(SPACE, "z" * 400, status=True)
+        self.m["desktop"].flush_outbox()
+        many = [(SPACE, "agent-{:02d}-{}".format(k, "x" * 50), "/d") for k in range(20)]
+        self.m["desktop"].spaces = lambda: many
+        text, left = self.m["desktop"].roster()
+        r = json.loads(text)
+        self.assertLessEqual(len(text.encode()), 4096)
+        self.assertEqual((left, len(r["agents"])), (0, 20))  # a line gives way before its agent
+        self.assertTrue(any("line" not in a for a in r["agents"]) and any("line" in a for a in r["agents"]))
+
+    def test_d4b_answered_on_the_other_machine_leaves_the_view(self):
+        self.assertIn("Card d-9", " ".join(texts(self.m["desktop"].home_view())))
+        c = T.card_json("d-9", T.MAC_SPACE)
+        c.update(status="answered", answer="Beta", answered=T.today("09:00"), answeredBy="person, in the panel")
+        pa.write_json(os.path.join(self.d2, "decisions", "d-9.json"), c)
+        self.clock.m += sl.SCAN_EVERY
+        self.sync()
+        self.assertNotIn("Card d-9", " ".join(texts(self.m["desktop"].home_view())))
+
+    def test_h14_offline_and_older_code(self):
+        self.age("mac", 700)
+        self.sync("desktop")
+        t = texts(self.m["desktop"].home_view())
+        when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(self.clock.t - 700))
+        self.assertIn("offline, last check-in " + when, t)
+        self.assertFalse([x for x in buttons(self.m["desktop"].home_view()) if x[1].startswith("mac:")])
+        old = {"v": 1, "machine": "mac", "host": "mac.example", "agents": [{"name": "MacAgent", "aliases": [], "channel": None}]}
+        self.rosters["mac"] = (json.dumps(old), self.clock.t)
+        self.sync("desktop")
+        blocks = self.m["desktop"].home_view()
+        self.assertIn("update this machine for buttons", texts(blocks))
+        self.assertFalse([x for x in buttons(blocks) if x[1].startswith("mac:")])
+
+    def test_h12_hostile_roster(self):
+        bad = {"v": 1, "machine": "mac", "host": "mac.example", "home": 1,
+               "agents": [{"name": "MacAgent", "aliases": [], "channel": None, "status": "evil", "emoji": "<!here>"},
+                          {"name": "x<!here>", "aliases": [], "channel": None}],
+               "cards": [{"agent": "MacAgent", "id": "d-a", "q": "q" * 151, "created": None, "sha": "0" * 12, "opts": None},
+                         {"agent": "MacAgent", "id": "d-b", "q": "q", "created": None, "sha": "0" * 12, "opts": ["x"] * 24},
+                         {"agent": "MacAgent", "id": "d-c", "q": "q", "created": None, "sha": "0" * 12, "opts": ["x" * 76]},
+                         {"agent": "MacAgent", "id": "d-d", "q": "q", "created": None, "sha": "0" * 12, "opts": [3]},
+                         {"agent": "Nobody", "id": "d-e", "q": "q", "created": None, "sha": "0" * 12, "opts": None},
+                         {"agent": "MacAgent", "id": "../x", "q": "q", "created": None, "sha": "0" * 12, "opts": None},
+                         {"agent": "MacAgent", "id": "d-f", "q": "q", "created": None, "sha": "G" * 12, "opts": None},
+                         {"agent": "MacAgent", "id": "d-ok", "q": "<!here> <@U1>", "created": None, "sha": "0" * 12,
+                          "opts": None}]}
+        self.rosters["mac"] = (json.dumps(bad), self.clock.t)
+        self.sync("desktop")
+        r = self.m["desktop"].others()["mac"]
+        self.assertEqual([c["id"] for c in r["cards"]], ["d-ok"])
+        self.assertEqual((r["agents"][0]["status"], r["agents"][0]["emoji"]), (None, None))
+        t = " ".join(texts(self.m["desktop"].home_view()))
+        self.assertIn("*MacAgent* \u00b7 unknown", t)
+        self.assertNotIn("<!here>", t)
+        self.assertNotIn("<@U1>", t)
+        big = dict(bad, cards=[], agents=[{"name": "a" * 60, "aliases": ["b" * 60] * 70, "channel": None}])
+        self.rosters["mac"] = (json.dumps(big), self.clock.t)
+        self.sync("desktop")
+        self.assertEqual(self.m["desktop"].others(), {})  # over 4096 bytes: refused whole
+
+    def test_d6_roster_cards_after_agents_within_the_cap(self):
+        T.make_space(SPACE, name="Proj", terminal="t9", cards=[
+            T.card("d-{:02d}".format(k), question="q" * 140, created="2026-12-17T10:{:02d}:00Z".format(k)) for k in range(40)])
+        text, left = self.m["desktop"].roster()
+        r = json.loads(text)
+        self.assertLessEqual(len(text.encode()), 4096)
+        self.assertEqual((left, r["home"], [a["name"] for a in r["agents"]]), (0, 1, ["Proj"]))
+        self.assertGreater(r["cardsLeft"], 0)
+        self.assertEqual(len(r["cards"]) + r["cardsLeft"], 40)
+        self.assertEqual(r["cards"][0]["id"], "d-39")
+        self.rosters["desktop"] = (text, self.clock.t)
+        self.sync("mac")
+        self.assertIn("and {} more cards: send `cards` in the DM".format(r["cardsLeft"]), texts(self.m["mac"].home_view()))
+
+    def test_r10_only_the_primary_publishes(self):
+        got = self.both(opened_env(50))
+        self.assertEqual(got, {"desktop": [], "mac": []})
+        pubs = {n: [c for c in lst.t_api.calls if c[0] == "views.publish"] for n, lst in self.m.items()}
+        self.assertEqual((len(pubs["desktop"]), len(pubs["mac"])), (1, 0))
+        self.assertTrue(self.m["mac"].state["home"])  # it takes over when the desktop is offline
+        self.age("desktop", 700)
+        self.sync("mac")
+        self.clock.m += sl.SCAN_EVERY
+        self.m["mac"].home_due()
+        self.assertEqual(len([c for c in self.m["mac"].t_api.calls if c[0] == "views.publish"]), 1)
+
+    def test_r8_r9_message_box_only_on_its_machine(self):
+        env = home_env("home-msg", "desktop:Proj", self.clock.t)
+        got = self.both(env)  # a plain click on the queue transport: no box (H9)
+        self.assertEqual(got, {"desktop": [], "mac": []})
+        self.assertEqual([lst.boxes for lst in self.m.values()], [{}, {}])
+        self.assertFalse([c for lst in self.m.values() for c in lst.t_api.calls if c[0] == "views.open"])
+        self.both(self.relay_box(env, "a" * 32))
+        self.assertEqual(self.m["desktop"].boxes["a" * 32]["kind"], "message")
+        self.assertIn("a" * 32, self.m["mac"].foreign)
+        sub = T.submit_env("a" * 32, words="hello")
+        sub["payload"]["view"]["callback_id"] = "pa-message"
+        got = self.both(sub)
+        self.assertEqual(got["mac"], [])
+        self.assertEqual(got["desktop"], ["Proj: hello", "Sent to Proj."])
+        self.assertEqual((len(self.sends("t9")), len(self.sends("t8"))), (1, 0))
+        self.both(self.relay_box(env, "b" * 32))
+        self.assertEqual(self.both(self.relay_box(env, "b" * 32)), {"desktop": [], "mac": []})  # H7: one token once
+
+    def test_r9_relay_box_errors_and_old_clicks(self):
+        box = dict(self.relay_box(home_env("home-other", self.value("desktop", "Proj", "d-1", SPACE), self.clock.t),
+                                  "c" * 32), error="expired_trigger_id")
+        got = self.both(box)
+        self.assertEqual(got, {"desktop": ["Could not open the box (expired_trigger_id); click again."], "mac": []})
+        self.assertEqual(self.m["desktop"].boxes, {})
+        got = self.both(self.relay_box(home_env("home-msg", "desktop:Proj", self.clock.t - 200), "d" * 32))
+        self.assertTrue(got["desktop"][0].startswith("Not acted on: the click is from "), got)
+        self.assertEqual((got["mac"], self.m["desktop"].boxes), ([], {}))
+        got = self.both(self.relay_box(home_env("home-msg", "desktop:Nobody", self.clock.t), "e" * 32))
+        self.assertEqual(got, {"desktop": ["Not done: no agent is named Nobody."], "mac": []})
+
+    def test_r8_card_click_acted_on_by_its_owner_only(self):
+        v = self.value("mac", "MacAgent", "d-9", T.MAC_SPACE)
+        got = self.both(home_env("home-opt-0", v, self.clock.t))
+        self.assertEqual(got["desktop"], [])
+        self.assertEqual(T.card_json("d-9", T.MAC_SPACE)["answer"], "Alpha")
+        self.assertFalse([c for c in self.m["desktop"].t_api.calls if c[0] in ("chat.postMessage", "chat.update")
+                          and c[2].get("ts")])
+
+    def test_h25_show_me_on_two_machines(self):
+        got = self.dm("show me d-zz")
+        self.assertEqual(got, {"desktop": ["No card d-zz on desktop, and no open card d-zz on mac."], "mac": []})
+        got = self.dm("show me d-9")
+        self.assertEqual((got["desktop"], got["mac"]), ([], ["Card d-9 · MacAgent: Which one?"]))
+        c = T.card_json("d-9", T.MAC_SPACE)
+        c.update(status="answered", answer="Beta", answered=T.today("09:00"), answeredBy="person, in the panel")
+        pa.write_json(os.path.join(self.d2, "decisions", "d-9.json"), c)
+        self.sync()
+        got = self.dm("show me d-9")
+        self.assertEqual(got["desktop"], ["No card d-9 on desktop, and no open card d-9 on mac."])
+        self.assertTrue(got["mac"][0].startswith("Card d-9 · answered Beta (person, in the panel, "), got)
+        self.age("mac", 700)
+        self.sync("desktop")
+        got = self.dm("show me d-zz")
+        self.assertTrue(got["desktop"][0].startswith("No card d-zz on desktop, and no open card d-zz on mac (mac is "
+                                                     "offline, last check-in "), got)
+        got = self.dm("show me")
+        self.assertEqual(got, {"desktop": ["Write: show me <card-id>."], "mac": []})
+
+
+# ---- show me on one machine (R21, H21 to H24), threads under agent posts (R16) ------------------------------------
+
+class ShowMe(T.ClickBase):
+    def test_h21_grammar(self):
+        for text in ("show me", "show me d-1 now", "show d-1", "show"):
+            self.assertEqual(self.send(text), ["Write: show me <card-id>."], text)
+        for cid in ("../x", "/etc/passwd", "d-1.json", "d-1/", "-x", ".", "d" * 81, "*d-1*", "`d-1`", "d\u20101"):
+            self.assertEqual(self.send("show me " + cid), ["{} is not a card id.".format(cid[:80])], cid)
+        self.assertEqual(self.send("show me d 1"), ["Write: show me <card-id>."])
+        self.assertEqual(self.send("show me <mailto:d@x|d-1>"), ["Write: show me <card-id>."])  # rendered: d-1 (mailto:d@x)
+        self.assertEqual(self.send("show me <mailto:d@x>"), ["mailto:d@x is not a card id."])
+        self.assertTrue(self.send("show me d\u200b-1")[0].startswith("Not delivered"))
+
+    def test_r21_open_closed_and_case(self):
+        got = self.send("SHOW ME d-1")
+        self.assertEqual(got, ["Card d-1 · Proj: Which one?"])
+        self.assertEqual(len(self.api.bodies()[-1]["blocks"]), 2)
+        self.assertEqual(self.send("show me D-1"), ["No card D-1."])  # H22: exact name only
+        c = T.card_json()
+        c.update(status="answered", answer="Alpha", answered=T.today("09:35"), answeredBy="person, in the panel")
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        self.assertEqual(self.send("show me d-1"), ["Card d-1 · answered Alpha (person, in the panel, 09:35Z)"])
+        self.assertIn("show me <card-id>  one card (its answer if it is closed)", sl.HELP)
+
+    def test_r21_a_card_shown_then_answered_closes_its_earlier_message(self):
+        old = self.entry("d-1")
+        self.send("show me d-1")
+        new = self.entry("d-1")
+        self.assertNotEqual(old["ts"], new["ts"])
+        self.assertEqual(self.click("d-1", "opt-1"), [])
+        self.assertEqual(T.card_json()["answer"], "Beta")
+        self.assertNotIn("Card d-1 \u00b7", " ".join(texts(self.lst.home_view())))
+
+    def test_h23_links_folders_and_broken(self):
+        folder = os.path.join(self.d, "decisions")
+        os.symlink(os.path.join(T.TMP, "secret.json"), os.path.join(folder, "d-ln.json"))
+        os.makedirs(os.path.join(folder, "d-dir.json"))
+        with open(os.path.join(folder, "d-bad.json"), "w") as f:
+            f.write("{")
+        self.assertEqual(self.send("show me d-ln"), ["Card d-ln of Proj cannot be shown: its file is a link: not read."])
+        self.assertEqual(self.send("show me d-dir"), ["Card d-dir of Proj cannot be shown: it is not a file."])
+        self.assertEqual(self.send("show me d-bad"), ["Card d-bad of Proj cannot be shown: broken: not a JSON card."])
+
+    def test_h24_old_and_in_a_thread(self):
+        self.clock.t += 400
+        got = self.send("show me d-1", ts="{:.6f}".format(self.clock.t - 200))
+        self.assertTrue(got[0].startswith("Not acted on (sent "), got)
+        ts = self.entry("d-1")["ts"]
+        self.assertEqual(self.send("show me d-1", thread_ts=ts), ["Card d-1 · Proj: Which one?"])
+
+
+class Docs(unittest.TestCase):
+    def test_d7_readme_and_agent_docs(self):
+        with open(os.path.join(T.REPO, "README.md"), encoding="utf-8") as f:
+            section = " ".join(f.read().split("## Slack, live")[1].split("\n## ")[0].split())
+        for text in ("home_tab_enabled: true", "app_home_opened", "chat:write.customize", "Home tab", "Start thread",
+                     "Show in DM", "show me <card-id>", "--task <id>", "slack-look.json", "new bot token"):
+            self.assertIn(text, section)
+        for parts in (("runtime", "core", "orchestrator.md"), ("runtime", "core", "reference", "phone.md")):
+            with open(os.path.join(T.REPO, *parts), encoding="utf-8") as f:
+                self.assertIn("--task <", f.read(), parts[-1])
+        self.assertIn("**Needs you**", section)
+        self.assertIn("--status", section)
+        for parts in (("runtime", "core", "orchestrator.md"), ("runtime", "core", "reference", "phone.md")):
+            with open(os.path.join(T.REPO, *parts), encoding="utf-8") as f:
+                text = " ".join(f.read().split())
+            for words in ("--status", "a task started, still working, nothing new"):
+                self.assertIn(words, text, parts[-1])
+        with open(os.path.join(T.REPO, "runtime", "core", "orchestrator.md"), encoding="utf-8") as f:
+            orch = " ".join(f.read().split())
+        self.assertIn("Read `reference/phone.md` before using a message channel.", orch)
+        self.assertIn("Never look a Slack id up or edit its file.", orch)
+
+
+class AgentThreads(T.Inbox):
+    def test_r16_replies_under_any_agent_post_reach_it(self):
+        sl.say(SPACE, "first")
+        self.lst.flush_outbox()
+        sl.say(SPACE, "second")
+        self.lst.flush_outbox()
+        posts = [b for b in self.api.bodies() if "attachments" in b]
+        self.assertEqual(len(posts), 2)
+        self.assertTrue(all("thread_ts" not in b for b in posts))
+        older = [t for t, r in self.lst.state["threads"].items() if r["text"] == "first"][0]
+        self.assertEqual(self.send("about the first", thread_ts=older), ["Sent to Proj."])
+        self.assertEqual(self.hc.sends()[-1][1], "t9")
+        sl.say(SPACE, "third")
+        self.lst.flush_outbox()
+        self.assertNotIn("thread_ts", self.api.bodies()[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()
