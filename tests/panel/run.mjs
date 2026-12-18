@@ -7773,6 +7773,88 @@ cases["RV213-4-order"] = async () => { // R4: open and draft first (updated newe
   check(opens.length === 50, `at most 50 rows (got ${opens.length})`);
 };
 
+cases["RV233-1-cancelled-label"] = async () => { // R11b: a closed CR or PR reads "cancelled"; merged and draft their own word, on the row and on the card
+  const items = [rvCR("CR-123456", { state: "closed" }), rvPR("Owner", "Repo", 12, { state: "closed" }),
+    rvCR("CR-222222", { state: "merged", tasks: ["t-1"] }), rvCR("CR-333333", { state: "draft", tasks: ["t-1"] })];
+  const tasks = [{ ...rvTasks()[0], links: ["CR-222222", "CR-333333"].map((id) => ({ url: CRU(id) })) }, rvTasks()[1]];
+  const v = await reviewsWorld({ reviews: rvDoc(items), tasks });
+  const text = textOf(v);
+  const chipOf = (k) => (text.match(new RegExp(`\\| ${k.replace(/[#/]/g, "\\$&")} \\|[^]*?\\| (cancelled|closed|merged|draft|open) \\|`)) ?? [])[1];
+  check(chipOf("CR-123456") === "cancelled", `a closed CR: cancelled (got ${chipOf("CR-123456")} in ${text.slice(0, 600)})`);
+  check(chipOf("owner/repo#12") === "cancelled", `a closed PR: cancelled (got ${chipOf("owner/repo#12")})`);
+  check(chipOf("CR-222222") === "merged" && chipOf("CR-333333") === "draft", `merged and draft (got ${chipOf("CR-222222")}, ${chipOf("CR-333333")})`);
+  check(!/\| closed \|/.test(text), `no chip says closed (got ${text})`);
+};
+
+cases["RV233-2-order"] = async () => { // R12: open, draft and unknown first, then cancelled and merged, newest updated first in each
+  const items = [rvCR("CR-800001", { state: "open", updated: "2027-01-14T00:00:00Z" }), rvCR("CR-800002", { state: "draft", updated: "2026-12-15T00:00:00Z" }),
+    rvCR("CR-800003", { state: "closed", updated: "2027-01-15T00:00:00Z" }), rvCR("CR-800004", { state: "merged", updated: "2027-01-13T00:00:00Z" }),
+    rvCR("CR-800005", { state: "unknown", updated: "2027-01-01T00:00:00Z" })];
+  const tasks = [{ id: "t-1", state: "in-progress", links: items.map((x) => ({ url: x.url })) }];
+  const v = await reviewsWorld({ reviews: rvDoc(items), tasks });
+  const text = textOf(v), at = (k) => text.indexOf(`| ${k} |`);
+  const order = ["CR-800001", "CR-800005", "CR-800002", "CR-800003", "CR-800004"];
+  check(order.every((k) => at(k) >= 0) && order.every((k, i) => i === 0 || at(order[i - 1]) < at(k)), `open, unknown, draft, then cancelled, merged (got ${order.map(at)} in ${text.slice(0, 800)})`);
+  check(/Reviews · 3/.test(text), "the count is the open, draft and unknown rows");
+};
+
+cases["RV233-3-row-refresh"] = async () => { // joined scope: each row not yet final has its own Refresh, reading only its key
+  const items = [rvCR("CR-123456"), rvPR("Owner", "Repo", 12), rvCR("CR-222222", { state: "merged" }), rvCR("CR-333333", { state: "closed" })];
+  const tasks = [{ ...rvTasks()[0], links: ["CR-222222", "CR-333333"].map((id) => ({ url: CRU(id) })) }, rvTasks()[1]];
+  let release; const hang = new Promise((r) => { release = r; });
+  const v = await reviewsWorld({ reviews: rvDoc(items), tasks, tool: rvTool(() => hang.then(() => ({ code: 0, stdout: "", stderr: "" }))) });
+  let { text, clicks } = look(v);
+  check(Boolean(clicks["reviews-refresh-CR-123456"]) && Boolean(clicks["reviews-refresh-owner/repo#12"]), `a Refresh on each open row (have ${Object.keys(clicks).filter((k) => k.startsWith("reviews-refresh"))})`);
+  check(!clicks["reviews-refresh-CR-222222"] && !clicks["reviews-refresh-CR-333333"], "none on a merged or cancelled row (never read again)");
+  check(Boolean(clicks["reviews-open-CR-123456"]) && Boolean(clicks["reviews-refresh"]), "Open and the section's Refresh stay");
+  await click(v, "reviews-refresh-owner/repo#12"); await settle();
+  check(rvRuns().length === 1 && JSON.stringify(rvRuns()[0][1]) === JSON.stringify(["-c", 'exec pa-reviews refresh "$HOME/$1" --key "$2"', "sh", `.config/herdr-pa/spaces/${S}`, "owner/repo#12"]),
+    `one run for that key, the key its own word (got ${JSON.stringify(rvRuns())})`);
+  ({ text } = look(v));
+  check(/\| owner\/repo#12 \|[^]*?\| Reading… \|/.test(text) && !text.includes("Refreshing…"), `the row says it is being read, the header does not (got ${text.slice(0, 900)})`);
+  check((text.match(/Reading…/g) ?? []).length === 1, "only that row");
+  check(/Reviews · 2 \| Busy… \|/.test(text) && /\| CR-123456 \|[^]*?\| Busy… \|/.test(text) && !/\| Refresh \|/.test(text), `the header and the other row say busy (got ${text.slice(0, 900)})`);
+  check(!text.includes(BUSY_NOTE), "no note before a click");
+  for (const id of ["reviews-refresh-CR-123456", "reviews-refresh-owner/repo#12", "reviews-refresh"]) { await click(v, id); await settle(); }
+  check(rvRuns().length === 1, `nothing else starts while it runs (got ${rvRuns().length})`);
+  ({ text } = look(v));
+  check(text.includes(BUSY_NOTE), `a click while it runs says why (got ${text.slice(0, 900)})`);
+  const reads = () => g.__issued.filter((x) => x.kind === "read" && x.path === `${DIR}/reviews.json`).length, before = reads();
+  release(); await settle(); look(v); await settle();
+  check(!textOf(v).includes("Reading…") && !textOf(v).includes("Busy…") && !textOf(v).includes(BUSY_NOTE) && reads() > before, `done: reloaded, not busy, the note gone (got ${reads() - before})`);
+  await click(v, "reviews-refresh-CR-123456"); await settle();
+  check(rvRuns().length === 2 && rvRuns()[1][1][4] === "CR-123456", `then another row's Refresh runs (got ${JSON.stringify(rvRuns()[1] ?? null)})`);
+};
+
+const BUSY_NOTE = "A refresh is running; nothing else starts until it ends.";
+
+cases["RV233-5-full-refresh-busy"] = async () => { // while a full refresh runs: the header says Refreshing…, each open row Reading…; a click says why nothing starts
+  const items = [rvCR("CR-123456"), rvPR("Owner", "Repo", 12), rvCR("CR-222222", { state: "merged" })];
+  const tasks = [{ ...rvTasks()[0], links: [{ url: CRU("CR-222222") }] }, rvTasks()[1]];
+  let release; const hang = new Promise((r) => { release = r; });
+  const v = await reviewsWorld({ reviews: rvDoc(items), tasks, tool: rvTool(() => hang.then(() => ({ code: 0, stdout: "", stderr: "" }))) });
+  await click(v, "reviews-refresh"); await settle();
+  let { text } = look(v);
+  check(/Reviews · 2 \| Refreshing… \|/.test(text), `the header (got ${text.slice(0, 900)})`);
+  check(/\| CR-123456 \|[^]*?\| Reading… \|/.test(text) && /\| owner\/repo#12 \|[^]*?\| Reading… \|/.test(text) && !/\| Refresh \|/.test(text), `each open row (got ${text.slice(0, 900)})`);
+  for (const id of ["reviews-refresh-CR-123456", "reviews-refresh"]) { await click(v, id); await settle(); }
+  ({ text } = look(v));
+  check(rvRuns().length === 1 && text.includes(BUSY_NOTE), `one run; the note (got ${rvRuns().length}, ${text.slice(0, 900)})`);
+  release(); await settle(); look(v); await settle();
+  ({ text } = look(v));
+  check(!text.includes("Refreshing…") && !text.includes("Reading…") && !text.includes(BUSY_NOTE) && /\| Refresh \|/.test(text), `done (got ${text.slice(0, 900)})`);
+};
+
+cases["RV233-4-row-refresh-fails"] = async () => { // a row's failed run: the failure line under the header, rows kept; a busy answer said
+  let v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), tool: rvTool({ code: 1, stdout: "", stderr: "pa-reviews: CR-123456 is not a review of this space's tasks" }) });
+  await click(v, "reviews-refresh-CR-123456"); await settle(); look(v); await settle();
+  let t = textOf(v);
+  check(t.includes("refresh failed: pa-reviews: CR-123456 is not a review of this space's tasks") && t.includes("Review CR-123456"), `the line, the row kept (got ${t.slice(0, 500)})`);
+  v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456")]), tool: rvTool({ code: 64, stdout: "", stderr: "usage: pa-reviews refresh <absolute state folder of a space> [--key <review key>]" }) });
+  await click(v, "reviews-refresh-CR-123456"); await settle(); look(v); await settle();
+  check(textOf(v).includes("refresh failed: usage: pa-reviews refresh"), `an older pa-reviews says so (got ${textOf(v).slice(0, 500)})`);
+};
+
 cases["RV213-5-open"] = async () => { // R5: Open ↗ opens the url with the system's opener; none on Windows
   for (const [platform, opener] of [["macos", "open"], ["linux", "xdg-open"]]) {
     const v = await reviewsWorld({ reviews: rvDoc([rvCR("CR-123456"), rvPR("Owner", "Repo", 12)]), platform });

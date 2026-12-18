@@ -2,6 +2,9 @@
 """The change requests (CRs) and pull requests (PRs) of a space's tasks (t-213). Python standard library only (3.7+).
 
   pa-reviews refresh <state folder>   read every review the space's tasks name and write <state>/reviews.json
+  pa-reviews refresh <state folder> --key <key>   read only that review (a row key the tasks name; else exit 1, nothing
+                                      written) and replace only its row; the other rows stay, the file-level
+                                      fields (written, machine, error, warning, more) are this run's
 
 The reviews are the ones the tasks of ledger.json and ledger-archive.json name in `changeRequest` (`url`, `id`) or
 `links[].url`, at most MAX_REVIEWS (tasks newest `updated` first). A GitHub PR link is recognised here; a CR link only
@@ -11,12 +14,21 @@ by the space's profile (profile.json, the profile agent.json names):
                    "link": "<optional: the CR's url, {0} for its id>"}
   "reviewReader": {"argv": ["<program on PATH, /absolute or ~/path>", "<arg>", ...],
                    "signIn": {"match": "<regex on its error text>", "line": "<the row's line, {machine} for the host>"},
-                   "notFound": "<regex on its error text>"}
+                   "notFound": "<regex on its error text>",
+                   "throttled": "<optional: regex on its error text when the service refused the rate>",
+                   "paceSeconds": <optional: a number 0..10, the least gap between two CR reads; else 0>}
 
 A CR is read by running reviewReader.argv with the CR's id as one more argument. On success it exits 0 and prints one
 JSON object: {"state": "draft|open|merged|closed|unknown", "title", "approvals": {"given", "needed"},
 "unresolved", "checks": {"state": "passing|failing|pending|none", "failed": [names]}, "updated": "<UTC>"}; any field but
-state may be null or absent. Else it exits non-zero with its reason on stderr. Without reviewLinks (id and url) no CR
+state may be null or absent. Else it exits non-zero with its reason on stderr.
+
+CR reads run one after another, each start at least paceSeconds after the previous CR read (each try) ended. A read
+that exits non-zero with a stderr that matches throttled and not signIn is read again after BACKOFF[i] seconds, each
+wait only when the run's deadline leaves it plus CALL_TIMEOUT; still throttled after every wait, it and every later CR
+of the run get CR_STOPPED; a wait the deadline does not leave keeps the throttle's own line and every later CR of the
+run is not read ("not refreshed this run"). PRs are still read either way. A CR last read draft whose read now matches notFound is a discarded draft:
+state closed, no error. Without reviewLinks (id and url) no CR
 is listed; the url regex must start with a literal ^https://<host>/ (HOST_ANCHOR, host of dot-separated labels
 that start and end with a letter or digit), else no CR is listed either; without
 a usable reviewReader the CRs are listed and not read. A CR url is https on that host with a path of printable ASCII
@@ -54,6 +66,9 @@ VERSION = 1
 MAX_REVIEWS = 50
 CALL_TIMEOUT = 30
 RUN_TIMEOUT = 180
+BACKOFF = (5, 15)  # seconds before each retry of a throttled CR read
+PACE_MAX = 10
+CR_STOPPED = "CR rate limit; the next refresh tries again"
 LOCK_STALE = 300
 OUT_MAX = 1 << 20  # a reader's stdout past this is stopped and reads as an answer not understood
 ERR_MAX = 1 << 16  # its stderr past this is read and dropped
@@ -66,7 +81,8 @@ DECISIONS = ("APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED")
 KEEP = ("title", "state", "approvals", "decision", "unresolved", "checks", "updated", "fetched")
 LOCK_FILE = "reviews.lock"
 OUT_FILE = "reviews.json"
-USAGE = "usage: pa-reviews refresh <absolute state folder of a space>"
+USAGE = "usage: pa-reviews refresh <absolute state folder of a space> [--key <review key>]"
+KEY_MAX = 200
 
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,8})/?")
 CR_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -98,6 +114,18 @@ FAILED_STATUS = ("FAILURE", "ERROR")
 
 class Usage(Exception):
     pass
+
+
+class Refused(Exception):
+    pass
+
+
+def clock():
+    return time.time()
+
+
+def sleep(seconds):
+    time.sleep(seconds)
 
 
 def now():
@@ -240,8 +268,15 @@ def capped(rows):
 # ---- R2: the command -----------------------------------------------------------------------------
 
 def state_folder(argv):
-    if len(argv) != 2 or argv[0] != "refresh":
+    """(the state folder, the --key word or None)."""
+    if len(argv) not in (2, 4) or argv[0] != "refresh":
         raise Usage(USAGE)
+    key = None
+    if len(argv) == 4:
+        key = argv[3]
+        if argv[2] != "--key" or not isinstance(key, str) or not 0 < len(key) <= KEY_MAX or not key.isprintable() \
+                or key.startswith("-"):
+            raise Usage(USAGE)
     path = argv[1]
     if not isinstance(path, str) or not path or path.startswith("-") or not os.path.isabs(path):
         raise Usage(USAGE)
@@ -253,7 +288,7 @@ def state_folder(argv):
         raise Usage("pa-reviews: not a space's state folder: " + clean(path))
     if not os.path.isfile(os.path.join(real, "agent.json")):
         raise Usage("pa-reviews: no agent.json in " + clean(path))
-    return real
+    return real, key
 
 
 def pid_alive(pid):
@@ -334,7 +369,8 @@ def space_profile(folder):
 
 
 def reader_of(profile):
-    """The profile's CR reader: {argv, signIn (regex, line) or None, notFound regex or None}, or None."""
+    """The profile's CR reader: {argv, signIn (regex, line) or None, notFound and throttled regex or None, pace (seconds
+    0..PACE_MAX, 0 when absent or not such a number)}, or None."""
     spec = profile.get("reviewReader")
     if not isinstance(spec, dict):
         return None
@@ -352,14 +388,19 @@ def reader_of(profile):
     sign = spec.get("signIn") if isinstance(spec.get("signIn"), dict) else {}
     line = sign.get("line") if isinstance(sign.get("line"), str) else None
     sign_rx = rx(sign.get("match"))
-    return {"argv": argv, "signIn": (sign_rx, line) if sign_rx and line else None, "notFound": rx(spec.get("notFound"))}
+    pace = spec.get("paceSeconds")
+    usable = isinstance(pace, (int, float)) and not isinstance(pace, bool) and math.isfinite(pace) and 0 <= pace <= PACE_MAX
+    return {"argv": argv, "signIn": (sign_rx, line) if sign_rx and line else None, "notFound": rx(spec.get("notFound")),
+            "throttled": rx(spec.get("throttled")), "pace": pace if usable else 0}
 
 
 class Run:
     def __init__(self, machine):
         self.machine = machine
-        self.deadline = time.time() + RUN_TIMEOUT
+        self.deadline = clock() + RUN_TIMEOUT
         self.gh_stopped = None
+        self.cr_stopped = None
+        self.last_cr_end = None
         self.limit = CALL_TIMEOUT
 
     def timeout_line(self):
@@ -374,8 +415,8 @@ class Run:
         found = prog if os.sep in prog else shutil.which(prog)
         if not found or not os.access(found, os.X_OK) or os.path.isdir(found):
             return "missing", "", ""
-        self.limit = limit = min(CALL_TIMEOUT, max(0.1, self.deadline - time.time()))
-        end = time.time() + limit
+        self.limit = limit = min(CALL_TIMEOUT, max(0.1, self.deadline - clock()))
+        end = clock() + limit
         try:
             p = subprocess.Popen([found] + argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, start_new_session=True)
@@ -399,13 +440,13 @@ class Run:
                    threading.Thread(target=drain, args=(p.stderr, err, ERR_MAX, False), daemon=True)]
         for r in readers:
             r.start()
-        readers[0].join(max(0, end - time.time()))
+        readers[0].join(max(0, end - clock()))
         if not over.is_set():
-            readers[1].join(max(0, end - time.time()))
+            readers[1].join(max(0, end - clock()))
         done = not over.is_set() and not any(r.is_alive() for r in readers)
         if done:
             try:
-                p.wait(max(0.01, end - time.time()))
+                p.wait(max(0.01, end - clock()))
             except subprocess.TimeoutExpired:
                 done = False
         if not done:
@@ -462,27 +503,56 @@ def fields_of(answer):
 
 
 def read_cr(run, reader, key):
-    """(fields, None) or (None, error line, keep approvals)."""
+    """(fields, None, True, None) or (None, error line, keep approvals, None | "throttled" | "notFound")."""
     if reader is None:
-        return None, "no CR reader in this space's profile", True
+        return None, "no CR reader in this space's profile", True, None
     code, out, err = run.call(reader["argv"] + [key])
     if code == "missing":
-        return None, missing_line(reader["argv"], run.machine), True
+        return None, missing_line(reader["argv"], run.machine), True, None
     if code == "timeout":
-        return None, run.timeout_line(), True
+        return None, run.timeout_line(), True, None
     if code == "too long":
-        return None, "CR answer not understood", False
+        return None, "CR answer not understood", False, None
     if code != 0:
         if reader["signIn"] and reader["signIn"][0].search(err):
-            return None, clean(reader["signIn"][1].replace("{machine}", run.machine)), True
+            return None, clean(reader["signIn"][1].replace("{machine}", run.machine)), True, None
+        failed = clean(err) or clean(out) or "%s failed (exit %s)" % (clean(os.path.basename(reader["argv"][0]), 60), code)
+        if reader["throttled"] and reader["throttled"].search(err):
+            return None, failed, True, "throttled"
         if reader["notFound"] and reader["notFound"].search(err):
-            return None, "%s not found or not visible to you" % key, True
-        return None, clean(err) or clean(out) or "%s failed (exit %s)" % (clean(os.path.basename(reader["argv"][0]), 60), code), True
+            return None, "%s not found or not visible to you" % key, True, "notFound"
+        return None, failed, True, None
     answer = json_object(out)
     fields = fields_of(answer) if answer is not None else None
     if fields is None:
-        return None, "CR answer not understood", False
-    return fields, None, True
+        return None, "CR answer not understood", False, None
+    return fields, None, True, None
+
+
+def read_cr_paced(run, reader, key):
+    """read_cr after the pace since the previous CR read ended, again after each BACKOFF wait while it is throttled and
+    the deadline leaves the wait plus CALL_TIMEOUT; still throttled after every wait, it stops the CR reads of the run;
+    a wait the deadline does not leave returns the throttle's line and leaves the later CR reads not refreshed."""
+    pace = reader["pace"] if reader else 0
+    for wait in BACKOFF + (None,):
+        if pace and run.last_cr_end is not None:
+            gap = run.last_cr_end + pace - clock()
+            if gap > 0:
+                if clock() + gap >= run.deadline:
+                    return None, "not refreshed this run", True, None
+                sleep(gap)
+        result = read_cr(run, reader, key)
+        run.last_cr_end = clock()
+        if result[3] != "throttled":
+            return result
+        if wait is None:
+            break
+        if run.deadline - clock() <= wait + CALL_TIMEOUT:
+            run.cr_stopped = "not refreshed this run"
+            return result
+        sleep(wait)
+    run.cr_stopped = CR_STOPPED
+    return None, CR_STOPPED, True, "throttled"
 
 
 def pr_checks(pr):
@@ -594,15 +664,20 @@ def build_items(found, previous, run, reader):
         if row["state"] in FINAL and row["fetched"] and not row["error"]:
             items.append(row)
             continue
-        if time.time() >= run.deadline:
+        if clock() >= run.deadline:
             row["error"] = "not refreshed this run"
             items.append(row)
             continue
-        if f["kind"] == "cr":
-            fields, error, keep_approvals = read_cr(run, reader, f["key"])
-        else:
+        why = None
+        if f["kind"] != "cr":
             fields, error, keep_approvals = read_pr(run, f["key"], f["url"])
-        if fields is not None:
+        elif run.cr_stopped:
+            fields, error, keep_approvals = None, run.cr_stopped, True
+        else:
+            fields, error, keep_approvals, why = read_cr_paced(run, reader, f["key"])
+        if why == "notFound" and row["state"] == "draft":
+            row.update(state="closed", fetched=now(), error=None)
+        elif fields is not None:
             row.update(fields)
             row["fetched"] = now()
             row["error"] = None
@@ -630,7 +705,9 @@ def write_doc(folder, doc):
         raise
 
 
-def refresh(folder):
+def refresh(folder, key=None):
+    """Write reviews.json: every review, or with key only that one's row (Refused when it is not a review of the
+    tasks or ledger.json is not readable; the file's other rows stay as they are)."""
     machine = clean(socket.gethostname(), 80) or "this machine"
     prev_doc = read_json(os.path.join(folder, OUT_FILE))
     prev_items = prev_doc.get("items") if isinstance(prev_doc, dict) and isinstance(prev_doc.get("items"), list) else []
@@ -639,6 +716,8 @@ def refresh(folder):
     doc = {"version": VERSION, "written": None, "machine": machine, "error": None, "warning": None, "more": 0, "items": []}
     ledger = read_json(os.path.join(folder, "ledger.json"))
     if not isinstance(ledger, dict) or not isinstance(ledger.get("tasks"), list):
+        if key is not None:
+            raise Refused("ledger.json is not readable")
         doc["error"] = "ledger.json is not readable"
         links = review_links(space_profile(folder))
         rows = [kept_item(i, links) for i in previous.values()]
@@ -656,7 +735,17 @@ def refresh(folder):
                 doc["warning"] = "ledger-archive.json is not readable; its tasks were not read"
         profile = space_profile(folder)
         found, doc["more"] = collect(tasks, review_links(profile))
+        if key is not None:
+            found = [f for f in found if f["key"] == key]
+            if not found:
+                raise Refused("%s is not a review of this space's tasks" % clean(key, 80))
         doc["items"] = build_items(found, previous, Run(machine), reader_of(profile))
+    if key is not None and isinstance(prev_doc, dict) and prev_doc.get("version") == VERSION and \
+            isinstance(prev_doc.get("items"), list):
+        mine = [n for n, i in enumerate(prev_items) if isinstance(i, dict) and i.get("key") == key]
+        items = [i for n, i in enumerate(prev_items) if n not in mine]
+        items.insert(mine[0] if mine else len(items), doc["items"][0])
+        doc["items"] = items
     doc["written"] = now()
     write_doc(folder, doc)
 
@@ -664,7 +753,7 @@ def refresh(folder):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     try:
-        folder = state_folder(argv)
+        folder, key = state_folder(argv)
     except Usage as e:
         print(str(e), file=sys.stderr)
         return 64
@@ -677,7 +766,10 @@ def main(argv=None):
         print("pa-reviews: already running for this space")
         return 0
     try:
-        refresh(folder)
+        refresh(folder, key)
+    except Refused as e:
+        print("pa-reviews: %s" % e, file=sys.stderr)
+        return 1
     except OSError as e:
         print("pa-reviews: cannot write %s: %s" % (OUT_FILE, clean(str(e))), file=sys.stderr)
         return 1

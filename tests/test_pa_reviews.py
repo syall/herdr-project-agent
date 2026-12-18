@@ -48,6 +48,10 @@ if tool == "gh":
 else:
     key = sys.argv[-1]
 a = scen.get(tool, {}).get(key) or scen.get(tool, {}).get("*") or {"code": 1, "stderr": "no scenario"}
+if isinstance(a.get("seq"), list):  # the n-th call of this tool with this last word answers seq[n], the last one after
+    with open(os.path.join(root, "log.jsonl")) as f:
+        n = sum(1 for line in f if json.loads(line)["tool"] == tool and json.loads(line)["argv"][-1:] == sys.argv[-1:])
+    a = a["seq"][min(n, len(a["seq"])) - 1]
 if a.get("sleep"):
     time.sleep(a["sleep"])
 out = a.get("stdout", "")
@@ -1165,6 +1169,584 @@ class R2Round4(Base):
         self.ledger([task("t-1", cr={"id": "RV-123456"}, links=["https://github.com/a/b/pull/1"])])
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(sorted(self.items()), ["a/b#1"])
+
+
+THROTTLED = "(?i)rate exceeded|throttl"
+THROTTLE = {"code": 1, "stderr": "pa-cr-read: Could not read RV-123456: Rate exceeded\n"}
+STOP_LINE = "CR rate limit; the next refresh tries again"
+OLD_FETCHED = "2026-12-01T00:00:00Z"
+
+
+class ShiftClock:
+    """A clock that runs with real time; sleep moves it forward without waiting and records the wait."""
+
+    def __init__(self):
+        self.offset = 0.0
+        self.slept = []
+
+    def clock(self):
+        return time.time() + self.offset
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.offset += seconds
+
+
+class FakeClock:
+    """A clock that moves only when told: sleep and each stubbed read."""
+
+    def __init__(self, t=1000.0):
+        self.t = t
+        self.slept = []
+
+    def clock(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.t += seconds
+
+
+class R4Throttle(Base):
+    """A throttled CR read is retried after BACKOFF waits; one still throttled stops the CR reads of the run (R4, R5,
+    R7). The clock and sleep are stubbed: no real wait."""
+
+    def setUp(self):
+        super().setUp()
+        self.profile({"name": "p1", "reviewLinks": LINKS, "reviewReader": dict(READER, throttled=THROTTLED)})
+        self.clk = ShiftClock()
+        self.tool.clock = self.clk.clock
+        self.tool.sleep = self.clk.sleep
+        self.tool.RUN_TIMEOUT = 180
+
+    def reads(self, key):
+        return len([e for e in self.log() if e["tool"] == "rv-read" and e["argv"][-1:] == [key]])
+
+    def test_r4_two_throttles_then_an_answer(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        sc = default_scenario()
+        sc["rv-read"]["RV-123456"] = {"seq": [THROTTLE, THROTTLE, reader(title="third time")]}
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["RV-123456"]
+        self.assertEqual(self.reads("RV-123456"), 3)
+        self.assertEqual(self.clk.slept, [5, 15])
+        self.assertIsNone(row["error"])
+        self.assertEqual(row["title"], "third time")
+        self.assertIsNotNone(row["fetched"])
+
+    def test_r5_still_throttled_stops_the_cr_reads_and_keeps_old_fields(self):
+        tasks = [task("t-1", "2026-12-15T03:00:00Z", cr={"id": "RV-123456"}),
+                 task("t-2", "2026-12-15T02:00:00Z", cr={"id": "RV-654321"}),
+                 task("t-3", "2026-12-15T01:00:00Z", links=["https://github.com/a/b/pull/1"])]
+        self.ledger(tasks)
+        self.assertEqual(self.run_main(), 0)
+        before = self.items()
+        self.clear_log()
+        self.clk.slept = []
+        sc = default_scenario()
+        sc["rv-read"]["RV-123456"] = THROTTLE
+        sc["gh"]["*"] = pr_answer(title="PR read again")
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        rows = self.items()
+        self.assertEqual(self.reads("RV-123456"), 3)
+        self.assertEqual(self.reads("RV-654321"), 0)
+        self.assertEqual(self.clk.slept, [5, 15])
+        for k in ("RV-123456", "RV-654321"):
+            self.assertEqual(rows[k]["error"], STOP_LINE, k)
+            for f in ("title", "state", "approvals", "unresolved", "checks", "updated", "fetched"):
+                self.assertEqual(rows[k][f], before[k][f], (k, f))
+        self.assertEqual(len([e for e in self.log() if e["tool"] == "gh"]), 1)
+        self.assertIsNone(rows["a/b#1"]["error"])
+        self.assertEqual(rows["a/b#1"]["title"], "PR read again")
+
+    def test_r4_throttle_texts_are_retried(self):
+        for stderr in ("pa-cr-read: Could not read RV-123456: Rate exceeded\n",
+                       "pa-cr-read: Could not read the revision (1 failed read(s)): Rate exceeded\n",
+                       "error: ThrottlingException from the service\n", "RATE EXCEEDED\n"):
+            self.clear_log()
+            self.drop_reviews()
+            self.clk.slept = []
+            self.ledger([task("t-1", cr={"id": "RV-123456"})])
+            sc = default_scenario()
+            sc["rv-read"]["RV-123456"] = {"code": 1, "stderr": stderr}
+            self.scenario(sc)
+            self.assertEqual(self.run_main(), 0)
+            self.assertEqual(self.reads("RV-123456"), 3, stderr)
+            self.assertEqual(self.clk.slept, [5, 15], stderr)
+            self.assertEqual(self.items()["RV-123456"]["error"], STOP_LINE, stderr)
+
+    def test_r4_not_retried(self):
+        self.tool.CALL_TIMEOUT = 1
+        cases = [({"code": 1, "stderr": "error: sign-in expired, run rv-login: Rate exceeded\n"},
+                  "Review sign-in needed on %s: run rv-login" % MACHINE),
+                 ({"code": 1, "stderr": "lookup failed: RevisionNotFoundException\n"},
+                  "RV-123456 not found or not visible to you"),
+                 ({"code": 2, "stderr": "service unavailable\n"}, "service unavailable"),
+                 ({"code": 1, "sleep": 3, "stderr": "Rate exceeded\n"}, "timed out after 1 s"),
+                 ({"code": 0, "stdout": "x" * ((1 << 20) + 10), "stderr": "Rate exceeded\n"}, "CR answer not understood"),
+                 (reader(title="Rate exceeded"), None),
+                 ({"code": 0, "stdout": dict(CR_ROW, title="ok"), "stderr": "Rate exceeded\n"}, None)]
+        for answer, line in cases:
+            self.clear_log()
+            self.drop_reviews()
+            self.clk.slept = []
+            self.ledger([task("t-1", cr={"id": "RV-123456"})])
+            sc = default_scenario()
+            sc["rv-read"]["RV-123456"] = answer
+            self.scenario(sc)
+            self.assertEqual(self.run_main(), 0)
+            self.assertEqual(self.reads("RV-123456"), 1, answer.get("stderr"))
+            self.assertEqual(self.clk.slept, [], answer.get("stderr"))
+            self.assertEqual(self.items()["RV-123456"]["error"], line, answer.get("stderr"))
+
+    def test_r4_missing_reader_is_not_retried(self):
+        os.remove(os.path.join(self.bin, "rv-read"))
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.clk.slept, [])
+        self.assertEqual(self.items()["RV-123456"]["error"], "rv-read is not installed on %s" % MACHINE)
+
+    def test_r4_no_usable_throttled_regex_no_retry(self):
+        for value in (None, "", 1, "(", ["x"]):
+            spec = dict(READER)
+            if value is not None:
+                spec["throttled"] = value
+            self.profile({"name": "p1", "reviewLinks": LINKS, "reviewReader": spec})
+            self.clear_log()
+            self.clk.slept = []
+            self.ledger([task("t-1", cr={"id": "RV-123456"}), task("t-2", cr={"id": "RV-654321"})])
+            sc = default_scenario()
+            sc["rv-read"]["RV-123456"] = THROTTLE
+            self.scenario(sc)
+            self.assertEqual(self.run_main(), 0, value)
+            rows = self.items()
+            self.assertEqual(self.reads("RV-123456"), 1, value)
+            self.assertEqual(self.clk.slept, [], value)
+            self.assertEqual(rows["RV-123456"]["error"], "pa-cr-read: Could not read RV-123456: Rate exceeded", value)
+            self.assertIsNone(rows["RV-654321"]["error"], value)
+
+
+class R4ReaderOf(Base):
+    def spec(self, **kw):
+        return {"reviewReader": dict(READER, **kw)}
+
+    def test_r4_throttled_key(self):
+        self.assertIsNone(self.tool.reader_of({"reviewReader": READER})["throttled"])
+        for bad in ("", 1, "(", None, ["x"], True):
+            self.assertIsNone(self.tool.reader_of(self.spec(throttled=bad))["throttled"], bad)
+        rx = self.tool.reader_of(self.spec(throttled=THROTTLED))["throttled"]
+        for text in ("Could not read CR-1: Rate exceeded", "RATE EXCEEDED", "ThrottlingException"):
+            self.assertTrue(rx.search(text), text)
+
+    def test_r6_pace_seconds_key(self):
+        self.assertEqual(self.tool.reader_of({"reviewReader": READER})["pace"], 0)
+        for good in (1, 0.5, 0, 10):
+            self.assertEqual(self.tool.reader_of(self.spec(paceSeconds=good))["pace"], good, good)
+        for bad in (10.5, -1, True, False, "1", None, float("nan"), float("inf"), [1], {}):
+            self.assertEqual(self.tool.reader_of(self.spec(paceSeconds=bad))["pace"], 0, bad)
+
+    def test_r6_pace_from_profile_json_nan_and_infinity(self):
+        for text in ("NaN", "Infinity", "-Infinity", "1e400"):
+            self.write(os.path.join(self.pa_home, "profiles", "p1", "profile.json"),
+                       '{"name": "p1", "reviewReader": {"argv": ["rv-read"], "paceSeconds": %s}}' % text)
+            self.assertEqual(self.tool.reader_of(self.tool.space_profile(self.state))["pace"], 0, text)
+
+
+class R8DeadlineAndPace(Base):
+    """build_items with read_cr and read_pr stubbed and a clock that moves only by sleep and the stubbed reads."""
+
+    def setUp(self):
+        super().setUp()
+        self.clk = FakeClock()
+        self.tool.clock = self.clk.clock
+        self.tool.sleep = self.clk.sleep
+        self.tool.CALL_TIMEOUT = 3
+        self.calls = []  # (kind, key, start, end)
+        self.answers = {}  # key -> list of read_cr results, the last repeated
+
+    def stub(self, took=0.3):
+        def read_cr(run, reader, key):
+            start = self.clk.t
+            self.clk.t += took
+            self.calls.append(("cr", key, start, self.clk.t))
+            seq = self.answers.get(key) or [(dict(CR_ROW), None, True, None)]
+            n = len([c for c in self.calls if c[1] == key])
+            fields, error, keep, why = seq[min(n, len(seq)) - 1]
+            return (dict(fields) if fields else None), error, keep, why
+
+        def read_pr(run, key, url):
+            start = self.clk.t
+            self.clk.t += 0.4
+            self.calls.append(("pr", key, start, self.clk.t))
+            return {"state": "open", "title": "pr"}, None, True
+        self.tool.read_cr = read_cr
+        self.tool.read_pr = read_pr
+
+    def reader(self, pace=0):
+        return {"argv": ["rv-read"], "signIn": None, "notFound": None, "throttled": None, "pace": pace}
+
+    def found(self, *keys):
+        out = []
+        for k in keys:
+            if "#" in k:
+                out.append({"key": k, "kind": "pr", "url": "https://github.com/a/b/pull/1", "tasks": ["t-1"]})
+            else:
+                out.append({"key": k, "kind": "cr", "url": None, "tasks": ["t-1"]})
+        return out
+
+    def run_for(self, seconds):
+        run = self.tool.Run("m")
+        run.deadline = self.clk.t + seconds
+        return run
+
+    def throttled(self):
+        return (None, "pa-cr-read: Rate exceeded", True, "throttled")
+
+    def test_r8_throttle_with_3_s_left_does_not_wait(self):
+        self.stub(took=0)
+        self.answers["RV-1"] = [self.throttled()]
+        old = {"RV-2": dict(CR_ROW, key="RV-2", kind="cr", fetched=OLD_FETCHED, title="old two")}
+        items = self.tool.build_items(self.found("RV-1", "RV-2", "a/b#1"), old, self.run_for(3), self.reader())
+        self.assertEqual(self.clk.slept, [])
+        self.assertEqual([c[1] for c in self.calls], ["RV-1", "a/b#1"])
+        self.assertEqual(items[0]["error"], "pa-cr-read: Rate exceeded")
+        self.assertEqual(items[1]["error"], "not refreshed this run")
+        self.assertEqual((items[1]["title"], items[1]["fetched"]), ("old two", OLD_FETCHED))
+        self.assertIsNone(items[2]["error"])
+
+    def test_r8_a_wait_past_the_deadline_is_not_taken(self):
+        self.stub(took=0)
+        self.answers["RV-1"] = [self.throttled()]
+        items = self.tool.build_items(self.found("RV-1", "RV-2"), {}, self.run_for(10), self.reader())
+        self.assertEqual(self.clk.slept, [5])  # 10 > 5 + 3; then 5 left, not > 15 + 3
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(items[0]["error"], "pa-cr-read: Rate exceeded")
+        self.assertEqual(items[1]["error"], "not refreshed this run")
+
+    def test_r5_retries_used_up_still_stop_with_the_stop_line(self):
+        self.stub(took=0)
+        self.answers["RV-1"] = [self.throttled()]
+        items = self.tool.build_items(self.found("RV-1", "RV-2"), {}, self.run_for(100), self.reader())
+        self.assertEqual(self.clk.slept, [5, 15])
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual([i["error"] for i in items], [STOP_LINE, STOP_LINE])
+
+    def test_r8_pace_with_0_2_s_left_is_not_refreshed(self):
+        self.stub(took=1.0)
+        old = {"RV-2": dict(CR_ROW, key="RV-2", kind="cr", fetched=OLD_FETCHED, title="old two")}
+        items = self.tool.build_items(self.found("RV-1", "RV-2"), old, self.run_for(1.2), self.reader(pace=1))
+        self.assertEqual([c[1] for c in self.calls], ["RV-1"])
+        self.assertEqual(self.clk.slept, [])
+        self.assertEqual(items[1]["error"], "not refreshed this run")
+        self.assertEqual(items[1]["title"], "old two")
+        self.assertEqual(items[1]["fetched"], OLD_FETCHED)
+
+    def test_r6_pace_one_second_between_cr_reads_not_prs(self):
+        self.stub(took=0.3)
+        self.tool.build_items(self.found("RV-1", "a/b#1", "RV-2", "RV-3"), {}, self.run_for(100), self.reader(pace=1))
+        crs = [c for c in self.calls if c[0] == "cr"]
+        self.assertEqual(len(crs), 3)
+        for prev, nxt in zip(crs, crs[1:]):
+            self.assertGreaterEqual(nxt[2] - prev[3], 1 - 1e-9, (prev, nxt))
+        pr = [c for c in self.calls if c[0] == "pr"][0]
+        self.assertAlmostEqual(pr[2], crs[0][3])  # the PR read is not paced
+        self.assertEqual(len(self.clk.slept), 2)
+        self.assertAlmostEqual(self.clk.slept[0], 0.6)  # the PR's 0.4 s count toward the pace
+
+    def test_r6_pace_counts_each_try(self):
+        self.stub(took=0.3)
+        self.answers["RV-1"] = [self.throttled(), (dict(CR_ROW), None, True, None)]
+        self.tool.build_items(self.found("RV-1", "RV-2"), {}, self.run_for(100), self.reader(pace=1))
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.clk.slept, [5, 1])  # back-off past the pace; then the pace after the second try
+
+    def test_r6_pace_zero_never_sleeps(self):
+        self.stub(took=0.3)
+        self.tool.build_items(self.found("RV-1", "a/b#1", "RV-2"), {}, self.run_for(100), self.reader(pace=0))
+        self.assertEqual(self.clk.slept, [])
+        self.assertEqual(len(self.calls), 3)
+
+    def test_r6_no_reader_never_sleeps(self):
+        self.tool.build_items(self.found("RV-1", "RV-2"), {}, self.run_for(100), None)
+        self.assertEqual(self.clk.slept, [])
+
+
+class R11Discarded(Base):
+    """A CR last read draft that now reads not found is a discarded draft: closed, no error (R11c)."""
+
+    def prev(self, state, **kw):
+        row = dict(CR_ROW, key="RV-123456", kind="cr", url="https://reviews.example.com/r/RV-123456", tasks=["t-1"],
+                   state=state, fetched=OLD_FETCHED, error=None, **kw)
+        self.write(os.path.join(self.state, "reviews.json"), {"version": 1, "items": [row]})
+
+    def not_found(self):
+        sc = default_scenario()
+        sc["rv-read"]["*"] = {"code": 1, "stderr": "lookup returned HTTP 400: RevisionNotFoundException\n"}
+        self.scenario(sc)
+
+    def test_r11c_kept_draft_not_found_is_closed(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.prev("draft")
+        self.not_found()
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["RV-123456"]
+        self.assertEqual(row["state"], "closed")
+        self.assertIsNone(row["error"])
+        self.assertNotEqual(row["fetched"], OLD_FETCHED)
+        self.assertEqual(row["title"], CR_ROW["title"])
+        self.assertEqual(row["approvals"], CR_ROW["approvals"])
+        self.clear_log()
+        self.assertEqual(self.run_main(), 0)  # a closed row is final: not read again
+        self.assertEqual(self.log(), [])
+        self.assertEqual(self.items()["RV-123456"]["state"], "closed")
+
+    def test_r11c_kept_open_not_found_is_an_error(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.prev("open")
+        self.not_found()
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["RV-123456"]
+        self.assertEqual(row["state"], "open")
+        self.assertEqual(row["error"], "RV-123456 not found or not visible to you")
+        self.assertEqual(row["fetched"], OLD_FETCHED)
+
+    def test_r11c_no_kept_row_not_found_is_unknown(self):
+        self.ledger([task("t-1", cr={"id": "RV-123456"})])
+        self.not_found()
+        self.assertEqual(self.run_main(), 0)
+        row = self.items()["RV-123456"]
+        self.assertEqual(row["state"], "unknown")
+        self.assertEqual(row["error"], "RV-123456 not found or not visible to you")
+
+    def test_r11c_kept_draft_other_errors_stay_draft(self):
+        self.profile({"name": "p1", "reviewLinks": LINKS, "reviewReader": dict(READER, throttled=THROTTLED)})
+        self.tool.clock = ShiftClock().clock
+        self.tool.sleep = lambda s: None
+        self.tool.CALL_TIMEOUT = 1
+        for answer in ({"code": 1, "stderr": "error: sign-in expired, run rv-login\n"}, THROTTLE,
+                       {"code": 0, "sleep": 3}, {"code": 3, "stderr": "service unavailable\n"}):
+            self.ledger([task("t-1", cr={"id": "RV-123456"})])
+            self.prev("draft")
+            sc = default_scenario()
+            sc["rv-read"]["*"] = answer
+            self.scenario(sc)
+            self.assertEqual(self.run_main(), 0)
+            row = self.items()["RV-123456"]
+            self.assertEqual(row["state"], "draft", answer)
+            self.assertTrue(row["error"], answer)
+            self.assertEqual(row["fetched"], OLD_FETCHED, answer)
+
+    def test_r11c_hand_edited_draft_state_is_not_draft(self):
+        for state in ("draft ", ["draft"], "DRAFT"):
+            self.ledger([task("t-1", cr={"id": "RV-123456"})])
+            self.prev(state)
+            self.not_found()
+            self.assertEqual(self.run_main(), 0)
+            row = self.items()["RV-123456"]
+            self.assertEqual(row["state"], "unknown", state)
+            self.assertEqual(row["error"], "RV-123456 not found or not visible to you", state)
+
+
+class RowRefresh(Base):
+    """refresh <state> --key <key>: reads only that review and replaces only its row, under the same lock, pace and
+    retry as a full refresh."""
+
+    def tasks(self):
+        return [task("t-1", "2026-12-15T03:00:00Z", cr={"id": "RV-123456"}),
+                task("t-2", "2026-12-15T02:00:00Z", cr={"id": "RV-654321"}),
+                task("t-3", "2026-12-15T01:00:00Z", links=["https://github.com/a/b/pull/1"])]
+
+    def full_first(self):
+        self.ledger(self.tasks())
+        self.assertEqual(self.run_main(), 0)
+        self.clear_log()
+        sc = default_scenario()
+        sc["rv-read"]["*"] = reader(title="read again")
+        sc["gh"]["*"] = pr_answer(title="PR read again")
+        self.scenario(sc)
+        return self.doc()
+
+    def raw(self):
+        with open(os.path.join(self.state, "reviews.json"), "rb") as f:
+            return f.read()
+
+    def test_key_reads_only_its_cr_and_replaces_only_its_row(self):
+        before = self.full_first()
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-654321"), 0)
+        after = self.doc()
+        self.assertEqual([(e["tool"], e["argv"][-1]) for e in self.log()], [("rv-read", "RV-654321")])
+        self.assertEqual([i["key"] for i in after["items"]], [i["key"] for i in before["items"]])
+        for old, new in zip(before["items"], after["items"]):
+            if old["key"] == "RV-654321":
+                self.assertEqual(new["title"], "read again")
+                self.assertIsNone(new["error"])
+            else:
+                self.assertEqual(new, old)
+        for k in ("machine", "error", "warning", "more"):
+            self.assertEqual(after[k], before[k], k)
+        self.assertRegex(after["written"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def edit_doc(self, **fields):
+        doc = self.doc()
+        doc.update(fields)
+        self.write(os.path.join(self.state, "reviews.json"), doc)
+
+    def test_key_clears_a_stale_ledger_error(self):
+        with open(os.path.join(self.state, "ledger.json"), "w") as f:
+            f.write("{not json")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.doc()["error"], "ledger.json is not readable")
+        self.ledger(self.tasks())
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-123456"), 0)
+        self.assertIsNone(self.doc()["error"])
+
+    def test_key_clears_a_stale_archive_warning(self):
+        self.ledger(self.tasks())
+        self.write(os.path.join(self.state, "ledger-archive.json"), "{not json")
+        self.assertEqual(self.run_main(), 0)
+        self.assertIn("ledger-archive.json", self.doc()["warning"])
+        self.ledger(self.tasks(), archive=[])
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-123456"), 0)
+        self.assertIsNone(self.doc()["warning"])
+
+    def test_key_sets_a_new_archive_warning(self):
+        self.full_first()
+        self.write(os.path.join(self.state, "ledger-archive.json"), "{not json")
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-123456"), 0)
+        self.assertIn("ledger-archive.json", self.doc()["warning"])
+
+    def test_key_writes_its_own_written_machine_and_more(self):
+        self.full_first()
+        self.edit_doc(written="2020-01-01T00:00:00Z", machine="another-host", more=7, error="old", warning="old")
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-123456"), 0)
+        doc = self.doc()
+        self.assertNotEqual(doc["written"], "2020-01-01T00:00:00Z")
+        self.assertRegex(doc["written"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(doc["machine"], MACHINE)
+        self.assertEqual(doc["more"], 0)
+        self.assertIsNone(doc["error"])
+        self.assertIsNone(doc["warning"])
+        self.assertEqual(len(doc["items"]), 3)
+
+    def test_key_refused_leaves_the_file_as_it_was(self):
+        self.full_first()
+        self.edit_doc(written="2020-01-01T00:00:00Z", error="old")
+        raw = self.raw()
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-999999"), 1)
+        with open(os.path.join(self.state, "ledger.json"), "w") as f:
+            f.write("{not json")
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-123456"), 1)
+        self.assertEqual(self.raw(), raw)
+
+    def test_key_reads_only_its_pr(self):
+        self.full_first()
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "a/b#1"), 0)
+        self.assertEqual([e["tool"] for e in self.log()], ["gh"])
+        rows = self.items()
+        self.assertEqual(rows["a/b#1"]["title"], "PR read again")
+        self.assertEqual(rows["RV-123456"]["title"], CR_ROW["title"])
+
+    def test_key_without_reviews_json_writes_that_row_only(self):
+        self.ledger(self.tasks())
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-123456"), 0)
+        doc = self.doc()
+        self.assertEqual(doc["version"], 1)
+        self.assertEqual([i["key"] for i in doc["items"]], ["RV-123456"])
+        self.assertIsNotNone(doc["written"])
+
+    def test_key_not_of_the_tasks_exits_1_and_writes_nothing(self):
+        self.full_first()
+        raw = self.raw()
+        for key in ("RV-999999", "rv-123456", "A/B#1", "a/b#2", "RV-123456/", "../RV-123456", "RV-123456 ",
+                    "https://reviews.example.com/r/RV-123456"):
+            code, out, err = self.sub("refresh", self.state, "--key", key)
+            self.assertEqual(code, 1, key)
+            self.assertEqual(len(err.strip().splitlines()), 1, (key, err))
+            self.assertIn("not a review of this space's tasks", err, key)
+            self.assertEqual(self.raw(), raw, key)
+        self.assertEqual(self.log(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "reviews.lock")))
+
+    def test_malformed_key_arguments_exit_64(self):
+        self.full_first()
+        raw = self.raw()
+        for argv in (["refresh", self.state, "--key"], ["refresh", self.state, "--key", ""],
+                     ["refresh", self.state, "--key", "-x"], ["refresh", self.state, "--key", "--key"],
+                     ["refresh", self.state, "--key", "RV-123456\n"], ["refresh", self.state, "--key", "RV-1\x1b[31m"],
+                     ["refresh", self.state, "--kee", "RV-123456"], ["refresh", self.state, "-k", "RV-123456"],
+                     ["refresh", self.state, "--key=RV-123456"], ["refresh", self.state, "--key", "RV-123456", "x"],
+                     ["refresh", "--key", "RV-123456", self.state], ["refresh", self.state, "--key", "R" * 300]):
+            code, out, err = self.sub(*argv)
+            self.assertEqual(code, 64, argv)
+            self.assertEqual(len(err.strip().splitlines()), 1, (argv, err))
+            self.assertEqual(self.raw(), raw, argv)
+        self.assertEqual(self.log(), [])
+
+    def test_key_while_a_full_refresh_runs_reads_nothing(self):
+        self.full_first()
+        raw = self.raw()
+        self.write(os.path.join(self.state, "reviews.lock"), {"pid": os.getpid(), "start": time.time()})
+        code, out, err = self.sub("refresh", self.state, "--key", "RV-123456")
+        self.assertEqual(code, 0)
+        self.assertIn("already running", out + err)
+        self.assertEqual(self.raw(), raw)
+        self.assertEqual(self.log(), [])
+        self.assertTrue(os.path.exists(os.path.join(self.state, "reviews.lock")))
+
+    def test_key_takes_and_drops_the_lock(self):
+        self.full_first()
+        held = []
+        real = self.tool.build_items
+
+        def spy(*a):
+            held.append(self.tool.read_json(os.path.join(self.state, "reviews.lock")))
+            return real(*a)
+        self.tool.build_items = spy
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-123456"), 0)
+        self.assertEqual(held[0]["pid"], os.getpid())
+        self.assertFalse(os.path.exists(os.path.join(self.state, "reviews.lock")))
+
+    def test_key_with_unreadable_ledger_exits_1(self):
+        self.full_first()
+        raw = self.raw()
+        self.write(os.path.join(self.state, "ledger.json"), "{")
+        code, out, err = self.sub("refresh", self.state, "--key", "RV-123456")
+        self.assertEqual(code, 1)
+        self.assertIn("ledger.json is not readable", err)
+        self.assertEqual(self.raw(), raw)
+        self.assertEqual(self.log(), [])
+
+    def test_key_of_a_final_row_is_not_read_again(self):
+        self.ledger(self.tasks())
+        sc = default_scenario()
+        sc["rv-read"]["RV-123456"] = reader(state="merged")
+        self.scenario(sc)
+        self.assertEqual(self.run_main(), 0)
+        self.clear_log()
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-123456"), 0)
+        self.assertEqual(self.log(), [])
+        self.assertEqual(self.items()["RV-123456"]["state"], "merged")
+
+    def test_key_read_is_retried_when_throttled(self):
+        self.profile({"name": "p1", "reviewLinks": LINKS, "reviewReader": dict(READER, throttled=THROTTLED)})
+        clk = ShiftClock()
+        self.tool.clock, self.tool.sleep, self.tool.RUN_TIMEOUT = clk.clock, clk.sleep, 180
+        self.full_first()
+        sc = default_scenario()
+        sc["rv-read"]["RV-123456"] = {"seq": [THROTTLE, THROTTLE, THROTTLE, reader(title="fourth")]}
+        self.scenario(sc)
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-123456"), 0)
+        self.assertEqual(clk.slept, [5, 15])
+        self.assertEqual(self.items()["RV-123456"]["error"], STOP_LINE)
+        self.clear_log()
+        clk.slept = []
+        sc["rv-read"]["RV-123456"] = {"seq": [THROTTLE, reader(title="second")]}
+        self.scenario(sc)
+        self.assertEqual(self.run_main("refresh", self.state, "--key", "RV-123456"), 0)
+        self.assertEqual(clk.slept, [5])
+        self.assertEqual(self.items()["RV-123456"]["title"], "second")
 
 
 if __name__ == "__main__":

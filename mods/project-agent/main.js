@@ -20,7 +20,7 @@ import { Host, gaveUp, read as hostRead, run as hostRun, watch, refusalLine, QUI
 import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadSettings, writeSettings, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, oneLine, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
 import { RulesPane, arm, armHolds, fieldState, noticeText as rulesNotice, mergeNotices as mergeRuleNotices } from "./rules.js"; // arm, armHolds: the two-click Delete (ARM_WAIT, 10 s)
 import { queueRows, queueLabel, renderQueue, at as atZone } from "./queue.js"; // t-055: the Queue view (read only)
-import { loadReviews, reviewRows, reviewsOf, reviewMatcher, renderReviews, reviewLine, runReviews, firstLine } from "./reviews.js"; // the Reviews section
+import { loadReviews, reviewRows, reviewsOf, reviewMatcher, renderReviews, reviewLine, runReviews, firstLine, REVIEWS_BUSY } from "./reviews.js"; // the Reviews section
 import { placesRows, renderPlaces, pinsAfter, orderText, NOTICE as ORDER_NOTICE, SETTINGS_NOTICE, FIELDS as PLACE_FIELDS, settingsText, fieldValues } from "./places.js"; // t-083 J2: places and the start order (Tasks); t-211: the limits in space.json
 import { readTaskOrder, effectiveTasks, hasTaskOrder, moveTask, startNextOrder, pruneOrder, freshOrder, taskOrderText, taskSections, withArchive, foldLine, chipText, afterLine, orderLine as taskOrderLine, doneLine, workerItem, NOTICE as TASK_ORDER_NOTICE } from "./tasks.js"; // t-097 J2: the person's task order (Tasks)
 import { SetupPane } from "./setup.js";
@@ -553,20 +553,21 @@ export default class ProjectAgent extends View {
     }, { what: "the suite machines read" });
   }
 
-  // `pa-reviews refresh` for the space, on the Refresh button only (never from a load or a timer). One at
-  // a time (its own busy mark and the run's host key); the load runs again after it.
-  reviewsRefresh(space, cx) {
-    const st = (this.reviewsRun[space.id] ??= { busy: false, error: null });
-    if (st.busy) return;
+  // `pa-reviews refresh` for the space (key: only that row), on a Refresh button only (never from a load or a timer).
+  // One at a time, a row's or the whole (its own busy mark and the run's host key); the load runs again after it.
+  reviewsRefresh(space, cx, key = null) {
+    const st = (this.reviewsRun[space.id] ??= { busy: false, key: null, error: null, note: null });
+    if (st.busy) { st.note = REVIEWS_BUSY; cx?.notify?.(); return; }
     st.busy = true;
+    st.key = key;
     const started = this.host.spawn(cx, async (cx) => {
       try {
-        const r = await runReviews(space, this.host.ctx(cx, { origin: "reviews", background: false }));
+        const r = await runReviews(space, this.host.ctx(cx, { origin: "reviews", background: false }), key);
         st.error = r.error ?? null;
       } catch (e) { st.error = `refresh failed: ${firstLine(e?.message ?? e) || "no message"}`; } // cleaned like every shown line
-      finally { st.busy = false; this.reload(cx); cx.notify(); }
+      finally { st.busy = false; st.key = null; st.note = null; this.reload(cx); cx.notify(); }
     }, { what: "the pa-reviews run", background: false });
-    if (!started) { st.busy = false; st.error = "refresh failed: not started (the panel is at its limit); Refresh again"; cx?.notify?.(); } // said under the header
+    if (!started) { st.busy = false; st.key = null; st.error = "refresh failed: not started (the panel is at its limit); Refresh again"; cx?.notify?.(); } // said under the header
   }
 
   // The Costs view chosen: a reread or a billed compare asked for while it was left starts once it is shown (costs.js due()).
@@ -1905,7 +1906,7 @@ export default class ProjectAgent extends View {
           ];
         }))))
       .when(view === "queue", (el) => el.child(renderQueue(t, queue, { top: renderReviews(t, reviews, { run: this.reviewsRun[space.id], platform: window()?.platform,
-          onRefresh: (cx) => { this.reviewsRefresh(space, cx); cx.notify(); }, onOpen: (url, cx) => this.openLink(url, cx), onTask: (task, cx) => this.costs.openTask(space, task, cx),
+          onRefresh: (cx, key = null) => { this.reviewsRefresh(space, cx, key); cx.notify(); }, onOpen: (url, cx) => this.openLink(url, cx), onTask: (task, cx) => this.costs.openTask(space, task, cx),
           cards: this.cardsFor === space.id ? this.cards.filter((c) => c.card?.status === "open" && !this.mark(space, c)) : null, onCard: (id, cx) => this.showCard(id, cx) }),
         isLive: (a) => terminals().some((x) => x.address === onMachine(a) && x.state === "live"), onWorker: (a) => this.showAgent(onMachine(a)),
         statusOf: (a) => terminals().find((x) => x.address === onMachine(a) && x.state === "live")?.status ?? null, onTask: (task, cx) => this.costs.openTask(space, task, cx), // t-154: the worker dot; a task link (Costs's "project-agent.show")

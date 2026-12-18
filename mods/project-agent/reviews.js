@@ -16,6 +16,9 @@ import { stateChip } from "./tasks.js";
 export const REVIEWS_LIMIT = 200000; // ms: one pa-reviews run
 export const ROWS_MAX = 50, CLOSED_SHOWN = 5, TITLE_MAX = 120, ERROR_MAX = 160;
 export const RUN_SCRIPT = 'exec pa-reviews refresh "$HOME/$1"';
+export const RUN_KEY_SCRIPT = 'exec pa-reviews refresh "$HOME/$1" --key "$2"';
+// Said under the header when a Refresh is clicked while a run goes (one pa-reviews at a time per space).
+export const REVIEWS_BUSY = "A refresh is running; nothing else starts until it ends.";
 
 const obj = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
 const list = (x) => (Array.isArray(x) ? x : []);
@@ -173,13 +176,15 @@ export const reviewsNotInstalled = (machine) => (machine ? `pa-reviews is not in
 // The first line that is not blank once cleaned, trimmed and cut to ERROR_MAX (store.js firstLine splits and cleans the lines).
 export const firstLine = (s) => cut(lineOf(s), ERROR_MAX).trimEnd();
 
-// `pa-reviews refresh <state folder>` on the space's machine (the folder given relative to that machine's home),
-// capped with key reviews:<machine>:<space>. { ok } | { error, missing }: every give-up says so.
-export async function runReviews(space, cx) {
+// `pa-reviews refresh <state folder>` (with a row's key: `--key <key>`, only that row) on the space's machine (the
+// folder given relative to that machine's home), capped with key reviews:<machine>:<space>. { ok } | { error, missing }:
+// every give-up says so.
+export async function runReviews(space, cx, key = null) {
   const on = space.machine ?? null, rel = `${paHome("home")}/spaces/${localId(space.id)}`; // paHome of a machine: relative to its home
+  const argv = key === null ? ["-c", RUN_SCRIPT, "sh", rel] : ["-c", RUN_KEY_SCRIPT, "sh", rel, key];
   let r;
   try {
-    r = await capped(cx, () => run("sh", ["-c", RUN_SCRIPT, "sh", rel], { on, timeout: REVIEWS_LIMIT - GRACE }), { key: `reviews:${on ?? ""}:${localId(space.id)}`, limit: REVIEWS_LIMIT, what: "pa-reviews refresh" });
+    r = await capped(cx, () => run("sh", argv, { on, timeout: REVIEWS_LIMIT - GRACE }), { key: `reviews:${on ?? ""}:${localId(space.id)}`, limit: REVIEWS_LIMIT, what: "pa-reviews refresh" });
   } catch (e) {
     const why = String(e?.message ?? e);
     return missingTool(why, "pa-reviews") ? { error: reviewsNotInstalled(on), missing: true } : { error: `refresh failed: ${firstLine(why) || "no message"}` };
@@ -192,7 +197,9 @@ export async function runReviews(space, cx) {
 }
 
 const TONE = { open: "working", draft: "dim", merged: "done", closed: "dim", unknown: "muted" };
-const chip = (t, state) => stateChip(t, state, t[TONE[state]] ?? t.muted);
+// The word drawn for a state; closed is a review cancelled or closed unmerged.
+const LABEL = { closed: "cancelled" };
+const chip = (t, state) => stateChip(t, LABEL[state] ?? state, t[TONE[state]] ?? t.muted);
 
 // One review's line on a task card: key, state chip, facts (or "not read yet"); its error below.
 export function reviewLine(t, id, key, row) {
@@ -204,18 +211,21 @@ export function reviewLine(t, id, key, row) {
     .when(Boolean(row?.error), (b) => b.child(div().text_size(11).text_color(t.blocked).child(`${row?.error ?? ""} (${row?.asOf ?? ""})`)));
 }
 
-// Draws the section. o: { run: { busy, error } (this space's last pa-reviews run), onRefresh(cx), onOpen(url, cx),
-// onTask(task, cx), platform, cards (cardsOfRow's input; null: not read yet, no card drawn), onCard(id, cx) }.
-// A click opens a link, a task, a card, or starts a run; nothing else.
+// Draws the section. o: { run: { busy, key, error, note } (this space's last pa-reviews run; key: the row it reads,
+// null: all), onRefresh(cx, key), onOpen(url, cx), onTask(task, cx), platform, cards (cardsOfRow's input; null: not
+// read yet, no card drawn), onCard(id, cx) }. A row not yet final has its own Refresh. While a run goes every Refresh
+// reads busy, dimmed; a click on one still reaches onRefresh, which says why nothing starts. A click opens a link, a
+// task, a card, or starts a run; nothing else.
 export function renderReviews(t, rows, o = {}) {
   const line = (text, color) => div().text_size(11.5).text_color(color ?? t.muted).child(text);
-  const button = (id, label, fn) => div().id(id).flex_none().px(8).h(22).flex().items_center().rounded(6).border(1).border_color(t.border)
-    .text_size(11.5).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { cx?.stop_propagation?.(); fn(cx); }).child(label);
-  const busy = Boolean(o.run?.busy);
+  const button = (id, label, fn, dim = false) => div().id(id).flex_none().px(8).h(22).flex().items_center().rounded(6).border(1).border_color(t.border)
+    .text_size(11.5).text_color(dim ? t.dim : t.foreground).cursor_pointer().when(!dim, (b) => b.hover((s) => s.bg(t.hover))).on_click((_e, cx) => { cx?.stop_propagation?.(); fn(cx); }).child(label);
+  const running = Boolean(o.run?.busy), all = running && (o.run?.key ?? null) === null;
+  const rowLabel = (key) => !running ? "Refresh" : all || o.run?.key === key ? "Reading…" : "Busy…";
   const box = v_flex().id("pa-reviews").flex_none().p(10).gap(4).rounded(7).border(1).border_color(t.border).bg(t.surface)
     .child(h_flex().gap(8).items_center()
       .child(div().flex_1().min_w(0).text_size(12.5).font_semibold().child(rows.state === "ok" ? `Reviews · ${rows.count}` : "Reviews"))
-      .child(button("reviews-refresh", busy ? "Refreshing…" : "Refresh", (cx) => o.onRefresh?.(cx))));
+      .child(button("reviews-refresh", all ? "Refreshing…" : running ? "Busy…" : "Refresh", (cx) => o.onRefresh?.(cx), running)));
   if (rows.state === "loading") box.child(line("Loading reviews…", t.dim));
   if (rows.state === "missing") box.child(line("Not read yet.", t.dim));
   if (rows.state === "error") box.child(line(rows.error, t.blocked));
@@ -225,6 +235,7 @@ export function renderReviews(t, rows, o = {}) {
     if (rows.warning) box.child(line(rows.warning));
   }
   if (o.run?.error) box.child(line(o.run.error, t.blocked));
+  if (o.run?.note) box.child(line(o.run.note, t.dim));
   if (rows.state !== "ok") return box;
   if (!rows.open.length && !rows.closed.length) return box.child(line("No CRs or PRs recorded on this space's tasks.", t.dim));
   const row = (r) => slotBox(t, `reviews-row-${r.key}`)
@@ -232,6 +243,7 @@ export function renderReviews(t, rows, o = {}) {
       .child(div().flex_none().text_size(12).font_semibold().child(r.key))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(r.title ?? ""))
       .child(chip(t, r.state))
+      .when(!final(r.state), (b) => b.child(button(`reviews-refresh-${r.key}`, rowLabel(r.key), (cx) => o.onRefresh?.(cx, r.key), running)))
       .when(o.platform !== "windows", (b) => b.child(button(`reviews-open-${r.key}`, "Open ↗", (cx) => o.onOpen?.(r.url, cx)))))
     .child(h_flex().gap(6).flex_wrap().items_center().children(r.tasks.map((x, k) => taskLink(t, { id: `reviews-task-${r.key}-${k}`, task: x.id, linked: x.linked, onTask: o.onTask }))))
     .when(Boolean(r.facts), (b) => b.child(line(r.facts ?? "")))
