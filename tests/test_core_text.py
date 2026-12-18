@@ -2042,10 +2042,21 @@ class CoreReview(unittest.TestCase):  # the core decides, stops only on the floo
 
     def test_r2_c8_default_rule(self):
         import json
-        rules = json.loads(read("runtime", "core", "rules.default.json"))
-        rules = rules["rules"] if isinstance(rules, dict) else rules
-        text = next(r["text"] for r in rules if r["id"] == "r-no-push-without-decision")
-        self.assertIn("except what the person's standing permission covers", text)
+        self.assertEqual(json.loads(read("runtime", "core", "rules.default.json")), {"version": 1, "rules": []})
+
+    def test_r2_c8_new_space_seeds_only_profile_rules(self):
+        import json
+        import sys
+        import tempfile
+        from unittest import mock
+        sys.path.insert(0, os.path.join(REPO, "runtime", "tools"))
+        import pa
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(pa, "ROOT", os.path.join(REPO, "runtime")):
+            profile = {"name": "x", "_folder": folder}
+            self.assertEqual(pa.seed_rules(profile), {"version": 1, "rules": []})
+            with open(os.path.join(folder, "rules.json"), "w") as f:
+                json.dump({"rules": [{"id": "r-p", "text": "t", "appliesTo": "all"}]}, f)
+            self.assertEqual([(r["id"], r["source"]) for r in pa.seed_rules(profile)["rules"]], [("r-p", "profile:x")])
 
     def test_r2_c9_c10_sdlc(self):
         self.assertIn("ends as one commit per repository, through the merge queue or a change request", self.sdlc)

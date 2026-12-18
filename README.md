@@ -7,7 +7,7 @@ company's tools; a profile maps its terms to real ones.
 | Folder | Installed to | What it is |
 |---|---|---|
 | `mods/project-agent/` | `~/.config/herdr-app/mods/project-agent/` | The panel (Decisions, Tasks, Queue, Rules, Passes and Costs tabs), the new-space setup dialog, the pass timer, and the keeper that tracks each Project Agent tab |
-| `runtime/core/` | `~/.config/herdr-pa/core/` | The orchestrator and worker prompts, the SDLC, default rules, hook wrappers |
+| `runtime/core/` | `~/.config/herdr-pa/core/` | The orchestrator and worker prompts, the SDLC, an empty rules seed, hook wrappers |
 | `runtime/tools/` | `~/.config/herdr-pa/tools/` | The `pa-*` commands (`pa.py`, `pa_hooks.py`, `pa_costs.py`, `pa_places.py`, `pa_handoff.py`, `pa_queue.py`, `pa_push.py` and the modules they load), linked into `~/.local/bin` (most through `pa_launch.py`) |
 | `runtime/profiles/personal/` | `~/.config/herdr-pa/profiles/personal/` | A profile for personal development |
 
