@@ -621,7 +621,8 @@ class Sdlc(unittest.TestCase):  # t-017 J1 (R1)
 
     def test_t017_r1_gate_cell(self):
         text = flat(read("runtime", "core", "sdlc.md"))
-        self.assertIn("| Every Must fix fixed or a Recorded limit (see Rounds), checks green, then the person "
+        self.assertIn("| Every Must fix fixed or a Recorded limit (see Rounds), checks green, automated review comments "
+                      "addressed, then the person "
                       "approves publishing (decision card: it lists the Recorded limits) and a worker publishes, or, for a "
                       "merge-queue entry, the "
                       "person's standing permission to merge and push covers it |", text)
@@ -1954,7 +1955,7 @@ REFERENCE = {"push.md": "a repository on the person's push allowlist",
              "writing.md": "a card or a message to the person",
              "publish.md": "the card that asks to publish a change request"}
 # Line caps on the always-loaded core files (DECISIONS D2 for worker.md).
-CORE_CAPS = {"orchestrator.md": 489, "worker.md": 152, "sdlc.md": 50}  # worker.md 152: Safety's publish exception
+CORE_CAPS = {"orchestrator.md": 489, "worker.md": 153, "sdlc.md": 50}  # worker.md 153: automated review comments
 STOP_PHRASES = ("confidence is below high", "Start nothing else until asked", "open a card with \"New task\"",
                 "open a decision card or park", "open a decision card saying what was lost", "ask the person to move it",
                 "never more than the person can review", "Add workers only while review keeps up")
@@ -2194,6 +2195,24 @@ class PublishOnTheWord(unittest.TestCase):  # workers publish on the person's Pu
         self.assertIn("- Push, publish, merge, delete, production: a decision card first, every time.", orchestrator)
         self.assertIn("Read `reference/publish.md` before you open the card that asks to publish a change request, and "
                       "before you act on its answer.", orchestrator)
+
+    def test_automated_review_comments_addressed(self):
+        text = flat(read("runtime", "core", "reference", "publish.md"))
+        for words in ["Before that card, every automated review comment (from bots and automated reviewers) on the "
+                      "change request's latest revision is addressed: fixed in a new draft revision, or, where it is "
+                      "wrong or out of scope, answered on the review with the reason.",
+                      "A new revision's new automated comments are handled the same way.",
+                      "The card says they are all addressed and lists, in words, one `- ` item each, those answered "
+                      "without a fix.",
+                      "Automated comments that arrive once a PR opens, or on a revision after publishing, are "
+                      "handled the same way: fixed or answered, and reported to the person."]:
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+        worker = flat(part(read("runtime", "core", "worker.md"), "- **Commits:**", "## Verification"))
+        self.assertIn("On a draft, fix each automated review comment in a new revision, or reply to it with why; "
+                      "report those answered without a fix.", worker)
+        sdlc = flat(read("runtime", "core", "sdlc.md"))
+        self.assertIn("checks green, automated review comments addressed, then the person approves publishing", sdlc)
 
 
 if __name__ == "__main__":

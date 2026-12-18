@@ -14,3 +14,10 @@ worktree with `hc send`, or start a build worker with a publish job there (`pa-h
 build`); it reports the change request's link and the commit published. Journal the publish with the card
 id and who answered (`answeredBy`, or "person, in the panel" when it is empty) and add the link to the
 task's `links`. One answer covers one revision: a later commit needs a new card.
+
+Before that card, every automated review comment (from bots and automated reviewers) on the change
+request's latest revision is addressed: fixed in a new draft revision, or, where it is wrong or out of
+scope, answered on the review with the reason. A fix round does it like any finding. A new revision's new
+automated comments are handled the same way. The card says they are all addressed and lists, in words, one
+`- ` item each, those answered without a fix. Automated comments that arrive once a PR opens, or on a
+revision after publishing, are handled the same way: fixed or answered, and reported to the person.

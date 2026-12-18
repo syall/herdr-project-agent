@@ -117,7 +117,8 @@ folder and the address to report to.
   checks prove failing-first with them. A change request or PR is prepared as one commit per
   package or repository, with the checked tree, whose message is a subject line and a few short
   bullets of what changed and why: no history, ids, checks or Recorded limits. One change
-  request may span several related packages of one task.
+  request may span several related packages of one task. On a draft, fix each automated review
+  comment in a new revision, or reply to it with why; report those answered without a fix.
 
 ## Verification
 
