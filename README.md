@@ -543,6 +543,79 @@ Limits:
 - A listener terminal Herdr lost is not resumed in place (Herdr's resume sequence is not documented on these machines):
   run `pa-slack-live start` again; each Project Agent's pass tells you when `status` says stopped.
 
+### The queue transport: a relay elsewhere, one app for one or two machines
+
+Where the app's Socket Mode client may not run on your machine, or one app should serve two machines, a relay
+elsewhere holds the connection and hands every envelope to a queue per machine. On each machine `pa-slack-live` runs
+as before with `"transport": "queue"`: it reads its queue through the **queue program** your profile names, accepts a
+message only when the program says the relay sent it (the sender, checked before the body is read, exactly equal to
+the one saved at setup; anything else is deleted unread), runs every check above on Slack's fields again, and posts
+straight to Slack with the bot token, which the program hands it into memory at each start. Nothing listens on this
+machine. Your profile's README has the steps for its queue, its relay and its program.
+
+The profile names the program in `profile.json`: `"slackQueue": {"argv": ["<program on PATH, /absolute or ~/path>",
+"<arg>", ...]}`. `pa-slack-live` runs it as `argv + [<op>]` and nothing else in argv; it writes one JSON request on
+stdin (always with `"machine"`), reads one JSON object from stdout and drops stderr; the program runs in its own
+session and is killed with its group at the limit (40 s for `check`, `secret` and `receive`, 20 s for the others). A
+failure is one code: the object's `error` (a letter and then up to 63 letters, digits or `.`), else `missing`,
+`timeout`, `tooLong`, `badOutput` or `failed`; only the code reaches the DM, `status` and the log.
+
+| op | request | response |
+|---|---|---|
+| `check` | — | `{"machine", "sender"}`: the machine its queue is for, the relay's sender id |
+| `secret` | — | `{"token": "xoxb-…", "created": <UTC epoch seconds> or null}` |
+| `receive` | `"wait": 20` | `{"messages": [{"id", "sender", "sent": <UTC epoch ms>, "body"}, …]}` (at most 10) |
+| `delete` | `"ids": [...]` (1 to 10, from `receive`) | `{}` |
+| `roster-put` | `"roster": <JSON text, at most 4096 bytes>` | `{}` |
+| `roster-list` | — | `{"rosters": [{"name", "value", "modified": <UTC epoch seconds>}, …]}` (at most 16) |
+
+`tests/samples/queue-program.json` holds one request and response per operation; a profile's program is tested
+against the same file.
+
+Set up each machine, in your own SSH login: `pa-slack-live stop` where a listener runs, your profile's program's own
+setup first, then `pa-slack-live setup --queue` (this machine's name, a lower-case letter and then up to 15 lower-case
+letters, digits or `-`, and your member id; then the program's `check`, which must be for this machine, the bot
+token with `auth.test`, and the rosters; nothing is written until all pass), then `pa-slack-live start`, and DM the
+app `help`. When `setup` finds another workspace than the saved one, it moves `config.json`, `state.json` and
+`tokens.json` into `slack-live/prev-<old team>-<UTC stamp>/` and keeps the aliases; the next run posts every open card
+once. Going back is `pa-slack-live setup` with the old tokens. `status` adds the transport, the machine and whether it
+is the primary, `relay seen` (and `relay silent since` after 25 minutes), `last queued`, the last queue error, how many
+messages the sender check refused, and each other machine as `seen` or `not seen since` (UTC). When a machine cannot
+read its queue for 5 minutes it tells you in the DM, at most once per 6 hours, to sign in again as your queue's
+README says.
+
+With two machines each listener writes a small roster (its machine name, host, agents, aliases, linked channels) with
+`roster-put` and reads the others' every 30 seconds. A roster only decides who keeps quiet and who tells you
+something; it never delivers a message, answers a card or pushes. An agent's messages, cards and clicks are handled by
+the machine that holds it; `help` and unknown words by the **primary**, the machine whose name sorts first among
+those seen in the last 11 minutes; `agents` and `cards` by each machine for its own part, headed with its name. A name
+on both machines is refused by the primary (`<name> is on desktop and mac: rename one or change an alias.`); for an
+agent on a machine not seen for 11 minutes the primary says so, at most once per 10 minutes. In a DM thread, commands
+follow these rules too; other text goes to the machine that keeps the thread (it posted the thread's first message or
+delivered it), unless it starts with the name of an agent only the other machine holds, which then delivers it. A
+thread no machine keeps gets only those names delivered.
+
+In the queue transport the listener also takes public channels (`channel_type` `channel`) linked to a space.
+Everyone in the workspace can read a public channel: link one only for a space whose replies and cards you would show
+to all of it, never one shared with another organisation; a space that should stay private stays in the DM. Others'
+posts, thread replies, edits and clicks there are ignored without a reply on either machine.
+
+Limits of the queue transport:
+- A relay run that fails at its start leaves no connection until its next start; Slack's own retry rules cover what it
+  could not deliver meanwhile. The queue adds one hop of latency.
+- Old messages of a workspace you switched away from keep their buttons, which answer nothing.
+- Every machine's queue holds every envelope: whoever can read one machine's queue can read the whole conversation.
+- Both machines down: nothing answers; the relay still queues, and on return messages older than 10 minutes are told
+  back, not delivered.
+- Roster lag: for up to 35 seconds after an agent or link is added, a message to it can get a wrong `unknown agent`;
+  at a primary handover `help` can be answered twice. A machine that froze after its last roster write counts as seen
+  for up to 11 minutes.
+- After a reload or a crash, a message read but not yet handed over waits for the queue's hold (the program's README
+  says how long). A reload waits while the program cannot give the bot token: new code loads after you sign in again.
+- The sender check is only as good as the sender the program reports: the program is trusted as your own settings
+  are.
+- Each machine has two setups (the program's, then `setup --queue`); a mismatch is caught by `check`, not prevented.
+
 ## Worktree cleanup
 
 **Worktree cleanup.** `pa-worktree check --open-cards` puts every worktree whose job is over on one

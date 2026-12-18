@@ -1609,6 +1609,17 @@ class SlackListener(GuardTest):  # the person's Slack listener, its outbox and i
                 self.assertIsNone(self.check(line))
                 self.assertEqual(self.bash(line), (0, ""))
 
+    def test_queue_transport_lines_are_refused(self):
+        self.assertIn("pa-slack-live and pa-slack-say are the person's Slack listener",
+                      self.check("pa-slack-live setup --queue") or "")
+        for line in ("cat ~/.config/herdr-pa/slack-live/prev-T1-x/tokens.json", "ls ~/.config/herdr-pa/slack-live/prev-*/",
+                     "cat ~/.config/herdr-pa/slack-live/queue.json"):
+            with self.subTest(line=line):
+                code, err = self.bash(line)
+                self.assertEqual(code, 2)
+                self.assertIn("reading secrets", err)
+        self.assertIsNone(self.check("python3 -m unittest tests.test_pa_guard"))
+
     def test_killing_the_listener_is_refused(self):
         for line in SLACK_KILL_LINES:
             with self.subTest(line=line):

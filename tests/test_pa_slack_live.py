@@ -5,7 +5,7 @@ pa-push-main's slack caller mode
 
 Run: python3 -m unittest -v tests/test_pa_slack_live.py
 Temp homes only (HERDR_PA_HOME, CLAUDE_CONFIG_DIR, HERDR_APP_HOME). No network: Slack's Web API is a recorder
-(Listener(api=...), pa_slack_live.OPENER), the WebSocket peer is the other end of socket.socketpair() (no listening
+(Listener(api=...), pa_slack_ws.OPENER), the WebSocket peer is the other end of socket.socketpair() (no listening
 socket), hc and pa-push-main are recorders. Tokens are placeholders (xapp-TEST..., xoxb-TEST...); no real token file
 is read.
 """
@@ -473,15 +473,15 @@ class Setup(Base):
         def opener(req, timeout):
             seen.append(req)
             return 200, {}, b'{"ok": true}'
-        with mock.patch.object(sl, "OPENER", opener):
+        with mock.patch.object(sl.pa_slack_ws, "OPENER", opener):
             self.assertEqual(sl.call_api("auth.test", BOT_TOKEN), {"ok": True})
         req = seen[0]
         self.assertEqual(req.full_url, "https://slack.com/api/auth.test")
         self.assertEqual(req.get_header("Authorization"), "Bearer " + BOT_TOKEN)
         self.assertNotIn("TEST", req.full_url + req.data.decode())
-        with mock.patch.object(sl, "OPENER", lambda r, t: (429, {"Retry-After": "7"}, b"")):
+        with mock.patch.object(sl.pa_slack_ws, "OPENER", lambda r, t: (429, {"Retry-After": "7"}, b"")):
             self.assertEqual(sl.call_api("chat.postMessage", BOT_TOKEN, {})["retry_after"], 7)
-        with mock.patch.object(sl, "OPENER", lambda r, t: (_ for _ in ()).throw(OSError("down " + BOT_TOKEN))):
+        with mock.patch.object(sl.pa_slack_ws, "OPENER", lambda r, t: (_ for _ in ()).throw(OSError("down " + BOT_TOKEN))):
             self.assertEqual(sl.call_api("auth.test", BOT_TOKEN), {"ok": False, "error": "network"})
 
 
@@ -1306,7 +1306,7 @@ class Robust(Live):
                     self.assertRaises(sl.Fatal, lst.run_forever, connect)
                 self.assertEqual(len(tries), 2)
         for exc in (http.client.IncompleteRead(b"x"), http.client.BadStatusLine("x"), RuntimeError("x")):
-            with mock.patch.object(sl, "OPENER", lambda r, t, exc=exc: (_ for _ in ()).throw(exc)):
+            with mock.patch.object(sl.pa_slack_ws, "OPENER", lambda r, t, exc=exc: (_ for _ in ()).throw(exc)):
                 self.assertEqual(sl.call_api("auth.test", BOT_TOKEN), {"ok": False, "error": "network"})
 
     def test_connect_ws_closes_the_tls_socket(self):
@@ -1314,13 +1314,13 @@ class Robust(Live):
         ctx = mock.Mock()
         ctx.wrap_socket.return_value = tls
         with mock.patch.object(sl.socket, "create_connection", lambda *a, **k: raw), \
-                mock.patch.object(sl, "tls_context", lambda: ctx), \
-                mock.patch.object(sl, "handshake", mock.Mock(side_effect=sl.WSError("refused"))):
+                mock.patch.object(sl.pa_slack_ws, "tls_context", lambda: ctx), \
+                mock.patch.object(sl.pa_slack_ws, "handshake", mock.Mock(side_effect=sl.WSError("refused"))):
             self.assertRaises(sl.WSError, sl.connect_ws, "wss://wss.example/link")
         tls.close.assert_called()
         ctx.wrap_socket.side_effect = OSError("tls")
         with mock.patch.object(sl.socket, "create_connection", lambda *a, **k: raw), \
-                mock.patch.object(sl, "tls_context", lambda: ctx):
+                mock.patch.object(sl.pa_slack_ws, "tls_context", lambda: ctx):
             self.assertRaises(OSError, sl.connect_ws, "wss://wss.example/link")
         raw.close.assert_called()
 
@@ -1331,7 +1331,7 @@ class Robust(Live):
 
     def test_tokens_never_follow_a_redirect(self):
         for code in (301, 302, 303, 307, 308):
-            with mock.patch.object(sl, "OPENER", lambda r, t, code=code: (code, {"Location": "http://elsewhere.example/x"},
+            with mock.patch.object(sl.pa_slack_ws, "OPENER", lambda r, t, code=code: (code, {"Location": "http://elsewhere.example/x"},
                                                                           b'{"ok": true}')):
                 self.assertEqual(sl.call_api("chat.postMessage", BOT_TOKEN, {}), {"ok": False, "error": "redirect"})
         import urllib.request
@@ -1492,7 +1492,7 @@ class Channels(Inbox):
 
     def test_h5_channel_drops(self):
         self.link()
-        cases = [dict(channel=CH2), dict(channel_type="channel"), dict(channel_type="mpim"), dict(user=OTHER_USER),
+        cases = [dict(channel=CH2), dict(channel_type="mpim"), dict(user=OTHER_USER),
                  dict(bot_id="B01"), dict(bot_profile={"id": "B"}), dict(app_id="A01"), dict(hidden=True),
                  dict(subtype="bot_message"), dict(subtype="thread_broadcast"), dict(subtype="file_share"),
                  dict(subtype="message_deleted"), dict(subtype="channel_join"), dict(subtype="channel_topic"),
@@ -3700,6 +3700,1553 @@ class Docs(unittest.TestCase):
                           text, parts[-1])
             for what in ("finished task", "card", "answer", "question"):
                 self.assertIn(what, text.split("never pass lines")[0].split("pa-slack-say")[-1], parts[-1])
+
+
+
+# ---- the queue transport: the relay's envelopes through the queue program the profile names ---------------------
+
+SENDER_ID = "R1ABCDEFGHIJKLMNOP"  # the relay's sender id, as the program's check gives it
+MISSING = object()
+
+
+def qconfig(machine="desktop", host="box.example"):
+    return dict(CONFIG, host=host, transport="queue", machine=machine, queue={"sender": SENDER_ID})
+
+
+class Program:
+    """The queue program's stand-in, (op, request) -> response, every call kept. messages: what receive hands out (10
+    at most per call; none: it fails with TestEmpty so recv() returns); rosters: the roster store, shared by every
+    machine's stand-in, name -> (value, modified epoch); fail: {op: code}; replies: {op: response} given as is."""
+
+    def __init__(self, clock, rosters=None, machine="desktop"):
+        self.clock, self.machine, self.calls, self.messages, self.deleted, self.batches = clock, machine, [], [], [], []
+        self.rosters = {} if rosters is None else rosters
+        self.fail, self.replies = {}, {}
+        self.secret = {"token": BOT_TOKEN, "created": NOW - 10 * 86400}
+
+    def __call__(self, op, request):
+        self.calls.append((op, json.loads(json.dumps(request))))
+        if op in self.fail:
+            raise sl.QueueFailed(self.fail[op])
+        if op in self.replies:
+            return json.loads(json.dumps(self.replies[op]))
+        if op == "check":
+            return {"machine": self.machine, "sender": SENDER_ID}
+        if op == "secret":
+            return dict(self.secret)
+        if op == "receive":
+            if not self.messages:
+                raise sl.QueueFailed("TestEmpty")
+            batch, self.messages = self.messages[:10], self.messages[10:]
+            return {"messages": json.loads(json.dumps(batch))}
+        if op == "delete":
+            self.batches.append(list(request["ids"]))
+            self.deleted += request["ids"]
+            return {}
+        if op == "roster-put":
+            self.rosters[request["machine"]] = (request["roster"], self.clock.t)
+            return {}
+        if op == "roster-list":
+            return {"rosters": [{"name": n, "value": v, "modified": t} for n, (v, t) in sorted(self.rosters.items())]}
+        raise AssertionError(op)
+
+    def ops(self):
+        return [op for op, _r in self.calls]
+
+
+def queue_message(body, sender=SENDER_ID, mid=None, sent=None):
+    m = {"id": mid or "h-" + secrets_hex(), "body": body, "sent": int((sent or NOW) * 1000)}
+    if sender is not MISSING:
+        m["sender"] = sender
+    return m
+
+
+def secrets_hex():
+    return os.urandom(6).hex()
+
+
+class QueueLive(Live):
+    """A listener on the queue transport (machine desktop) with a queue program stand-in."""
+
+    def setUp(self):
+        super().setUp()
+        make_space()
+        self.prog = Program(self.clock)
+        sl.write_private(sl.path("config.json"), qconfig())
+        self.lst = self.qlistener()
+
+    def qlistener(self, config=None, state=None, prog=None):
+        config = config or qconfig()
+        return sl.Listener(dict(config, aliases=dict(config["aliases"])), {"bot": BOT_TOKEN, "rotated": None},
+                           api=self.api, now=self.clock.now, mono=self.clock.mono, sleep=self.clock.sleep,
+                           push_tool=self.push, queue=prog or self.prog,
+                           state=state or {"dm": DM, "highWater": {}, "seen": [], "cards": {}})
+
+    def pump(self, lst=None):
+        """read_loop over the queue until it is empty, then the worker's part of what it queued."""
+        lst = lst or self.lst
+        src = sl.QueueSource(lst)
+        with self.assertRaises(sl.WSError):
+            lst.read_loop(src)
+        while not lst.events.empty():
+            lst.handle_item(lst.events.get_nowait())
+        return src
+
+
+class QueueGate(QueueLive):
+    def test_qh1_senders_are_refused_before_the_body_is_read(self):
+        poison = "POISON-BODY"
+        real = json.loads
+
+        def loads(s, *a, **kw):
+            if s == poison:
+                raise AssertionError("the body was parsed")
+            return real(s, *a, **kw)
+        senders = [MISSING, None, "", 3, [SENDER_ID], "R1OTHERSENDER00000", SENDER_ID + "X", SENDER_ID[:-1],
+                   " " + SENDER_ID, SENDER_ID + " ", SENDER_ID + "\n", SENDER_ID.lower(), SENDER_ID + ":s",
+                   "\uff32" + SENDER_ID[1:]]
+        self.prog.messages = [queue_message(poison, sender=s, mid="bad-{}".format(i)) for i, s in enumerate(senders)]
+        forged = queue_message(json.dumps(dict(self.envelope("Proj: hi"), sender=SENDER_ID)), sender="R1OTHERSENDER00000",
+                               mid="forged")
+        self.prog.messages.append(forged)
+        with mock.patch.object(sl.json, "loads", loads):
+            self.pump()
+        self.assertEqual(sorted(self.prog.deleted), sorted(["bad-{}".format(i) for i in range(len(senders))] + ["forged"]))
+        self.assertEqual(len(log_lines("queue-refused")), len(senders) + 1)
+        self.assertEqual(self.lst.status["senderRefused"], len(senders) + 1)
+        self.assertEqual((self.hc.sends(), self.api.posts()), ([], []))
+
+    def test_qh1_the_relays_message_is_handled_and_deleted_after_hand_over(self):
+        self.prog.messages = [queue_message(json.dumps(self.envelope("Proj: hi")), mid="good")]
+        self.pump()
+        self.assertEqual(len(self.hc.sends()), 1)
+        self.assertEqual(self.prog.deleted, ["good"])
+        self.assertEqual(self.lst.status["lastQueued"], NOW)
+        self.assertEqual(self.prog.calls[0], ("receive", {"machine": "desktop", "wait": 20}))
+        self.assertIn(("delete", {"machine": "desktop", "ids": ["good"]}), self.prog.calls)
+
+    def test_qh2_bodies(self):
+        bodies = ["not json", "[1]", '"x"', "7", json.dumps({"x": "y" * (256 * 1024)}), '{"a": NaN}', "[" * 100000,
+                  json.dumps({"type": "disconnect", "reason": "link_disabled"}), json.dumps({"type": "hello", "num_connections": 3}),
+                  3, None, []]
+        self.prog.messages = [queue_message(b, mid="b{}".format(i)) for i, b in enumerate(bodies)]
+        self.pump()
+        self.assertEqual(sorted(self.prog.deleted), sorted("b{}".format(i) for i in range(len(bodies))))
+        self.assertEqual(len(log_lines("queue-refused")), len(bodies))
+        for b in ("{}", json.dumps({"type": "relay_ack"}), json.dumps({"type": ""})):
+            self.prog.messages = [queue_message(b)]
+            self.pump()
+        self.assertEqual((self.hc.sends(), self.api.posts()), ([], []))
+        self.assertFalse(self.lst.stop.is_set())
+
+    def test_qh2_a_body_of_exactly_256_kib_is_read(self):
+        env = self.envelope("Proj: hi")
+        text = json.dumps(env)
+        body = text[:-1] + ", \"pad\": \"" + "p" * (256 * 1024 - len(text) - 11) + "\"}"
+        self.assertEqual(len(body.encode()), 256 * 1024)
+        self.prog.messages = [queue_message(body)]
+        self.pump()
+        self.assertEqual(len(self.hc.sends()), 1)
+
+    def test_qp3_receive_shapes_are_refused_whole(self):
+        src = sl.QueueSource(self.lst)
+        good = queue_message(json.dumps(self.envelope("Proj: hi")), mid="g")
+        for reply in ({}, {"messages": "x"}, {"messages": [good] * 11}, {"messages": [good, 3]},
+                      {"messages": [good, dict(good)]}):
+            with self.subTest(reply=json.dumps(reply)[:60]):
+                self.prog.replies["receive"] = reply
+                with self.assertRaises(sl.WSError) as e:
+                    src.recv()
+                self.assertEqual(str(e.exception), "queue: badOutput")
+        self.assertEqual((self.prog.deleted, self.hc.sends()), ([], []))
+        self.assertEqual(self.lst.status["queueError"], "badOutput")
+
+    def test_qp3_bad_ids_are_skipped_and_never_deleted(self):
+        ids = ["", "x" * 2049, "a b", "a\nb", "caf\u00e9", 3, None]
+        self.prog.messages = [dict(queue_message(json.dumps(self.envelope("Proj: {}".format(k)))), id=i)
+                              for k, i in enumerate(ids)]
+        self.prog.messages.append(queue_message(json.dumps(self.envelope("Proj: ok")), mid="x" * 2048))
+        self.pump()
+        self.assertEqual(self.prog.deleted, ["x" * 2048])
+        self.assertEqual(len(log_lines("queue-skipped")), len(ids))
+        self.assertEqual(len(self.hc.sends()), 1)
+
+    def test_qp3_sent(self):
+        for sent in ("1", True, -1, 1.5, None):
+            with self.subTest(sent=sent):
+                self.lst.status["lastQueued"] = None
+                self.prog.messages = [dict(queue_message(json.dumps(self.envelope("Proj: hi"))), sent=sent)]
+                self.pump()
+                self.assertIsNone(self.lst.status["lastQueued"])
+
+    def test_qp5_a_mixed_batch(self):
+        envs = [self.envelope("Proj: {}".format(k)) for k in range(10)]
+        self.prog.messages = [queue_message(json.dumps(e), mid="m{}".format(k),
+                                            sender=SENDER_ID if k % 3 == 0 else SENDER_ID + "X") for k, e in enumerate(envs)]
+        self.pump()
+        self.assertEqual(len(self.hc.sends()), 4)
+        self.assertEqual(self.prog.batches[0][:6], ["m1", "m2", "m4", "m5", "m7", "m8"])
+        self.assertEqual(self.prog.batches[0][6:], ["m0"])
+        self.assertEqual(sorted(self.prog.deleted), sorted("m{}".format(k) for k in range(10)))
+        self.assertEqual([body for _op, r in self.prog.calls if _op == "delete" for body in r["ids"]].count("m0"), 1)
+
+    def test_qp6_requests(self):
+        self.prog.messages = [queue_message(json.dumps(self.envelope("Proj: {}".format(k))), mid="r{}".format(k))
+                              for k in range(3)]
+        self.pump()
+        self.lst.roster_due()
+        given = set()
+        for op, request in self.prog.calls:
+            self.assertEqual(request["machine"], "desktop", op)
+            self.assertNotIn("TEST", json.dumps(request))
+            if op == "delete":
+                self.assertTrue(1 <= len(request["ids"]) <= 10)
+                self.assertTrue(set(request["ids"]) <= given, request)
+            if op == "receive":
+                given |= {"r0", "r1", "r2"}
+        self.assertEqual(sorted(set(self.prog.ops())), ["delete", "receive", "roster-list", "roster-put"])
+
+    def test_qh5_failures_back_off_and_tell_once_per_6_h(self):
+        src = sl.QueueSource(self.lst)
+        codes = []
+        for code in ("ExpiredToken", "AccessDenied", "cliMissing", "timeout", "missing", "failed"):
+            self.prog.fail["receive"] = code
+            with self.assertRaises(sl.WSError) as e:
+                src.recv()
+            codes.append(str(e.exception))
+        self.assertEqual(codes, ["queue: ExpiredToken", "queue: AccessDenied", "queue: cliMissing", "queue: timeout",
+                                 "queue: missing", "queue: failed"])
+        self.assertTrue(self.lst.events.empty())  # under 5 min
+        self.clock.m += 301
+        self.prog.fail["receive"] = "ExpiredToken"
+        for _ in range(3):
+            with self.assertRaises(sl.WSError):
+                src.recv()
+        told = []
+        while not self.lst.events.empty():
+            told.append(self.lst.events.get_nowait())
+        text = ("Slack messages for box.example are waiting: this machine cannot read its queue (ExpiredToken). Sign in "
+                "again on box.example as your queue's README says. Messages wait in the queue; ones older than 10 minutes "
+                "when they arrive are not delivered, and you are asked to resend them.")
+        self.assertEqual(told, [("tell", None, text)])
+        self.clock.m += 6 * 3600 - 1
+        with self.assertRaises(sl.WSError):
+            src.recv()
+        self.assertTrue(self.lst.events.empty())
+        self.clock.m += 2
+        with self.assertRaises(sl.WSError):
+            src.recv()
+        self.assertEqual(self.lst.events.qsize(), 1)
+        self.lst.handle_item(self.lst.events.get_nowait())
+        self.assertEqual(self.api.to(DM)[-1], text)
+        self.assertEqual(self.lst.status["queueError"], "ExpiredToken")
+        del self.prog.fail["receive"]
+        self.prog.messages = [queue_message(json.dumps(self.envelope("Proj: hi")))]
+        self.assertEqual(src.recv()[0], "text")
+        self.assertIsNone(self.lst.status["queueError"])
+
+    def test_bh3_delete_point(self):
+        good1, good2 = (queue_message(json.dumps(self.envelope("Proj: {}".format(k))), mid="g{}".format(k)) for k in (1, 2))
+        bad = queue_message("x", sender="R1OTHERSENDER00000", mid="bad")
+        self.prog.messages = [good1, bad, good2]
+        src = sl.QueueSource(self.lst)
+        _kind, body = src.recv()
+        self.assertEqual(json.loads(body)["payload"]["event"]["text"], "Proj: 1")
+        self.assertEqual(self.prog.deleted, [])  # not handed over yet: an exec here leaves it on the queue
+        restarted = sl.QueueSource(self.qlistener(state=sl.read_state()))
+        self.prog.messages = [good1]  # back after the queue's hold
+        self.assertEqual(json.loads(restarted.recv()[1])["envelope_id"], json.loads(good1["body"])["envelope_id"])
+        _kind, body = src.recv()
+        self.assertEqual(self.prog.batches[0], ["bad", "g1"])
+        self.assertEqual(json.loads(body)["payload"]["event"]["text"], "Proj: 2")
+
+    def test_qh4_replays_and_order_through_the_queue(self):
+        env = self.envelope("Proj: once")
+        retry = dict(env, envelope_id="env-retry")
+        self.prog.messages = [queue_message(json.dumps(e)) for e in (env, env, retry)]
+        self.pump()
+        self.assertEqual(len(self.hc.sends()), 1)
+        late = self.envelope("Proj: late", ts="{:.6f}".format(self.clock.t - 11 * 60))
+        self.lst.state["highWater"] = {}
+        self.prog.messages = [queue_message(json.dumps(late))]
+        self.pump()
+        self.assertTrue(self.api.posts()[-1].startswith("Not delivered (sent "), self.api.posts())
+        self.assertEqual(len(self.hc.sends()), 1)
+
+    def test_relay_hello_sets_relay_seen(self):
+        self.prog.messages = [queue_message(json.dumps({"type": "relay_hello", "at": NOW - 60}))]
+        self.pump()
+        self.assertEqual(self.lst.status["relaySeen"], NOW - 60)
+        self.assertEqual(self.api.posts(), [])
+
+
+class SameAsSocket(QueueLive):
+    """V2: one list of envelopes fed over a socket stand-in and through the queue gives the same posts and sends."""
+
+    def envelopes(self):
+        cases = [dict(user=OTHER_USER), dict(channel="D0OTHER01"), dict(team="T0OTHER1"), dict(ent="E0OTHER1"),
+                 dict(bot_id="B01"), dict(app_id="A01"), dict(bot_profile={"id": "B"}), dict(hidden=True),
+                 dict(subtype="bot_message"), dict(subtype="message_deleted"), dict(channel_type="mpim")]
+        out = [self.envelope("Proj: x", **kw) for kw in cases]
+        once = self.envelope("Proj: one")
+        out += [once, once, dict(once, envelope_id="env-again"), self.envelope("Proj: two", ts=once["payload"]["event"]["ts"])]
+        out.append(self.envelope(None, user=None, subtype="message_changed", message={"user": OWNER, "text": "Proj: x"}))
+        out.append(self.envelope("Proj: old", ts="{:.6f}".format(self.clock.t - 15 * 60)))
+        out.append(self.envelope("help"))
+        return out
+
+    def run_socket(self, envs):
+        class WS:
+            def __init__(self):
+                self.items = [("text", json.dumps(e)) for e in envs]
+
+            def recv(self):
+                if not self.items:
+                    raise sl.WSError("done")
+                return self.items.pop(0)
+
+            def send_text(self, text):
+                pass
+        lst = self.qlistener(config=dict(CONFIG))
+        with self.assertRaises(sl.WSError):
+            lst.read_loop(WS())
+        while not lst.events.empty():
+            lst.handle_item(lst.events.get_nowait())
+
+    def test_v2_qh2_qh4_the_same_outputs(self):
+        envs = self.envelopes()
+        self.run_socket(envs)
+        socket_posts, socket_sends = self.api.posts(), self.hc.sends()
+        self.api.calls.clear()
+        self.hc.calls.clear()
+        self.prog.messages = [queue_message(json.dumps(e)) for e in envs]
+        self.pump()
+        self.assertEqual(self.api.posts(), socket_posts)
+        self.assertEqual(self.hc.sends(), socket_sends)
+        self.assertEqual(len(socket_sends), 1)
+        self.assertIn("Edits are not read; send a new message.", socket_posts)
+
+
+# ---- QH3, V3, R19: the relay's Other box ------------------------------------------------------------------------
+
+class RelayBox(QueueLive):
+    def setUp(self):
+        super().setUp()
+        self.d = make_space(cards=[card()])
+        self.lst.scan_cards()
+        self.e = self.lst.state["cards"][SPACE + "/d-1"]
+
+    def click(self, user=OWNER, team=TEAM, action_id="other", ts=None, channel=None, age=0, value=None):
+        self.n += 1
+        a = {"action_id": action_id, "value": value or (self.e["sha"][:12] + (":0" if action_id == "opt-0" else "")),
+             "action_ts": "{:.6f}".format(self.clock.t - age)}
+        p = {"type": "block_actions", "user": {"id": user, "team_id": team}, "team": {"id": team},
+             "enterprise": {"id": ENT}, "channel": {"id": channel or self.e["channel"]},
+             "container": {"channel_id": channel or self.e["channel"], "message_ts": ts or self.e["ts"]},
+             "trigger_id": "trig", "actions": [a]}
+        return {"envelope_id": "ienv-{}".format(self.n), "type": "interactive", "payload": p}
+
+    def box(self, token="a" * 32, error=None, envelope=None, **kw):
+        return {"type": "relay_box", "token": token, "error": error,
+                "envelope": envelope if envelope is not None else self.click(**kw)}
+
+    def submit(self, token="a" * 32, user=OWNER, words="mine"):
+        self.n += 1
+        return {"envelope_id": "senv-{}".format(self.n), "type": "interactive", "payload": {
+            "type": "view_submission", "user": {"id": user, "team_id": TEAM}, "team": {"id": TEAM}, "enterprise": {"id": ENT},
+            "view": {"callback_id": "pa-other", "private_metadata": token,
+                     "state": {"values": {"words": {"w": {"value": words}}}}}}}
+
+    def deliver(self, env, lst=None):
+        lst = lst or self.lst
+        before = len(self.api.posts())
+        if lst.first_look(env):
+            lst.handle_item(env)
+        while not lst.events.empty():
+            lst.handle_item(lst.events.get_nowait())
+        return self.api.posts()[before:]
+
+    def test_v3_qh3_registered_only_after_click_check(self):
+        self.assertEqual(self.deliver(self.box()), [])
+        self.assertIn("a" * 32, self.lst.boxes)
+        self.assertEqual(self.lst.boxes["a" * 32]["ts"], self.e["ts"])
+        self.assertEqual(self.api.calls[-1][0], "chat.postMessage")  # no views.open from the listener
+        got = self.deliver(self.submit())
+        self.assertEqual(card_json()["status"], "answered", got)
+        self.assertEqual(card_json()["note"], "mine")
+        self.assertEqual(self.deliver(self.submit()), [])  # used once
+
+    def test_qh3_refused_tokens_and_clicks(self):
+        for token in ("", "a" * 31, "a" * 33, "A" * 32, "g" * 32, None, 7):
+            self.deliver(self.box(token=token))
+        for env in (None, "x", [], {"type": "events_api"}):
+            self.deliver(self.box(token="b" * 32, envelope=env if env is not None else {}))
+        self.deliver(self.box(token="c" * 32, action_id="opt-0"))
+        self.deliver(self.box(token="d" * 32, user=OTHER_USER))
+        self.deliver(self.box(token="e" * 32, team="T0OTHER1"))
+        self.assertEqual(self.lst.boxes, {})
+        for token in ("b" * 32, "c" * 32, "d" * 32, "e" * 32):
+            self.assertEqual(self.deliver(self.submit(token)), ["The box expired; click Other again."])
+        self.assertEqual(card_json()["status"], "open")
+
+    def test_qh3_old_click_error_and_socket(self):
+        got = self.deliver(self.box(token="f" * 32, age=180))
+        self.assertTrue(got and got[0].startswith("Not acted on"), got)
+        self.assertEqual(self.lst.boxes, {})
+        got = self.deliver(self.box(token="1" * 32, error="expired_trigger_id"))
+        self.assertEqual(got, ["Could not open the box (expired_trigger_id); click Other again."])
+        self.assertEqual(self.deliver(self.box(token="1" * 32, error="expired_trigger_id")), [])  # told once
+        self.assertEqual(self.lst.boxes, {})
+        sock = self.qlistener(config=dict(CONFIG))
+        sock.state = self.lst.state
+        self.assertEqual(self.deliver(self.box(token="2" * 32), lst=sock), [])
+        self.assertEqual(sock.boxes, {})
+        self.assertEqual(self.deliver(self.submit("2" * 32), lst=sock), ["The box expired; click Other again."])
+
+    def test_r19_untracked_click_makes_the_token_foreign(self):
+        self.deliver(self.box(token="3" * 32, ts="1797400000.000001"))
+        self.assertIn("3" * 32, self.lst.foreign)
+        self.assertEqual(self.deliver(self.submit("3" * 32)), [])  # the other machine's box: silent
+        for k in range(101):
+            self.deliver(self.box(token="{:032x}".format(k + 1000), ts="1797400000.000001"))
+        self.assertEqual(len(self.lst.foreign), 100)
+        self.assertNotIn("{:032x}".format(1000), self.lst.foreign)
+        self.assertEqual(card_json()["status"], "open")
+
+
+# ---- BH1, BH2: the bot token from the program, its created date, and the reload ---------------------------------
+
+class BotToken(QueueLive):
+    def test_bh1_tokens_refused_without_their_value(self):
+        for got in ({}, {"token": 3}, {"token": APP_TOKEN}, {"token": "xoxb-"}, {"token": "xoxb-" + "a" * 301},
+                    {"token": BOT_TOKEN + "\nx"}, {"token": None}, {"token": [BOT_TOKEN]}):
+            with self.subTest(got=str(got)[:30]):
+                with self.assertRaises(sl.Refused) as e:
+                    sl.bot_tokens(dict(got, created=NOW), NOW)
+                self.assertIn("bot token", str(e.exception))
+                self.assertNotIn("TEST", str(e.exception))
+                self.assertNotIn("aaaa", str(e.exception))
+
+    def test_bh1_qp3_created(self):
+        self.assertEqual(sl.bot_tokens({"token": BOT_TOKEN, "created": 1797400000}, NOW),
+                         {"bot": BOT_TOKEN, "rotated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1797400000))})
+        self.assertEqual(sl.bot_tokens({"token": BOT_TOKEN, "created": 1797400000.5}, NOW)["rotated"],
+                         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1797400000)))
+        self.assertEqual(sl.bot_tokens({"token": BOT_TOKEN, "created": None}, NOW)["rotated"], None)
+        self.assertEqual(log_lines("rotation-date"), [])
+        bad = [MISSING, "yesterday", "1734500000", True, -5, 0, NOW + 2 * 86400, [1]]
+        for created in bad:
+            got = {"token": BOT_TOKEN} if created is MISSING else {"token": BOT_TOKEN, "created": created}
+            self.assertEqual(sl.bot_tokens(got, NOW), {"bot": BOT_TOKEN, "rotated": None}, created)
+        self.assertEqual(len(log_lines("rotation-date")), len(bad))
+
+    def test_rotation_reminder_from_created(self):
+        self.lst.tokens = sl.bot_tokens({"token": BOT_TOKEN, "created": NOW - 81 * 86400}, NOW)
+        self.lst.rotation()
+        self.assertTrue(self.api.posts() and "rotate them" in self.api.posts()[-1])
+
+    def test_c2b_run_retries_the_call_and_never_exits(self):
+        self.prog.fail["secret"] = "ExpiredToken"
+        slept, statuses = [], []
+
+        def sleep(s):
+            slept.append(s)
+            statuses.append(sl.read_private(sl.path("status.json")))
+            if len(slept) == 7:
+                del self.prog.fail["secret"]
+        got = sl.queue_tokens(qconfig(), self.prog, sleep)
+        self.assertEqual(got["bot"], BOT_TOKEN)
+        self.assertEqual(len(slept), 7)
+        self.assertTrue(all(0.8 <= s for s in slept) and slept[-1] <= 60 * 1.2)
+        self.assertGreater(slept[-1], slept[0])
+        self.assertEqual(statuses[0]["lastError"], "queue: ExpiredToken")
+        self.assertEqual(self.prog.calls[0], ("secret", {"machine": "desktop"}))
+        self.assertEqual(self.api.calls, [])
+        self.assertNotIn("TEST", json.dumps(statuses) + "".join(log_lines("bot-secret")))
+
+    def test_bh1_a_refused_token_stops_the_start(self):
+        self.prog.secret = {"token": APP_TOKEN, "created": NOW}
+        with self.assertRaises(sl.Refused) as e:
+            sl.queue_tokens(qconfig(), self.prog, lambda s: self.fail("slept"))
+        self.assertNotIn("TEST", str(e.exception))
+
+
+class QueueReload(Reload):
+    """t229's reload with the queue transport: a reload execs only after a fresh secret call succeeded."""
+
+    def build(self, code=None, folder=None, state=None, beside=None):
+        folder = folder or self.tools
+        if not hasattr(self, "prog"):
+            self.prog = Program(self.clock)
+        mods = {}
+        for name, f in dict({"pa_t229_beside": os.path.join(folder, "pa.py")}, **(beside or {})).items():
+            mods[name] = types.ModuleType(name)
+            mods[name].__file__ = f
+        with mock.patch.dict(sys.modules, mods):
+            return sl.Listener(dict(qconfig(), aliases={}), {"bot": BOT_TOKEN, "rotated": None}, api=self.api,
+                               now=self.clock.now, mono=self.clock.mono, sleep=self.clock.sleep, push_tool=self.push,
+                               state=state or {"dm": None, "highWater": {}, "seen": [], "cards": {}},
+                               execv=self.execv, imports=self.imports, code=code or os.path.join(folder, "pa_slack_live.py"),
+                               queue=self.prog)
+
+    def test_bh2_no_exec_while_the_secret_cannot_be_read(self):
+        self.prog.fail["secret"] = "ExpiredToken"
+        self.change()
+        self.assertIsNone(self.drive(SETTLE + 6 * EVERY))
+        self.assertEqual(self.execs, [])
+        deferred = log_lines("code-deferred")
+        self.assertEqual(len(deferred), 1, deferred)
+        self.assertIn("bot token ExpiredToken", deferred[0])
+        self.assertEqual(log_lines("code-refused"), [])
+        self.assertEqual(self.lst.code_refused, set())
+        self.assertGreaterEqual(self.prog.ops().count("secret"), 2)  # tried again on later passes
+        del self.prog.fail["secret"]
+        self.assertIsNotNone(self.drive(2 * EVERY + 10))
+        e = self.execs[-1]
+        self.assertEqual(e["argv"][-1], "run")
+        self.assertNotIn("TEST", " ".join(e["argv"]) + json.dumps(e["status"]) + (e["log"] or ""))
+
+
+for _name in [n for n in dir(Reload) if n.startswith("test")]:
+    setattr(QueueReload, _name, None)  # Reload's own cases run once, on the socket transport
+
+
+# ---- R24: the queue program, run as a process (QP1, QP2, QP4, QP6, V22) ---------------------------------------
+
+PROGRAMS = os.path.join(TMP, "programs")
+
+
+def program(name, body, mode=0o755):
+    """An executable sh script in a temporary folder; its path."""
+    os.makedirs(PROGRAMS, exist_ok=True)
+    p = os.path.join(PROGRAMS, name)
+    with open(p, "w") as f:
+        f.write("#!/bin/sh\n" + body + "\n")
+    os.chmod(p, mode)
+    return p
+
+
+def write_profile(name, slack_queue=MISSING, shown=None):
+    d = os.path.join(pa.ROOT, "profiles", name)
+    os.makedirs(d, exist_ok=True)
+    p = {"name": shown or name, "claude": ["claude"], "codex": ["codex"]}
+    if slack_queue is not MISSING:
+        p["slackQueue"] = slack_queue
+    pa.write_json(os.path.join(d, "profile.json"), p)
+
+
+def gone(pid, within=3.0):
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+class QueueProgram(Base):
+    def found(self, slack_queue, profile="tq", shown=None, env=None):
+        write_profile(profile, slack_queue, shown)
+        with mock.patch.dict(os.environ, dict({"HERDR_PA_PROFILE": profile}, **(env or {}))):
+            return sl.queue_program()
+
+    def test_qp1_missing(self):
+        ok = program("q-ok", "echo '{}'")
+        plain = program("q-plain", "echo '{}'", mode=0o644)
+        link = os.path.join(PROGRAMS, "q-link")
+        if not os.path.lexists(link):
+            os.symlink(os.path.join(PROGRAMS, "q-nothing"), link)
+        for spec in (MISSING, "x", [], {}, {"argv": None}, {"argv": []}, {"argv": ""}, {"argv": [""]}, {"argv": ["x", 3]},
+                     {"argv": ok}, {"argv": ["bin/q"]}, {"argv": ["./q"]}, {"argv": ["../q"]}, {"argv": ["q-nosuch-xyz"]},
+                     {"argv": ["-q"]}, {"argv": ["--help"]}, {"argv": [plain]}, {"argv": [PROGRAMS]}, {"argv": [link]}):
+            with self.subTest(spec=spec if spec is not MISSING else "missing"):
+                self.assertIsNone(self.found(spec, env={"PATH": PROGRAMS + os.pathsep + "/bin"}))
+        self.assertIsNone(self.found({"argv": [ok]}, profile="tq2", shown="other"))
+        with mock.patch.dict(os.environ, {"HERDR_PA_PROFILE": "../x"}):
+            self.assertIsNone(sl.queue_program())
+        self.assertEqual(self.found({"argv": [ok, "--x"]}), [ok, "--x"])
+        self.assertEqual(self.found({"argv": ["q-ok"]}, env={"PATH": PROGRAMS}), [ok])
+        self.assertEqual(self.found({"argv": ["~/programs/q-ok"]}, env={"HOME": TMP}), [ok])
+
+    def test_qp1_setup_and_run_with_no_program(self):
+        out, asks = [], ["desktop", OWNER]
+        sl.ensure_folder()
+        before = tree(sl.folder())
+        with mock.patch.dict(os.environ, {"HERDR_PA_PROFILE": "tq3"}):
+            write_profile("tq3")
+            code = sl.cmd_setup_queue(ask=lambda q: asks.pop(0), out=out.append, fqdn=lambda: "box.example",
+                                      api=lambda *a: self.fail("Slack called"))
+        self.assertEqual((code, out), (1, ["Refused: the profile names no queue program. Nothing was saved."]))
+        self.assertEqual(tree(sl.folder()), before)
+        slept = []
+
+        def sleep(s):
+            slept.append(s)
+            if len(slept) == 3:
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            sl.queue_tokens(qconfig(), sl.program_runner(None), sleep)
+        self.assertEqual(sl.read_private(sl.path("status.json"))["lastError"], "queue: missing")
+
+    def test_qp6_argv_and_stdin(self):
+        seen = os.path.join(PROGRAMS, "seen")
+        p = program("q-rec", 'printf "%s\\n" "$@" > "{0}.argv"; cat > "{0}.in"; echo "{{}}"'.format(seen))
+        for op in ("check", "secret", "receive", "delete", "roster-put", "roster-list"):
+            with self.subTest(op=op):
+                request = {"machine": "desktop", "ids": ["h1"]} if op == "delete" else {"machine": "desktop"}
+                self.assertEqual(sl.run_queue([p, "--flag"], op, request), {})
+                with open(seen + ".argv") as f:
+                    self.assertEqual(f.read().split("\n")[:-1], ["--flag", op])
+                with open(seen + ".in") as f:
+                    self.assertEqual(json.loads(f.read()), request)
+
+    def test_limits(self):
+        self.assertEqual(sl.QUEUE_LIMITS, {"check": (40, 1 << 20), "secret": (40, 1 << 20), "receive": (40, 16 << 20),
+                                           "delete": (20, 1 << 20), "roster-put": (20, 1 << 20), "roster-list": (20, 1 << 20)})
+
+    def run_short(self, p, op="delete", request=None, cap=1 << 20):
+        with mock.patch.dict(sl.QUEUE_LIMITS, {op: (3.0, cap)}):  # time for a loaded machine to start the shell
+            started = time.monotonic()
+            try:
+                return sl.run_queue([p], op, request or {"machine": "desktop"})
+            finally:
+                self.assertLess(time.monotonic() - started, 8)
+
+    def test_qp2_slow_programs_are_killed_with_their_group(self):
+        pids = os.path.join(PROGRAMS, "pids")
+        cases = [("q-hang", 'echo $$ > "{}.a"; exec sleep 30'.format(pids), pids + ".a"),
+                 ("q-child", 'sleep 30 & echo $! > "{}.b"; exit 0'.format(pids), pids + ".b"),
+                 ("q-noread", 'echo $$ > "{}.c"; while :; do sleep 1; done'.format(pids), pids + ".c")]
+        for name, body, pidfile in cases:
+            with self.subTest(name=name):
+                threads = threading.active_count()
+                with self.assertRaises(sl.QueueFailed) as e:
+                    self.run_short(program(name, body))
+                self.assertEqual(e.exception.code, "timeout")
+                with open(pidfile) as f:
+                    self.assertTrue(gone(int(f.read())), name)
+                end = time.monotonic() + 3
+                while threading.active_count() > threads and time.monotonic() < end:
+                    time.sleep(0.05)
+                self.assertEqual(threading.active_count(), threads)
+        with self.assertRaises(sl.QueueFailed) as e:
+            self.run_short(program("q-flood", "exec yes"), cap=1 << 16)
+        self.assertEqual(e.exception.code, "tooLong")
+
+    def test_qp3_qp4_outputs(self):
+        out = os.path.join(PROGRAMS, "out")
+        p = program("q-cat", 'cat "{}"; exit "${{PA_TEST_RC:-0}}"'.format(out))
+        long_error = "E" * 65
+        cases = [(b"", 0, "badOutput"), (b"  \n", 0, "badOutput"), (b"not json", 0, "badOutput"), (b"[1]", 0, "badOutput"),
+                 (b'"x"', 0, "badOutput"), (b"3", 0, "badOutput"), (b"null", 0, "badOutput"), (b"{}{}", 0, "badOutput"),
+                 (b"{} x", 0, "badOutput"), (b'{"a": "\xff"}', 0, "badOutput"), (b'{"a": NaN}', 0, "badOutput"),
+                 (b"[" * 100000, 0, "badOutput"), (b'{"error": "Busy"}', 0, "Busy"), (b'{"error": 3}', 0, "badOutput"),
+                 (b'{"error": "ExpiredToken"}', 1, "ExpiredToken"), (b"", 1, "failed"), (b"junk", 1, "failed"),
+                 (b'{"error": "<!channel>"}', 1, "failed"), (b'{"error": "a\\nb"}', 1, "failed"),
+                 (json.dumps({"error": long_error}).encode(), 1, "failed"), (b'{"error": 3}', 1, "failed"),
+                 (b"{}", 3, "failed")]
+        for data, rc, code in cases:
+            with self.subTest(data=data[:30], rc=rc):
+                with open(out, "wb") as f:
+                    f.write(data)
+                with mock.patch.dict(os.environ, {"PA_TEST_RC": str(rc)}):
+                    with self.assertRaises(sl.QueueFailed) as e:
+                        sl.run_queue([p], "check", {"machine": "desktop"})
+                self.assertEqual(e.exception.code, code)
+        with open(out, "wb") as f:
+            f.write(b' {"machine": "desktop", "sender": "x"}\n')
+        self.assertEqual(sl.run_queue([p], "check", {"machine": "desktop"}), {"machine": "desktop", "sender": "x"})
+
+    def test_qp4_signal_and_stderr(self):
+        with self.assertRaises(sl.QueueFailed) as e:
+            sl.run_queue([program("q-kill", "kill -9 $$")], "check", {"machine": "desktop"})
+        self.assertEqual(e.exception.code, "failed")
+        noisy = program("q-noisy", "head -c 1048576 /dev/zero >&2; echo {} >&2; echo '{{}}'".format(BOT_TOKEN))
+        self.assertEqual(sl.run_queue([noisy], "check", {"machine": "desktop"}), {})
+        loud = program("q-loud", "echo {} >&2; echo '{{\"error\": \"Denied\"}}'; exit 1".format(BOT_TOKEN))
+        with self.assertRaises(sl.QueueFailed) as e:
+            sl.run_queue([loud], "check", {"machine": "desktop"})
+        self.assertEqual((str(e.exception), repr(e.exception.args)), ("Denied", "('Denied',)"))
+        with self.assertRaises(sl.QueueFailed) as e:
+            sl.run_queue(None, "check", {"machine": "desktop"})
+        self.assertEqual(e.exception.code, "missing")
+        with self.assertRaises(sl.QueueFailed) as e:
+            sl.run_queue([os.path.join(PROGRAMS, "q-nothing-here")], "check", {"machine": "desktop"})
+        self.assertEqual(e.exception.code, "missing")
+
+
+SAMPLE = os.path.join(HERE, "samples", "queue-program.json")
+
+
+class Sample(Base):
+    """V21: the contract's sample, shared byte for byte with the profile that ships a queue program."""
+
+    def test_v21_each_sample_response_passes_its_check(self):
+        with open(SAMPLE) as f:
+            s = json.load(f)
+        self.assertEqual(sorted(s), sorted(list(sl.QUEUE_LIMITS) + ["failure"]))
+        for op in sl.QUEUE_LIMITS:
+            self.assertEqual(s[op]["request"]["machine"], "desktop", op)
+        self.assertEqual(sl.check_reply(s["check"]["response"]), ("desktop", s["check"]["response"]["sender"]))
+        self.assertIsNotNone(sl.bot_tokens(s["secret"]["response"], NOW)["rotated"])
+        self.assertEqual(len(sl.receive_reply(s["receive"]["response"])), 1)
+        self.assertEqual(len(sl.roster_list_reply(s["roster-list"]["response"])), 1)
+        self.assertIsNotNone(sl.roster_of(s["roster-list"]["response"]["rosters"][0], NOW))
+        self.assertEqual(s["receive"]["request"]["wait"], 20)
+        self.assertEqual(s["delete"]["request"]["ids"], [s["receive"]["response"]["messages"][0]["id"]])
+        self.assertEqual(json.loads(s["roster-put"]["request"]["roster"])["machine"], "desktop")
+        lst = sl.Listener(dict(qconfig(), queue={"sender": s["check"]["response"]["sender"]}), {"bot": BOT_TOKEN},
+                          api=Api(Clock()), queue=lambda op, r: s["receive"]["response"],
+                          state={"dm": DM, "highWater": {}, "seen": [], "cards": {}})
+        self.assertEqual(sl.QueueSource(lst).recv(), ("text", s["receive"]["response"]["messages"][0]["body"]))
+        for op in ("delete", "roster-put"):
+            self.assertEqual(s[op]["response"], {})
+        out = os.path.join(PROGRAMS, "sample-out")
+        p = program("q-sample", 'cat "{}"; exit {}'.format(out, s["failure"]["exit"]))
+        with open(out, "w") as f:
+            json.dump(s["failure"]["response"], f)
+        with self.assertRaises(sl.QueueFailed) as e:
+            sl.run_queue([p], "receive", s["receive"]["request"])
+        self.assertEqual(e.exception.code, s["failure"]["response"]["error"])
+
+
+# ---- SH5, SH6, MH9, V7, V8: setup --queue and the switch from another workspace --------------------------------
+
+def tree(d):
+    """Every file under d with its bytes and mode: byte-identical checks."""
+    out = {}
+    for top, _dirs, files in os.walk(d):
+        for n in files:
+            p = os.path.join(top, n)
+            with open(p, "rb") as f:
+                out[os.path.relpath(p, d)] = (f.read(), stat.S_IMODE(os.stat(p).st_mode))
+    return out
+
+
+GOOD = ["desktop", OWNER]
+
+
+class SetupQueue(Base):
+    def setUp(self):
+        super().setUp()
+        self.clock = Clock()
+        self.prog = Program(self.clock)
+        self.api_calls = []
+        sl.ensure_folder()
+        sl.write_private(sl.path("config.json"), dict(CONFIG, aliases={"p": SPACE}, channels={SPACE: "C0CHAN0001"}))
+        sl.write_private(sl.path("state.json"), {"dm": DM, "cards": {SPACE + "/d-1": {"channel": DM, "ts": "1.1", "sha": "x"}}})
+        sl.write_tokens(APP_TOKEN, BOT_TOKEN)
+        sl.write_private(sl.path("queue.json"), {"v": 1, "machine": "desktop", "the program's": "own"})
+
+    def api(self, method, token, body=None, timeout=None):
+        self.api_calls.append((method, token))
+        return {"ok": True, "team_id": self.team, "enterprise_id": ENT, "user": "herdr-me"}
+
+    team = TEAM
+
+    def run_setup(self, answers):
+        out, asks = [], list(answers)
+        with mock.patch.object(sl.time, "time", lambda: NOW):
+            code = sl.cmd_setup_queue(ask=lambda q: asks.pop(0), queue=self.prog, api=self.api, out=out.append,
+                                      fqdn=lambda: "Box.Example")
+        return code, out
+
+    def refused(self, index, values):
+        before = tree(sl.folder())
+        for v in values:
+            with self.subTest(index=index, value=v):
+                answers = list(GOOD)
+                answers[index] = v
+                code, out = self.run_setup(answers)
+                self.assertEqual(code, 1)
+                self.assertTrue(out[-1].startswith("Refused: ") and out[-1].endswith("Nothing was saved."), out)
+        self.assertEqual(tree(sl.folder()), before)
+        self.assertEqual((self.prog.calls, self.api_calls), ([], []))
+
+    def test_mh9_machine_names(self):
+        self.refused(0, ["Desktop", "mac.local", "../m", "m/x", "-m", "--help", "", "m" * 17, "\uff4dac", "desk top",
+                         "d\u0435sktop"])
+
+    def test_sh5_member_ids(self):
+        self.refused(1, ["u0123abcd", "<@U0123ABCD>", "C0123ABCD", "", "-x", "--help", "\uff350123ABCD", "U012345"])
+
+    def test_ok_writes_the_queue_config_same_team_no_move(self):
+        queue_json = tree(sl.folder())["queue.json"]
+        code, out = self.run_setup([" desktop ", OWNER])
+        self.assertEqual((code, out), (0, ["ok"]))
+        c = sl.read_config()
+        self.assertEqual((c["transport"], c["machine"], c["queue"], c["host"], c["team"], c["user"]),
+                         ("queue", "desktop", {"sender": SENDER_ID}, "box.example", TEAM, OWNER))
+        self.assertEqual((c["aliases"], c["channels"]), ({"p": SPACE}, {SPACE: "C0CHAN0001"}))
+        self.assertFalse([n for n in os.listdir(sl.folder()) if n.startswith("prev-")])
+        self.assertEqual(self.api_calls, [("auth.test", BOT_TOKEN)])
+        self.assertEqual(self.prog.calls, [("check", {"machine": "desktop"}), ("secret", {"machine": "desktop"}),
+                                           ("roster-list", {"machine": "desktop"})])
+        self.assertEqual(tree(sl.folder())["queue.json"], queue_json)
+        self.assertNotIn("TEST", json.dumps(self.prog.calls) + " ".join(out))
+        code, out = self.run_setup(["mac ", OWNER])
+        self.assertEqual(code, 1)  # the program is set up for desktop
+
+    def test_mh5_a_program_set_up_for_another_machine(self):
+        for there in ("mac", "desktop2", "<!here>"):
+            with self.subTest(there=there):
+                self.prog.machine, self.prog.calls = there, []
+                before = tree(sl.folder())
+                code, out = self.run_setup(GOOD)
+                self.assertEqual(code, 1)
+                self.assertTrue(out[0].startswith("Refused: the queue program is set up for "), out)
+                self.assertIn("; run its setup for this machine.", out[0])
+                self.assertEqual(self.prog.ops(), ["check"])
+                self.assertEqual((tree(sl.folder()), self.api_calls), (before, []))
+
+    def test_qp3_check_senders(self):
+        for sender in ("", "a b", "<!channel>", "s" * 257, "-x", 3, None):
+            with self.subTest(sender=sender):
+                self.prog.replies["check"] = {"machine": "desktop", "sender": sender}
+                before = tree(sl.folder())
+                code, out = self.run_setup(GOOD)
+                self.assertEqual(code, 1)
+                self.assertIn("sender", out[0])
+                self.assertEqual(tree(sl.folder()), before)
+        self.prog.replies["check"] = {"machine": "desktop", "sender": "s" * 256}
+        self.assertEqual(self.run_setup(GOOD)[0], 0)
+
+    def test_qp3_bh1_a_bad_token(self):
+        for token in (None, 3, APP_TOKEN, "xoxb-", "xoxb-" + "a" * 301, BOT_TOKEN + "\n"):
+            with self.subTest(token=str(token)[:20]):
+                self.prog.secret = {"token": token, "created": NOW}
+                before = tree(sl.folder())
+                code, out = self.run_setup(GOOD)
+                self.assertEqual(code, 1)
+                self.assertNotIn("TEST", out[0])
+                self.assertNotIn("aaaa", out[0])
+                self.assertEqual((tree(sl.folder()), self.api_calls), (before, []))
+
+    def test_mh9_name_used_by_another_host(self):
+        roster = {"v": 1, "machine": "desktop", "host": "other.example", "agents": []}
+        self.prog.rosters["desktop"] = (json.dumps(roster), NOW - 3600)
+        before = tree(sl.folder())
+        code, out = self.run_setup(GOOD)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, ["Refused: desktop is used by other.example; pick another name. Nothing was saved."])
+        self.assertEqual(tree(sl.folder()), before)
+        self.prog.rosters["desktop"] = (json.dumps(roster), NOW - 15 * 86400)
+        self.assertEqual(self.run_setup(GOOD)[0], 0)
+        self.prog.rosters["desktop"] = (json.dumps(dict(roster, host="box.example")), NOW - 3600)
+        self.assertEqual(self.run_setup(GOOD)[0], 0)
+
+    def test_failing_steps_say_the_code_only(self):
+        for op, word in (("check", "the queue program's check"), ("secret", "the bot token"), ("roster-list", "the rosters")):
+            self.prog.fail = {op: "AccessDenied"}
+            before = tree(sl.folder())
+            code, out = self.run_setup(GOOD)
+            self.assertEqual((code, out), (1, ["Refused: {}: the queue program said AccessDenied. Nothing was saved.".format(word)]))
+            self.assertEqual(tree(sl.folder()), before)
+        self.prog.fail = {}
+        self.prog.replies["roster-list"] = {"rosters": "x"}
+        self.assertEqual(self.run_setup(GOOD)[1], ["Refused: the rosters: the queue program said badOutput. Nothing was saved."])
+
+    def test_v8_sh6_team_change_moves_the_files(self):
+        old = tree(sl.folder())
+        self.team = "T0NEWTEAM"
+        fixed, real = time.gmtime(NOW), time.gmtime
+        os.mkdir(sl.path("prev-{}-{}".format(TEAM, time.strftime("%Y%m%dT%H%M%SZ", fixed))), 0o700)
+        with mock.patch.object(sl.time, "gmtime", lambda *a: fixed if not a or a[0] is None else real(*a)):
+            code, out = self.run_setup(GOOD)
+        self.assertEqual(code, 0, out)
+        prev = sorted(n for n in os.listdir(sl.folder()) if n.startswith("prev-"))
+        self.assertEqual(len(prev), 2)
+        moved = sl.path(prev[-1])
+        self.assertEqual(stat.S_IMODE(os.stat(moved).st_mode), 0o700)
+        self.assertEqual(sorted(os.listdir(moved)), ["config.json", "state.json", "tokens.json"])
+        for n in os.listdir(moved):
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(moved, n)).st_mode), 0o600)
+        self.assertEqual(tree(moved)["tokens.json"], old["tokens.json"])
+        self.assertEqual(os.listdir(sl.path(prev[0])), [])  # the one that existed is not written over
+        self.assertEqual(tree(sl.folder())["queue.json"], old["queue.json"])  # the program's file stays where it is
+        c = sl.read_config()
+        self.assertEqual((c["team"], c["aliases"], c["channels"]), ("T0NEWTEAM", {"p": SPACE}, {}))
+        self.assertFalse(os.path.exists(sl.path("state.json")))
+        self.assertFalse(os.path.exists(sl.path("tokens.json")))
+        self.assertEqual(sl.read_state()["cards"], {})
+
+    def test_v8_next_run_posts_every_open_card_once(self):
+        self.team = "T0NEWTEAM"
+        self.run_setup(GOOD)
+        make_space(cards=[card(), card("d-2")])
+        clock = Clock()
+        api = Api(clock)
+        with mock.patch.object(pa_phone, "call_hc", Hc()):
+            lst = sl.Listener(sl.read_config(), {"bot": BOT_TOKEN}, api=api, now=clock.now, mono=clock.mono,
+                              sleep=clock.sleep, push_tool=Push(), queue=self.prog, state=dict(sl.read_state(), dm=DM))
+            lst.scan_cards()
+            lst.scan_cards()
+        self.assertEqual(sorted(t.split(" ·")[0] for t in api.posts()), ["Card d-1", "Card d-2"])
+
+    def test_sh6_socket_setup_moves_too_and_a_link_is_refused(self):
+        out, asks, secs = [], ["y", OWNER], [APP_TOKEN, BOT_TOKEN]
+        code = sl.cmd_setup(ask=lambda q: asks.pop(0), secret=lambda q: secs.pop(0), out=out.append, fqdn=lambda: "box.example",
+                            api=lambda m, t, b=None: {"ok": True, "team_id": "T0NEWTEAM", "user": "x"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([n for n in os.listdir(sl.folder()) if n.startswith("prev-")]), 1)
+        self.assertTrue(os.path.exists(sl.path("queue.json")))
+        shutil.rmtree(sl.folder())
+        target = os.path.join(TMP, "elsewhere-slack")
+        os.makedirs(target, 0o700, exist_ok=True)
+        os.symlink(target, sl.folder())
+        try:
+            with self.assertRaises(sl.Refused):
+                self.run_setup(GOOD)
+            self.assertEqual(os.listdir(target), [])
+        finally:
+            os.unlink(sl.folder())
+
+
+class QueueStatus(QueueLive):
+    def test_r11_status_lines(self):
+        s = dict(self.lst.status, relaySeen=NOW - 30 * 60, lastQueued=NOW - 60, queueError="ExpiredToken", senderRefused=3,
+                 rosters=[{"machine": "mac", "host": "mac.example", "modified": NOW - 12 * 60}], rosterError="AccessDenied",
+                 rosterClash="other.example")
+        sl.write_private(sl.path("status.json"), s)
+        with mock.patch.object(sl, "listener_running", lambda: True):
+            lines = sl.status_lines(now=NOW)
+        text = "\n".join(lines)
+        hm = lambda t: time.strftime("%H:%MZ", time.gmtime(t))  # noqa: E731
+        for want in ("transport: queue, machine desktop, the primary", "relay seen {}, relay silent since {}".format(
+                hm(NOW - 1800), hm(NOW - 1800)), "last queued " + hm(NOW - 60), "last queue error: ExpiredToken",
+                "refused by the sender check: 3", "mac (host mac.example): not seen since " + hm(NOW - 720),
+                "last roster error: AccessDenied", "other.example also writes roster desktop"):
+            self.assertIn(want, text)
+
+
+class Numbers(QueueLive):
+    """R24: a number from the queue program (or the relay through it) that no float holds, or NaN or Infinity, is
+    refused as a bad value is, never raised."""
+    HUGE = (10 ** 400, -10 ** 400, float("nan"), float("inf"), float("-inf"))
+
+    def test_r24_created(self):
+        for created in self.HUGE:
+            with self.subTest(created=str(created)[:12]):
+                self.assertEqual(sl.bot_tokens({"token": BOT_TOKEN, "created": created}, NOW), {"bot": BOT_TOKEN, "rotated": None})
+        self.assertEqual(len(log_lines("rotation-date")), len(self.HUGE))
+
+    def test_r24_created_from_the_program(self):
+        self.prog.secret = {"token": BOT_TOKEN, "created": 10 ** 400}
+        self.assertEqual(sl.queue_tokens(qconfig(), self.prog, lambda s: self.fail("slept")), {"bot": BOT_TOKEN, "rotated": None})
+
+    def test_r24_roster_modified(self):
+        good = {"v": 1, "machine": "mac", "host": "mac.example", "agents": []}
+        entries = [{"name": "mac", "value": json.dumps(good), "modified": m} for m in self.HUGE]
+        for e in entries:
+            with self.subTest(modified=str(e["modified"])[:12]):
+                self.assertIsNone(sl.roster_of(e, NOW))
+        ok = dict(good, machine="box")
+        self.lst.read_rosters(entries + [{"name": "box", "value": json.dumps(ok), "modified": NOW}])
+        self.assertEqual(sorted(self.lst.others()), ["box"])  # only the bad entries are left out
+
+    def test_r24_sent(self):
+        for k, sent in enumerate((10 ** 400, 2 ** 64)):
+            with self.subTest(sent=str(sent)[:12]):
+                self.lst.status["lastQueued"] = None
+                self.prog.messages = [dict(queue_message(json.dumps(self.envelope("Proj: hi {}".format(k))), mid="s{}".format(k)),
+                                           sent=sent)]
+                self.pump()
+                self.assertIsNone(self.lst.status["lastQueued"])
+                self.assertIn("s{}".format(k), self.prog.deleted)
+        self.assertEqual(len(self.hc.sends()), 2)
+
+    def test_r24_relay_hello_at(self):
+        for at in self.HUGE:
+            with self.subTest(at=str(at)[:12]):
+                self.lst.status["relaySeen"] = None
+                self.prog.messages = [queue_message(json.dumps({"type": "relay_hello", "at": at}))]
+                self.pump()
+                self.assertIsNone(self.lst.status["relaySeen"])
+
+    def test_r24_status_lines(self):
+        for v in (10 ** 400, float("nan")):
+            s = dict(self.lst.status, relaySeen=v, lastQueued=v, senderRefused=v, rosterLeftOut=v,
+                     rosters=[{"machine": "mac", "host": "mac.example", "modified": v}])
+            sl.write_private(sl.path("status.json"), s)
+            with mock.patch.object(sl, "listener_running", lambda: True):
+                text = "\n".join(sl.status_lines(now=NOW))
+            for word in ("relay seen", "last queued", "refused by the sender", "mac (host", "left out"):
+                self.assertNotIn(word, text)
+
+
+# ---- the two-machine fixture: desktop and mac, each its own agents, program, Slack recorder and state ----------
+
+MAC_SPACE = SPACE2
+
+
+class Two(Base):
+    """Two listeners fed the same queue items. desktop holds space SPACE (agent Proj, terminal t9); mac holds SPACE2
+    (agent MacAgent, terminal t8). Their roster store is shared; each counts its own Slack calls; hc sends are counted
+    by terminal (t9: desktop delivered, t8: mac)."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = Clock()
+        self.hc = Hc()
+        p = mock.patch.object(pa_phone, "call_hc", self.hc)
+        p.start()
+        self.addCleanup(p.stop)
+        self.n = 0
+        self.d1 = make_space(SPACE, name="Proj", terminal="t9", cards=[card()])
+        self.d2 = make_space(MAC_SPACE, name="MacAgent", terminal="t8", cards=[card("d-9")])
+        self.rosters = {}
+        sl.write_private(sl.path("config.json"), qconfig())
+        self.m = {}
+        for name, space, host in (("desktop", SPACE, "box.example"), ("mac", MAC_SPACE, "mac.example")):
+            self.m[name] = self.machine(name, space, host)
+        self.sync()
+
+    def machine(self, name, space, host, aliases=None, channels=None):
+        api, prog, push = Api(self.clock), Program(self.clock, self.rosters, name), Push()
+        api.n = 500 * len(self.m)  # each machine's posts get their own ts, as Slack's do
+        config = dict(qconfig(name, host), aliases=aliases or {}, channels=channels or {})
+        lst = sl.Listener(config, {"bot": BOT_TOKEN, "rotated": None}, api=api, now=self.clock.now, mono=self.clock.mono,
+                          sleep=self.clock.sleep, push_tool=push, queue=prog,
+                          state={"dm": DM, "highWater": {}, "seen": [], "cards": {}})
+        real_rows, real_spaces = lst.rows, lst.spaces
+        lst.rows = lambda: [r for r in real_rows() if r["space"] == space]
+        lst.spaces = lambda: [s for s in real_spaces() if s[0] == space]
+        lst.t_api, lst.t_prog, lst.t_push = api, prog, push
+        return lst
+
+    def sync(self, *names):
+        """Each machine writes its roster, then each reads every roster."""
+        names = names or tuple(self.m)
+        for step in ("write", "read"):
+            for n in names:
+                lst = self.m[n]
+                lst.roster_check_at = None
+                if step == "write":
+                    lst.roster_write_at, lst.roster_read_at = None, self.clock.m + 10 ** 6
+                else:
+                    lst.roster_write_at, lst.roster_read_at = self.clock.m + 10 ** 6, None
+                lst.roster_due()
+
+    def age(self, name, seconds):
+        """name's roster written seconds ago (the store's modified time)."""
+        value, _t = self.rosters[name]
+        self.rosters[name] = (value, self.clock.t - seconds)
+
+    def envelope(self, text, user=OWNER, channel=DM, channel_type="im", ts=None, **event):
+        self.n += 1
+        self.clock.t += 1
+        ev = {"type": "message", "channel_type": channel_type, "channel": channel, "user": user,
+              "ts": ts or "{:.6f}".format(self.clock.t), "text": text}
+        ev.update(event)
+        return {"envelope_id": "env-{}".format(self.n), "type": "events_api", "payload": {
+            "type": "event_callback", "team_id": TEAM, "enterprise_id": ENT, "event_id": "Ev{:06d}".format(self.n), "event": ev}}
+
+    def both(self, env, only=None):
+        """env on every machine's queue path: first_look, then the worker. {machine: [posted texts]}."""
+        out = {}
+        for name in only or self.m:
+            lst = self.m[name]
+            before = len(lst.t_api.posts())
+            if lst.first_look(json.loads(json.dumps(env))):
+                lst.handle_item(json.loads(json.dumps(env)))
+            while not lst.events.empty():
+                lst.handle_item(lst.events.get_nowait())
+            out[name] = lst.t_api.posts()[before:]
+        return out
+
+    def dm(self, text, **kw):
+        return self.both(self.envelope(text, **kw))
+
+    def sends(self, terminal):
+        return [c for c in self.hc.sends() if c[1] == terminal]
+
+    def actors(self, got):
+        return sorted(n for n, posts in got.items() if posts)
+
+
+class TwoMachines(Two):
+    def test_mh1_ownership(self):
+        self.assertEqual(self.m["desktop"].others().keys(), {"mac"})
+        got = self.dm("Proj: hi")
+        self.assertEqual((got["desktop"], got["mac"]), (["Sent to Proj."], []))
+        self.assertEqual((len(self.sends("t9")), len(self.sends("t8"))), (1, 0))
+        self.m["desktop"].config["aliases"] = {"pj": SPACE}
+        self.sync()
+        for text in ("pj: hi", "PROJ: hi"):
+            got = self.dm(text)
+            self.assertEqual(got["mac"], [], text)
+            self.assertEqual(got["desktop"], ["Sent to Proj."], text)
+        got = self.dm(" proj : hi")
+        self.assertEqual(self.actors(got), ["desktop"])
+        self.assertTrue(got["desktop"][0].startswith("Not delivered"))
+        got = self.dm("MacAgent: hi")
+        self.assertEqual((got["desktop"], got["mac"]), ([], ["Sent to MacAgent."]))
+        self.assertEqual(len(self.sends("t8")), 1)
+
+    def test_mh1_a_name_on_both_and_an_unknown_name(self):
+        self.m["mac"].config["aliases"] = {"proj": MAC_SPACE}
+        self.sync()
+        sends = len(self.hc.sends())
+        got = self.dm("proj: hi")
+        self.assertEqual(got, {"desktop": ["proj is on desktop and mac: rename one or change an alias."], "mac": []})
+        self.assertEqual(len(self.hc.sends()), sends)
+        got = self.dm("nosuch: hi")
+        self.assertEqual(self.actors(got), ["desktop"])
+        self.assertIn("no agent is named nosuch", got["desktop"][0])
+        self.assertIn("on mac: MacAgent", got["desktop"][0])
+
+    def test_mh2_commands(self):
+        got = self.dm("help")
+        self.assertEqual(self.actors(got), ["desktop"])
+        got = self.dm("agents")
+        self.assertEqual((got["desktop"][0].split("\n")[0], got["mac"][0].split("\n")[0]), ("desktop:", "mac:"))
+        got = self.dm("cards")
+        self.assertTrue(any(p.startswith("desktop: ") for p in got["desktop"]))
+        self.assertTrue(any(p.startswith("mac: ") for p in got["mac"]))
+        self.assertTrue(any(p.startswith("Card d-1") for p in got["desktop"]))
+        self.assertFalse(any(p.startswith("Card d-1") for p in got["mac"]))
+        for text, owner in (("card proj d-1", "desktop"), ("card macagent d-9", "mac"), ("cards macagent", "mac"),
+                            ("answer proj d-1 Alpha", "desktop"), ("other macagent d-9 mine", "mac"),
+                            ("unlink macagent", "mac"), ("alias pp proj", "desktop")):
+            got = self.dm(text)
+            self.assertEqual(self.actors(got), [owner], (text, got))
+
+    def test_mh2_link_already_linked_on_the_other_machine(self):
+        self.m["desktop"].config["channels"] = {SPACE: CH}
+        self.sync()
+        lst = self.m["mac"]
+        before = len(lst.t_api.calls)
+        got = self.dm("link macagent {}".format(CH))
+        self.assertEqual(got["mac"], ["Not linked: {} is linked to Proj on desktop; unlink it there first.".format(CH)])
+        self.assertEqual(got["desktop"], [])
+        self.assertFalse(any(b.get("channel") == CH for m, _t, b in lst.t_api.calls[before:]))
+
+    def test_mh3_clicks_on_the_other_machines_card(self):
+        for lst in self.m.values():
+            lst.scan_cards()
+        e = self.m["mac"].state["cards"][MAC_SPACE + "/d-9"]
+        self.assertNotIn(MAC_SPACE + "/d-9", self.m["desktop"].state["cards"])
+        env = click_env_for(e, "opt-0", self.clock.t)
+        got = self.both(env)
+        self.assertEqual(got["desktop"], [])
+        self.assertEqual(card_json("d-9", MAC_SPACE)["status"], "answered")
+        self.assertEqual(card_json("d-1", SPACE)["status"], "open")
+        old = click_env_for(self.m["desktop"].state["cards"][SPACE + "/d-1"], "opt-0", self.clock.t - 180, eid="old")
+        got = self.both(old)
+        self.assertEqual(got["mac"], [])
+        self.assertTrue(got["desktop"][0].startswith("Not acted on"))
+        nowhere = click_env_for({"channel": DM, "ts": "1797400000.000001", "sha": "0" * 64}, "opt-0", self.clock.t, eid="x")
+        self.assertEqual(self.both(nowhere), {"desktop": [], "mac": []})
+
+    def test_mh4_other_box_across_machines(self):
+        for lst in self.m.values():
+            lst.scan_cards()
+        e = self.m["mac"].state["cards"][MAC_SPACE + "/d-9"]
+        token = "a" * 32
+        self.both({"type": "relay_box", "token": token, "error": None,
+                   "envelope": click_env_for(e, "other", self.clock.t)})
+        self.assertIn(token, self.m["desktop"].foreign)
+        self.assertNotIn(token, self.m["desktop"].boxes)
+        self.assertIn(token, self.m["mac"].boxes)
+        got = self.both(submit_env(token))
+        self.assertEqual(got["desktop"], [])
+        self.assertEqual(card_json("d-9", MAC_SPACE)["status"], "answered")
+        got = self.both(submit_env("b" * 32))
+        self.assertEqual(got, {"desktop": ["The box expired; click Other again."], "mac": []})
+
+    def test_mh4_mac_restarted_between_box_and_submit(self):
+        for lst in self.m.values():
+            lst.scan_cards()
+        e = self.m["mac"].state["cards"][MAC_SPACE + "/d-9"]
+        token = "c" * 32
+        self.both({"type": "relay_box", "token": token, "error": None, "envelope": click_env_for(e, "other", self.clock.t)})
+        self.m["mac"].boxes.clear()  # a restart drops open boxes
+        self.m["desktop"].foreign.clear()
+        got = self.both(submit_env(token))
+        self.assertEqual(got, {"desktop": ["The box expired; click Other again."], "mac": []})
+
+    def test_mh6_rosters_ignored_whole_or_per_entry(self):
+        good = {"v": 1, "machine": "mac", "host": "mac.example", "agents": [{"name": "MacAgent", "aliases": [], "channel": None}]}
+        lst = self.m["desktop"]
+        t = self.clock.t
+        cases = [("mac", "not json", t), ("mac", "[1]", t), ("mac", json.dumps(dict(good, pad="x" * 4100)), t),
+                 ("mac", json.dumps(dict(good, v=2)), t), ("mac", json.dumps(dict(good, v=True)), t),
+                 ("mac", json.dumps(dict(good, machine="max")), t), ("mac", 3, t), ("mac", None, t)]
+        for bad in ("../desktop", "Mac", "mac/x", "m" * 17, "-m", "", 3, None):
+            cases.append((bad, json.dumps(dict(good, machine=bad)), t))
+        for modified in (MISSING, "x", True, None, t - 15 * 86400):
+            cases.append(("mac", json.dumps(good), modified))
+        for name, value, modified in cases:
+            with self.subTest(name=name, value=str(value)[:40], modified=modified):
+                entry = {"name": name, "value": value}
+                if modified is not MISSING:
+                    entry["modified"] = modified
+                lst.read_rosters([entry])
+                self.assertEqual(lst.others(), {})
+        self.assertEqual(len(log_lines("roster-ignored")), len(cases))
+        entries = [{"name": n, "aliases": [], "channel": None} for n in ("<!channel>", "a\nb", "a" * 65, "", "-x")]
+        entries += [{"name": "ok1", "aliases": [".."], "channel": None}, {"name": "ok2", "aliases": [], "channel": "C1"},
+                    {"name": "ok3", "aliases": [], "channel": "#x"}, {"name": "Keep", "aliases": ["kp"], "channel": "C0CHAN0009"}]
+        lst.read_rosters([{"name": "mac", "modified": self.clock.t, "value": json.dumps(dict(good, agents=entries))}])
+        self.assertEqual(lst.others()["mac"]["agents"], [{"name": "Keep", "aliases": ["kp"], "channel": "C0CHAN0009"}])
+
+    def test_qp3_roster_list_shapes(self):
+        lst = self.m["desktop"]
+        for reply in ({}, {"rosters": "x"}, {"rosters": [3]}, {"rosters": [{"name": "mac"}] * 17}):
+            with self.subTest(reply=str(reply)[:40]):
+                lst.t_prog.replies["roster-list"] = reply
+                lst.roster_check_at, lst.roster_read_at = None, None
+                lst.roster_due()
+                self.assertEqual(lst.status["rosterError"], "badOutput")
+                self.assertIn("mac", lst.others())  # the last good copy stays
+
+    def test_mh6_own_name_from_another_host_and_a_roster_claiming_every_name(self):
+        lst = self.m["desktop"]
+        clash = {"v": 1, "machine": "desktop", "host": "evil.example", "agents": [{"name": "Proj", "aliases": [], "channel": None}]}
+        greedy = {"v": 1, "machine": "mac", "host": "mac.example",
+                  "agents": [{"name": "Proj", "aliases": ["help", "nosuch"], "channel": None}]}
+        lst.read_rosters([{"name": "desktop", "value": json.dumps(clash), "modified": self.clock.t},
+                          {"name": "mac", "value": json.dumps(greedy), "modified": self.clock.t}])
+        self.assertEqual(lst.roster_clash, "evil.example")
+        got = self.both(self.envelope("agents"), only=["desktop"])
+        self.assertIn("evil.example also writes roster desktop", got["desktop"][0])
+        sends = len(self.hc.sends())
+        got = self.both(self.envelope("Proj: hi"), only=["desktop"])
+        self.assertEqual(got["desktop"], ["Proj is on desktop and mac: rename one or change an alias."])
+        self.assertEqual(len(self.hc.sends()), sends)
+        self.assertEqual(self.m["desktop"].t_push.calls, [])
+        named = {"v": 1, "machine": "mac", "host": "mac.example",
+                 "agents": [{"name": "<!here>", "aliases": [], "channel": None}, {"name": "Other", "aliases": [], "channel": None}]}
+        lst.read_rosters([{"name": "mac", "value": json.dumps(named), "modified": self.clock.t}])
+        self.assertEqual([a["name"] for a in lst.others()["mac"]["agents"]], ["Other"])
+        got = self.both(self.envelope("nosuch: hi"), only=["desktop"])
+        self.assertNotIn("<!here>", lst.t_api.bodies()[-1]["text"])
+
+    def test_mh7_down_and_asleep(self):
+        self.age("mac", 12 * 60)
+        self.sync("desktop")
+        got = self.both(self.envelope("MacAgent: hi"), only=["desktop"])
+        self.assertEqual(len(got["desktop"]), 1)
+        self.assertTrue(got["desktop"][0].startswith("MacAgent is on mac, not seen since "), got)
+        self.assertIn("if that is more than 10 min from now, it will tell you to resend.", got["desktop"][0])
+        self.assertEqual(self.both(self.envelope("MacAgent: again"), only=["desktop"]), {"desktop": []})
+        sent = self.envelope("MacAgent: queued")
+        self.clock.t += 9 * 60
+        self.assertEqual(self.both(sent, only=["mac"])["mac"], ["Sent to MacAgent."])
+        late = self.envelope("MacAgent: late")
+        self.clock.t += 11 * 60
+        got = self.both(late, only=["mac"])
+        self.assertTrue(got["mac"][0].startswith("Not delivered (sent "), got)
+
+    def test_mh7_channel_linked_on_the_sleeping_machine(self):
+        self.m["mac"].config["channels"] = {MAC_SPACE: CH}
+        self.sync()
+        self.age("mac", 12 * 60)
+        self.sync("desktop")
+        got = self.both(self.envelope("hello", channel=CH, channel_type="channel"), only=["desktop"])
+        self.assertEqual(len(got["desktop"]), 1)
+        self.assertEqual(self.m["desktop"].t_api.bodies()[-1]["channel"], CH)
+        self.assertEqual(self.both(self.envelope("again", channel=CH, channel_type="channel"), only=["desktop"]), {"desktop": []})
+        other = self.both(self.envelope("hello", user=OTHER_USER, channel=CH, channel_type="channel"), only=["desktop"])
+        self.assertEqual(other, {"desktop": []})
+
+    def test_mh8_primary(self):
+        self.assertTrue(self.m["desktop"].primary())
+        self.assertFalse(self.m["mac"].primary())
+        self.age("desktop", 12 * 60)
+        self.sync("mac")
+        self.assertTrue(self.m["mac"].primary())
+        got = self.both(self.envelope("help"), only=["mac"])
+        self.assertEqual(len(got["mac"]), 1)
+        lst = self.m["desktop"]
+        lst.t_prog.fail["roster-put"] = "AccessDenied"
+        lst.config["aliases"] = {"zz": SPACE}
+        self.sync("desktop")
+        self.assertEqual(lst.status["rosterError"], "AccessDenied")
+        self.assertTrue(lst.primary())
+
+    def test_mh8_an_ignored_roster_means_one_machine(self):
+        self.rosters["mac"] = ("not json", self.clock.t)
+        self.sync("desktop")
+        self.assertEqual(self.m["desktop"].others(), {})
+        got = self.both(self.envelope("agents"), only=["desktop"])
+        self.assertFalse(got["desktop"][0].startswith("desktop:"))
+
+    def test_r17_roster_written_and_capped(self):
+        value, _t = self.rosters["desktop"]
+        self.assertEqual(json.loads(value), {"v": 1, "machine": "desktop", "host": "box.example",
+                                             "agents": [{"name": "Proj", "aliases": [], "channel": None}]})
+        lst = self.m["desktop"]
+        put = [r for op, r in lst.t_prog.calls if op == "roster-put"][-1]
+        self.assertEqual(put, {"machine": "desktop", "roster": value})
+        many = [(SPACE, "agent-{:03d}-{}".format(k, "x" * 50), "/d") for k in range(80)]
+        lst.spaces = lambda: many
+        text, left = lst.roster()
+        self.assertLessEqual(len(text.encode()), 4096)
+        self.assertGreater(left, 0)
+        self.assertEqual(len(json.loads(text)["agents"]) + left, 80)
+
+    def test_v12_rosters_never_act(self):
+        greedy = {"v": 1, "machine": "mac", "host": "mac.example", "agents": [
+            {"name": "Proj", "aliases": ["help", "x"], "channel": CH}, {"name": "card", "aliases": [], "channel": None}]}
+        self.rosters["mac"] = (json.dumps(greedy), self.clock.t)
+        self.sync("desktop")
+        lst = self.m["desktop"]
+        lst.scan_cards()
+        before_cards = {k: dict(v) for k, v in lst.state["cards"].items()}
+        for text in ("Proj: hi", "x: hi", "answer proj d-1 Alpha"):
+            self.both(self.envelope(text), only=["desktop"])
+        self.assertEqual(self.sends("t9"), [])
+        self.assertEqual(lst.t_push.calls, [])
+        self.assertEqual(card_json("d-1")["status"], "open")
+        self.assertEqual(lst.state["cards"], before_cards)
+
+
+def click_env_for(e, action_id, at, eid=None, user=OWNER, team=TEAM):
+    value = e["sha"][:12] + (":" + action_id[4:] if action_id.startswith("opt-") else "")
+    p = {"type": "block_actions", "user": {"id": user, "team_id": team}, "team": {"id": team}, "enterprise": {"id": ENT},
+         "channel": {"id": e["channel"]}, "container": {"type": "message", "channel_id": e["channel"], "message_ts": e["ts"]},
+         "trigger_id": "trig", "actions": [{"type": "button", "action_id": action_id, "value": value,
+                                             "action_ts": "{:.6f}".format(at)}]}
+    return {"envelope_id": eid or "ienv-" + secrets_hex(), "type": "interactive", "payload": p}
+
+
+def submit_env(token, user=OWNER, words="mine", team=TEAM):
+    return {"envelope_id": "senv-" + secrets_hex(), "type": "interactive", "payload": {
+        "type": "view_submission", "user": {"id": user, "team_id": team}, "team": {"id": team}, "enterprise": {"id": ENT},
+        "view": {"callback_id": "pa-other", "private_metadata": token,
+                 "state": {"values": {"words": {"w": {"value": words}}}}}}}
+
+
+# ---- CH2, WH1..WH14: public channels; no one but the person can act ------------------------------------------
+
+class TwoThreads(Two):
+    """A reply in a DM thread: commands go by the command rules on both machines; other text to the machine that
+    keeps the thread, unless it names an agent only another machine has, which then delivers it. Exactly one acts."""
+
+    def macs_thread(self):
+        env = self.envelope("MacAgent: hi")
+        got = self.both(env)
+        self.assertEqual(self.actors(got), ["mac"])
+        ts = env["payload"]["event"]["ts"]
+        self.assertIn(ts, self.m["mac"].state["threads"])
+        self.assertNotIn(ts, self.m["desktop"].state["threads"])
+        return ts
+
+    def counts(self):
+        return len(self.sends("t9")), len(self.sends("t8"))
+
+    def test_help_and_commands_in_the_other_machines_thread(self):
+        ts = self.macs_thread()
+        for text, owner in (("help", "desktop"), ("card proj d-1", "desktop"),
+                            ("cards macagent", "mac"), ("card macagent d-9", "mac"), ("answer proj d-1 Alpha", "desktop"),
+                            ("other macagent d-9 mine", "mac"), ("link proj {}".format(CH), "desktop"),
+                            ("unlink proj", "desktop"), ("alias pp proj", "desktop")):
+            got = self.dm(text, thread_ts=ts)
+            self.assertEqual(self.actors(got), [owner], (text, got))
+        got = self.dm("agents", thread_ts=ts)
+        self.assertEqual(self.actors(got), ["desktop", "mac"])
+
+    def test_text_in_the_other_machines_thread_is_delivered_once(self):
+        ts = self.macs_thread()
+        for text, terminal in (("Proj: also this", "t9"), ("MacAgent: more", "t8"), ("nosuch: x", "t8"),
+                               ("plain words", "t8"), ("http://x.example/y", "t8")):
+            owner = "desktop" if terminal == "t9" else "mac"
+            before = self.counts()
+            got = self.dm(text, thread_ts=ts)
+            after = self.counts()
+            self.assertEqual(self.actors(got), [owner], (text, got))
+            self.assertEqual(sum(after) - sum(before), 1, text)
+            k = 0 if terminal == "t9" else 1
+            self.assertEqual(after[k] - before[k], 1, text)
+
+    def test_the_thread_stays_its_keepers_after_another_agent_is_named_in_it(self):
+        ts = self.macs_thread()
+        self.dm("Proj: also this", thread_ts=ts)
+        self.assertEqual(self.m["desktop"].thread_channel(SPACE, ts), DM)  # Proj may answer in the thread
+        before = self.counts()
+        got = self.dm("and more", thread_ts=ts)
+        self.assertEqual(self.actors(got), ["mac"])
+        self.assertEqual(self.counts(), (before[0], before[1] + 1))
+        got = self.dm("Proj: again", thread_ts=ts)
+        self.assertEqual(self.actors(got), ["desktop"])
+        self.assertEqual(self.counts(), (before[0] + 1, before[1] + 1))
+        self.m["desktop"].save_state()  # a restart reads the thread back as lent
+        self.m["desktop"].state = sl.read_state()
+        got = self.dm("still more", thread_ts=ts)
+        self.assertEqual(self.actors(got), ["mac"])
+
+    def test_a_name_on_both_machines_in_a_thread(self):
+        self.m["desktop"].config["aliases"] = {"macagent": SPACE}
+        self.sync()
+        ts = "{:.6f}".format(self.clock.t - 5)
+        self.m["mac"].keep_thread(ts, DM, MAC_SPACE, "")
+        before = self.counts()
+        got = self.dm("macagent: x", thread_ts=ts)
+        self.assertEqual(self.actors(got), ["mac"])
+        self.assertEqual(self.counts(), (before[0], before[1] + 1))
+
+    def test_a_thread_no_machine_keeps(self):
+        ts = "{:.6f}".format(self.clock.t - 5)
+        got = self.dm("Proj: hi", thread_ts=ts)
+        self.assertEqual(self.actors(got), ["desktop"])
+        got = self.dm("help", thread_ts=ts)
+        self.assertEqual(self.actors(got), ["desktop"])
+
+    def test_one_machine_keeps_its_thread_rule(self):
+        del self.m["mac"]
+        self.m["desktop"].rosters = {}
+        ts = "{:.6f}".format(self.clock.t - 5)
+        self.dm("Proj: hi", thread_ts=ts)
+        before = len(self.sends("t9"))
+        got = self.dm("Someone: words", thread_ts=ts)
+        self.assertEqual(got["desktop"], ["Sent to Proj."])
+        self.assertEqual(len(self.sends("t9")), before + 1)
+
+
+class PublicChannels(Two):
+    def setUp(self):
+        super().setUp()
+        self.m["desktop"].config["channels"] = {SPACE: CH}
+        self.sync()
+
+    def test_ch2(self):
+        got = self.both(self.envelope("hi there", channel=CH, channel_type="channel"))
+        self.assertEqual(self.actors(got), [])
+        self.assertEqual(len(self.sends("t9")), 1)
+        for kw in (dict(channel=CH2, channel_type="channel"), dict(channel=CH, channel_type="mpim"),
+                   dict(channel=CH, channel_type="im")):
+            sends = len(self.hc.sends())
+            self.assertEqual(self.both(self.envelope("hi", **kw)), {"desktop": [], "mac": []}, kw)
+            self.assertEqual(len(self.hc.sends()), sends, kw)
+        self.both(self.envelope("as a group", channel=CH, channel_type="group"))
+        self.assertEqual(len(self.sends("t9")), 2)
+        self.m["mac"].config["channels"] = {MAC_SPACE: CH}
+        self.sync()
+        sends = len(self.hc.sends())
+        self.assertEqual(self.both(self.envelope("hi", channel=CH, channel_type="channel")), {"desktop": [], "mac": []})
+        self.assertEqual(len(self.hc.sends()), sends)
+        got = self.both(self.envelope("agents"))
+        self.assertIn("channel <#{}> is linked on desktop and mac: unlink one".format(CH), got["desktop"][0])
+
+
+class NoOneButThePerson(Two):
+    """WH1..WH14 fed straight to both listeners (the relay's filter bypassed: the listener is the gate): zero Slack
+    calls, hc sends, card writes and push runs on either machine; the refusing check's log count goes up."""
+
+    def setUp(self):
+        super().setUp()
+        self.m["desktop"].config["channels"] = {SPACE: CH}
+        self.sync()
+        for lst in self.m.values():
+            lst.scan_cards()
+        self.card = self.m["desktop"].state["cards"][SPACE + "/d-1"]
+
+    def wh_cases(self):
+        bot = "<@B0BOT0001>"
+        msg = lambda text, **kw: self.envelope(text, **dict(dict(channel=CH, channel_type="channel"), **kw))  # noqa: E731
+        cases = []
+        for text in ("plain", "Proj: hi", "answer proj d-1 Alpha", bot + " hi", "<!channel> hi", "<@{}> hi".format(OWNER)):
+            cases.append(("WH1", msg(text, user=OTHER_USER, user_profile={"display_name": "the person"})))
+        cases.append(("WH2", msg("reply", user=OTHER_USER, thread_ts=self.card["ts"])))
+        cases.append(("WH2", msg("reply", user=OTHER_USER, subtype="thread_broadcast", thread_ts=self.card["ts"])))
+        cases.append(("WH3", msg(None, user=None, subtype="message_changed", message={"user": OTHER_USER, "text": "x"})))
+        cases.append(("WH3", msg(None, user=None, subtype="message_deleted", previous_message={"user": OWNER})))
+        cases.append(("WH4", msg(bot + " help", user=OTHER_USER, channel=CH2)))
+        cases.append(("WH5", self.envelope("Proj: hi", user=OTHER_USER, channel="D0OTHER01")))
+        cases.append(("WH5", self.envelope("help", user=OTHER_USER)))
+        for aid in ("opt-0", "other"):
+            cases.append(("WH6", click_env_for(self.card, aid, self.clock.t, user=OTHER_USER)))
+        cases.append(("WH7", submit_env("a" * 32, user=OTHER_USER)))
+        for kw in (dict(bot_id="B01", user=None), dict(bot_profile={"id": "B"}, user="U0BOTUSER1"),
+                   dict(subtype="bot_message", bot_id="B02", user=None),
+                   dict(subtype="bot_message", bot_id="B03", workflow_id="Wf1", user=None)):
+            cases.append(("WH8", msg("Proj: hi", **kw)))
+        cases.append(("WH8", self.envelope("Proj: hi", bot_id="B01", user=None)))
+        cases.append(("WH9", msg("Proj: hi", app_id="A0APP0001")))
+        cases.append(("WH9", self.envelope("Proj: hi", app_id="A0APP0001")))
+        cases.append(("WH10", msg("their channel", user=OTHER_USER, channel=CH2)))
+        cases.append(("WH10", msg("the person there", channel=CH2)))
+        other_team = self.envelope("Proj: hi", user="U0ORG00001")
+        other_team["payload"]["team_id"] = "T0OTHER1"
+        cases.append(("WH11", other_team))
+        cases.append(("WH11", click_env_for(self.card, "opt-0", self.clock.t, user="U0ORG00001", team="T0OTHER1")))
+        cases.append(("WH11", submit_env("a" * 32, user="U0ORG00001", team="T0OTHER1")))
+        cases.append(("WH13", {"envelope_id": "sc1", "type": "slash_commands", "payload": {"user_id": OTHER_USER}}))
+        for ptype in ("shortcut", "message_action", "block_suggestion", "view_closed"):
+            cases.append(("WH13", {"envelope_id": "x" + ptype, "type": "interactive", "payload": {
+                "type": ptype, "user": {"id": OTHER_USER}, "team": {"id": TEAM}}}))
+        cases.append(("WH13", msg(None, user=OTHER_USER, type="reaction_added")))
+        cases.append(("WH13", msg("joined", user=OTHER_USER, subtype="channel_join")))
+        cases.append(("WH14", click_env_for({"channel": CH, "ts": "1797400000.000001", "sha": self.card["sha"]}, "opt-0",
+                                            self.clock.t)))
+        return cases
+
+    def zero(self, case):
+        for name, lst in self.m.items():
+            self.assertEqual(lst.t_api.calls, [], (case, name))
+            self.assertEqual(lst.t_push.calls, [], (case, name))
+        self.assertEqual(self.hc.sends(), [], case)
+        self.assertEqual(card_json("d-1")["status"], "open", case)
+
+    def test_wh1_to_wh14(self):
+        for lst in self.m.values():
+            lst.t_api.calls.clear()
+        for case, env in self.wh_cases():
+            with self.subTest(case=case, env=json.dumps(env)[:100]):
+                drops = len(log_lines("dropped"))
+                self.both(env)
+                self.assertGreater(len(log_lines("dropped")), drops, case)
+                self.zero(case)
+        token = "a" * 32
+        self.both({"type": "relay_box", "token": token, "error": None, "envelope": click_env_for(self.card, "other", self.clock.t)})
+        self.both(submit_env(token, user=OTHER_USER))
+        self.both(submit_env(token))
+        self.assertEqual(card_json("d-1")["status"], "answered")  # the person's box still works after WH7
+
+    def test_wh12_replies_come_only_after_the_sender_checks(self):
+        """Every reply text of the queue transport is posted only for the person: the same texts' triggers from
+        another member post nothing (late message, edit, stale click, expired box, unknown agent, ambiguity, notice)."""
+        self.m["mac"].config["aliases"] = {"proj": MAC_SPACE}
+        self.sync()
+        self.age("mac", 12 * 60)
+        self.sync("desktop")
+        for lst in self.m.values():
+            lst.t_api.calls.clear()
+        old = "{:.6f}".format(self.clock.t - 11 * 60)
+        envs = [self.envelope("nosuch: hi", user=OTHER_USER), self.envelope("proj: hi", user=OTHER_USER),
+                self.envelope("MacAgent: hi", user=OTHER_USER), self.envelope("help", user=OTHER_USER, ts=old),
+                self.envelope(None, user=None, subtype="message_changed", message={"user": OTHER_USER}),
+                click_env_for(self.card, "opt-0", self.clock.t - 180, user=OTHER_USER), submit_env("f" * 32, user=OTHER_USER),
+                self.envelope("hello", user=OTHER_USER, channel=CH, channel_type="channel")]
+        for env in envs:
+            self.both(env)
+        self.zero("WH12")
+
+
+class V9Tokens(QueueLive):
+    def test_v9_no_token_in_requests_status_state_or_logs(self):
+        self.prog.messages = [queue_message(json.dumps(self.envelope("Proj: hi")))]
+        self.pump()
+        self.lst.roster_due()
+        self.lst.save_state()
+        self.lst.save_status()
+        text = json.dumps(self.prog.calls)
+        for name in ("status.json", "state.json", "listener.log", "config.json"):
+            if os.path.exists(sl.path(name)):
+                with open(sl.path(name)) as f:
+                    text += f.read()
+        self.assertNotIn("TEST", text)
+
+
+class SharedModule(unittest.TestCase):
+    def test_the_ws_module_imports_no_herdr_module_and_keeps_the_box_limit(self):
+        with open(os.path.join(TOOLS, "pa_slack_ws.py")) as f:
+            text = f.read()
+        self.assertIsNone(re.search(r"^\s*(import|from)\s+pa\b", text, re.M))
+        self.assertEqual(sl.pa_slack_ws.OTHER_MAX, pa.OTHER_MAX)
 
 
 if __name__ == "__main__":

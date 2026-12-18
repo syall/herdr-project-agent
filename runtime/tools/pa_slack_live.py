@@ -3,7 +3,8 @@
 on this machine. pa-slack-say: a Project Agent's message to the person there. Python standard library only (3.7+).
 
   pa-slack-live setup                    the person, in their own SSH login: tokens (no echo), member id; checks them
-  pa-slack-live start | stop             the person: the listener in a kept Herdr terminal named pa-slack-live
+  pa-slack-live setup --queue            the queue transport: this machine's name and the member id; checks the program
+  pa-slack-live start | stop            the person: the listener in a kept Herdr terminal named pa-slack-live
   pa-slack-live status                   running or stopped, connected since, last event, last error (anyone)
   pa-slack-live run                      the listener itself (what start runs)
   pa-slack-live alias <alias> --space ID a Project Agent names its own space for the DM
@@ -20,9 +21,26 @@ Other, and keeps the message in step with the card file. A click answers the car
 (pa.answer_card; push cards through pa-push-main, which accepts it as its parent). Tokens live in
 slack-live/tokens.json (mode 600, folder 700), read only by setup and run; they are never printed, logged, put in
 argv or in the environment. Every time shown is UTC.
+
+With "transport": "queue" (setup --queue), a relay elsewhere holds the Socket Mode connection and the envelopes come
+through this machine's queue, by way of the queue program the profile names; a message counts only when the program
+says the relay sent it. The bot token comes from the program into memory at each start. With two machines each
+listener writes a roster of its agents to the program's roster store and reads the others', so one machine answers.
+
+The queue program: the default profile's "slackQueue": {"argv": [<program on PATH, /absolute or ~/path>, <arg>...]},
+read at setup --queue and at each run start. It is run as argv + [<op>], nothing else in argv; stdin is one JSON
+request holding "machine" (this machine's name), then closed; stdout is one JSON object; stderr is read and dropped.
+It runs in a new session, killed with its group at the operation's limit (QUEUE_LIMITS). A failure is one code: the
+object's "error" when it fits CODE, else missing, timeout, tooLong, badOutput or failed. Operations:
+  check        -> {"machine": <the machine its queue is for>, "sender": <the relay's sender id>}
+  secret       -> {"token": <bot token>, "created": <UTC epoch seconds> | null}
+  receive      {"wait": 20} -> {"messages": [{"id", "sender": <id> | null, "sent": <UTC epoch ms> | null, "body"}, ...]}
+  delete       {"ids": [<id from receive>, ...]} (1 to 10) -> {}
+  roster-put   {"roster": <JSON text, at most 4096 bytes>} -> {}
+  roster-list  -> {"rosters": [{"name": <machine>, "value": <text>, "modified": <UTC epoch seconds>}, ...]} (0 to 16)
+Delivery is at least once: a message not deleted comes back after the queue's own hold, and is dropped by its ids.
 """
 import argparse
-import base64
 import fcntl
 import getpass
 import hashlib
@@ -32,26 +50,27 @@ import queue
 import random
 import re
 import secrets
+import shutil
+import signal
 import socket
-import ssl
 import stat
-import struct
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 
 sys.dont_write_bytecode = True  # keep tools/ free of caches
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import pa  # noqa: E402
 import pa_phone  # noqa: E402
 import pa_push  # noqa: E402
+import pa_slack_ws  # noqa: E402
+from pa_slack_ws import (API, IDLE, MAX_MESSAGE, SLACK_ERROR, WS_GUID, NoRedirect, WebSocket, WSError,  # noqa: E402,F401
+                         _open, box_view, call_api, connect_ws, encode_frame, error_code, escape, handshake, host_header,
+                         https_opener, tls_context)
 
+Events = queue.Queue  # Listener's own parameter named queue hides the module there
 NAME = "pa-slack-live"  # the command, and the listener's terminal name
-API = "https://slack.com/api/"
 MEMBER = re.compile(r"[UW][A-Z0-9]{8,11}", re.ASCII)
 TOKEN_BODY = re.compile(r"[A-Za-z0-9-]{10,300}", re.ASCII)
 PREFIX = {"app": "xapp-", "bot": "xoxb-"}
@@ -59,9 +78,9 @@ TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", re.ASCII)
 ALIAS = re.compile(r"[a-z][a-z0-9-]{1,31}", re.ASCII)
 DM_ID = re.compile(r"D[A-Z0-9]{2,20}", re.ASCII)
 CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{8,11}", re.ASCII)
-SLACK_ERROR = re.compile(r"[a-z_]{1,64}", re.ASCII)
 WORDS = ("help", "agents", "cards", "card", "answer", "other", "alias", "link", "unlink")
 CARD_WORDS = ("card", "answer", "other")
+NUMBER_MAX = 2 ** 53
 SHA12 = re.compile(r"[0-9a-f]{12}", re.ASCII)
 OPTION_ACTION = re.compile(r"opt-(0|[1-9][0-9]?)", re.ASCII)
 OPTION_VALUE = re.compile(r"([0-9a-f]{12}):(0|[1-9][0-9]?)", re.ASCII)
@@ -83,12 +102,30 @@ CODE_SETTLE = 60  # seconds a changed code id must stay the same before a reload
 CARDS_SHOWN = 5  # card messages one cards command posts
 THREADS_KEPT, QUOTE_MAX = 500, 300  # messages a thread reply can answer, and the characters of each kept
 POST_GAP = 1.1  # seconds between Slack writes
-IDLE = 120  # seconds with no frame before the connection is dropped
-MAX_MESSAGE = 1 << 20  # bytes of one WebSocket message
 ROTATE_DAYS, ROTATE_LIMIT = 80, 90
 EDIT_REPLY = 600  # seconds between replies to edits, per conversation
 OUTBOX_NAME = re.compile(r"\d+-(.+)-[0-9a-f]{8}\.json")  # <ns epoch>-<space>-<random>.json
-WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+# The queue transport: envelopes from the relay through this machine's queue, by way of the queue program
+MACHINE = re.compile(r"[a-z][a-z0-9-]{0,15}", re.ASCII)
+SENDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9+=,.@:_/-]{0,255}", re.ASCII)  # the relay's sender id, from check
+CODE = re.compile(r"[A-Za-z][A-Za-z0-9.]{0,63}", re.ASCII)  # a failure's code from the program
+QUEUE_ID = re.compile(r"[\x21-\x7e]{1,2048}")  # a message's id from receive
+QUEUE_LIMITS = {"check": (40, 1 << 20), "secret": (40, 1 << 20), "receive": (40, 16 << 20), "delete": (20, 1 << 20),
+                "roster-put": (20, 1 << 20), "roster-list": (20, 1 << 20)}  # op: (seconds, stdout bytes)
+BOX_TOKEN = re.compile(r"[0-9a-f]{32}", re.ASCII)
+ROSTER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)  # an agent name or alias in a roster
+ROSTER_CHANNEL = re.compile(r"[CG][A-Z0-9]{8,12}", re.ASCII)
+ROSTER_MAX = 4096  # bytes of one roster
+ROSTER_WRITE_EVERY, ROSTER_READ_EVERY = 300, 30  # seconds (monotonic)
+FRESH, ROSTER_KEPT = 660, 14 * 86400  # seconds since a roster's modified time: fresh; used at all
+ROSTERS_MAX = 16  # entries of one roster-list
+NOTICE_EVERY = 600  # seconds between not-seen notices per machine (monotonic)
+BODY_MAX = 256 * 1024  # bytes of one queue message's body
+QUEUE_TELL_AFTER, QUEUE_TELL_EVERY = 300, 6 * 3600  # seconds the queue fails before the DM, and between DMs (monotonic)
+FOREIGN_KEPT = 100  # Other-box tokens of the other machine's cards
+QUEUE_DOWN = ("Slack messages for {host} are waiting: this machine cannot read its queue ({code}). Sign in again on "
+              "{host} as your queue's README says. Messages wait in the queue; ones older than 10 minutes when they "
+              "arrive are not delivered, and you are asked to resend them.")
 
 
 class Refused(Exception):
@@ -232,7 +269,9 @@ def linked_channels(config, dm=None):
 
 
 def is_number(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    """A JSON number a float holds exactly: not a bool, NaN or Infinity, and within 2**53 (a JSON integer can be any
+    size; converting a larger one raises)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and -NUMBER_MAX <= v <= NUMBER_MAX
 
 
 def read_state():
@@ -256,6 +295,8 @@ def read_state():
     for ts, r in s["threads"].items() if isinstance(s.get("threads"), dict) else ():
         if parse_ts(ts) is not None and isinstance(r, dict) and all(isinstance(r.get(k), str) for k in ("channel", "space", "text")):
             threads[ts] = {k: r[k] for k in ("channel", "space", "text")}
+            if r.get("lent") is True:
+                threads[ts]["lent"] = True
     return {"dm": dm, "highWater": high, "seen": seen, "cards": cards,
             "threads": dict(list(threads.items())[-THREADS_KEPT:])}
 
@@ -273,227 +314,218 @@ def log(kind, detail=""):
         pass
 
 
-# ---- Slack's Web API (HTTPS, the token only in the Authorization header) -----------------------------------------
+# ---- the queue program (the queue transport): see the docstring --------------------------------------------------
 
-def tls_context():
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = True
-    ctx.verify_mode = ssl.CERT_REQUIRED
-    return ctx
+class QueueFailed(Exception):
+    """A call of the queue program failed; its only text is the code, never what the program printed."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A 3xx is returned as it is, never followed: urllib would send the Authorization header to the new place."""
+def queue_program(load=None):
+    """The argv of the queue program the default profile names, or None when it names none that can run. A path
+    holding / must be absolute or start with ~/ (a relative one would resolve against the caller's folder)."""
+    try:
+        p = (load or pa.load_profile)()
+    except (pa.Problem, OSError, ValueError):
+        return None
+    spec = p.get("slackQueue") if isinstance(p, dict) else None
+    argv = spec.get("argv") if isinstance(spec, dict) else None
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+        return None
+    if "/" in argv[0]:
+        exe = os.path.expanduser(argv[0]) if argv[0].startswith(("/", "~/")) else None
+    else:
+        exe = shutil.which(argv[0])
+    if not exe or not os.path.isfile(exe) or not os.access(exe, os.X_OK):
+        return None
+    return [exe] + argv[1:]
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+
+def program_runner(argv):
+    """(op, request) -> the program's response, for argv (None: every call fails with missing)."""
+    return lambda op, request: run_queue(argv, op, request)
+
+
+def no_constant(name):
+    raise ValueError(name)
+
+
+def parse_json(text):
+    """The JSON value in text, or None: NaN and Infinity refused, nesting too deep caught."""
+    try:
+        return json.loads(text, parse_constant=no_constant)
+    except (ValueError, RecursionError):
         return None
 
 
-def https_opener():
-    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=tls_context()), NoRedirect())
-
-
-def _open(req, timeout):
+def run_queue(argv, op, request):
+    """The response object of one run of the queue program, else QueueFailed with its code. stdout is kept up to
+    the op's cap; stderr is read and dropped (the program logs for itself); at the limit the whole process group is
+    killed, a child that keeps stdout open included."""
+    limit, cap = QUEUE_LIMITS[op]
+    if not argv:
+        raise QueueFailed("missing")
+    data = json.dumps(request).encode("utf-8")
     try:
-        with https_opener().open(req, timeout=timeout) as r:
-            return r.status, dict(r.headers), r.read(MAX_MESSAGE)
-    except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers or {}), e.read(MAX_MESSAGE)
+        p = subprocess.Popen(list(argv) + [op], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True)
+    except (OSError, ValueError):
+        raise QueueFailed("missing")
+    out, over = bytearray(), []
 
-
-OPENER = _open  # (request, timeout) -> (status, headers, body); the tests' seam
-
-
-def error_code(reply):
-    code = reply.get("error") if isinstance(reply, dict) else None
-    return code if isinstance(code, str) and SLACK_ERROR.fullmatch(code) else "unknown_error"
-
-
-def call_api(method, token, body=None, timeout=30):
-    """Slack's reply to POST <method> as a dict; {"ok": false, "error": ...} for HTTP errors, 429 (with
-    retry_after), a redirect (never followed) and any failure to get a reply (error "network")."""
-    req = urllib.request.Request(API + method, data=json.dumps(body or {}).encode("utf-8"), method="POST",
-                                 headers={"Authorization": "Bearer " + token,
-                                          "Content-Type": "application/json; charset=utf-8"})
-    try:
-        status, headers, raw = OPENER(req, timeout)
-    except Exception:  # noqa: BLE001 - OSError, http.client's errors, anything: Slack did not answer
-        return {"ok": False, "error": "network"}
-    if 300 <= status < 400:
-        return {"ok": False, "error": "redirect"}
-    if status == 429:
+    def kill():
         try:
-            wait = int({k.lower(): v for k, v in headers.items()}.get("retry-after"))
-        except (TypeError, ValueError):
-            wait = 30
-        return {"ok": False, "error": "ratelimited", "retry_after": max(1, min(wait, 3600))}
-    try:
-        reply = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, AttributeError):
-        return {"ok": False, "error": "bad_response"}
-    return reply if isinstance(reply, dict) else {"ok": False, "error": "bad_response"}
-
-
-# ---- the WebSocket client (RFC 6455, client side) ----------------------------------------------------------------
-
-class WSError(Exception):
-    pass
-
-
-def encode_frame(opcode, payload, mask=True, fin=True):
-    """One frame; a client's frames are masked."""
-    head = bytes([(0x80 if fin else 0) | opcode])
-    n, bit = len(payload), 0x80 if mask else 0
-    if n < 126:
-        head += bytes([bit | n])
-    elif n < 1 << 16:
-        head += bytes([bit | 126]) + struct.pack("!H", n)
-    else:
-        head += bytes([bit | 127]) + struct.pack("!Q", n)
-    if not mask:
-        return head + payload
-    key = os.urandom(4)
-    return head + key + bytes(b ^ key[i % 4] for i, b in enumerate(payload))
-
-
-class WebSocket:
-    """Text messages over a connected socket (TLS or a test's socketpair) after handshake()."""
-
-    def __init__(self, sock, buffered=b""):
-        self.sock, self.buf, self.send_lock = sock, buffered, threading.Lock()
-
-    def _read(self, n):
-        while len(self.buf) < n:
-            got = self.sock.recv(max(65536, n - len(self.buf)))
-            if not got:
-                raise WSError("the connection closed")
-            self.buf += got
-        out, self.buf = self.buf[:n], self.buf[n:]
-        return out
-
-    def send(self, opcode, payload):
-        with self.send_lock:
-            self.sock.sendall(encode_frame(opcode, payload))
-
-    def send_text(self, text):
-        self.send(0x1, text.encode("utf-8"))
-
-    def frame(self):
-        b0, b1 = self._read(2)
-        fin, opcode, n = bool(b0 & 0x80), b0 & 0x0F, b1 & 0x7F
-        if b0 & 0x70:
-            raise WSError("reserved bits set")
-        if b1 & 0x80:
-            raise WSError("a server frame is masked")
-        if n == 126:
-            n = struct.unpack("!H", self._read(2))[0]
-        elif n == 127:
-            n = struct.unpack("!Q", self._read(8))[0]
-        if opcode >= 0x8 and (n > 125 or not fin):
-            raise WSError("a control frame is too long or fragmented")
-        if n > MAX_MESSAGE:
-            raise WSError("a frame is larger than {} bytes".format(MAX_MESSAGE))
-        return fin, opcode, self._read(n)
-
-    def recv(self):
-        """("text", str) or ("close", code); pings are answered, pongs and binary messages skipped."""
-        parts, kind, size = [], None, 0
-        while True:
-            fin, opcode, data = self.frame()
-            if opcode == 0x9:
-                self.send(0xA, data)
-                continue
-            if opcode == 0xA:
-                continue
-            if opcode == 0x8:
-                code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 1005
-                try:
-                    self.send(0x8, data[:2])
-                except OSError:
-                    pass
-                return "close", code
-            if opcode in (0x1, 0x2):
-                if kind is not None:
-                    raise WSError("a new message began inside a fragmented one")
-                kind = opcode
-            elif opcode == 0x0:
-                if kind is None:
-                    raise WSError("a continuation frame with no message")
-            else:
-                raise WSError("unknown opcode {}".format(opcode))
-            size += len(data)
-            if size > MAX_MESSAGE:
-                raise WSError("a message is larger than {} bytes".format(MAX_MESSAGE))
-            parts.append(data)
-            if fin:
-                body, was = b"".join(parts), kind
-                parts, kind, size = [], None, 0
-                if was == 0x1:
-                    try:
-                        return "text", body.decode("utf-8")
-                    except UnicodeDecodeError:
-                        raise WSError("a text message is not UTF-8")
-
-    def close(self):
-        try:
-            self.send(0x8, struct.pack("!H", 1000))
-        except OSError:
-            pass
-        try:
-            self.sock.close()
+            os.killpg(p.pid, signal.SIGKILL)
         except OSError:
             pass
 
+    def read_out():
+        for chunk in iter(lambda: p.stdout.read1(65536), b""):
+            out.extend(chunk)
+            if len(out) > cap:
+                over.append(True)
+                kill()
+                return
 
-def handshake(sock, host, target, key=None):
-    """The opening handshake on a connected socket; returns the WebSocket. WSError when the reply is not 101 with
-    the right Sec-WebSocket-Accept."""
-    key = key or base64.b64encode(os.urandom(16)).decode("ascii")
-    sock.sendall(("GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                  "Sec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n").format(target, host, key).encode("ascii"))
-    data = b""
-    while b"\r\n\r\n" not in data:
-        got = sock.recv(4096)
-        if not got:
-            raise WSError("the connection closed during the handshake")
-        data += got
-        if len(data) > 16384:
-            raise WSError("the handshake reply is too long")
-    head, rest = data.split(b"\r\n\r\n", 1)
-    lines = head.decode("latin-1").split("\r\n")
-    if not re.match(r"HTTP/1\.1 101\b", lines[0]):
-        raise WSError("the handshake was refused ({})".format(lines[0][:80]))
-    headers = {}
-    for line in lines[1:]:
-        k, _, v = line.partition(":")
-        headers[k.strip().lower()] = v.strip()
-    want = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
-    if headers.get("sec-websocket-accept") != want:
-        raise WSError("the handshake's Sec-WebSocket-Accept is wrong")
-    return WebSocket(sock, rest)
+    def drain():
+        while p.stderr.read1(65536):
+            pass
 
-
-def host_header(url):
-    """The handshake's Host: the host name, and the port when it is not 443."""
-    u = urllib.parse.urlsplit(url)
-    return u.hostname if u.port in (None, 443) else "{}:{}".format(u.hostname, u.port)
-
-
-def connect_ws(url):
-    """A WebSocket to Slack's wss:// URL: TLS with the certificate and host name checked."""
-    u = urllib.parse.urlsplit(url)
-    if u.scheme != "wss" or not u.hostname:
-        raise WSError("not a wss:// URL")
-    raw = socket.create_connection((u.hostname, u.port or 443), timeout=30)
-    sock = None
+    def feed():
+        try:
+            p.stdin.write(data)
+            p.stdin.close()
+        except OSError:
+            pass
+    threads = [threading.Thread(target=f, daemon=True) for f in (read_out, drain, feed)]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + limit
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    late = any(t.is_alive() for t in threads)
+    rc = None
+    if not late and not over:
+        try:
+            rc = p.wait(max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            late = True
+    if late or over:
+        kill()
+        p.wait()
+        for t in threads:
+            t.join(5)
+    for f in (p.stdin, p.stdout, p.stderr):
+        try:
+            f.close()
+        except OSError:
+            pass
+    if over:
+        raise QueueFailed("tooLong")
+    if late:
+        raise QueueFailed("timeout")
     try:
-        sock = tls_context().wrap_socket(raw, server_hostname=u.hostname)
-        ws = handshake(sock, host_header(url), (u.path or "/") + ("?" + u.query if u.query else ""))
-    except Exception:
-        (sock or raw).close()
-        raise
-    sock.settimeout(IDLE)
-    return ws
+        got = parse_json(bytes(out).decode("utf-8"))
+    except UnicodeDecodeError:
+        got = None
+    error = got.get("error") if isinstance(got, dict) else None
+    if isinstance(error, str) and CODE.fullmatch(error):
+        raise QueueFailed(error)
+    if rc != 0:
+        raise QueueFailed("failed")
+    if not isinstance(got, dict) or "error" in got:
+        raise QueueFailed("badOutput")
+    return got
+
+
+def check_reply(got):
+    """(machine, sender) of check's response; Refused when either is not as R24 says."""
+    machine, sender = got.get("machine"), got.get("sender")
+    if not isinstance(machine, str) or not isinstance(sender, str) or not SENDER.fullmatch(sender):
+        raise Refused("the queue program's sender must be a letter or digit and then up to 255 letters, digits or "
+                      "+ = , . @ : _ / -")
+    return machine, sender
+
+
+def bot_tokens(got, now):
+    """{"bot", "rotated"} from secret's response, the token kept only in memory; Refused (its value never quoted)
+    when it is not a bot token. A created time that is not a number after 0 and at most a day after now (this
+    machine's clock, UTC epoch) skips the rotation reminder, with one log line."""
+    token = got.get("token")
+    why = token_refusal("bot", token)
+    if why:
+        raise Refused("the queue program's bot token: " + why)
+    created = got.get("created", False)
+    at = created if is_number(created) and 0 < created <= now + 86400 else None
+    if at is None and created is not None:
+        log("rotation-date", "unreadable")
+    return {"bot": token, "rotated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)) if at else None}
+
+
+def receive_reply(got):
+    """receive's messages; badOutput unless a list of at most 10 objects with no id twice."""
+    messages = got.get("messages")
+    if not isinstance(messages, list) or len(messages) > 10 or not all(isinstance(m, dict) for m in messages):
+        raise QueueFailed("badOutput")
+    ids = [m["id"] for m in messages if isinstance(m.get("id"), str)]
+    if len(ids) != len(set(ids)):
+        raise QueueFailed("badOutput")
+    return messages
+
+
+def roster_list_reply(got):
+    """roster-list's entries; badOutput unless a list of at most ROSTERS_MAX objects."""
+    rosters = got.get("rosters")
+    if not isinstance(rosters, list) or len(rosters) > ROSTERS_MAX or not all(isinstance(r, dict) for r in rosters):
+        raise QueueFailed("badOutput")
+    return rosters
+
+
+def roster_of(entry, now):
+    """One roster-list entry as a roster {machine, host, modified, agents}, or None when any part is not as R17 says
+    (now: this machine's clock, UTC epoch, against the store's modified time). Agent entries that do not fit are
+    left out."""
+    m, value, at = entry.get("name"), entry.get("value"), entry.get("modified")
+    if not isinstance(m, str) or not MACHINE.fullmatch(m) or not isinstance(value, str) or not is_number(at) \
+            or now - at >= ROSTER_KEPT or len(value.encode("utf-8", "replace")) > ROSTER_MAX:
+        return None
+    r = parse_json(value)
+    if not isinstance(r, dict) or type(r.get("v")) is not int or r["v"] != 1 or r.get("machine") != m \
+            or not isinstance(r.get("host"), str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", r["host"], re.ASCII):
+        return None
+    agents = []
+    for a in r.get("agents") if isinstance(r.get("agents"), list) else []:
+        aliases = a.get("aliases") if isinstance(a, dict) else None
+        if isinstance(a, dict) and isinstance(a.get("name"), str) and ROSTER_NAME.fullmatch(a["name"]) \
+                and isinstance(aliases, list) and all(isinstance(x, str) and ROSTER_NAME.fullmatch(x) for x in aliases) \
+                and (a.get("channel") is None or isinstance(a["channel"], str) and ROSTER_CHANNEL.fullmatch(a["channel"])):
+            agents.append({"name": a["name"], "aliases": list(aliases), "channel": a.get("channel")})
+    return {"machine": m, "host": r["host"], "modified": at, "agents": agents}
+
+
+def switch_workspace(old, team):
+    """When team is not the saved workspace's: config.json, state.json and tokens.json move into
+    slack-live/prev-<old team>-<UTC stamp>/ (mode 700, never over a folder that exists). True when they moved."""
+    if not old.get("team") or old["team"] == team:
+        return False
+    was = old["team"] if re.fullmatch(r"T[A-Z0-9]{2,20}", old["team"], re.ASCII) else "unknown"
+    base = path("prev-{}-{}".format(was, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())))
+    d, n = base, 1
+    while True:
+        try:
+            os.mkdir(d, 0o700)
+            break
+        except FileExistsError:
+            n += 1
+            d = "{}-{}".format(base, n)
+    os.chmod(d, 0o700)
+    for name in ("config.json", "state.json", "tokens.json"):
+        if os.path.lexists(path(name)):
+            os.replace(path(name), os.path.join(d, name))
+    return True
 
 
 # ---- text from Slack (untrusted) ---------------------------------------------------------------------------------
@@ -528,10 +560,6 @@ def text_refusal(text, limit=TEXT_MAX):
     return None
 
 
-def escape(text):
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
 SLACK_BULLETS = ("\u2022", "\u25e6", "\u25aa")
 EM = "\u2003"  # Slack drops plain leading spaces; an em space keeps an item's indent
 
@@ -556,7 +584,7 @@ def parse_ts(value):
 
 def shown_time(epoch, now):
     """`14:05Z`, with the date when it is not today (UTC); `unknown time` when there is none."""
-    if not isinstance(epoch, (int, float)) or isinstance(epoch, bool):
+    if not is_number(epoch):
         return "unknown time"
     day = time.strftime("%Y-%m-%d", time.gmtime(epoch))
     clock = time.strftime("%H:%MZ", time.gmtime(epoch))
@@ -667,6 +695,81 @@ def import_check(folder):
         return False
 
 
+class QueueSource:
+    """The relay's envelopes from this machine's queue, in the shape read_loop reads (recv, send_text, close). A
+    message counts only when the program's sender for it equals the saved one exactly, checked before its body is
+    read; anything else is deleted unread. A message read_loop took is deleted on the next recv(), after its envelope
+    was handed over; one never handed over (an exec, a crash) comes back after the queue's hold."""
+
+    def __init__(self, lst):
+        self.lst, self.sender = lst, lst.config["queue"]["sender"]
+        self.buf, self.done = [], []  # [(id, body)] not yet returned; ids to delete
+        self.failing = self.told = None  # monotonic: since when the program fails; when the DM last said so
+
+    def call(self, op, **fields):
+        try:
+            got = self.lst.ask(op, **fields)
+            got = receive_reply(got) if op == "receive" else got
+        except QueueFailed as e:
+            now = self.lst.mono()
+            self.buf, self.lst.status["queueError"] = [], e.code  # not deleted: they come back
+            self.failing = now if self.failing is None else self.failing
+            if now - self.failing > QUEUE_TELL_AFTER and (self.told is None or now - self.told >= QUEUE_TELL_EVERY):
+                self.told = now
+                self.lst.events.put(("tell", None, QUEUE_DOWN.format(host=self.lst.config["host"], code=e.code)))
+            raise WSError("queue: " + e.code)
+        self.failing, self.lst.status["queueError"] = None, None
+        return got
+
+    def recv(self):
+        self.delete()
+        while not self.buf:
+            for m in self.call("receive", wait=20):
+                self.take(m)
+            if not self.buf:
+                self.delete()
+        mid, body = self.buf.pop(0)
+        self.done.append(mid)
+        return "text", body
+
+    def delete(self):
+        """One delete call per 10 ids, for what was handed over and what was refused since the last."""
+        while self.done:
+            ids, self.done = self.done[:10], self.done[10:]
+            self.call("delete", ids=ids)
+
+    def take(self, m):
+        mid = m.get("id")
+        if not isinstance(mid, str) or not QUEUE_ID.fullmatch(mid):
+            log("queue-skipped", "id")  # never deleted: it comes back after the queue's hold
+            return
+        if type(m.get("sender")) is not str or m["sender"] != self.sender:
+            self.lst.status["senderRefused"] += 1
+            return self.refuse(mid, "sender")
+        body = m.get("body")
+        try:
+            fits = isinstance(body, str) and len(body.encode("utf-8")) <= BODY_MAX
+        except UnicodeEncodeError:
+            fits = False
+        env = parse_json(body) if fits else None
+        if not isinstance(env, dict) or env.get("type") in ("hello", "disconnect"):
+            return self.refuse(mid, "body")
+        sent = m.get("sent")
+        if type(sent) is int and 0 <= sent <= NUMBER_MAX:
+            self.lst.status["lastQueued"] = sent / 1000.0
+        self.buf.append((mid, body))
+
+    def refuse(self, mid, why):
+        self.done.append(mid)
+        log("queue-refused", why)
+
+    def send_text(self, text):
+        pass  # the relay acknowledged it to Slack
+
+    def close(self):
+        pass
+
+
 class Listener:
     """Events in, posts out. api(method, token, body[, timeout]) is call_api; now is the wall clock (UTC epoch), mono
     the monotonic clock; push_tool(argv, timeout) runs pa-push-main with stdin /dev/null. Two threads: the reader
@@ -674,8 +777,17 @@ class Listener:
     envelope ids the reader reads."""
 
     def __init__(self, config, tokens, api=call_api, now=time.time, mono=time.monotonic, sleep=time.sleep,
-                 push_tool=None, state=None, execv=os.execv, imports=import_check, code=__file__):
+                 push_tool=None, state=None, execv=os.execv, imports=import_check, code=__file__, queue=None):
         self.config, self.tokens, self.api = config, tokens, api
+        self.queue = config.get("transport") == "queue"
+        # (op, request) -> response, QueueFailed(code): the queue program, on the queue transport
+        self.program = queue or (program_runner(queue_program()) if self.queue else None)
+        self.machine = config.get("machine") if self.queue else None
+        self.rosters, self.roster_clash = {}, None  # the other machines' rosters in use; this name written elsewhere
+        self.rosters_at = self.roster_read_at = self.roster_write_at = self.roster_check_at = None  # monotonic
+        self.roster_sent = None  # the roster text last written
+        self.noticed = {}  # (machine, conversation) -> monotonic: the last not-seen notice
+        self.foreign = {}  # Other-box token of the other machine's card -> monotonic, oldest first
         self.execv, self.imports = execv, imports
         self.code = os.path.realpath(code)
         self.code_files = code_set(code)  # fixed for the process: what a later install is compared with
@@ -702,10 +814,18 @@ class Listener:
         self.thread = None  # the thread of the message being answered (its first message's ts), else None
         self.event_ts = None  # the ts of the person's message being answered
         self.kept = False  # a thread was kept since state.json was last written
-        self.stop, self.events = threading.Event(), queue.Queue()
+        self.stop, self.events = threading.Event(), Events()
         self.intake = threading.Lock()  # the reader holds it from an ack until the envelope is queued or done
         self.status = {"pid": os.getpid(), "host": config.get("host"), "connectedSince": None, "lastEvent": None,
                        "lastError": None}
+        if self.queue:
+            self.status.update(transport="queue", machine=self.machine, primary=True, relaySeen=None, lastQueued=None,
+                               queueError=None, senderRefused=0, rosters=[], rosterError=None, rosterClash=None,
+                               rosterLeftOut=None)
+
+    def ask(self, op, **fields):
+        """The queue program's response to op for this machine; QueueFailed(code) when it fails."""
+        return self.program(op, dict(fields, machine=self.machine))
 
     # -- posting: every chat.postMessage and chat.update goes through call() --
 
@@ -768,23 +888,149 @@ class Listener:
         if self.kept:
             self.save_state()
 
-    def keep_thread(self, ts, channel, space, text):
-        """A message a thread reply may answer: one the listener posted for a space, or the person's own. Written to
-        state.json at the end of the pass (save_kept)."""
+    def keep_thread(self, ts, channel, space, text, lent=False):
+        """A message a thread reply may answer: one the listener posted for a space, or the person's own. lent: a
+        thread another machine may keep, kept here only so the agent can answer in it. Written to state.json at the
+        end of the pass (save_kept)."""
         threads = self.state["threads"]
         threads.pop(ts, None)
         threads[ts] = {"channel": channel, "space": space, "text": cut(one_line(text), QUOTE_MAX)}
+        if lent:
+            threads[ts]["lent"] = True
         for old in list(threads)[:-THREADS_KEPT]:
             del threads[old]
         self.kept = True
 
-    def thread_root(self):
-        """The kept first message of the thread being answered, when it is in this conversation; else None."""
+    def thread_root(self, owned=False):
+        """The kept first message of the thread being answered, when it is in this conversation (owned: and not
+        lent); else None."""
         r = self.state["threads"].get(self.thread) if self.thread else None
-        return r if r and r["channel"] == self.here else None
+        return r if r and r["channel"] == self.here and not (owned and r.get("lent")) else None
 
     def linked(self):
-        return linked_channels(self.config, self.state.get("dm"))[0]
+        """{space: channel} in use: a channel another machine's roster also names is used by neither."""
+        theirs = self.roster_channels()
+        return {s: ch for s, ch in linked_channels(self.config, self.state.get("dm"))[0].items() if ch not in theirs}
+
+    # -- two machines: rosters, the primary, who answers in the DM. A roster only silences or tells; it never
+    # delivers, answers a card or pushes. --
+
+    def others(self):
+        """{machine: roster} of the other machines' rosters in use; {} on the socket transport."""
+        return self.rosters if self.queue else {}
+
+    def fresh(self, r):
+        return self.rosters_at is not None and self.mono() - self.rosters_at <= FRESH and self.now() - r["modified"] <= FRESH
+
+    def primary(self):
+        """This machine answers what no machine owns: its name sorts first among itself and the fresh rosters."""
+        return not self.queue or self.machine == min([self.machine] + [m for m, r in self.others().items() if self.fresh(r)])
+
+    def roster_channels(self):
+        """{channel: (machine, agent)} named by the other machines' rosters."""
+        return {a["channel"]: (m, a["name"]) for m, r in sorted(self.others().items()) for a in r["agents"] if a["channel"]}
+
+    def where(self, target):
+        """The other machines whose roster has target as an agent's name or alias (any case), with that name."""
+        low = target.lower()
+        return [(m, a["name"]) for m, r in sorted(self.others().items()) for a in r["agents"]
+                if low == a["name"].lower() or low in (x.lower() for x in a["aliases"])]
+
+    def answers(self, text, rows):
+        """With another machine's roster in use, whether this machine answers the person's DM message: True, False
+        (another machine does, or no one), or the one reply that answers it."""
+        word, words = first_word(text), text.split()
+        if word == "agents" or (word == "cards" and len(words) == 1):
+            return True  # each machine its own part
+        target = None
+        if word in ("card", "answer", "other", "link", "unlink", "cards") and len(words) > 1:
+            target = words[1]
+        elif word == "alias" and len(words) > 2:
+            target = words[2]
+        elif word not in WORDS:
+            m = re.match(r"([^\s:]*):(.*)\Z", text, re.S)
+            target = m.group(1) if m else None
+        named = target is not None and bool(TARGET.fullmatch(target))
+        there = self.where(target) if named else []
+        low = target.lower() if named else None
+        here = named and (any(r["name"].lower() == low for r in rows) or low in (self.config.get("aliases") or {}))
+        if self.thread and word not in WORDS and (here or not there):
+            # Text in a thread is the keeper's unless it names an agent only another machine has. No machine sees
+            # the other's threads, so one that does not keep it acts only on a name that only it has.
+            return True if self.thread_root(owned=True) else here and not there
+        if not named:
+            return self.primary()
+        if here and there:
+            names = " and ".join(sorted({self.machine} | {m for m, _n in there}))
+            return self.primary() and "{} is on {}: rename one or change an alias.".format(target, names)
+        if here or not there:
+            return here or self.primary()
+        self.notice(there[0][1], there[0][0])
+        return False
+
+    def notice(self, name, m, channel=None):
+        """The primary tells, once per NOTICE_EVERY for that machine and conversation, that m holds name and its
+        roster is not fresh."""
+        r = self.others().get(m)
+        key, now = (m, channel or "dm"), self.mono()
+        if r is None or self.fresh(r) or not self.primary() or now - self.noticed.get(key, now - NOTICE_EVERY) < NOTICE_EVERY:
+            return
+        self.noticed[key] = now
+        self.reply("{} is on {}, not seen since {}. It gets this when {} is back; if that is more than 10 min from now, it "
+                   "will tell you to resend.".format(name, m, shown_time(r["modified"], self.now()), m), channel)
+
+    def roster(self):
+        """This machine's roster as JSON text (at most ROSTER_MAX bytes) and how many agents did not fit."""
+        aliases = self.config.get("aliases") or {}
+        linked = linked_channels(self.config, self.state.get("dm"))[0]
+        r, left = {"v": 1, "machine": self.machine, "host": self.config["host"], "agents": []}, 0
+        for space, name, _d in self.spaces():
+            r["agents"].append({"name": name, "aliases": sorted(a for a, s in aliases.items() if s == space),
+                                "channel": linked.get(space)})
+            if len(json.dumps(r, sort_keys=True).encode("utf-8")) > ROSTER_MAX:
+                r["agents"].pop()
+                left += 1
+        return json.dumps(r, sort_keys=True), left
+
+    def roster_due(self):
+        """Every SCAN_EVERY s on the queue transport: this machine's roster written when it changed (failed: tried
+        again after ROSTER_READ_EVERY) or ROSTER_WRITE_EVERY after the last write; every roster read each
+        ROSTER_READ_EVERY. A read that fails keeps the last copy, which stops being fresh FRESH after it was read."""
+        now = self.mono()
+        if not self.queue or self.roster_check_at is not None and now - self.roster_check_at < SCAN_EVERY:
+            return
+        self.roster_check_at = now
+        text, left = self.roster()
+        self.status["rosterLeftOut"] = left or None
+        age = None if self.roster_write_at is None else now - self.roster_write_at
+        if age is None or age >= ROSTER_WRITE_EVERY or text != self.roster_sent and age >= (
+                ROSTER_READ_EVERY if self.status["rosterError"] else 0):
+            self.roster_write_at = now
+            try:
+                self.ask("roster-put", roster=text)
+                self.roster_sent, self.status["rosterError"] = text, None
+            except QueueFailed as e:
+                self.status["rosterError"] = e.code
+        if self.roster_read_at is None or now - self.roster_read_at >= ROSTER_READ_EVERY:
+            self.roster_read_at = now
+            try:
+                self.read_rosters(roster_list_reply(self.ask("roster-list")))
+            except QueueFailed as e:
+                self.status["rosterError"] = e.code
+        self.status.update(primary=self.primary(), rosterClash=self.roster_clash, rosters=[
+            {"machine": m, "host": r["host"], "modified": r["modified"]} for m, r in sorted(self.others().items())])
+
+    def read_rosters(self, entries):
+        rosters, clash, now = {}, None, self.now()
+        for e in entries:
+            r = roster_of(e, now)
+            if r is None:
+                log("roster-ignored")
+            elif r["machine"] != self.machine:
+                rosters[r["machine"]] = r
+            elif r["host"] != self.config["host"]:
+                clash = r["host"]
+        self.rosters, self.roster_clash, self.rosters_at = rosters, clash, self.mono()
 
     # -- envelopes and events --
 
@@ -823,7 +1069,7 @@ class Listener:
         channel, dm, space = ev.get("channel"), self.state.get("dm"), None
         if ev.get("channel_type") == "im":
             here = channel == dm if dm else isinstance(channel, str) and DM_ID.fullmatch(channel) is not None
-        elif ev.get("channel_type") == "group":
+        elif ev.get("channel_type") in ("group", "channel"):  # a private (group) or public (channel) channel linked here
             space = next((s for s, ch in self.linked().items() if ch == channel), None)
             here = space is not None
         else:
@@ -835,16 +1081,23 @@ class Listener:
                     and m.get("user") == self.config["user"] and not any(k in m for k in ("bot_id", "bot_profile", "app_id")):
                 self.remember(event_id, None)
                 last = self.last_edit_reply.get(channel)
-                if last is None or self.mono() - last > EDIT_REPLY:
+                if (last is None or self.mono() - last > EDIT_REPLY) and (space or self.primary()):
                     self.last_edit_reply[channel] = self.mono()
                     self.reply("Edits are not read; send a new message.", channel)
                 return
             return self.drop("subtype")
-        if by_bot or ev.get("user") != self.config["user"] or not here or not isinstance(ev.get("text"), str):
+        if by_bot or ev.get("user") != self.config["user"] or not isinstance(ev.get("text"), str):
+            return self.drop("sender")
+        if not here:
+            theirs = self.roster_channels().get(channel) if ev.get("channel_type") != "im" else None
+            if theirs and channel not in (self.config.get("channels") or {}).values():
+                self.notice(theirs[1], theirs[0], channel)
             return self.drop("sender")
         ts, high = parse_ts(ev.get("ts")), self.state["highWater"].get(channel, 0.0)
         if ts is not None and ts < high:
             self.remember(event_id, None)
+            if space is None and not self.primary():
+                return None
             return self.reply("Not acted on: your message sent {} arrived after a later message; send it again.".format(
                 shown_time(ts, self.now())), channel)
         if ts is None or ts <= high:
@@ -854,7 +1107,7 @@ class Listener:
             self.state["dm"] = channel
         self.remember(event_id, ts, channel)
         self.status["lastEvent"] = pa.now()
-        if new_dm:
+        if new_dm and self.primary():
             self.reply("This DM is {} (saved).".format(channel))
         thread = ev.get("thread_ts")  # a reply in a thread names the thread's first message, not itself
         self.answering, self.here, self.event_ts = True, channel, ev["ts"]
@@ -876,6 +1129,10 @@ class Listener:
 
     def message(self, ev, ts):
         now = self.now()
+        if self.others():
+            said = self.answers(render(ev["text"]), self.rows())
+            if said is not True:
+                return self.reply(said) if said else None
         if ev.get("files") or ev.get("attachments"):
             return self.reply("Files are not relayed.")
         text = render(ev["text"])
@@ -924,7 +1181,7 @@ class Listener:
             return self.cmd_link(words[1:])
         if word == "unlink":
             return self.cmd_unlink(words[1:])
-        root = self.thread_root()
+        root = self.thread_root(owned=bool(self.others()))
         if root:  # a reply to a message of a space's: all of it to that space's agent
             row = next((r for r in self.rows() if r["space"] == root["space"]), None)
             body = text.strip()
@@ -945,7 +1202,9 @@ class Listener:
             if running(r):
                 mine = sorted(a for a, s in aliases.items() if s == r["space"])
                 out.append(r["name"] + (" ({})".format(", ".join(mine)) if mine else ""))
-        return ", ".join(out) or "none running"
+        theirs = ["; on {}: {}".format(m, ", ".join(a["name"] for a in r["agents"]))
+                  for m, r in sorted(self.others().items()) if r["agents"]]
+        return (", ".join(out) or "none running") + "".join(theirs)
 
     def resolve(self, target, rows):
         """(row, why): the one agent whose registry name or saved alias is target (any case)."""
@@ -963,19 +1222,29 @@ class Listener:
 
     def cmd_agents(self, every):
         rows = self.rows()
-        if not rows:
-            return self.reply("No Project Agents on this machine.")
         aliases = self.config.get("aliases") or {}
-        linked, twice = linked_channels(self.config, self.state.get("dm"))
-        lines = []
+        mine_linked, twice = linked_channels(self.config, self.state.get("dm"))
+        linked, lines = self.linked(), []
         for r in rows if every else [r for r in rows if running(r)]:
             mine = sorted(a for a, s in aliases.items() if s == r["space"])
             lines.append(escape("{}{}: {}, {} open card{}".format(
                 r["name"], " ({})".format(", ".join(mine)) if mine else "", r["status"], len(r["cards"]),
                 "" if len(r["cards"]) == 1 else "s")) + (", channel <#{}>".format(linked[r["space"]]) if r["space"] in linked else ""))
-        lines = lines or ["No running agents. agents all lists every one."]
+        lines = lines or ["No Project Agents on this machine." if not rows else "No running agents. agents all lists every one."]
         # The only markup posted: a mention of a channel id linked_channels admitted (CHANNEL_ID); the rest is escaped.
         lines += ["channel <#{}> is linked to two agents: unlink one".format(ch) for ch in twice]
+        if self.others():
+            theirs = self.roster_channels()
+            lines = [self.machine + ":"] + lines + [  # machine names are MACHINE's letters, digits and -
+                "channel <#{}> is linked on {} and {}: unlink one".format(ch, *sorted([self.machine, theirs[ch][0]]))
+                for ch in sorted(set(mine_linked.values()) & set(theirs))]
+            if self.primary():
+                lines += [escape("{}: not seen since {}; its agents answer when it is back.".format(
+                    m, shown_time(r["modified"], self.now()))) for m, r in sorted(self.others().items()) if not self.fresh(r)]
+        if self.roster_clash:
+            lines.append(escape("{} also writes roster {}".format(self.roster_clash, self.machine)))
+        if not rows and len(lines) == 1:
+            return self.reply(lines[0])
         chunk = ""
         for line in lines:
             if chunk and len(chunk) + 1 + len(line) > CHUNK:
@@ -1001,7 +1270,7 @@ class Listener:
         if not self.thread:
             self.keep_thread(self.event_ts, self.here, row["space"], body)
         elif root is None:  # the agent may answer in this thread now
-            self.keep_thread(self.thread, self.here, row["space"], "")
+            self.keep_thread(self.thread, self.here, row["space"], "", lent=bool(self.others()))
         return None
 
     def relay(self, text, ts, now):
@@ -1040,6 +1309,9 @@ class Listener:
                               "channel's details, About, Channel ID).".format(channel[:80]))
         if channel == self.state.get("dm"):
             return self.reply("Not linked: {} is this DM.".format(channel))
+        theirs = self.roster_channels().get(channel)
+        if theirs:
+            return self.reply("Not linked: {} is linked to {} on {}; unlink it there first.".format(channel, theirs[1], theirs[0]))
         other = next((s for s, ch in (self.config.get("channels") or {}).items() if ch == channel and s != row["space"]), None)
         if other is not None:
             name = space_name(other, rows)
@@ -1089,15 +1361,18 @@ class Listener:
             rows = [row]
         entries = [(r, e) for r in rows for e in r["cards"]]
         entries.sort(key=lambda re_: str((re_[1]["card"] or {}).get("created") or ""), reverse=True)
+        head = "{}: ".format(self.machine) if self.others() and not args else ""  # each machine's own part
         if not entries:
-            return self.reply("No open cards.")
+            return self.reply(head + "No open cards.")
         shown = [(r, e) for r, e in entries if e["card"] is not None][:CARDS_SHOWN]
         for r, e in shown:
             self.repost(r["space"], e["id"], self.here)
         rest = ["{} {}{}".format(r["name"], e["id"], " ({})".format(e["why"]) if e["card"] is None else "")
                 for r, e in entries if (r, e) not in shown]
         if rest:
-            self.reply(cut("{} more: {}; card <agent> <id> shows one.".format(len(rest), ", ".join(rest)), CHUNK - 1))
+            self.reply(cut("{}{} more: {}; card <agent> <id> shows one.".format(head, len(rest), ", ".join(rest)), CHUNK - 1))
+        elif head:
+            self.reply("{}{} open card{} shown.".format(head, len(shown), "" if len(shown) == 1 else "s"))
 
     def find_card(self, target, cid):
         """(row, entry, why) for an open, answerable card of an agent."""
@@ -1474,7 +1749,14 @@ class Listener:
 
     def first_look(self, env):
         """The reader thread's part of an envelope, right after its ack: False when it is done here (an interactive
-        envelope already seen, or an Other click whose box this opened); True when the worker takes it."""
+        envelope already seen, or an Other click whose box this opened, or the relay's own items); True when the
+        worker takes it."""
+        if env.get("type") in ("relay_hello", "relay_box"):
+            if self.queue:
+                self.relay_item(env)
+            else:
+                self.drop("relay item")
+            return False
         if env.get("type") != "interactive":
             return True
         eid = env.get("envelope_id")
@@ -1491,6 +1773,42 @@ class Listener:
             return True
         self.open_box(*got[1:])
         return False
+
+    def relay_item(self, env):
+        """relay_hello: when the relay was last connected. relay_box: the relay opened an Other box for a click (its
+        envelope inside) and names the box's token; the token is this machine's only when click_check finds the click
+        is the person's, on a card this machine tracks; a card tracked here not at all makes it foreign."""
+        if env["type"] == "relay_hello":
+            if is_number(env.get("at")):
+                self.status["relaySeen"] = float(env["at"])
+            return
+        token, inner = env.get("token"), env.get("envelope")
+        p = inner.get("payload") if isinstance(inner, dict) and inner.get("type") == "interactive" else None
+        if not isinstance(token, str) or not BOX_TOKEN.fullmatch(token) or not isinstance(p, dict) \
+                or p.get("type") != "block_actions":
+            return self.drop("relay box")
+        with self.lock:
+            if "box:" + token in self.envelopes:
+                return None
+            self.envelopes = (self.envelopes + ["box:" + token])[-SEEN_KEPT:]
+        got, now = self.click_check(p), self.mono()
+        if got[0] == "other" and env.get("error") is None:
+            with self.lock:
+                self.boxes = {t: b for t, b in self.boxes.items() if now - b["issued"] <= BOX_LIFE}
+                self.boxes[token] = {"key": got[1], "channel": got[2], "ts": got[3], "sha12": got[4], "issued": now}
+        elif got[0] == "other":
+            code = env["error"] if isinstance(env["error"], str) and SLACK_ERROR.fullmatch(env["error"]) else "unknown_error"
+            self.events.put(("tell", got[2], "Could not open the box ({}); click Other again.".format(code)))
+        elif got[0] == "tell":
+            self.events.put(got)
+        elif got == ("drop", "not a card message"):
+            with self.lock:
+                self.foreign = {t: at for t, at in self.foreign.items() if now - at <= BOX_LIFE}
+                self.foreign[token] = now
+                for old in list(self.foreign)[:-FOREIGN_KEPT]:
+                    del self.foreign[old]
+        else:
+            self.drop("relay box")
 
     def click_check(self, p):
         """What an interactive payload is, after every check: ("drop", why), ("tell", conversation, text), ("opt",
@@ -1521,6 +1839,11 @@ class Listener:
                 box = self.boxes.pop(token, None) if isinstance(token, str) else None
                 if box is not None:
                     self.used = (self.used + [token])[-SEEN_KEPT:]
+                foreign = box is None and isinstance(token, str) and token in self.foreign
+            if foreign:
+                return ("drop", "the other machine's box")
+            if box is None and not self.primary():
+                return ("drop", "box not here")
             if box is None or self.mono() - box["issued"] > BOX_LIFE:
                 return ("tell", None, "The box expired; click Other again.")
             return ("submit", box, view)
@@ -1566,13 +1889,7 @@ class Listener:
         with self.lock:
             self.boxes = {t: b for t, b in self.boxes.items() if now - b["issued"] <= BOX_LIFE}
             self.boxes[token] = {"key": key, "channel": channel, "ts": ts, "sha12": sha12, "issued": now}
-        view = {"type": "modal", "callback_id": "pa-other", "private_metadata": token,
-                "title": {"type": "plain_text", "text": "Your answer"}, "submit": {"type": "plain_text", "text": "Answer"},
-                "close": {"type": "plain_text", "text": "Cancel"},
-                "blocks": [{"type": "context", "elements": [{"type": "mrkdwn", "text": escape("Card {} · {}".format(cid, name))}]},
-                           {"type": "input", "block_id": "words", "label": {"type": "plain_text", "text": "In your own words"},
-                            "element": {"type": "plain_text_input", "action_id": "w", "multiline": True,
-                                        "max_length": pa.OTHER_MAX}}]}
+        view = box_view("Card {} · {}".format(cid, name), token)
         reply = self.api("views.open", self.tokens["bot"], {"trigger_id": trigger, "view": view}, timeout=BOX_TIMEOUT) \
             if isinstance(trigger, str) and trigger else {"ok": False, "error": "invalid_trigger_id"}
         if not reply.get("ok"):
@@ -1769,7 +2086,8 @@ class Listener:
         now = self.now()
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
         rotated = pa.parse_stamp(self.tokens.get("rotated"))
-        if rotated is None or day == self.rotation_day or now - rotated < ROTATE_DAYS * 86400 or not self.state.get("dm"):
+        if rotated is None or day == self.rotation_day or now - rotated < ROTATE_DAYS * 86400 or not self.state.get("dm") \
+                or not self.primary():
             return
         self.rotation_day = day
         self.reply("Tokens are {} days old; rotate them (README) by {}.".format(
@@ -1829,8 +2147,8 @@ class Listener:
     def work(self, item):
         """One queued item (or None), then the outbox, the card scan and the rotation reminder. An error is logged;
         when it stopped a message or click of the person's, they are told (the error's kind only)."""
-        for step in ((lambda: self.handle_item(item)) if item is not None else None, self.flush_outbox, self.scan_due,
-                     self.rotation):
+        for step in (self.roster_due, (lambda: self.handle_item(item)) if item is not None else None, self.flush_outbox,
+                     self.scan_due, self.rotation):
             try:
                 if step:
                     step()
@@ -1874,6 +2192,14 @@ class Listener:
                or folder_refusal(tools))
         if not why and not self.imports(tools):
             why = "import failed"
+        if not why and self.queue:  # the new process asks the program for the bot token: not while it cannot
+            try:
+                bot_tokens(self.ask("secret"), self.now())
+            except (QueueFailed, Refused) as e:
+                if self.code_deferred != new:
+                    self.code_deferred = new
+                    log("code-deferred", "{} bot token {}".format(new[:12], e.code if isinstance(e, QueueFailed) else "refused"))
+                return
         with self.intake:  # the import check ran outside it: acks are never held for it
             if not why:
                 if not self.idle(now):
@@ -2163,23 +2489,121 @@ def cmd_setup(ask=input, secret=getpass.getpass, api=call_api, out=print, fqdn=s
     if not link.get("ok"):
         out("Refused: apps.connections.open said {}. Nothing was saved.".format(error_code(link)))
         return 1
-    team = who.get("team_id")
-    if not isinstance(team, str) or not re.fullmatch(r"T[A-Z0-9]{2,20}", team, re.ASCII):
+    team, enterprise, app_name = workspace_of(who)
+    if not team:
         out("Refused: auth.test gave no workspace id. Nothing was saved.")
         return 1
-    enterprise = who.get("enterprise_id") if isinstance(who.get("enterprise_id"), str) and \
-        re.fullmatch(r"E[A-Z0-9]{2,20}", who["enterprise_id"], re.ASCII) else None
-    app_name = who.get("user") if isinstance(who.get("user"), str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", who["user"]) else "app"
     try:
         old = read_config()
     except Refused:
         old = {}
+    moved = switch_workspace(old, team)
     write_tokens(app, bot)
     write_private(path("config.json"), {"user": user, "team": team, "enterprise": enterprise,
                                         "host": fqdn().strip().lower(), "app": app_name,
-                                        "aliases": old.get("aliases") or {}, "channels": old.get("channels") or {}})
+                                        "aliases": old.get("aliases") or {},
+                                        "channels": {} if moved else old.get("channels") or {}})
     out("ok")
     return 0
+
+
+def workspace_of(who):
+    """(team, enterprise, app name) from auth.test's reply, team None when it gives none."""
+    team = who.get("team_id") if isinstance(who.get("team_id"), str) and re.fullmatch(r"T[A-Z0-9]{2,20}", who["team_id"], re.ASCII) \
+        else None
+    enterprise = who.get("enterprise_id") if isinstance(who.get("enterprise_id"), str) and \
+        re.fullmatch(r"E[A-Z0-9]{2,20}", who["enterprise_id"], re.ASCII) else None
+    app_name = who.get("user") if isinstance(who.get("user"), str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", who["user"]) else "app"
+    return team, enterprise, app_name
+
+
+def ask_value(ask, prompt, check, expected):
+    """One answer, trimmed; Refused(expected) unless it is ASCII and check passes."""
+    value = ask(prompt).strip()
+    if not value.isascii() or not check(value):
+        raise Refused(expected)
+    return value
+
+
+def cmd_setup_queue(ask=input, queue=None, api=call_api, out=print, fqdn=socket.getfqdn):
+    """setup --queue: this machine's name and the member id, checked before anything is called or written; then
+    the queue program's check, the bot token (auth.test) and the rosters, and config.json written. queue: the
+    program's stand-in, (op, request) -> response; None: the one the profile names."""
+    ensure_folder()
+    try:
+        machine = ask_value(ask, "This machine's name (desktop, mac): ", MACHINE.fullmatch,
+                            "a machine name is a lower-case letter and then up to 15 lower-case letters, digits or -")
+        user = ask_value(ask, "Your member id in that workspace (U...): ", lambda v: member_refusal(v) is None,
+                         member_refusal(""))
+    except Refused as e:
+        out("Refused: {}. Nothing was saved.".format(e))
+        return 1
+    if queue is None:
+        argv = queue_program()
+        if argv is None:
+            out("Refused: the profile names no queue program. Nothing was saved.")
+            return 1
+        queue = program_runner(argv)
+    host, step = fqdn().strip().lower(), "the queue program's check"
+    try:
+        there, sender = check_reply(queue("check", {"machine": machine}))
+        if there != machine:
+            out("Refused: the queue program is set up for {}; run its setup for this machine. Nothing was saved.".format(
+                pa_phone.clean(there)[:64]))
+            return 1
+        step = "the bot token"
+        tokens = bot_tokens(queue("secret", {"machine": machine}), time.time())
+        who = api("auth.test", tokens["bot"], {})
+        if not who.get("ok"):
+            out("Refused: auth.test said {}. Nothing was saved.".format(error_code(who)))
+            return 1
+        team, enterprise, app_name = workspace_of(who)
+        if not team:
+            out("Refused: auth.test gave no workspace id. Nothing was saved.")
+            return 1
+        step = "the rosters"
+        entries = roster_list_reply(queue("roster-list", {"machine": machine}))
+    except QueueFailed as e:
+        out("Refused: {}: the queue program said {}. Nothing was saved.".format(step, e.code))
+        return 1
+    except Refused as e:
+        out("Refused: {}. Nothing was saved.".format(e))
+        return 1
+    now = time.time()
+    for e in entries:
+        r = roster_of(e, now)
+        if r and r["machine"] == machine and r["host"] != host:
+            out("Refused: {} is used by {}; pick another name. Nothing was saved.".format(machine, r["host"]))
+            return 1
+    try:
+        old = read_config()
+    except Refused:
+        old = {}
+    moved = switch_workspace(old, team)
+    write_private(path("config.json"), {"transport": "queue", "machine": machine, "queue": {"sender": sender},
+                                        "user": user, "team": team, "enterprise": enterprise, "host": host,
+                                        "app": app_name, "aliases": old.get("aliases") or {},
+                                        "channels": {} if moved else old.get("channels") or {}})
+    out("ok")
+    return 0
+
+
+def queue_tokens(config, queue, sleep=time.sleep):
+    """The bot token at the start of a queue-transport run, asked again with backoff (1 to 60 s) while the program
+    fails, status.json saying `queue: <code>`; a token that is not a bot token is Refused."""
+    delay = 1
+    while True:
+        try:
+            return bot_tokens(queue("secret", {"machine": config.get("machine")}), time.time())
+        except QueueFailed as e:
+            try:
+                write_private(path("status.json"), {"pid": os.getpid(), "host": config.get("host"), "transport": "queue",
+                                                    "machine": config.get("machine"), "lastError": "queue: " + e.code})
+            except (OSError, Refused):
+                pass
+            log("bot-secret", e.code)
+            sleep(delay * random.uniform(0.8, 1.2))
+            delay = min(delay * 2, 60)
 
 
 def process_args(pid):
@@ -2205,7 +2629,7 @@ def listener_running():
     return words[-1:] == ["run"] and any(os.path.basename(w) in pa_push.SLACK_NAMES for w in words)
 
 
-def status_lines():
+def status_lines(now=None):
     running_now = listener_running()
     lines = ["running" if running_now else "stopped"]
     try:
@@ -2216,10 +2640,39 @@ def status_lines():
         value = s.get(key)
         if isinstance(value, str) and value:
             lines.append("{}: {}".format(label, pa_phone.clean(value)[:120]))
+    if s.get("transport") == "queue":
+        lines += queue_status(s, now or time.time())
     return lines
 
 
-def cmd_run(fqdn=socket.getfqdn):
+def queue_status(s, now):
+    """status's lines for the queue transport; every time UTC, read against now (this machine's clock)."""
+    def text(v):
+        return pa_phone.clean(v)[:120] if isinstance(v, str) else "?"
+    lines = ["transport: queue, machine {}{}".format(text(s.get("machine")), ", the primary" if s.get("primary") is True else "")]
+    at = s.get("relaySeen")
+    if is_number(at):
+        lines.append("relay seen {}".format(shown_time(at, now)) + (
+            "" if now - at <= 1500 else ", relay silent since {}".format(shown_time(at, now))))
+    if is_number(s.get("lastQueued")):
+        lines.append("last queued {}".format(shown_time(s["lastQueued"], now)))
+    for key, label in (("queueError", "last queue error"), ("rosterError", "last roster error")):
+        if isinstance(s.get(key), str):
+            lines.append("{}: {}".format(label, text(s[key])))
+    if is_number(s.get("senderRefused")) and s["senderRefused"] > 0:
+        lines.append("refused by the sender check: {}".format(int(s["senderRefused"])))
+    for r in s.get("rosters") if isinstance(s.get("rosters"), list) else []:
+        if isinstance(r, dict) and is_number(r.get("modified")):
+            lines.append("{} (host {}): {} {}".format(text(r.get("machine")), text(r.get("host")), "seen" if now - r["modified"]
+                                                     <= FRESH else "not seen since", shown_time(r["modified"], now)))
+    if isinstance(s.get("rosterClash"), str):
+        lines.append("{} also writes roster {}".format(text(s["rosterClash"]), text(s.get("machine"))))
+    if is_number(s.get("rosterLeftOut")):
+        lines.append("roster: {} agents left out (over {} bytes)".format(int(s["rosterLeftOut"]), ROSTER_MAX))
+    return lines
+
+
+def cmd_run(fqdn=socket.getfqdn, queue=None, sleep=time.sleep):
     config = read_config()
     if fqdn().strip().lower() != config["host"]:
         raise Refused("this machine is not {} (the host setup saved): one listener per app".format(config["host"]))
@@ -2229,6 +2682,11 @@ def cmd_run(fqdn=socket.getfqdn):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         raise Refused("another pa-slack-live run holds the lock on this machine")
+    if config.get("transport") == "queue":
+        queue = queue or program_runner(queue_program())
+        lst = Listener(config, queue_tokens(config, queue, sleep), queue=queue)
+        source = QueueSource(lst)
+        return lst.run_forever(lambda: source)
     tokens = read_tokens()
     Listener(config, tokens).run_forever()
 
@@ -2248,7 +2706,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog=NAME, allow_abbrev=False, description="The person's live Slack DM for the Project Agents.")
     sub = p.add_subparsers(dest="action")
     sub.required = True
-    for name in ("setup", "start", "stop", "status", "run"):
+    sub.add_parser("setup").add_argument("--queue", action="store_true", help="the queue transport")
+    for name in ("start", "stop", "status", "run"):
         sub.add_parser(name)
     a = sub.add_parser("alias")
     a.add_argument("alias")
@@ -2269,10 +2728,10 @@ def main(argv=None):
             print("{}: {}; only the person runs {}".format(NAME, why, args.action), file=sys.stderr)
             return 3
         if args.action == "setup":
-            return cmd_setup()
+            return cmd_setup_queue() if args.queue else cmd_setup()
         if args.action == "start":
-            read_config()
-            read_tokens()
+            if read_config().get("transport") != "queue":
+                read_tokens()
             return subprocess.call(["hc", "run", "--bg", "--keep", "--no-parent", "--name", NAME, "--", NAME, "run"],
                                    stdin=subprocess.DEVNULL)
         if args.action == "stop":

@@ -1,0 +1,32 @@
+{
+  "check": {
+    "request": {"machine": "desktop"},
+    "response": {"machine": "desktop", "sender": "R1ABCDEFGHIJKLMNOP"}
+  },
+  "secret": {
+    "request": {"machine": "desktop"},
+    "response": {"token": "xoxb-TEST-0000000000-sample", "created": 1797500000.0}
+  },
+  "receive": {
+    "request": {"machine": "desktop", "wait": 20},
+    "response": {"messages": [{"id": "handle-1", "sender": "R1ABCDEFGHIJKLMNOP", "sent": 1797500000123,
+                               "body": "{\"type\": \"relay_hello\", \"at\": 1797500000.0}"}]}
+  },
+  "delete": {
+    "request": {"machine": "desktop", "ids": ["handle-1"]},
+    "response": {}
+  },
+  "roster-put": {
+    "request": {"machine": "desktop", "roster": "{\"v\": 1, \"machine\": \"desktop\", \"host\": \"desktop.example\", \"agents\": [{\"name\": \"alpha\", \"aliases\": [], \"channel\": null}]}"},
+    "response": {}
+  },
+  "roster-list": {
+    "request": {"machine": "desktop"},
+    "response": {"rosters": [{"name": "mac", "value": "{\"v\": 1, \"machine\": \"mac\", \"host\": \"mac.example\", \"agents\": []}",
+                              "modified": 1797500000.0}]}
+  },
+  "failure": {
+    "exit": 1,
+    "response": {"error": "ExpiredToken"}
+  }
+}
