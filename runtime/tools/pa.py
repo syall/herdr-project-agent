@@ -7039,11 +7039,16 @@ def cmd_sync(args):
     # Scripts must be runnable there, and every command linked where that machine's core looks.
     here = sorted(n for n in os.listdir(os.path.join(HOME, ".local", "bin")) if n.startswith("pa-")
                   and os.path.islink(os.path.join(HOME, ".local", "bin", n)))
-    links = " ".join("ln -sfn \"$HOME/.config/herdr-pa/tools/{}\" \"$HOME/.local/bin/{}\";".format(
-        os.path.basename(os.path.realpath(os.path.join(HOME, ".local", "bin", n))), n) for n in here)
-    script = ("cd \"$HOME/.config/herdr-pa\" && find core tools profiles -type f \\( -name '*.sh' -o -name '*.py' \\) -exec chmod +x {} + ; "
-              "mkdir -p \"$HOME/.local/bin\" spaces; " + links + " [ -f config.json ] || echo '{\"version\": 1, \"defaultProfile\": \"" + ident(config().get("defaultProfile"), "profile name") + "\"}' > config.json")
-    call(["hc", "exec", "--on", args.on, "--", "sh", "-c", script])
+    links = [w for n in here for w in (os.path.basename(os.path.realpath(os.path.join(HOME, ".local", "bin", n))), n)]
+    # Copies arrive 0644; each gets back the x bit it has here (stat follows a symlink). Every name goes to sh
+    # as an argument, never into the script text: the count of links, each link's target and name, then the
+    # files to make runnable. `chmod -- +x`, as BSD chmod takes a `--` after the mode as a file.
+    runnable = [rel for rel in files if os.stat(os.path.join(ROOT, rel)).st_mode & 0o111]
+    script = ("n=$1; shift; mkdir -p \"$HOME/.local/bin\"; "
+              "while [ \"$n\" -gt 0 ]; do ln -sfn \"$HOME/.config/herdr-pa/tools/$1\" \"$HOME/.local/bin/$2\"; shift 2; n=$((n - 1)); done; "
+              "cd \"$HOME/.config/herdr-pa\" && { [ $# -eq 0 ] || chmod -- +x \"$@\"; } ; "
+              "mkdir -p spaces; [ -f config.json ] || echo '{\"version\": 1, \"defaultProfile\": \"" + ident(config().get("defaultProfile"), "profile name") + "\"}' > config.json")
+    call(["hc", "exec", "--on", args.on, "--", "sh", "-c", script, "sh", str(len(here))] + links + runnable)
     # Its own stamp, recomputed there over what was just copied (t-037 R1); the commit is this machine's.
     call(["hc", "exec", "--on", args.on, "--", "sh", "-c", stamp_script()])
     print("Copied {} files to {} and linked {} commands. Running agents there pick up prompt changes when their session restarts.".format(
