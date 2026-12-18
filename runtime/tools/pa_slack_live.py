@@ -9,6 +9,8 @@ on this machine. pa-slack-say: a Project Agent's message to the person there. Py
   pa-slack-live alias <alias> --space ID a Project Agent names its own space for the DM
   pa-slack-say --space ID [--copy]       text from stdin, posted by the listener to the space's channel, else the
                                          DM ([<name>] text, or the text alone with --copy)
+  pa-slack-say --space ID --card CARD-ID that card of the space posted again with its buttons, where its texts go
+  pa-slack-say --space ID --thread TS    the text (stdin) as a reply in that thread of the space's conversation
 
 The listener holds one outbound Socket Mode WebSocket to Slack (no listening socket), acknowledges each envelope as
 soon as it is read, and acts only on what the saved member does in the saved workspace: plain messages in the saved
@@ -76,6 +78,8 @@ BOX_LIFE = 600  # seconds an Other box's token is good (monotonic)
 BOX_TIMEOUT = 2.5  # seconds for views.open: Slack's trigger_id lives about 3 s
 MAX_BUTTONS = 24  # option buttons on one card message: an actions block holds 25 elements, one is Other
 OUTBOX_CAP = 30  # files waiting per space
+CARDS_SHOWN = 5  # card messages one cards command posts
+THREADS_KEPT, QUOTE_MAX = 500, 300  # messages a thread reply can answer, and the characters of each kept
 POST_GAP = 1.1  # seconds between Slack writes
 IDLE = 120  # seconds with no frame before the connection is dropped
 MAX_MESSAGE = 1 << 20  # bytes of one WebSocket message
@@ -246,7 +250,12 @@ def read_state():
                 and isinstance(e.get("sha"), str) and (e.get("seen") is None or isinstance(e.get("seen"), str)):
             cards[key] = {"channel": e["channel"], "ts": e["ts"], "sha": e["sha"], "seen": e.get("seen"),
                           "gone": e.get("gone") is True}
-    return {"dm": dm, "highWater": high, "seen": seen, "cards": cards}
+    threads = {}
+    for ts, r in s["threads"].items() if isinstance(s.get("threads"), dict) else ():
+        if parse_ts(ts) is not None and isinstance(r, dict) and all(isinstance(r.get(k), str) for k in ("channel", "space", "text")):
+            threads[ts] = {k: r[k] for k in ("channel", "space", "text")}
+    return {"dm": dm, "highWater": high, "seen": seen, "cards": cards,
+            "threads": dict(list(threads.items())[-THREADS_KEPT:])}
 
 
 def log(kind, detail=""):
@@ -556,6 +565,11 @@ def one_line(text):
     return " ".join(pa_phone.clean(text).split())
 
 
+def command_note(body):
+    """What 'Sent to <agent>.' adds for words the agent's terminal reads as a command."""
+    return " Note: " + pa_phone.WARN_COMMAND + "." if body[:1] in ("/", "!", "#") else ""
+
+
 def button_text(label):
     return cut(one_line(label), 72)
 
@@ -583,6 +597,7 @@ class Listener:
         self.push_tool = push_tool or run_push_tool
         self.state = state or read_state()
         self.state.setdefault("cards", {})
+        self.state.setdefault("threads", {})  # ts -> {channel, space, text}: messages a thread reply can answer
         self.seen = set(self.state["seen"])
         self.shown = {}  # (space, card) -> (the card file's text the person was shown, the push check's seen)
         self.post_lock, self.last_post, self.last_code = threading.Lock(), None, None
@@ -593,6 +608,9 @@ class Listener:
         self.refused = {}  # key -> what the DM is told: cards whose channel refused their post for good
         self.used = []  # Other tokens already submitted (a repeat is dropped)
         self.here = None  # the conversation being answered; None: the saved DM
+        self.thread = None  # the thread of the message being answered (its first message's ts), else None
+        self.event_ts = None  # the ts of the person's message being answered
+        self.kept = False  # a thread was kept since state.json was last written
         self.stop, self.events = threading.Event(), queue.Queue()
         self.status = {"pid": os.getpid(), "host": config.get("host"), "connectedSince": None, "lastEvent": None,
                        "lastError": None}
@@ -619,14 +637,19 @@ class Listener:
             log(method + "-failed", error_code(reply))
         return reply
 
-    def post(self, text, copy=False, channel=None, blocks=None):
-        """One message to channel (default: the conversation being answered, else the saved DM); its ts (a
-        string), or None with Slack's error in last_code."""
+    def post(self, text, copy=False, channel=None, blocks=None, raw=False, thread=None):
+        """One message to channel (default: the conversation being answered, else the saved DM), in thread (default:
+        the thread being answered, in its conversation; False: not in a thread); its ts (a string), or None with
+        Slack's error in last_code. raw: text is already escaped by the caller."""
         channel = channel or self.here or self.state.get("dm")
         if not channel:
             self.last_code = "no_conversation"
             return None
-        body = {"channel": channel, "text": escape(text)}
+        body = {"channel": channel, "text": text if raw else escape(text)}
+        if thread is None and channel == self.here:
+            thread = self.thread
+        if thread:
+            body["thread_ts"] = thread
         if copy:
             body["mrkdwn"] = False
         if blocks is not None:
@@ -647,6 +670,26 @@ class Listener:
 
     def save_state(self):
         write_private(path("state.json"), self.state)
+        self.kept = False
+
+    def save_kept(self):
+        if self.kept:
+            self.save_state()
+
+    def keep_thread(self, ts, channel, space, text):
+        """A message a thread reply may answer: one the listener posted for a space, or the person's own. Written to
+        state.json at the end of the pass (save_kept)."""
+        threads = self.state["threads"]
+        threads.pop(ts, None)
+        threads[ts] = {"channel": channel, "space": space, "text": cut(one_line(text), QUOTE_MAX)}
+        for old in list(threads)[:-THREADS_KEPT]:
+            del threads[old]
+        self.kept = True
+
+    def thread_root(self):
+        """The kept first message of the thread being answered, when it is in this conversation; else None."""
+        r = self.state["threads"].get(self.thread) if self.thread else None
+        return r if r and r["channel"] == self.here else None
 
     def linked(self):
         return linked_channels(self.config, self.state.get("dm"))[0]
@@ -658,7 +701,7 @@ class Listener:
 
     def handle_item(self, item):
         """A queued envelope, or the reader thread's ("tell", conversation, text)."""
-        self.here = None
+        self.here = self.thread = None
         if isinstance(item, tuple):
             return self.reply(item[2], item[1])
         return self.handle_envelope(item)
@@ -721,12 +764,15 @@ class Listener:
         self.status["lastEvent"] = pa.now()
         if new_dm:
             self.reply("This DM is {} (saved).".format(channel))
-        self.answering, self.here = True, channel
+        thread = ev.get("thread_ts")  # a reply in a thread names the thread's first message, not itself
+        self.answering, self.here, self.event_ts = True, channel, ev["ts"]
+        self.thread = thread if parse_ts(thread) is not None and thread != ev["ts"] else None
         if space is None:
             self.message(ev, ts)
         else:
             self.channel_message(space, ev, ts)
-        self.answering, self.here = False, None
+        self.answering, self.here, self.thread = False, None, None
+        self.save_kept()
 
     def remember(self, event_id, ts, conversation=None):
         self.seen.add(event_id)
@@ -786,6 +832,12 @@ class Listener:
             return self.cmd_link(words[1:])
         if word == "unlink":
             return self.cmd_unlink(words[1:])
+        root = self.thread_root()
+        if root:  # a reply to a message of a space's: all of it to that space's agent
+            row = next((r for r in self.rows() if r["space"] == root["space"]), None)
+            body = text.strip()
+            why = self.hand(row, body, ts, now) if row else "Not sent: this thread's agent is not on this machine."
+            return self.reply(why or "Sent to {}.{}".format(row["name"], command_note(body)))
         return self.relay(text, ts, now)
 
     # -- agents and targets --
@@ -826,11 +878,19 @@ class Listener:
         lines = []
         for r in rows if every else [r for r in rows if running(r)]:
             mine = sorted(a for a, s in aliases.items() if s == r["space"])
-            lines.append("{}{}: {}, {} open card{}{}".format(
+            lines.append(escape("{}{}: {}, {} open card{}".format(
                 r["name"], " ({})".format(", ".join(mine)) if mine else "", r["status"], len(r["cards"]),
-                "" if len(r["cards"]) == 1 else "s", ", channel " + linked[r["space"]] if r["space"] in linked else ""))
+                "" if len(r["cards"]) == 1 else "s")) + (", channel <#{}>".format(linked[r["space"]]) if r["space"] in linked else ""))
         lines = lines or ["No running agents. agents all lists every one."]
-        self.reply("\n".join(lines + ["channel {} is linked to two agents: unlink one".format(ch) for ch in twice]))
+        # The only markup posted: a mention of a channel id linked_channels admitted (CHANNEL_ID); the rest is escaped.
+        lines += ["channel <#{}> is linked to two agents: unlink one".format(ch) for ch in twice]
+        chunk = ""
+        for line in lines:
+            if chunk and len(chunk) + 1 + len(line) > CHUNK:
+                self.post(chunk, raw=True)
+                chunk = ""
+            chunk = chunk + "\n" + line if chunk else line
+        self.post(chunk, raw=True)
 
     # -- relay --
 
@@ -840,8 +900,17 @@ class Listener:
             return "Not sent: {} is {}.".format(row["name"], row["status"])
         if row["status"] == "blocked":
             return "Not sent: {} is waiting on a prompt.".format(row["name"])
-        ok, said = pa_phone.send(row["terminal"], "[Slack] (sent {}) {}".format(shown_time(ts, now), body))
-        return None if ok else "Not sent: {}: {}.".format(row["name"], said[:300])
+        root, reply_to = self.thread_root(), ""
+        if self.thread:
+            reply_to = " (reply in thread {}{})".format(self.thread, ' to: "{}"'.format(root["text"]) if root and root["text"] else "")
+        ok, said = pa_phone.send(row["terminal"], "[Slack] (sent {}){} {}".format(shown_time(ts, now), reply_to, body))
+        if not ok:
+            return "Not sent: {}: {}.".format(row["name"], said[:300])
+        if not self.thread:
+            self.keep_thread(self.event_ts, self.here, row["space"], body)
+        elif root is None:  # the agent may answer in this thread now
+            self.keep_thread(self.thread, self.here, row["space"], "")
+        return None
 
     def relay(self, text, ts, now):
         rows = self.rows()
@@ -853,8 +922,7 @@ class Listener:
         if row is None or not body:
             return self.reply("Not delivered: {}. Agents: {}.".format(why or "no text after the :", self.agent_list(rows)))
         why = self.hand(row, body, ts, now)
-        warn = " Note: " + pa_phone.WARN_COMMAND + "." if body[:1] in ("/", "!", "#") else ""
-        self.reply(why or "Sent to {}.{}".format(row["name"], warn))
+        self.reply(why or "Sent to {}.{}".format(row["name"], command_note(body)))
 
     def tell(self, row, notice):
         row = next((r for r in self.rows() if r["space"] == row["space"]), row)
@@ -931,13 +999,13 @@ class Listener:
         entries.sort(key=lambda re_: str((re_[1]["card"] or {}).get("created") or ""), reverse=True)
         if not entries:
             return self.reply("No open cards.")
-        lines = []
-        for r, e in entries[:20]:
-            c = e["card"] or {}
-            first = str(c.get("question") or "").split("\n")[0][:120]
-            lines.append("{} {} {} {}{}".format(r["name"], e["id"], c.get("task") or "", first,
-                                                " (not answerable: {})".format(e["why"]) if e["why"] else ""))
-        self.reply("\n".join(lines))
+        shown = [(r, e) for r, e in entries if e["card"] is not None][:CARDS_SHOWN]
+        for r, e in shown:
+            self.repost(r["space"], e["id"], self.here)
+        rest = ["{} {}{}".format(r["name"], e["id"], " ({})".format(e["why"]) if e["card"] is None else "")
+                for r, e in entries if (r, e) not in shown]
+        if rest:
+            self.reply(cut("{} more: {}; card <agent> <id> shows one.".format(len(rest), ", ".join(rest)), CHUNK - 1))
 
     def find_card(self, target, cid):
         """(row, entry, why) for an open, answerable card of an agent."""
@@ -965,33 +1033,19 @@ class Listener:
                 out.append((label, o.get("detail")))
         return out
 
-    def show(self, row, entry):
-        c, now = entry["card"], self.now()
-        lines = ["Card {} in {} ({}), made {}".format(entry["id"], row["name"], c.get("task") or "no task",
-                                                    shown_time(pa.parse_stamp(c.get("created")), now)),
-                 str(c.get("question"))]
-        for key in ("context", "recommendation"):
-            if c.get(key):
-                lines.append("{}: {}".format(key.capitalize(), c[key] if isinstance(c[key], str) else json.dumps(c[key])))
-        check = None
-        if pa.is_push(c):
-            _code, check, said = self.push_tool(pa_phone.check_argv(entry["id"], row["space"]), pa_phone.CHECK_TIMEOUT)
-            lines += pa_phone.check_lines(check, said)
-        lines.append("Options:")
-        lines += ["- {}{}".format(label, ": " + str(detail) if detail else "") for label, detail in self.options(c)]
-        lines.append("Answer: answer {} {} <option> [-- <note>], or other {} {} <your words>.".format(
-            row["name"], entry["id"], row["name"], entry["id"]))
-        seen = check.get("seen") if isinstance(check, dict) and isinstance(check.get("seen"), str) else None
-        self.shown[(row["space"], entry["id"])] = (entry["text"], seen)
-        self.reply(pa_phone.clean("\n".join(lines)))
-
     def cmd_card(self, args):
         if len(args) != 2:
             return self.reply("Write: card <agent> <card-id>.")
-        row, entry, why = self.find_card(args[0], args[1])
-        if why:
-            return self.reply(why)
-        self.show(row, entry)
+        rows = self.rows()
+        row, why = self.resolve(args[0], rows)
+        if row is None:
+            return self.reply("{}. Agents: {}.".format(why, self.agent_list(rows)))
+        cid = args[1]
+        if not pa.CARD_ID.match(cid):
+            return self.reply("{} is not a card id.".format(cid[:80]))
+        if not any(e["id"] == cid for e in row["cards"]) and read_card(row["space"], cid) is None:
+            return self.reply("No card {} in {}.".format(cid, row["name"]))
+        self.repost(row["space"], cid, self.here)
 
     def seen_card(self, row, entry):
         """(text, seen) the person was shown when it is the card file as it is now; else None, after showing it
@@ -1002,7 +1056,7 @@ class Listener:
             return None
         if shown[0] != entry["text"]:
             self.reply("The card changed; here it is again.")
-            self.show(row, entry)
+            self.repost(row["space"], entry["id"], self.here)
             return None
         return shown
 
@@ -1060,7 +1114,7 @@ class Listener:
                 if not pa_phone.check_ready(check) or check.get("seen") != shown_seen:
                     if not click:
                         self.reply("The push facts changed; they are shown again.")
-                        return self.show(row, entry)
+                        return self.repost(space, cid, self.here)
                     return self.show_again(key, row["name"], "The push facts changed", "they are shown again")
                 seen = shown_seen
             code, out, said = self.push_tool(pa_phone.run_argv(cid, label, space, seen, note), pa_phone.RUN_TIMEOUT)
@@ -1178,7 +1232,7 @@ class Listener:
         the post. True when the state changed."""
         dm, cid = self.state.get("dm"), entry["id"]
         text, blocks, seen = self.render_card(space, name, entry, channel == dm)
-        ts = self.post(text, channel=channel, blocks=blocks)
+        ts = self.post(text, channel=channel, blocks=blocks, thread=False)  # a card is a thread's root, never in one
         if ts is None:
             code = self.last_code
             if code in TRANSIENT:
@@ -1191,9 +1245,36 @@ class Listener:
         with self.lock:
             self.state["cards"][key] = {"channel": channel, "ts": ts, "sha": sha(entry["text"]), "seen": seen,
                                         "gone": not ts}
+        if ts:
+            self.keep_thread(ts, channel, space, text)
         if note:
             self.reply(note, dm)
         return True
+
+    def repost(self, space, cid, channel):
+        """The card posted again in channel, with its buttons when it can be answered here. That new message becomes
+        the card's only live one: the one before it is edited to say so, and a click on it finds no card. When Slack
+        refuses the new post, the old message stays the card's."""
+        name, _d, entry = self.open_entry(space, cid)
+        if entry is None:
+            return self.reply(self.closed_text(cid, read_card(space, cid)), channel)
+        if entry["card"] is None:
+            return self.reply("Card {} of {} cannot be shown: {}.".format(cid, name, entry["why"]), channel)
+        dm, key = self.state.get("dm"), "{}/{}".format(space, cid)
+        text, blocks, seen = self.render_card(space, name, entry, channel == dm)
+        ts = self.post(text, channel=channel, blocks=blocks, thread=False)  # a card is a thread's root, never in one
+        if ts is None:
+            return self.reply("Card {} was not shown again ({}); its earlier message still answers it.".format(
+                cid, self.last_code), dm or channel)
+        with self.lock:
+            old = self.state["cards"].get(key)
+            self.state["cards"][key] = {"channel": channel, "ts": ts, "sha": sha(entry["text"]), "seen": seen, "gone": False}
+        if old and old["ts"] and not old["gone"] and (old["channel"], old["ts"]) != (channel, ts):
+            self.update(old["channel"], old["ts"], "Card {} · shown again in a newer message.".format(cid), [])
+        if channel == dm:
+            self.shown[(space, cid)] = (entry["text"], seen)
+        self.keep_thread(ts, channel, space, text)
+        return ts
 
     def rerender(self, key, name, entry):
         """chat.update with the card as it is now. A channel message Slack cannot update is replaced by a new message
@@ -1223,11 +1304,7 @@ class Listener:
         the next scan on a transient error). When Slack refuses the update for good, the person is told in the DM
         how the card ended. True when the state changed."""
         space, _, cid = key.partition("/")
-        d = pa_phone.space_folder(space)
-        p = os.path.join(d, "decisions", cid + ".json") if d and pa.CARD_ID.match(cid) else None
-        card = None
-        if p and not os.path.islink(p) and os.path.isfile(p):
-            card = pa.read_json_safe(p)
+        card = read_card(space, cid)
         if isinstance(card, dict) and card.get("status") == "open":
             return False  # open, but its space left the registry: left as it is
         tracked = self.state["cards"][key]
@@ -1317,8 +1394,8 @@ class Listener:
 
     def click_check(self, p):
         """What an interactive payload is, after every check: ("drop", why), ("tell", conversation, text), ("opt",
-        key, conversation, index, sha12), ("other", key, conversation, sha12, trigger_id) or ("submit", box, view).
-        The card is found only from the message the click was on, never from the button's value."""
+        key, conversation, index, sha12), ("other", key, conversation, ts, sha12, trigger_id) or ("submit", box,
+        view). The card is found only from the message the click was on, never from the button's value."""
         if not isinstance(p, dict):
             return ("drop", "payload")
         kind = p.get("type")
@@ -1377,10 +1454,10 @@ class Listener:
         if now - at > CARD_AGE:
             return ("tell", channel, "Not acted on: the click is from {}; click again.".format(shown_time(at, now)))
         if index is None:
-            return ("other", key, channel, sha12, p.get("trigger_id"))
+            return ("other", key, channel, ts, sha12, p.get("trigger_id"))
         return ("opt", key, channel, index, sha12)
 
-    def open_box(self, key, channel, sha12, trigger):
+    def open_box(self, key, channel, ts, sha12, trigger):
         """views.open for an Other click (the reader thread, after the ack): a box whose token, kept in memory for
         BOX_LIFE and used once, names the card's message. A failure is told in the card's conversation."""
         space, _, cid = key.partition("/")
@@ -1388,7 +1465,7 @@ class Listener:
         token, now = secrets.token_hex(16), self.mono()
         with self.lock:
             self.boxes = {t: b for t, b in self.boxes.items() if now - b["issued"] <= BOX_LIFE}
-            self.boxes[token] = {"key": key, "channel": channel, "sha12": sha12, "issued": now}
+            self.boxes[token] = {"key": key, "channel": channel, "ts": ts, "sha12": sha12, "issued": now}
         view = {"type": "modal", "callback_id": "pa-other", "private_metadata": token,
                 "title": {"type": "plain_text", "text": "Your answer"}, "submit": {"type": "plain_text", "text": "Answer"},
                 "close": {"type": "plain_text", "text": "Cancel"},
@@ -1426,11 +1503,17 @@ class Listener:
             field = block.get("w") if isinstance(block.get("w"), dict) else {}
             words = field.get("value").strip() if isinstance(field.get("value"), str) else ""
             why = text_refusal(words, pa.OTHER_MAX) if words else "no words were given"
-            if why:
+            with self.lock:
+                tracked = self.state["cards"].get(box["key"])
+            if tracked and (tracked["channel"], tracked["ts"]) != (box["channel"], box["ts"]):
+                self.reply("Not answered: card {} was shown again; answer it on its newest message.".format(
+                    box["key"].partition("/")[2]))
+            elif why:
                 self.reply("Not answered: your words: {}; click Other again.".format(why))
             else:
                 self.click(box["key"], box["sha12"], None, words)
         self.answering, self.here = False, None
+        self.save_kept()
 
     def click(self, key, sha12, index, words):
         """A button (index) or the Other box (words) on a card's message: answered only when the card is open, its
@@ -1476,7 +1559,8 @@ class Listener:
 
     def flush_outbox(self):
         """Posts waiting pa-slack-say files in name order (at most OUTBOX_CAP per space), each to its space's channel,
-        else the DM, and deletes each once posted; a space with neither keeps its files."""
+        else the DM, and deletes each once posted; a space with neither keeps its files. A file asking for a card
+        posts that card again there (repost)."""
         box = path("outbox")
         if os.path.islink(box) or not os.path.isdir(box):
             return
@@ -1503,38 +1587,64 @@ class Listener:
                         item = json.load(f)
                 except (OSError, ValueError):
                     item = None
+            if isinstance(item, dict) and "card" in item:
+                m = OUTBOX_NAME.fullmatch(n)
+                if not (isinstance(item["card"], str) and pa.CARD_ID.match(item["card"]) and m
+                        and item.get("space") == m.group(1)):
+                    self.discard(box, n, bad=True)
+                    continue
+                self.repost(item["space"], item["card"], self.linked().get(item["space"]) or dm)
+                self.discard(box, n)  # asked once: a refused post is told, not tried again
+                continue
+            thread = item.get("thread") if isinstance(item, dict) else None
             if not (isinstance(item, dict) and isinstance(item.get("text"), str) and isinstance(item.get("space"), str)
-                    and not text_refusal(item["text"], SAY_MAX)):
+                    and not text_refusal(item["text"], SAY_MAX)
+                    and (thread is None or self.thread_channel(item["space"], thread))):
                 self.discard(box, n, bad=True)
                 continue
             rows = rows if rows is not None else self.rows()
-            posted = self.say_item(item["space"], item["text"], item.get("copy") is True, rows)
+            posted = self.say_item(item["space"], item["text"], item.get("copy") is True, rows, thread)
             if posted is False:
                 continue  # nowhere to post it yet
             if posted is None and self.last_code in TRANSIENT:
-                return  # kept: posted again once Slack answers
+                break  # kept: posted again once Slack answers
             self.discard(box, n)
+        self.save_kept()
 
-    def say_item(self, space, text, copy, rows):
-        """One outbox text: in the space's channel the text alone; in the DM `[<name>] text`, with the channel's
-        refusal when that channel refused it. The last ts, None when Slack refused, False when there is nowhere."""
-        channel, note = self.linked().get(space), ""
-        if channel:
-            head = self.post("To copy, the next message:", channel=channel) if copy else None
-            ts = self.post(text, copy=copy, channel=channel) if head or not copy else None
+    def thread_channel(self, space, thread):
+        """The conversation of a kept thread of the space (its channel or the DM, as they are now), else None."""
+        r = self.state["threads"].get(thread) if isinstance(thread, str) else None
+        return r["channel"] if r and r["space"] == space and r["channel"] in (self.linked().get(space), self.state.get("dm")) \
+            else None
+
+    def say_item(self, space, text, copy, rows, thread=None):
+        """One outbox text (in thread, when given, in that thread's conversation): in the space's channel the text
+        alone; in the DM `[<name>] text`, with the channel's refusal when that channel refused it. The last ts, None
+        when Slack refused, False when there is nowhere."""
+        dm, note = self.state.get("dm"), ""
+        channel = self.thread_channel(space, thread) if thread else self.linked().get(space)
+        if channel and channel != dm:
+            head = self.post("To copy, the next message:", channel=channel, thread=thread) if copy else None
+            ts = self.post(text, copy=copy, channel=channel, thread=thread) if head or not copy else None
+            if ts is not None and not thread:
+                self.keep_thread(ts, channel, space, text)
             if ts is not None or self.last_code in TRANSIENT:
                 return ts
             code = self.last_code
             if head:
                 self.update(channel, head, "Not posted here ({}); it is in the DM.".format(code), [])
-            note = " (channel {} refused: {})".format(channel, code)
-        dm, name = self.state.get("dm"), space_name(space, rows)
+            note, thread = " (channel {} refused: {})".format(channel, code), None
+        name = space_name(space, rows)
         if not dm:
             return False
         if copy:
-            return self.post("[{}] to copy, the next message:{}".format(name, note), channel=dm) and \
-                self.post(text, copy=True, channel=dm)
-        return self.post("[{}] {}{}".format(name, text, note), channel=dm)
+            ts = self.post("[{}] to copy, the next message:{}".format(name, note), channel=dm, thread=thread) and \
+                self.post(text, copy=True, channel=dm, thread=thread)
+        else:
+            ts = self.post("[{}] {}{}".format(name, text, note), channel=dm, thread=thread)
+        if ts and not thread:
+            self.keep_thread(ts, dm, space, text)
+        return ts
 
     def discard(self, box, n, bad=False):
         """Deletes an outbox entry; one that is bad or cannot be deleted (a folder) is logged once and skipped."""
@@ -1626,7 +1736,8 @@ class Listener:
                                    "again.".format(type(e).__name__))
                     except Exception:  # noqa: BLE001 - the reply too may fail
                         pass
-            self.here = None
+            self.here = self.thread = None
+        self.save_kept()  # also what a step that raised had kept
         self.save_status()
 
     def connect(self):
@@ -1677,6 +1788,18 @@ def space_name(space, rows):
     return next((r["name"] for r in rows if r["space"] == space), space)
 
 
+def card_path(space, cid):
+    """decisions/<cid>.json of the space, or None when the space has no folder here or cid is not a card id."""
+    d = pa_phone.space_folder(space)
+    return os.path.join(d, "decisions", cid + ".json") if d and isinstance(cid, str) and pa.CARD_ID.match(cid) else None
+
+
+def read_card(space, cid):
+    """The card file as JSON (any status), or None: no such regular file (a link is never read), or not JSON."""
+    p = card_path(space, cid)
+    return pa.read_json_safe(p) if p and not os.path.islink(p) and os.path.isfile(p) else None
+
+
 def run_push_tool(argv, timeout):
     """(exit code, JSON object or None, what it said) of pa-push-main, stdin /dev/null."""
     try:
@@ -1696,15 +1819,17 @@ def run_push_tool(argv, timeout):
 HELP = """Commands (one per message, in this DM):
 <agent>: <text>  send text to that agent
 agents  the running agents (agents all: every one)
-cards [<agent>]  open cards, newest first
-card <agent> <card-id>  one card in full
-answer <agent> <card-id> <option> [-- <note>]  answer a card you read with card
+cards [<agent>]  the newest open cards (5 at most), each with its buttons
+card <agent> <card-id>  one card again, with its buttons
+answer <agent> <card-id> <option> [-- <note>]  answer a card card or cards showed you here
 other <agent> <card-id> <your words>  answer in your own words
 alias <alias> <agent>  a short name for an agent
 link <agent> <channel-id>  that agent's private channel (invite the app to it first)
 unlink <agent>  its messages come to this DM again
-Each open card is posted with a button per option and Other…; one click answers it. In a linked channel every
-message goes to its agent."""
+Each open card is posted with a button per option and Other…; one click answers it. Only its newest message has
+live buttons. In a linked channel every message goes to its agent. A reply in a message's thread goes to the agent
+the message is from, with it quoted, and the agent answers in that thread (a command word there is still a
+command)."""
 
 
 # ---- aliases and channels (config.json under a lock) -------------------------------------------------------------
@@ -1749,20 +1874,36 @@ def set_channel(space, channel):
 
 # ---- pa-slack-say -----------------------------------------------------------------------------------------------
 
-def say(space, text, copy=False):
-    """Writes one outbox file for the listener; returns its path. Refused when the space or text is not right."""
+def say(space, text, copy=False, card=None, thread=None):
+    """Writes one outbox file for the listener (text, in thread when given, or a request to post card again);
+    returns its path. Refused when the space, text, thread or card is not right."""
     if not isinstance(space, str) or not pa.CARD_ID.match(space) or pa_phone.space_folder(space) is None:
         raise Refused("--space must name a space on this machine")
-    why = text_refusal(text, SAY_MAX)
-    if why:
-        raise Refused("the text: " + why)
+    if thread is not None:
+        r = read_state()["threads"].get(thread) if parse_ts(thread) is not None else None
+        if not r or r["space"] != space:
+            raise Refused("--thread must name a thread of space {}'s conversation".format(space))
+    if card is not None:
+        if copy:
+            raise Refused("--copy is for a text, not with --card")
+        p = card_path(space, card)
+        if p is None or os.path.islink(p) or not os.path.isfile(p):
+            raise Refused("--card must name a card file of space {}".format(space))
+        value = {"space": space, "card": card}
+    else:
+        why = text_refusal(text, SAY_MAX)
+        if why:
+            raise Refused("the text: " + why)
+        value = {"space": space, "text": text, "copy": bool(copy)}
+        if thread is not None:
+            value["thread"] = thread
     ensure_folder()
     box = path("outbox")
     if os.path.islink(box):
         raise Refused("the outbox is a symbolic link")
     os.makedirs(box, 0o700, exist_ok=True)
     name = "{}-{}-{}.json".format(time.time_ns(), space, secrets.token_hex(4))
-    write_private(os.path.join(box, name), {"space": space, "text": text, "copy": bool(copy)})
+    write_private(os.path.join(box, name), value)
     return os.path.join(box, name)
 
 
@@ -1771,11 +1912,24 @@ def main_say(argv=None, stdin=None):
                                 description="A message to the person in Slack, posted by pa-slack-live (text on stdin).")
     p.add_argument("--space", required=True)
     p.add_argument("--copy", action="store_true", help="the text alone, to copy (no [name], no formatting)")
+    p.add_argument("--card", help="post this card of the space again, with its buttons (stdin is not read)")
+    p.add_argument("--thread", help="the text as a reply in this thread (the ts a [Slack] reply names)")
     args = p.parse_args(argv)
     why = own_space_refusal(args.space)
     if why:
         print("pa-slack-say: {}; nothing was written".format(why), file=sys.stderr)
         return 1
+    if args.card is not None and args.thread is not None:
+        print("pa-slack-say: --thread is for a text, not with --card; nothing was written", file=sys.stderr)
+        return 1
+    if args.card is not None:
+        try:
+            say(args.space, None, args.copy, card=args.card)
+        except Refused as e:
+            print("pa-slack-say: {}; nothing was written".format(e), file=sys.stderr)
+            return 1
+        print("queued for the listener" + ("" if listener_running() else " (it is not running: the request waits)"))
+        return 0
     raw = (stdin or sys.stdin.buffer).read(4 * SAY_MAX + 1)
     if len(raw) > 4 * SAY_MAX:  # a character is at most 4 bytes
         print("pa-slack-say: the text: it is longer than {} characters; nothing was written".format(SAY_MAX), file=sys.stderr)
@@ -1787,7 +1941,7 @@ def main_say(argv=None, stdin=None):
         return 1
     text = text[:-1] if text.endswith("\n") else text
     try:
-        say(args.space, text, args.copy)
+        say(args.space, text, args.copy, thread=args.thread)
     except Refused as e:
         print("pa-slack-say: {}; nothing was written".format(e), file=sys.stderr)
         return 1

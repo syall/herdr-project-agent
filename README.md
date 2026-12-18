@@ -450,10 +450,18 @@ in your own SSH login); `pa-slack-live stop`, then `pa-slack-live start`; then s
 In the DM, one command per message: `<agent>: <text>` (sent with `hc send`, prefixed `[Slack] (sent HH:MMZ)`),
 `agents` (the running ones; `agents all`: every one), `cards [<agent>]`, `card <agent> <id>`,
 `answer <agent> <id> <option> [-- <note>]`, `other <agent> <id> <words>`, `alias <alias> <agent>`,
-`link <agent> <channel-id>`, `unlink <agent>`. An agent is its registry name or a saved alias. An answer is accepted
-only for a card shown with `card` in this run and unchanged since (a push card: its check's facts too); it is then
-written at once, as in the panel. In a linked channel there is no grammar: every message you write goes to that
-space's agent (a failure is answered there; success is silent, the agent answers in the channel).
+`link <agent> <channel-id>`, `unlink <agent>`. An agent is its registry name or a saved alias. `agents` names a
+space's linked channel as Slack's link to it (`<#C…>`, shown as `#name`). `card` posts that card again in the DM as
+a message with its buttons; `cards` posts the newest open cards that way, 5 at most, and then one line naming the
+rest (and any card file it cannot read). An `answer` is accepted only for a card `card` or `cards` showed in the DM
+in this run and unchanged since (a push card: its check's facts too); it is then written at once, as in the panel. In
+a linked channel there is no grammar: every message you write goes to that space's agent (a failure is answered there;
+success is silent, the agent answers in the channel). A reply in a message's thread, in the DM or a linked channel,
+goes to the agent that message is from (a card, its text, your own message to it; in the DM a command word is still a
+command, and a thread the listener does not know takes `<agent>: <text>`), marked `(reply in thread <ts> to: "<the
+message, cut short>")`; the agent answers in that thread with `pa-slack-say --space <id> --thread <ts>`, refused for a
+thread that is not its space's. The listener keeps the last 500 such messages (300 characters each) in its
+`state.json`; it reads no history from Slack.
 
 Cards: every open card of every space is posted once, to its space's channel, else the DM: the question, the
 options, the recommendation (a push card: the facts `pa-push-main check` reads now), a button per option and
@@ -465,14 +473,20 @@ is shown again or refused, and nothing is written. A push runs `pa-push-main` wi
 `pa-push-main` accepts (and records `answeredBy` "person, in Slack (<app>)"). A card it cannot answer (more than 24
 options, a broken file) is posted without buttons. A card message Slack refuses for good (the channel refuses the
 post, the message can no longer be updated) is posted once in the DM with the reason; when the DM refuses it too,
-the DM says so once and you answer it with `card` or in the panel. Every time is UTC.
+the DM says so once and you answer it with `card` or in the panel. A card posted again (`card`, `cards`, or its
+agent asked in its channel) has one live message, the newest: the one before it says `Card <id> · shown again in a
+newer message.` and loses its buttons, and a click or an Other box from it is refused. When Slack refuses the new
+post, the earlier message keeps its buttons and you are told. Every time is UTC.
 
 Project Agents post with `pa-slack-say --space <id> [--copy]` (text on stdin, their own space only): in the space's
 channel the text alone, in the DM `[<agent>] <text>`; `--copy` posts `To copy, the next message:` and then the text
-alone. A channel that refuses the post (the app left it, it was archived) sends it to the DM with the reason; the
-link stays until you unlink it. Every Slack post and update is at least 1.1 seconds after the one before. The worker
-guard refuses workers every line that runs, stops or signals the listener, every line that names its folder
-`slack-live/` in any spelling (globs, links, `..`) and every recursive read of a folder that holds it.
+alone. Asked in its channel for a card again, an agent runs `pa-slack-say --space <id> --card <card-id>` (nothing on
+stdin, a card file of its own space only): the listener posts that card again, with its buttons, where the space's
+texts go (an answered or withdrawn card: how it ended). A channel that refuses the post (the app left it, it was
+archived) sends it to the DM with the reason; the link stays until you unlink it. Every Slack post and update is at
+least 1.1 seconds after the one before. The worker guard refuses workers every line that runs, stops or signals the
+listener, every line that names its folder `slack-live/` in any spelling (globs, links, `..`) and every recursive read
+of a folder that holds it.
 
 Rotate the tokens every 90 days: regenerate the app-level token under Socket Mode, reinstall the app for a new bot
 token, run `pa-slack-live setup` again (it replaces the file) and restart the listener. From day 80 it reminds you

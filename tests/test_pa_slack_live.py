@@ -866,8 +866,12 @@ class Cards(Live):
         self.assertIn("Read it first: card Proj d-1.", got[0])
         self.assertEqual(card_json()["status"], "open")
         shown = self.send("card proj d-1")
-        self.assertIn("Which one?", shown[0])
-        self.assertIn("- Beta: b", shown[0])
+        self.assertEqual(shown, ["Card d-1 · Proj: Which one?"])
+        b = self.api.bodies()[-1]
+        self.assertEqual(b["channel"], DM)
+        self.assertIn("• Beta: b", b["blocks"][0]["text"]["text"])
+        self.assertEqual([e["action_id"] for e in b["blocks"][1]["elements"]], ["opt-0", "opt-1", "other"])
+        self.assertNotIn("Options:", " ".join(self.api.posts()))
         self.assertEqual(self.send("answer Proj d-1 beta -- my  note"), ["d-1 answered Beta."])
         c = card_json()
         self.assertEqual((c["status"], c["answer"], c["note"], c["answeredBy"]),
@@ -899,9 +903,12 @@ class Cards(Live):
         self.assertIsNotNone(pa.rule_new_at(rules["rules"][0]))  # a newly approved rule
 
     def test_h12_ids_and_labels(self):
-        for text in ("card Proj ../d-1", "card Proj d-1.json", "card Proj -rf", "card Proj d 1", "card Proj"):
+        for text in ("card Proj ../d-1", "card Proj d-1.json", "card Proj -rf", "card Proj -x", "card Proj d 1",
+                     "card Proj", "card Proj d-1/../d-wt", "card Proj /abs/d-1"):
+            before = len(self.api.bodies())
             got = self.send(text)
-            self.assertTrue(any(w in got[0] for w in ("not a card id", "No open card", "Write: card")), (text, got))
+            self.assertTrue(any(w in got[0] for w in ("not a card id", "No card", "Write: card")), (text, got))
+            self.assertFalse(any(b.get("blocks") for b in self.api.bodies()[before:]), text)
         self.send("card Proj d-1")
         self.assertIn("No option Gamma", self.send("answer Proj d-1 Gamma")[0])
         self.assertIn("For your own words", self.send("answer Proj d-1 other")[0])
@@ -931,6 +938,8 @@ class Cards(Live):
         got = self.send("answer Proj d-1 Alpha")
         self.assertEqual(got[0], "The card changed; here it is again.")
         self.assertIn("Which one, really?", got[1])
+        self.assertIn("Which one, really?", self.api.bodies()[-1]["blocks"][0]["text"]["text"])
+        self.assertEqual(len(self.api.bodies()[-1]["blocks"]), 2)  # with its buttons
         self.assertEqual(card_json()["status"], "open")
         self.assertEqual(self.send("answer Proj d-1 Alpha"), ["d-1 answered Alpha."])
 
@@ -983,9 +992,10 @@ class Cards(Live):
 
     def test_v8_push_card(self):
         make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
-        got = self.send("card Proj d-p")
-        self.assertIn("Ready.", got[0])
-        self.assertIn("- Push", got[0])
+        self.send("card Proj d-p")
+        b = self.api.bodies()[-1]
+        self.assertIn("Ready.", b["blocks"][0]["text"]["text"])
+        self.assertEqual([e["text"]["text"] for e in b["blocks"][1]["elements"]], ["Push", "Not now", "Other…"])
         self.assertEqual(self.push.calls[-1], ["check", "d-p", "--space", SPACE, "--json"])
         got = self.send("answer Proj d-p push")
         run = [c for c in self.push.calls if c[0] == "run"]
@@ -1039,10 +1049,43 @@ class Cards(Live):
         self.assertIsNone(sl.own_space_refusal(SPACE, {"HC_TERMINAL_ID": "t9"}))
 
     def test_cards_list(self):
+        before = len(self.api.bodies())
         got = self.send("cards")
-        self.assertIn("Proj d-1 t-1 Which one?", got[0])
-        self.assertIn("Not delivered" if False else "d-wt", got[0])
+        self.assertEqual(sorted(got), ["Card d-1 · Proj: Which one?", "Card d-r · Proj: Which one?",
+                                       "Card d-wt · Proj: Which one?"])
+        self.assertTrue(all(len(b["blocks"]) == 2 for b in self.api.bodies()[before:]))
         self.assertEqual(self.send("cards Other"), ["No open cards."])
+        self.assertEqual(self.send("answer Proj d-wt Delete"), ["d-wt answered Delete."])  # shown by cards
+
+    def test_h15_cards_five_then_one_line(self):
+        make_space(cards=[card("d-{}".format(k), created="2026-12-17T10:0{}:00Z".format(k)) for k in range(1, 8)])
+        with open(os.path.join(self.d, "decisions", "d-x.json"), "w") as f:
+            f.write("not json")
+        before = len(self.api.bodies())
+        got = self.send("cards proj")
+        bodies = self.api.bodies()[before:]
+        self.assertEqual([b["text"] for b in bodies[:5]], ["Card d-{} · Proj: Which one?".format(k) for k in (7, 6, 5, 4, 3)])
+        self.assertTrue(all(len(b["blocks"]) == 2 and b["channel"] == DM for b in bodies[:5]))
+        self.assertEqual(got[5:], ["3 more: Proj d-2, Proj d-1, Proj d-x (broken: not a JSON card); card <agent> <id> "
+                                   "shows one."])
+        self.assertNotIn("blocks", bodies[5])
+        self.assertEqual(len(bodies), 6)
+
+    def test_r6_card_closed_or_missing(self):
+        c = card_json()
+        c.update(status="answered", answer="Alpha", answered=today("09:35"), answeredBy="person, in the panel")
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        before = len(self.api.bodies())
+        self.assertEqual(self.send("card Proj d-1"), ["Card d-1 · answered Alpha (person, in the panel, 09:35Z)"])
+        self.assertEqual(self.send("card Proj d-none"), ["No card d-none in Proj."])
+        self.assertFalse(any(b.get("blocks") for b in self.api.bodies()[before:]))
+
+    def test_r7_not_answerable_card_shown_without_buttons(self):
+        make_space(cards=[card("d-25", options=[{"label": "o{}".format(k)} for k in range(25)])])
+        self.send("card Proj d-25")
+        b = self.api.bodies()[-1]
+        self.assertEqual(len(b["blocks"]), 1)
+        self.assertIn("Answer it in the panel: too many options.", b["blocks"][0]["text"]["text"])
 
 
 # ---- V10: the outbox (R19; H16) ----------------------------------------------------------------------------------
@@ -1366,7 +1409,7 @@ class Channels(Inbox):
         self.lst.config = sl.read_config()
         self.assertEqual(self.lst.linked(), {})
         got = self.send("agents")
-        self.assertIn("channel {} is linked to two agents: unlink one".format(CH), got[0])
+        self.assertIn("channel <#{}> is linked to two agents: unlink one".format(CH), got[0])
         self.assertEqual(self.chan("hello", channel=CH), [])
         self.assertEqual(self.chan("hello", channel=CH2), [])
         self.assertEqual(self.hc.sends(), [])
@@ -2322,12 +2365,12 @@ class AgentsList(Inbox):
         self.link()
         os.unlink(os.path.join(self.d2, "heartbeat"))
         got = self.send("agents")
-        self.assertEqual(got, ["Proj: idle, 0 open cards, channel {}".format(CH)])
+        self.assertEqual(got, ["Proj: idle, 0 open cards, channel <#{}>".format(CH)])
         for text in ("agents all", "AGENTS ALL", "agents all."):
             got = self.send(text)
             self.assertIn("Other: stopped", got[0], text)
             self.assertIn("Proj: idle", got[0], text)
-        self.assertEqual(self.send("agents foo"), ["Proj: idle, 0 open cards, channel {}".format(CH)])
+        self.assertEqual(self.send("agents foo"), ["Proj: idle, 0 open cards, channel <#{}>".format(CH)])
         got = self.send("Nobody: hi")
         self.assertIn("Agents: Proj.", got[0])
         os.unlink(os.path.join(self.d, "heartbeat"))
@@ -2336,6 +2379,519 @@ class AgentsList(Inbox):
     def test_help_names_the_new_commands(self):
         for word in ("link <agent> <channel-id>", "unlink <agent>", "agents all"):
             self.assertIn(word, sl.HELP)
+
+    def test_help_says_card_and_cards_post_buttons(self):
+        self.assertIn("card <agent> <card-id>  one card again, with its buttons", sl.HELP)
+        self.assertIn("cards [<agent>]  the newest open cards (5 at most), each with its buttons", sl.HELP)
+
+    def set_channels(self, channels, aliases=None):
+        config = sl.read_config()
+        config["channels"] = channels
+        config["aliases"] = aliases or {}
+        sl.write_private(sl.path("config.json"), config)
+        self.lst.config = sl.read_config()
+
+    def agents_body(self):
+        before = len(self.api.bodies())
+        self.send("agents")
+        got = self.api.bodies()[before:]
+        self.assertEqual(len(got), 1)
+        return got[0]["text"]
+
+    def test_r11_channel_mention_unescaped(self):
+        self.link()
+        self.assertEqual(self.agents_body(), "Proj: idle, 0 open cards, channel <#{}>\nOther: idle, 0 open cards".format(CH))
+
+    def test_h18_hostile_channels_names_and_aliases(self):
+        for bad in ("<!channel>", "C1|x", "#general", "c0123456789", "C0123456789>", "C0123ABCDEFGH", DM):
+            with self.subTest(bad=bad):
+                self.set_channels({SPACE: bad})
+                text = self.agents_body()
+                self.assertNotIn("channel", text)
+                self.assertNotIn("<", text)
+        self.set_channels({SPACE: CH, SPACE2: CH})
+        text = self.agents_body()
+        self.assertEqual(text.count("<"), 1)
+        self.assertIn("\nchannel <#{}> is linked to two agents: unlink one".format(CH), text)
+        self.assertNotIn(", channel", text)
+        make_space(SPACE2, name="P<!here>&>", terminal="t8")
+        self.set_channels({SPACE2: CH2}, aliases={"<!here>": SPACE})
+        text = self.agents_body()
+        self.assertIn("Proj (&lt;!here&gt;): idle", text)
+        self.assertIn("P&lt;!here&gt;&amp;&gt;: idle, 0 open cards, channel <#{}>".format(CH2), text)
+        self.assertEqual(text.count("<"), 1)
+
+    def test_r11_long_list_cut_at_line_ends(self):
+        self.link()
+        rows = [{"name": "A{:03d}".format(k) + "x" * 60, "space": SPACE, "status": "idle", "cards": []} for k in range(200)]
+        with mock.patch.object(self.lst, "rows", lambda: rows):
+            before = len(self.api.bodies())
+            self.send("agents")
+        bodies = self.api.bodies()[before:]
+        self.assertGreater(len(bodies), 1)
+        for b in bodies:
+            self.assertLessEqual(len(b["text"]), sl.CHUNK)
+            self.assertTrue(b["text"].endswith("<#{}>".format(CH)), b["text"][-30:])
+        self.assertEqual(sum(b["text"].count("\n") + 1 for b in bodies), 200)
+
+
+# ---- cards again: the say tool's --card, the outbox request, one live posting (R1..R9; H1..H17) ------------------
+
+class StdinNever:
+    def read(self, *a):
+        raise AssertionError("stdin was read")
+
+
+class SayCard(Live):
+    def setUp(self):
+        super().setUp()
+        self.d = make_space(cards=[card()])
+        make_space(SPACE2, name="Other", terminal="t8", cards=[card("d-9")])
+
+    def say(self, argv, terminal="t9"):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.dict(os.environ, {"HC_TERMINAL_ID": terminal}):
+            code = sl.main_say(argv, StdinNever())
+        return code, err.getvalue()
+
+    def outbox(self):
+        box = sl.path("outbox")
+        return sorted(os.listdir(box)) if os.path.isdir(box) else []
+
+    def test_r1_writes_one_request_and_reads_no_stdin(self):
+        self.assertEqual(self.say(["--space", SPACE, "--card", "d-1"])[0], 0)
+        names = self.outbox()
+        self.assertEqual(len(names), 1)
+        self.assertRegex(names[0], r"^\d+-{}-[0-9a-f]{{8}}\.json$".format(SPACE))
+        with open(os.path.join(sl.path("outbox"), names[0])) as f:
+            self.assertEqual(json.load(f), {"space": SPACE, "card": "d-1"})
+
+    def test_h1_another_space_or_none(self):
+        for argv in (["--space", SPACE2, "--card", "d-9"], ["--space", "sp9nothere00000", "--card", "d-1"]):
+            with self.subTest(argv=argv):
+                code, err = self.say(argv)
+                self.assertEqual(code, 1)
+                self.assertIn("nothing was written", err)
+        self.assertEqual(self.outbox(), [])
+
+    def test_h2_card_id_spellings(self):
+        upper_exists = os.path.exists(os.path.join(self.d, "decisions", "D-1.json"))  # a case-insensitive file system
+        for cid in ("../d-1", "d-1/../d-1", "/abs/d-1", self.d + "/decisions/d-1", "d-1.json", "", " d-1", "d-1\n",
+                    "d-1 ", "a" * 81, "-x", "d-9") + (() if upper_exists else ("D-1",)):
+            with self.subTest(cid=cid):
+                code, err = self.say(["--space", SPACE, "--card=" + cid])
+                self.assertEqual(code, 1)
+                self.assertIn("nothing was written", err)
+        self.assertEqual(self.outbox(), [])
+
+    def test_h3_option_like(self):
+        for argv in (["--space", SPACE, "--card", "-x"], ["--space", SPACE, "--card", "--copy"], ["--space", SPACE, "--card"]):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit) as e:
+                    self.say(argv)
+                self.assertNotEqual(e.exception.code, 0)
+        code, err = self.say(["--space", SPACE, "--card", "d-1", "--copy"])
+        self.assertEqual(code, 1)
+        self.assertIn("--copy", err)
+        self.assertEqual(self.outbox(), [])
+
+    def test_h4_link_folder_or_missing(self):
+        dec = os.path.join(self.d, "decisions")
+        os.symlink(os.path.join(space_dir(SPACE2), "decisions", "d-9.json"), os.path.join(dec, "d-l.json"))
+        os.symlink(os.path.join(TMP, "nowhere.json"), os.path.join(dec, "d-l2.json"))
+        os.mkdir(os.path.join(dec, "d-dir.json"))
+        for cid in ("d-l", "d-l2", "d-dir", "d-missing"):
+            with self.subTest(cid=cid):
+                self.assertEqual(self.say(["--space", SPACE, "--card", cid])[0], 1)
+        self.assertEqual(self.outbox(), [])
+        self.assertRaises(sl.Refused, sl.say, SPACE, None, False, "d-missing")
+
+
+class Again(ClickBase):
+    """A card already posted with buttons in Proj's channel (ClickBase); asked for again."""
+
+    key = SPACE + "/d-1"
+
+    def ask(self, cid="d-1", space=SPACE):
+        sl.say(space, None, card=cid)
+        before = len(self.api.calls)
+        self.lst.work(None)
+        return self.api.calls[before:]
+
+    def outbox_file(self, item, space=SPACE, tag="0000cccc"):
+        box = sl.path("outbox")
+        os.makedirs(box, 0o700, exist_ok=True)
+        sl.write_private(os.path.join(box, "{}-{}-{}.json".format(time.time_ns(), space, tag)), item)
+
+    def superseded(self, calls=None):
+        return [b for m, _t, b in (self.api.calls if calls is None else calls) if m == "chat.update"
+                and b["text"] == "Card d-1 · shown again in a newer message."]
+
+    def test_v1_channel_request_moves_the_buttons(self):
+        old = dict(self.entry())
+        code = None
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}):
+            code = sl.main_say(["--space", SPACE, "--card", "d-1"], StdinNever())
+        self.assertEqual(code, 0)
+        before = len(self.api.calls)
+        self.lst.work(None)
+        calls = self.api.calls[before:]
+        posts = [b for m, _t, b in calls if m == "chat.postMessage"]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["channel"], CH)
+        self.assertEqual([e["action_id"] for e in posts[0]["blocks"][1]["elements"]], ["opt-0", "opt-1", "other"])
+        self.assertEqual([b for m, _t, b in calls if m == "chat.update"],
+                         [{"channel": CH, "ts": old["ts"], "text": "Card d-1 · shown again in a newer message.", "blocks": []}])
+        new = sl.read_state()["cards"][self.key]
+        self.assertNotEqual(new["ts"], old["ts"])
+        self.assertEqual((new["channel"], new["sha"], new["gone"]), (CH, old["sha"], False))
+        self.assertEqual(os.listdir(sl.path("outbox")), [])
+
+    def test_h6_forged_requests_discarded(self):
+        for k, (item, space) in enumerate((({"space": SPACE, "card": "d-1"}, SPACE2), ({"space": SPACE, "card": "../x"}, SPACE),
+                                           ({"space": SPACE, "card": "-x"}, SPACE), ({"space": SPACE, "card": ""}, SPACE),
+                                           ({"space": SPACE, "card": 5}, SPACE), ({"space": SPACE, "card": None}, SPACE))):
+            self.outbox_file(item, space, "0000000{}".format(k))
+        before = len(self.api.calls)
+        self.lst.flush_outbox()
+        self.assertEqual(self.api.calls[before:], [])
+        self.assertEqual(os.listdir(sl.path("outbox")), [])
+        with open(sl.path("listener.log")) as f:
+            self.assertEqual(sum(" outbox-skipped " in l for l in f), 6)
+
+    def test_h7_request_for_another_space_follows_its_routing(self):
+        make_space(SPACE2, name="Other", terminal="t8", cards=[card("d-9")])
+        self.outbox_file({"space": SPACE2, "card": "d-9"}, SPACE2)
+        self.lst.flush_outbox()
+        b = self.api.bodies()[-1]
+        self.assertEqual(b["channel"], DM)
+        self.assertTrue(b["blocks"][0]["text"]["text"].startswith("Card d-9 in Other · "))
+
+    def test_h8_requests_in_a_row_leave_one_live_posting(self):
+        sl.say(SPACE, None, card="d-1")
+        sl.say(SPACE, None, card="d-1")
+        self.lst.work(None)
+        self.send("card Proj d-1")
+        posts = [b for b in self.api.bodies() if b.get("blocks") and b["text"].startswith("Card d-1 ·")]
+        self.assertEqual(len(posts), 4)  # the first posting and three again
+        sup = self.superseded()
+        self.assertEqual(len(sup), 3)
+        self.assertEqual(len({b["ts"] for b in sup}), 3)
+        tracked = self.entry()
+        self.assertEqual(tracked["channel"], DM)
+        self.assertNotIn(tracked["ts"], {b["ts"] for b in sup})
+
+    def test_h9_no_file_at_read(self):
+        self.outbox_file({"space": SPACE, "card": "d-zz"})
+        before = len(self.api.bodies())
+        self.lst.flush_outbox()
+        got = self.api.bodies()[before:]
+        self.assertEqual([(b["channel"], b["text"], "blocks" in b) for b in got], [(CH, "Card d-zz · no longer open.", False)])
+
+    def test_h10_click_on_the_old_posting_writes_nothing(self):
+        old = dict(self.entry())
+        text = card_text()
+        self.ask()
+        before = len(self.api.calls)
+        got = self.click("d-1", "opt-0", ts=old["ts"])
+        self.assertEqual(got, [])
+        self.assertEqual(self.api.calls[before:], [])
+        self.assertEqual(card_text(), text)
+        self.assertEqual(self.hc.sends(), [])
+        self.assertFalse(any(c[0] == "run" for c in self.push.calls))
+
+    def test_h13_click_on_the_new_posting_answers(self):
+        self.ask()
+        self.click("d-1", "opt-1")
+        self.assertEqual(card_json()["answer"], "Beta")
+        self.assertNotIn(self.key, sl.read_state()["cards"])
+
+    def test_h11_box_from_the_old_posting_refused(self):
+        token = OtherBox.open_box(self)["view"]["private_metadata"]
+        self.ask()
+        got = OtherBox.submit(self, token)
+        self.assertEqual(got, ["Not answered: card d-1 was shown again; answer it on its newest message."])
+        self.unchanged()
+        token = OtherBox.open_box(self)["view"]["private_metadata"]  # a box from the new posting answers
+        self.assertEqual(OtherBox.submit(self, token, "mine"), [])
+        self.assertEqual(card_json()["note"], "mine")
+
+    def test_h12_answered_before_or_after_the_request(self):
+        c = card_json()
+        c.update(status="answered", answer="Alpha", answered=today("09:35"), answeredBy="person, in the panel")
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        posts = [b for m, _t, b in self.ask() if m == "chat.postMessage"]
+        self.assertEqual([(b["channel"], b["text"], "blocks" in b) for b in posts],
+                         [(CH, "Card d-1 · answered Alpha (person, in the panel, 09:35Z)", False)])
+
+    def test_h12_answered_between_post_and_click(self):
+        self.ask()
+        c = card_json()
+        c.update(status="answered", answer="Alpha", answered=today("09:35"), answeredBy="person, in the panel")
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
+        got = self.click("d-1", "opt-1")
+        self.assertEqual(got, ["Not answered: card d-1 is no longer open."])
+        self.assertEqual(card_json()["answer"], "Alpha")
+        self.assertEqual(self.api.updates()[-1]["blocks"], [])
+        self.assertNotIn(self.key, sl.read_state()["cards"])
+
+    def test_h14_refused_post_keeps_the_old_posting(self):
+        old = dict(self.entry())
+        for code in ("internal_error", "channel_not_found"):
+            with self.subTest(code=code):
+                self.api.errors[("chat.postMessage", CH)] = code
+                calls = self.ask()
+                self.assertEqual(self.lst.state["cards"][self.key], old)
+                self.assertEqual(self.superseded(calls), [])
+                self.assertEqual(self.api.to(DM)[-1], "Card d-1 was not shown again ({}); its earlier message still "
+                                                      "answers it.".format(code))
+        self.api.errors.clear()
+        self.click("d-1", "opt-0")
+        self.assertEqual(card_json()["answer"], "Alpha")
+
+    def test_h16_dm_card_moves_a_channel_posting(self):
+        old = dict(self.entry())
+        got = self.send("card Proj d-1")
+        self.assertEqual(got, ["Card d-1 · Proj: Which one?"])
+        b = self.api.bodies()[-1]
+        self.assertEqual((b["channel"], len(b["blocks"])), (DM, 2))
+        self.assertEqual([(u["channel"], u["ts"]) for u in self.superseded()], [(CH, old["ts"])])
+        self.assertEqual(self.entry()["channel"], DM)
+
+    def test_r7_not_answerable_card_again(self):
+        make_space(cards=[card(options=[{"label": "o{}".format(k)} for k in range(25)])])
+        posts = [b for m, _t, b in self.ask() if m == "chat.postMessage"]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(len(posts[0]["blocks"]), 1)
+        self.assertIn("Answer it in the panel: too many options.", posts[0]["blocks"][0]["text"]["text"])
+
+    def test_r6_unreadable_card(self):
+        with open(os.path.join(self.d, "decisions", "d-1.json"), "w") as f:
+            f.write("not json")
+        posts = [b for m, _t, b in self.ask() if m == "chat.postMessage"]
+        self.assertEqual([(b["text"], "blocks" in b) for b in posts],
+                         [("Card d-1 of Proj cannot be shown: broken: not a JSON card.", False)])
+
+
+class Threads(Inbox):
+    """A reply in a message's thread reaches the agent with the message it answers; the agent answers in it."""
+
+    def cards(self):
+        return [card()]
+
+    def root(self, text):
+        """The ts of the tracked message whose text is text."""
+        found = [ts for ts, r in self.lst.state["threads"].items() if r["text"] == text]
+        self.assertEqual(len(found), 1, (text, self.lst.state["threads"]))
+        return found[0]
+
+    def said(self):
+        return self.hc.sends()[-1][3]
+
+    def say_thread(self, thread, text=b"thanks", space=SPACE, terminal="t9", extra=()):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.dict(os.environ, {"HC_TERMINAL_ID": terminal}):
+            code = sl.main_say(["--space", space, "--thread=" + thread] + list(extra), io.BytesIO(text))
+        return code, err.getvalue()
+
+    def outbox(self):
+        box = sl.path("outbox")
+        return sorted(os.listdir(box)) if os.path.isdir(box) else []
+
+    def sent_at(self):
+        return sl.shown_time(self.clock.t, self.clock.t)
+
+    def test_dm_reply_to_an_agent_text_and_its_answer(self):
+        sl.say(SPACE, "build done")
+        self.lst.flush_outbox()
+        root = self.root("build done")
+        before = len(self.api.bodies())
+        got = self.send("looks good", thread_ts=root)
+        self.assertEqual(self.said(), '[Slack] (sent {}) (reply in thread {} to: "build done") looks good'.format(
+            self.sent_at(), root))
+        self.assertEqual(got, ["Sent to Proj."])
+        self.assertEqual(self.api.bodies()[before]["thread_ts"], root)
+        self.assertEqual(self.say_thread(root)[0], 0)
+        self.lst.flush_outbox()
+        b = self.api.bodies()[-1]
+        self.assertEqual((b["channel"], b["text"], b["thread_ts"]), (DM, "[Proj] thanks", root))
+
+    def test_channel_reply_to_a_card_and_to_own_message(self):
+        self.link()
+        self.lst.scan_cards()
+        root = self.lst.state["cards"][SPACE + "/d-1"]["ts"]
+        self.assertEqual(self.chan("Beta please", thread_ts=root), [])
+        self.assertEqual(self.said(), '[Slack] (sent {}) (reply in thread {} to: "Card d-1 · Proj: Which one?") Beta '
+                                      'please'.format(self.sent_at(), root))
+        self.chan("first thought")
+        mine = self.root("first thought")
+        self.chan("and more", thread_ts=mine)
+        self.assertIn('(reply in thread {} to: "first thought") and more'.format(mine), self.said())
+        self.assertEqual(self.say_thread(mine)[0], 0)
+        self.lst.flush_outbox()
+        b = self.api.bodies()[-1]
+        self.assertEqual((b["channel"], b["text"], b["thread_ts"]), (CH, "thanks", mine))
+
+    def test_plain_messages_as_today(self):
+        self.assertEqual(self.send("Proj: hi"), ["Sent to Proj."])
+        self.assertEqual(self.said(), "[Slack] (sent {}) hi".format(self.sent_at()))
+        self.assertNotIn("thread_ts", self.api.bodies()[-1])
+        ts = "{:.6f}".format(self.clock.t + 1)
+        self.send("Proj: root", ts=ts, thread_ts=ts)  # a thread's first message is not a reply
+        self.assertEqual(self.said(), "[Slack] (sent {}) root".format(sl.shown_time(float(ts), self.clock.t)))
+        self.send("Proj: odd", thread_ts="x")
+        self.assertEqual(self.said(), "[Slack] (sent {}) odd".format(self.sent_at()))
+
+    def test_dm_thread_of_an_untracked_message(self):
+        self.send("help")
+        untracked = "{:.6f}".format(self.clock.t - 0.5)
+        got = self.send("Proj: about that", thread_ts=untracked)
+        self.assertEqual(self.said(), "[Slack] (sent {}) (reply in thread {}) about that".format(self.sent_at(), untracked))
+        self.assertEqual(got, ["Sent to Proj."])
+        self.assertEqual(self.api.bodies()[-1]["thread_ts"], untracked)
+        self.assertEqual(self.say_thread(untracked)[0], 0)  # the agent may answer in it now
+        self.lst.flush_outbox()
+        self.assertEqual(self.api.bodies()[-1]["thread_ts"], untracked)
+
+    def test_command_in_a_tracked_thread_runs_there(self):
+        sl.say(SPACE, "news")
+        self.lst.flush_outbox()
+        root = self.root("news")
+        sends = len(self.hc.sends())
+        got = self.send("agents", thread_ts=root)
+        self.assertTrue(got[0].startswith("Proj: idle"), got)
+        self.assertEqual(self.api.bodies()[-1]["thread_ts"], root)
+        self.assertEqual(len(self.hc.sends()), sends)
+
+    def test_say_thread_refusals(self):
+        sl.say(SPACE2, "other news")
+        self.lst.flush_outbox()
+        other = self.root("other news")
+        sl.say(SPACE, "mine")
+        self.lst.flush_outbox()
+        mine = self.root("mine")
+        for thread in (other, "1797400000.000100", "../x", "", "-x", "1797500000", mine + "\n", " " + mine):
+            with self.subTest(thread=thread):
+                code, err = self.say_thread(thread)
+                self.assertEqual(code, 1)
+                self.assertIn("nothing was written", err)
+        self.assertEqual(self.say_thread(mine, extra=["--card", "d-1"])[0], 1)
+        self.assertEqual(self.say_thread(mine, terminal="t8")[0], 1)
+        self.assertEqual(self.outbox(), [])
+
+    def test_forged_thread_requests_discarded(self):
+        sl.say(SPACE2, "other news")
+        self.lst.flush_outbox()
+        other = self.root("other news")
+        box = sl.path("outbox")
+        for k, thread in enumerate((other, 5, "1797400000.000100", "../x")):
+            sl.write_private(os.path.join(box, "{}-{}-0000000{}.json".format(time.time_ns(), SPACE, k)),
+                             {"space": SPACE, "text": "x", "copy": False, "thread": thread})
+        before = len(self.api.calls)
+        self.lst.flush_outbox()
+        self.assertEqual(self.api.calls[before:], [])
+        self.assertEqual(os.listdir(box), [])
+
+    def test_threads_survive_a_restart(self):
+        sl.say(SPACE, "kept")
+        self.lst.flush_outbox()
+        root = self.root("kept")
+        self.lst = self.listener(state=sl.read_state())
+        self.lst.config = sl.read_config()
+        self.send("ok", thread_ts=root)
+        self.assertIn('(reply in thread {} to: "kept") ok'.format(root), self.said())
+
+    def test_card_asked_in_a_dm_thread_posts_at_top_level(self):
+        for text in ("card Proj d-1", "cards", "cards Proj"):
+            with self.subTest(text=text):
+                sl.say(SPACE, "news " + text)
+                self.lst.flush_outbox()
+                root = self.root("news " + text)
+                before = len(self.api.bodies())
+                self.send(text, thread_ts=root)
+                cards = [b for b in self.api.bodies()[before:] if b.get("blocks")]
+                self.assertEqual(len(cards), 1)
+                self.assertNotIn("thread_ts", cards[0])
+                self.assertEqual(self.lst.state["cards"][SPACE + "/d-1"]["ts"] in self.lst.state["threads"], True)
+
+    def test_changed_card_shown_again_from_a_thread_at_top_level(self):
+        sl.say(SPACE, "news")
+        self.lst.flush_outbox()
+        root = self.root("news")
+        self.send("card Proj d-1")
+        pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), card(question="Which two?"))
+        before = len(self.api.bodies())
+        got = self.send("answer Proj d-1 Alpha", thread_ts=root)
+        self.assertIn("The card changed; here it is again.", got)
+        cards = [b for b in self.api.bodies()[before:] if b.get("blocks")]
+        self.assertEqual(len(cards), 1)
+        self.assertNotIn("thread_ts", cards[0])
+
+    def test_command_note_on_a_thread_reply(self):
+        sl.say(SPACE, "build done")
+        self.lst.flush_outbox()
+        root = self.root("build done")
+        for body in ("/clear", "!ls", "#x"):
+            with self.subTest(body=body):
+                got = self.send(body, thread_ts=root)
+                self.assertEqual(got, ["Sent to Proj. Note: " + pa_phone.WARN_COMMAND + "."])
+        self.assertEqual(self.send("fine", thread_ts=root), ["Sent to Proj."])
+
+    def state_writes(self, act):
+        """How many times act() writes state.json."""
+        real, n = sl.write_private, []
+
+        def counted(p, data):
+            if os.path.basename(p) == "state.json":
+                n.append(p)
+            return real(p, data)
+        with mock.patch.object(sl, "write_private", counted):
+            act()
+        return len(n)
+
+    def test_state_written_once_per_pass(self):
+        for k in (2, 3):
+            pa.write_json(os.path.join(self.d, "decisions", "d-{}.json".format(k)), card("d-{}".format(k)))
+        self.link()
+        self.assertEqual(self.state_writes(self.lst.scan_cards), 1)
+        self.assertEqual(len(self.lst.state["cards"]), 3)
+        for k in range(3):
+            sl.say(SPACE2, "news {}".format(k))
+        self.assertEqual(self.state_writes(self.lst.flush_outbox), 1)
+        self.assertEqual(self.state_writes(lambda: self.send("cards")), 2)  # the message's seen, then the posts
+        kept = sl.read_state()
+        self.assertEqual(kept["threads"], self.lst.state["threads"])
+        self.assertEqual(kept["cards"], self.lst.state["cards"])
+        self.root("news 2")
+
+    def test_readme_slack_lines_wrapped(self):
+        with open(os.path.join(REPO, "README.md"), encoding="utf-8") as f:
+            section = f.read().split("## Slack, live")[1].split("\n## ")[0]
+        self.assertEqual([line[:40] for line in section.splitlines() if len(line) > 120], [])
+
+    def test_help_and_texts_name_threads(self):
+        self.assertIn("thread", sl.HELP)
+        with open(os.path.join(REPO, "README.md"), encoding="utf-8") as f:
+            section = " ".join(f.read().split("## Slack, live")[1].split("\n## ")[0].split())
+        self.assertIn("--thread <ts>", section)
+        with open(os.path.join(REPO, "runtime", "core", "reference", "phone.md"), encoding="utf-8") as f:
+            self.assertIn("--thread <ts>", " ".join(f.read().split()))
+
+
+class AgainPush(ClickBase):
+    def cards(self):
+        return [card("d-p", kind="push", push={"commit": "abc"})]
+
+    def test_v3_push_card_again_keeps_seen_and_answers(self):
+        self.push.seen = "S2"
+        sl.say(SPACE, None, card="d-p")
+        self.lst.work(None)
+        self.assertEqual(self.entry("d-p")["seen"], "S2")
+        self.click("d-p", "opt-0")
+        runs = [c for c in self.push.calls if c[0] == "run"]
+        self.assertEqual(runs, [["run", "d-p", "--answer", "Push", "--space", SPACE, "--seen", "S2", "--json"]])
 
 
 # ---- V9: pa-push-main's slack caller (R17, R18; H15) -------------------------------------------------------------
@@ -2453,6 +3009,15 @@ class Docs(unittest.TestCase):
             self.assertIn(text, section)
         self.assertNotIn("6-digit", section)
         self.assertNotIn("request_url", section)
+
+    def test_texts_say_cards_again(self):
+        with open(os.path.join(REPO, "README.md"), encoding="utf-8") as f:
+            section = " ".join(f.read().split("## Slack, live")[1].split("\n## ")[0].split())
+        for text in ("pa-slack-say --space <id> --card <card-id>", "5 at most", "shown again in a newer message",
+                     "<#C…>"):
+            self.assertIn(text, section)
+        with open(os.path.join(REPO, "runtime", "core", "reference", "phone.md"), encoding="utf-8") as f:
+            self.assertIn("pa-slack-say --space <id> --card <card-id>", " ".join(f.read().split()))
 
     def test_core_says_what_to_mirror(self):
         for parts in (("runtime", "core", "reference", "phone.md"), ("runtime", "core", "orchestrator.md")):

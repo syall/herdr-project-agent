@@ -6,7 +6,11 @@ While `pa-slack-live` runs, tell the person things with `pa-slack-say --space <i
 copy), not the webhook: it posts to the space's channel if the person linked one, else their DM. Send exactly
 what you say to the person: your reply to a `[Slack]` message, a finished task (one line), a new card's one-line
 ask when it needs them soon (the listener posts the card itself, with its buttons), an answer you acted on, a
-question; never pass lines, tool output, worker messages, round or phase updates, or the same thing twice. Else,
+question; never pass lines, tool output, worker messages, round or phase updates, or the same thing twice. When
+the person asks in Slack to see a card again, run `pa-slack-say --space <id> --card <card-id>` (nothing on stdin;
+only your own space's cards): the listener posts it again with its buttons. A `[Slack]` message marked `(reply in
+thread <ts> to: "...")` answers the quoted message: answer it with `pa-slack-say --space <id> --thread <ts>`, so
+your reply lands in that thread. Else,
 to tell the person something needs them in a message channel, send two messages: the explanation with `pa-phone
 --link`'s `link`, then its `command` alone (any text to copy goes alone, without code marks). Where the state
 folder has `notify-webhook.url`, post each as its own JSON `{"text": ...}` (curl, the body from a file; the copy
