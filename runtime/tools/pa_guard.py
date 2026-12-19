@@ -47,6 +47,8 @@ DENY_CONTEXT = refusal(". pa-context is the person's command (its other subcomma
                        "and why.", False)
 DENY_PRICES = refusal(". A price fetch (pa-costs prices fetch) is the person's command: it downloads a price list and writes "
                       "the profile's price file. Say in your report that the prices should be fetched.", False)
+DENY_SPACE = refusal(". pa-space close and open are the person's: they choose which spaces Slack's Home tab lists. "
+                     "Say in your report which space you would close or open.", False)
 DENY_PLACES = refusal(". pa-places add, block, unblock, drop and start are the Project Agent's: a worker never changes the "
                       "waiting list. Say in your report what is ready or what it waits for.", False)
 DENY_NAMED = refusal(" names the person's commands (pa-push-main, pa-push-allow, pa-worktree-allow, pa_push) or their grant "
@@ -430,6 +432,8 @@ def row_of(words, d7=True, publish=None):
             words, names, first, n, "restart") else DENY_SLACK if runs(words, names, first, n, "slack") else DENY_PHONE
     elif pa and places_write(words, names, first, n, after):
         row = DENY_PLACES
+    elif pa and tool == "space" and any(w.lower() in ("close", "open") for w in words[first + 1:]):
+        row = DENY_SPACE
     elif d7 and fetches(words, names, first, n):  # d7: the line names pa-costs or pa_costs (check_command's prefilter)
         row = DENY_PRICES
     else:

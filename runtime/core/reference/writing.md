@@ -43,6 +43,21 @@ The panel, Slack and `pa-phone` draw a card's `context` and each option's `detai
 - each option's `detail`: what happens for the person if they pick it (the result), not the internal steps.
 - `recommendation`: the label of the option you recommend.
 
+## Action cards
+
+When the person must do a step themselves (run a command such as an install, a login, a permission), the card's
+options are `Done` and `Won't do` (Other… as always), and `"copy"` holds the exact text to run, if there is one:
+
+```json
+{ "id": "d-008", "task": "t-004", "question": "Install the new tools on this machine?",
+  "context": "...", "copy": "pa-install-all",
+  "options": [ { "label": "Done", "detail": "you ran it; I check the install" },
+               { "label": "Won't do", "detail": "I leave the tools as they are" } ],
+  "recommendation": "Done", "status": "open", "answer": null, "note": null, "created": "<UTC time>", "answered": null }
+```
+
+The panel, pa-phone and Slack show the copy text on its own, ready to copy; never put it in the context too.
+
 A card that asks to publish or merge names each change request it covers with its link, and lists the
 known limits (the core's Recorded limits) one item each, in words:
 

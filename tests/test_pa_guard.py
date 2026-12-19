@@ -430,8 +430,9 @@ class T025Removed(unittest.TestCase):  # AC1.1, AC2.1, AC3.1, AC4.4, R10
         # names: 397; a kill signal of timeout told from its command: 398; the publish forms of D1 and D2 and pa-decide: 444;
         # a publish only as the line's program, quoted words read for one, env -S refused, comments read: 476;
         # $'..' decoded, braces expanded, a word the shell rewrites refused beside a publisher, zsh glob groups: 605;
-        # $'..' escapes but \\n and \\t refused, a line that is not plain refused when it names a publisher: 650)
-        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 650)
+        # $'..' escapes but \\n and \\t refused, a line that is not plain refused when it names a publisher: 650;
+        # the pa-space close and open row: 652; the pa-worktree reviewed row: 654)
+        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 654)
 
 
 class HookGuard(unittest.TestCase):
@@ -993,6 +994,33 @@ class T133Places(GuardTest):  # t-133 (t-083 RL3): workers never run the pa-plac
                     del counted[:]
                     self.check(line)
                     self.assertEqual(len(counted), calls)
+
+
+# pa-space close and open are the person's: they choose which spaces Slack's Home tab lists
+DSPACE = ("Refused by the Project Agent's guard: {}. pa-space close and open are the person's: they choose which spaces "
+          "Slack's Home tab lists. Say in your report which space you would close or open. There is no override.")
+DSPACE_FORMS = [
+    ("pa-space close Herdr",), ("pa-space open sp0123456789abcdef",), ("pa-space close Learning Plan 2026",),
+    ("~/.local/bin/pa-space close x",), ("PA-SPACE OPEN x",), ("python3 runtime/tools/pa.py space close x",),
+    ("env X=1 pa-space close x",), ("cd /tmp && pa-space open x", "pa-space open x"),
+    ("sh -c 'pa-space close x'", "pa-space close x"), ("y=$(pa-space close x)", "pa-space close x"),
+    ("pa-space --json close x",),
+]
+DSPACE_ALLOWED = ["pa-space list", "pa-space list --json", "pa-space --help", "grep -n 'pa-space close' README.md",
+                  "echo pa-space close x", "python3 -m unittest tests.test_pa_space"]
+
+
+class SpaceRow(GuardTest):
+    def test_close_and_open_refused(self):
+        for form in DSPACE_FORMS:
+            line, inner = form[0], form[-1]
+            with self.subTest(line=line):
+                self.assertEqual(self.check(line), msg(DSPACE, inner))
+
+    def test_list_allowed(self):
+        for line in DSPACE_ALLOWED:
+            with self.subTest(line=line):
+                self.assertIsNone(self.check(line))
 
 
 # t-136 (t-133 RL1): a module run, runpy, pdb -m and python -c naming pa_places, as D7 has for pa_costs

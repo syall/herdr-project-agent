@@ -537,6 +537,78 @@ def registry_update(change):
         write_json(path, reg)
 
 
+def space_rows():
+    """[(registry entry, open or closed, running or stopped)] of this machine's registry, in its order."""
+    reg = read_json_safe(os.path.join(ROOT, "registry.json"))
+    listed = reg.get("agents") if isinstance(reg, dict) and isinstance(reg.get("agents"), list) else []
+    out = []
+    for a in listed:
+        if not isinstance(a, dict) or not isinstance(a.get("space"), str) or not ID.match(a["space"]):
+            continue
+        d = os.path.join(ROOT, "spaces", a["space"])
+        live = os.path.isdir(d) and isinstance(a.get("terminal"), str) and launcher_alive(d, a["terminal"])
+        out.append((a, "closed" if a.get("closed") else "open", "running" if live else "stopped"))
+    return out
+
+
+def find_space(target, rows):
+    """(entry, None) of the one registry entry whose space id is target, else whose name is target (exactly, else in
+    any case); (None, why) naming the matches when there are several or none."""
+    for found in ([r for r in rows if r[0]["space"] == target], [r for r in rows if r[0].get("name") == target],
+                  [r for r in rows if str(r[0].get("name") or "").casefold() == target.casefold()]):
+        if len(found) == 1:
+            return found[0][0], None
+        if found:
+            return None, "{} names {} spaces: {}; give its id".format(target, len(found), "; ".join(
+                "{} ({})".format(r[0].get("name"), r[0]["space"]) for r in found))
+    return None, "no space here is named {}".format(target)
+
+
+def set_closed(space, closed):
+    """Marks this machine's registry entry of space closed (True) or open (False, stamped opened), under the registry
+    lock; nothing else of the space is touched. True when an entry was there."""
+    hit = []
+
+    def change(agents):
+        for a in agents:
+            if isinstance(a, dict) and a.get("space") == space:
+                hit.append(a)
+                if closed:
+                    a["closed"] = now()
+                else:
+                    a.pop("closed", None)
+                    a["opened"] = now()
+        return agents
+    registry_update(change)
+    return bool(hit)
+
+
+def cmd_space(args):
+    """pa-space list | close <name or id> | open <name or id>: the person's view of this machine's spaces, and the mark
+    that keeps a closed one off Slack's Home tab. Starting a Project Agent in a space writes its entry again, open."""
+    rows = space_rows()
+    if args.action == "list":
+        if args.json:
+            print(json.dumps([{"name": a.get("name"), "space": a["space"], "state": state, "agent": status}
+                              for a, state, status in rows]))
+        else:
+            for a, state, status in rows:
+                print("{}  {}  {}  {}".format(a.get("name"), a["space"], state, status))
+            if not rows:
+                print("no spaces on this machine")
+        return 0
+    if not args.target:
+        raise Problem("write: pa-space {} <name or id>".format(args.action))
+    entry, why = find_space(" ".join(args.target), rows)
+    if entry is None:
+        raise Problem(why)
+    set_closed(entry["space"], args.action == "close")
+    print("{} {}: {} ({}); its folder and agent are not touched".format(
+        "closed" if args.action == "close" else "opened", entry.get("name"), entry["space"],
+        "Slack Home no longer lists it" if args.action == "close" else "Slack Home lists it"))
+    return 0
+
+
 def live_terminals():
     """address -> hc get record, for every live terminal on this machine."""
     try:
@@ -1119,6 +1191,7 @@ def init_state(space, project, p, name=None, terminal=None, tab=None, adopt=True
     migrate_places(directory)
     entry = {k: agent.get(k) for k in ("space", "name", "project", "profile", "terminal", "tab", "updated")}
     entry["address"] = agent.get("terminal")
+    entry["opened"] = now()  # a close in the Herdr app before this is not applied to the space
     registry_update(lambda agents: [a for a in agents if a.get("space") not in (space, adopted)] + [entry])
     return directory, agent
 
@@ -7154,6 +7227,11 @@ def main():
         if args.restarted:
             return restarted_session(args)
         return cmd_session(args)
+    if kind == "pa-space":
+        parser.add_argument("action", choices=("list", "close", "open"))
+        parser.add_argument("target", nargs="*", help="a space's name (words with spaces) or id")
+        parser.add_argument("--json", action="store_true")
+        return cmd_space(parser.parse_args())
     if kind == "pa-profile":
         parser.add_argument("action", nargs="?", default="show", choices=("show", "apply", "set"))
         parser.add_argument("name", nargs="?")

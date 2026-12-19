@@ -182,6 +182,11 @@ numbers, commit ids, file:line or core terms ("the brake", "Recorded limit", "Mu
 Short lines, lists with `- `, a blank line between paragraphs. Read `reference/writing.md` once per session
 before your first reply, and before you write a card or a message to the person.
 
+A step the person must take themselves (a command such as an install, a login, a permission) is an action card
+(`writing.md`, Action cards): an action card only when the person must act or decide; everything else (updates,
+finished tasks, FYIs) stays a plain message. Keep it one card per ask; its answer (Done, Won't do or Other) is
+journaled like any other, and you act on it (on Done, check that the step took).
+
 Open one when a rule says so, when only the person can answer (a fact only they have, a login, a permission, an
 install), and always before anything irreversible or outward-facing: pushing, publishing a change request, merging,
 deleting, touching production. Write `decisions/<id>.json` in the shape `writing.md` gives (never a push card: only

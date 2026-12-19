@@ -343,17 +343,21 @@ def escape(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-BOXES = {"other": ("pa-other", "Your answer", "Answer", "In your own words", OTHER_MAX),
-         "message": ("pa-message", "Message", "Send", "Your message", MESSAGE_MAX)}
+BOXES = {"other": ("pa-other", "Your answer", "Answer", "In your own words", OTHER_MAX, None),
+         "message": ("pa-message", "Message", "Send", "Your message", MESSAGE_MAX,
+                     "Starts a thread with the agent; replies under it go on talking (in a channel: Reply or @mention the "
+                     "app).")}
 
 
 def box_view(context, token, kind="other"):
     """The Other box or the Message box: a modal whose private_metadata is the token, with context (escaped here)
     above the field; no context block when context is empty (Slack refuses an empty element)."""
-    callback, title, submit, label, most = BOXES[kind]
+    callback, title, submit, label, most, hint = BOXES[kind]
     blocks = [{"type": "context", "elements": [{"type": "mrkdwn", "text": escape(context)}]}] if context else []
     blocks.append({"type": "input", "block_id": "words", "label": {"type": "plain_text", "text": label},
                    "element": {"type": "plain_text_input", "action_id": "w", "multiline": True, "max_length": most}})
+    if hint:
+        blocks[-1]["hint"] = {"type": "plain_text", "text": hint}
     return {"type": "modal", "callback_id": callback, "private_metadata": token,
             "title": {"type": "plain_text", "text": title}, "submit": {"type": "plain_text", "text": submit},
             "close": {"type": "plain_text", "text": "Cancel"}, "blocks": blocks}

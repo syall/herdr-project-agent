@@ -14,7 +14,7 @@
 
 import { spaces, panes, terminals, machines, focused, run, openOverlay, notify, home, shared, setShared } from "herdr";
 import { replaceFile, OPEN_REQUESTS as REQUESTS, KEEPER_MARK, capped, gaveUp, restartingLabel, RESTART_HOLD, runRestart } from "./store.js";
-import { read as hostRead } from "./host.js";
+import { read as hostRead, run as hostRun, write as hostWrite } from "./host.js";
 
 const localId = (id) => String(id ?? "").split("/").pop();
 const tabs = () => shared("project-agent.tabs") ?? {};
@@ -315,8 +315,47 @@ export class Keeper {
 
   // Runs on a timer, not in render: adopts labelled terminals, keeps each Project Agent tab
   // first, and restores one whose launcher is gone, in its own tab (see README).
+  // A space closed in the app: so Slack Home stops listing it, this computer's registry.json marks that space's
+  // entry closed (pa-space close, here), and a space on another machine is added to gui-closed.json here, which this
+  // computer's Slack listener names in its roster; that machine's listener marks its own entry closed when it reads it.
+  // Nothing here reads or writes another machine. Only for a space seen on an earlier tick and gone now while this
+  // computer's and its machine's layouts were ready on both ticks: a machine that is loading or offline shows no
+  // spaces, and that is not a close.
+  forgetClosed() {
+    const ready = {};
+    for (const m of machines()) ready[m.name ?? ""] = m.layout === "ready";
+    const now = new Map(spaces().map((s) => [s.id, s.machine ?? null]));
+    const was = this.known, wasReady = this.knownReady ?? {};
+    if (was && ready[""] && wasReady[""]) {
+      for (const [id, machine] of was) {
+        const key = machine ?? "";
+        if (now.has(id) || !ready[key] || !wasReady[key]) continue;
+        if (machine) { this.closedRemote(localId(id)); continue; }
+        Promise.resolve().then(() => hostRun("pa-space", ["close", localId(id)], { timeout: 20000 }, this.host))
+          .catch(() => {}); // a failed close leaves the entry open; pa-space close does it by hand
+      }
+    }
+    this.known = now;
+    this.knownReady = ready;
+  }
+
+  // gui-closed.json: {"v": 1, "closed": [{"id", "at": <ms>}]}, a week's closes of other machines' spaces, at most 32,
+  // written whole against the text read (a write that lost a race is tried on the next close).
+  closedRemote(id) {
+    const path = `${home()}/.config/herdr-pa/gui-closed.json`, now = Date.now();
+    this.closing = (this.closing ?? Promise.resolve()).then(async () => {
+      const text = await hostRead(path, {}, this.host).catch(() => null);
+      let list = [];
+      try { const v = JSON.parse(text ?? ""); if (Array.isArray(v?.closed)) list = v.closed; } catch { /* none yet, or broken: a new list */ }
+      list = list.filter((e) => e && typeof e.id === "string" && e.id !== id && Number(e.at) > now - 7 * 86400000);
+      list = [...list, { id, at: now }].slice(-32);
+      await hostWrite(path, JSON.stringify({ v: 1, closed: list }) + "\n", text ?? null, this.host);
+    }).catch(() => {});
+  }
+
   syncPA(cx) {
     const ms = machines();
+    this.forgetClosed();
     if (ms.some((m) => m.name === null && m.layout !== "ready")) return;
     const now = Date.now(), ts = terminals(), ps = panes(), sp = spaces();
     const before = JSON.stringify(tabs());

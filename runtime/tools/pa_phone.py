@@ -400,7 +400,7 @@ def agents():
             continue
         space = a.get("space")
         row = {"name": str(a.get("name") or "?"), "space": space if isinstance(space, str) else "?", "directory": None,
-               "agent": {}, "terminal": None, "cards": [], "status": "unreadable"}
+               "agent": {}, "terminal": None, "cards": [], "status": "unreadable", "spaceName": None}
         rows.append(row)
         d = space_folder(space)
         info = pa.read_json_safe(os.path.join(d, "agent.json")) if d else None
@@ -409,11 +409,17 @@ def agents():
         terminal = info.get("terminal")
         row.update(directory=d, agent=info, cards=open_cards(d),
                    terminal=terminal if isinstance(terminal, str) and ID.match(terminal) else None)
-        row["status"] = status_of(row) if row["terminal"] else "unknown"
+        row["status"], row["spaceName"] = terminal_status(row) if row["terminal"] else ("unknown", None)
     return rows
 
 
 def status_of(row):
+    return terminal_status(row)[0]
+
+
+def terminal_status(row):
+    """(status word, the Herdr app's name of the space or None) of a row's terminal. The name is the part before
+    " / " of the terminal's `where` label, which the app writes; only for a live terminal labelled for the space."""
     code, out, _err = call_hc(["get", row["terminal"], "--json"])
     try:
         info = json.loads(out) if code == 0 else {}
@@ -423,8 +429,11 @@ def status_of(row):
     labels = info.get("labels") if isinstance(info.get("labels"), dict) else {}
     if info.get("state") != "live" or labels.get("herdr.pa") != row["space"] \
             or not pa.launcher_alive(row["directory"], row["terminal"]):
-        return "stopped"
-    return pa.status_word(info) or "unknown"
+        return "stopped", None
+    where = labels.get("where")
+    name = " ".join(where.split(" / ", 1)[0].split()) if isinstance(where, str) else ""
+    ok = 0 < len(name) <= 80 and not any(is_control(ch) for ch in name)
+    return pa.status_word(info) or "unknown", name if ok else None
 
 
 def last_reply(row):
@@ -785,6 +794,8 @@ class App:
                 str(c.get("question"))]
         if c.get("context"):
             body.append(c["context"] if isinstance(c["context"], str) else json.dumps(c["context"]))
+        if isinstance(c.get("copy"), str) and c["copy"].strip():
+            body += ["To copy:"] + c["copy"].split("\n")
         if c.get("recommendation"):
             r = c["recommendation"]
             body.append("Recommended: {}".format(r if isinstance(r, str) else json.dumps(r)))

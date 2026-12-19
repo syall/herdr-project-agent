@@ -127,6 +127,49 @@ cases["K-5"] = async () => { // healthy: only tab.move when not first
   check(Boolean(records().tb1), "record kept");
 };
 
+// A space closed in the app: its registry entry is marked closed (pa-space close here; another machine's: named in
+// gui-closed.json for this machine's roster), once.
+const forgets = () => (g.__execs ?? []).filter(([c, a]) => c === "pa-space" && a[0] === "close");
+cases["KF-1"] = async () => { // a local space closed: one forget for its id, here; the other space untouched
+  world();
+  g.__spaces.push({ id: "sp2", name: "two", machine: null, folder: "/two", active: false, tabs: [{ id: "tb7", index: 1, name: "x", named: false }] });
+  const k = new Keeper("me");
+  k.syncPA(cx); await flush();
+  check(forgets().length === 0, `nothing on the first tick (got ${JSON.stringify(forgets())})`);
+  g.__spaces = g.__spaces.filter((s) => s.id !== "sp2");
+  k.syncPA(cx); await flush();
+  k.syncPA(cx); await flush();
+  check(JSON.stringify(forgets()) === JSON.stringify([["pa-space", ["close", "sp2"], undefined]]), `one close of sp2, here (got ${JSON.stringify(forgets())})`);
+};
+cases["KF-2"] = async () => { // a remote space closed: named in gui-closed.json here, nothing run or written on m
+  world({ machine: "m" });
+  const k = new Keeper("me");
+  k.syncPA(cx); await flush();
+  g.__spaces = [];
+  k.syncPA(cx); await flush(); await k.closing; await flush();
+  check(forgets().length === 0, `nothing run (got ${JSON.stringify(forgets())})`);
+  check((g.__execs ?? []).every(([, , on]) => !on), `nothing on m (got ${JSON.stringify(g.__execs)})`);
+  const text = g.__files[":/home/u/.config/herdr-pa/gui-closed.json"];
+  const list = JSON.parse(text ?? "{}").closed ?? [];
+  check(list.length === 1 && list[0].id === S && list[0].at === g.__now, `gui-closed.json names ${S} (got ${text})`);
+  check((g.__writes ?? []).every((w) => w.startsWith(":")), `only files here written (got ${JSON.stringify(g.__writes)})`);
+};
+cases["KF-3"] = async () => { // spaces that vanish because their machine went offline or this one is loading: no forget
+  world({ machine: "m" });
+  const k = new Keeper("me");
+  k.syncPA(cx); await flush();
+  g.__machines[1].layout = "unavailable"; g.__spaces = [];
+  k.syncPA(cx); await flush();
+  g.__machines[1].layout = "ready"; k.syncPA(cx); await flush();
+  world();
+  const k2 = new Keeper("me");
+  k2.syncPA(cx); await flush();
+  g.__machines[0].layout = "loading"; g.__spaces = [];
+  k2.syncPA(cx); await flush();
+  g.__machines[0].layout = "ready"; k2.syncPA(cx); await flush();
+  check(forgets().length === 0, `no forget (got ${JSON.stringify(forgets())})`);
+};
+
 cases["K-sleep"] = async () => { // reads 5 min apart (the computer slept): never stale
   world();
   const k = new Keeper("me");

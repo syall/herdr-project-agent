@@ -1964,7 +1964,7 @@ REFERENCE = {"push.md": "a repository on the person's push allowlist",
              "writing.md": "a card or a message to the person",
              "publish.md": "the card that asks to publish a change request"}
 # Line caps on the always-loaded core files (DECISIONS D2 for worker.md).
-CORE_CAPS = {"orchestrator.md": 493, "worker.md": 160, "sdlc.md": 55}  # t-250: job scratch, disk, no-code gate
+CORE_CAPS = {"orchestrator.md": 498, "worker.md": 160, "sdlc.md": 55}  # t-250: job scratch, disk, no-code gate; orchestrator.md +5: action cards
 STOP_PHRASES = ("confidence is below high", "Start nothing else until asked", "open a card with \"New task\"",
                 "open a decision card or park", "open a decision card saying what was lost", "ask the person to move it",
                 "never more than the person can review", "Add workers only while review keeps up")

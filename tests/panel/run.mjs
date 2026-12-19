@@ -3735,6 +3735,30 @@ cases["T26-copy-open-card"] = async () => { // the card as plain text lines; not
   check(JSON.parse(g.__files[`:${DIR}/decisions/d-c.json`]).answer === "A", "picking and Submit still answer");
 };
 
+// An action card's copy text: a code block with its own Copy, which copies exactly the text; other cards unchanged.
+const ACTION_COPY = "pa-install-all --profile work && echo 'done <ok>'\n  second line";
+cases["P-action-card-copy"] = async () => {
+  const v = await copyCardWorld({ ...openCopyCard, id: "d-act", question: "Install the tools?", copy: ACTION_COPY,
+    options: [{ label: "Done" }, { label: "Won't do" }] });
+  check(look(v).text.includes(ACTION_COPY), `the copy text is drawn as written (got ${look(v).text.slice(0, 300)})`);
+  check(Boolean(look(v).clicks["copy-cmd-d-act"]), `a Copy for the copy text (clicks ${Object.keys(look(v).clicks)})`);
+  const before = sideEffects();
+  await press(v, "copy-cmd-d-act"); await settle();
+  check(lastClip() === ACTION_COPY, `the clipboard holds exactly the copy text (got ${JSON.stringify(lastClip())})`);
+  check(sideEffects() === before, "nothing written, run, sent or shared");
+  clipReset(); await press(v, "copy-d-act"); await settle();
+  check(lastClip().split("\n").includes("To copy:"), `the card's Copy names it (got ${JSON.stringify(lastClip())})`);
+  await answerCard(v, "d-act");
+  check(JSON.parse(g.__files[`:${DIR}/decisions/d-act.json`]).answer === "Done", "Done answers it as any option");
+};
+
+cases["P-action-card-none"] = async () => { // a card with no copy text, or one that is not text, has no copy block
+  for (const copy of [undefined, "", "   ", 3, ["x"]]) {
+    const v = await copyCardWorld({ ...openCopyCard, ...(copy === undefined ? {} : { copy }) });
+    check(!look(v).clicks["copy-cmd-d-c"], `no copy block for ${JSON.stringify(copy)}`);
+  }
+};
+
 cases["T26-copy-answered-card"] = async () => { // answered: the answer, who answered and the note, as drawn
   const v = await copyCardWorld({ ...openCopyCard, status: "answered", answer: "B", note: "because", answeredBy: "conversation", answered: "2026-11-16T11:00:00Z" });
   await click(v, "pa-older");

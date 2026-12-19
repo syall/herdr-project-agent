@@ -440,24 +440,31 @@ Set it up once (you click; nothing here is done by an agent):
    features:
      app_home: {home_tab_enabled: true, messages_tab_enabled: true, messages_tab_read_only_enabled: false}
      bot_user: {display_name: "herdr-me", always_online: false}
-   oauth_config: {scopes: {bot: [im:history, groups:history, chat:write, chat:write.customize, reactions:write,
-                                 files:read]}}
+   oauth_config: {scopes: {bot: [im:history, groups:history, groups:write, app_mentions:read, chat:write,
+                                 chat:write.customize, reactions:write, files:read]}}
    settings:
-     event_subscriptions: {bot_events: [message.im, message.groups, app_home_opened]}
+     event_subscriptions: {bot_events: [message.im, message.groups, app_mention, app_home_opened]}
      interactivity: {is_enabled: true}
      org_deploy_enabled: false
      socket_mode_enabled: true
      token_rotation_enabled: false
    ```
-   Six bot scopes only (`im:history`, `groups:history` for the private channels it is invited to, `chat:write`;
-   then three optional ones): it never opens a DM, lists, joins or looks up a channel, or looks a user up.
+   Eight bot scopes only (`im:history`, `chat:write`; `groups:write`, so `link <agent>` can make a space's private
+   channel and invite you; `app_mentions:read`, so an @mention of the app in a linked channel reaches the agent; then
+   four optional ones, `groups:history` among them): it never opens a DM, lists, joins, archives or looks up a
+   channel, or looks a user up.
    Interactivity comes over the same Socket Mode connection, so there is no Request URL. The Home tab and its
    `app_home_opened` event need no scope of their own. The optional scopes, each with its fallback (the listener
    reads which scopes the token has from Slack's replies):
+   - `groups:history` (with the `message.groups` event): you may type in a linked channel without @mentioning the
+     app, and every message there reaches its agent; it reads only the private channels you invite the app to.
+     Without it the app reads there only what @mentions it, and a message's Reply button still answers in its
+     thread.
    - `chat:write.customize`: each agent's message and card in the DM shows the agent's own name and emoji as its
      sender; without it a header line names the agent.
-   - `reactions:write`: `Sent to <agent>.` becomes a 📤 (`outbox_tray`) reaction on your message, with no extra
-     message; without it the listener posts `Sent to <agent>.` as before.
+   - `reactions:write`: `Sent to <agent>.` becomes a 📤 (`outbox_tray`) reaction on your message, and a message
+     kept for an agent that is not free a ⏳ (`hourglass_flowing_sand`), taken off when it is delivered; without it
+     the listener posts `Sent to <agent>.` and `Waiting: …` as before.
    - `files:read`: a file you send reaches the agent as a file (below); without it a message with files is answered
      `Files are not relayed: the app does not have files:read yet (README).` and nothing is sent.
 
@@ -478,10 +485,11 @@ Set it up once (you click; nothing here is done by an agent):
 7. `pa-slack-live start` (a kept Herdr terminal named `pa-slack-live`; `stop` ends it; `status` says how it is). DM
    the app `help`. Its first message from you saves that DM's id; every other conversation is ignored but the
    channels you link.
-8. Per space, if you want its own channel: create a **private** channel with only you in it, `/invite @<app>`, open
-   the channel's details → **About** → copy the **Channel ID** at the bottom, and in the DM send
-   `link <agent> <channel-id>`. The listener posts `Linked: this channel talks to <agent>.` there and saves the link
-   only when Slack accepts that post. `unlink <agent>` sends that space's messages to the DM again.
+8. Per space, if you want its own channel: in the DM send `link <agent>`. The app makes a private channel named
+   `<app>-<agent>` (lower case; a taken name gets four hex digits), invites you, posts `Linked: this channel talks to
+   <agent>.` there and saves the link only when Slack accepts that post; each refusal is one reply that says why, and
+   nothing is saved. Or make the private channel yourself, `/invite @<app>`, copy its **Channel ID** (details →
+   **About**) and send `link <agent> <channel-id>`. `unlink <agent>` sends that space's messages to the DM again.
 
 An app made from the older manifest (DM only): **App Manifest** → paste the one above (keep your name) → **Save**;
 **Install App → Reinstall to Workspace** → approve (if the bot token shown changed, run `pa-slack-live setup` again
@@ -490,7 +498,7 @@ in your own SSH login); `pa-slack-live stop`, then `pa-slack-live start`; then s
 In the DM, one command per message: `<agent>: <text>` (sent with `hc send`, prefixed `[Slack] (sent HH:MMZ)`),
 `agents` (the running ones; `agents all`: every one), `cards [<agent>]`, `card <agent> <id>`,
 `answer <agent> <id> <option> [-- <note>]`, `other <agent> <id> <words>`, `alias <alias> <agent>`,
-`link <agent> <channel-id>`, `unlink <agent>`. An agent is its registry name or a saved alias. `agents` names a
+`link <agent> [<channel-id>]`, `unlink <agent>`. An agent is its registry name or a saved alias. `agents` names a
 space's linked channel as Slack's link to it (`<#C…>`, shown as `#name`). `card` posts that card again in the DM as
 a message with its buttons; `cards` posts the newest open cards that way, 25 at most per machine, and then one line
 naming the rest (and any card file it cannot read). `show me <card-id>` posts that card from whichever space has it
@@ -498,7 +506,9 @@ naming the rest (and any card file it cannot read). `show me <card-id>` posts th
 machine has gets one line. An `answer` is accepted only for a card `card` or `cards` showed in the DM
 in this run and unchanged since (a push card: its check's facts too); it is then written at once, as in the panel. In
 a linked channel there is no grammar: every message you write goes to that space's agent (a failure is answered there;
-success is silent, the agent answers in the channel). A reply in a message's thread, in the DM or a linked channel,
+success is silent, the agent answers in the channel); an @mention of the app counts as the same message, which is
+handed once. Each message the listener posts in a linked channel has a **Reply** button: it opens the Message box,
+and your words go into that message's thread. A reply in a message's thread, in the DM or a linked channel,
 goes to the agent that message is from (a card, its text, your own message to it; in the DM a command word is still a
 command, and a thread the listener does not know takes `<agent>: <text>`), marked `(reply in thread <ts> to: "<the
 message, cut short>")`; the agent answers in that thread with `pa-slack-say --space <id> --thread <ts>`, refused for a
@@ -519,7 +529,10 @@ your text and the other files still go. The listener never opens a file; the age
 public or business data, and never forward a file from a conversation with other people. Files are not deleted:
 remove the folder's files when you no longer need them.
 
-Cards: every open card of every space is posted once, to its space's channel, else the DM: the question, the
+Cards: a new card is shown in full on the Home tab, under its space; the DM gets one line, `New question from
+<space>: <its question>`, with an **Open Home** button (once the app's id is known), so you are notified. A card is
+posted in full, in its space's channel or the DM, when you ask for it (`card`, `cards`, `show me`, or its
+**Message** on Home): the question, the
 context (cut on a line end when long; the rest is in the panel), the options, the recommendation (a push card:
 the facts `pa-push-main check` reads now, in words, instead of the context), a button per option and
 **Other…**. One click answers it as the panel does, push, merge and worktree delete included; **Other…** opens a box
@@ -535,25 +548,40 @@ agent asked in its channel) has one live message, the newest: the one before it 
 newer message.` and loses its buttons, and a click or an Other box from it is refused. When Slack refuses the new
 post, the earlier message keeps its buttons and you are told. Every time is UTC.
 
-The app's **Home tab** starts with **Needs you**: from this machine and each other one seen in the last 11 minutes,
-the agents blocked on a prompt (name, machine, status) and the cards you can answer there, newest first, each with
-its buttons and shown only there (else `Nothing needs you.`). Then it shows every Project Agent, one section per
-machine (offline machines with their last check-in, and no buttons), each running agent with **Message** (a box;
-your words are posted in the DM as `<agent>: <words>` and sent to it, and a reply under that message goes to it too)
-and **Start thread** (posts `<agent>: reply here`; reply under it). Below them the open cards, newest first, with a
-button per option, Other… and **Show in DM** (push cards and cards with more than 23 options: Show in DM only).
-**Show in DM** opens the DM in the Slack app itself (its `slack://` link, on the phone and the desktop; if Slack
-refuses that link, the web link `https://slack.com/app_redirect` from then on) and posts the card there with its
-buttons, as the DM's newest message. A
-Home button is acted on by the machine that holds the agent, under the same checks as a card message's; an answer
-there closes the card's DM message too, and an answer anywhere else drops the card from Home within seconds. The
-primary machine publishes the tab, at once when you open it and whenever it changes; past 100 blocks or about 240
-KB, the last ones give way to a line saying how many are not shown.
+The app's **Home tab** has one section per machine (the order of `"order": [<machine>, …]` in
+`slack-look.json`, else this machine first, then by label), each built from that machine's own roster alone: its
+header (💤 when the machine is offline, with its last check-in; `✋ <n> need you` when its agents are blocked or it
+has open cards) and **Refresh**, then a row for every open space in that machine's registry, running or stopped,
+under the Herdr app's name of the space when its terminal has one (`<space> · <agent>`). A row says its agent's
+status (✋ blocked; 💤 blocked · machine offline), its latest status line while the agent is live, and has
+**Message in channel** and **Message in DM** where the space has a linked channel, else **Message**, then
+**Refresh** and **Open channel**. Message opens a box; your words are posted as `<agent>: <words>` (in the channel:
+top level, with a Reply button) and sent to the agent; a reply under that message goes to it too. An agent that is
+stopped or blocked gets it when it is next running and free (⏳ on your message till then; nothing starts an agent);
+an offline machine gets it when it is back (the DM says `Kept: <machine> is offline; delivered when it is back.`).
+Under each row its space's open cards, newest first, each with a button per option, Other… and the same Message
+buttons: Message posts the card in full there and your words as the first reply in its thread, sent to the agent as
+about that card (push cards and cards with more than 22 options: Message only). Refresh reads the statuses and
+rosters again and publishes at once (another machine's row: that machine writes its roster, seen within seconds);
+it never messages or wakes an agent. A Home button is acted on by the machine that holds the space, under the same
+checks as a card message's; an answer anywhere drops the card from Home within seconds. The primary machine (the
+first by name among those seen in the last 11 minutes; another takes over while it is offline and gives it back)
+publishes the tab, at once when you open it and whenever it changes; past 100 blocks or about 240 KB, blocked rows
+and cards are kept first and a line says how many are not shown. A roster holds at most 4 KB: a machine whose
+spaces do not all fit shows `<n> more on <machine> not shown`.
+
+`pa-space list` shows this machine's spaces (name, id, open or closed, agent running or stopped);
+`pa-space close <name or id>` keeps one off the Home tab and `pa-space open <name or id>` puts it back. Only the
+registry entry is marked; the space's folder, worktrees and agent are untouched, and starting its Project Agent
+opens it again. A name that fits several spaces is refused with their ids. Closing a space in the Herdr app does the
+same: for this machine's spaces at once; for another machine's, the app's machine names it in its roster and that
+machine closes its own entry. These are the person's commands: an agent is refused them.
 
 Project Agents post with `pa-slack-say --space <id> [--copy] [--task <id>] [--status]` (text on stdin, their own
 space only). A status line (`--status`: a task started, still working, nothing new) is posted nowhere: Home shows
 the latest one on the agent's row with the time it was written (UTC), and the roster carries it to the other machine
-while it fits. Everything else is posted: in the space's channel the text alone, in the DM the agent's message, as
+while it fits. Everything else is posted, in the space's channel when it has one (with `--task`, in that task's
+thread: its first message starts it), else in the DM, as the agent's message, as
 plain blocks that are not folded (no "Show more"; only Slack's own limits on any long message apply): the text with
 its Markdown drawn as Slack's (bold, italics, lists, code, tables as code, links), and a grey line naming the machine
 and the task; with `chat:write.customize` it and the agent's cards are sent under the agent's name and emoji, else

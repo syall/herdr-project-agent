@@ -69,6 +69,8 @@ const OTHER_EMPTY = "Write your answer above to submit Other.", OTHER_HINT = "Wr
 const RULE_STAYS = "The rule stays proposed: Other is not Approve or Decline.";
 // A card's own option named Other (any case): the panel's Other row takes its place (spec R1 AC5).
 const ownOther = (o) => String(o?.label ?? "").trim().toLowerCase() === "other";
+// An action card's copy text (a command the person runs themselves), or null: text that is not only spaces.
+const copyText = (c) => (typeof c?.copy === "string" && c.copy.trim() ? c.copy : null);
 // The closing line with the card's note: why it was withdrawn, the person's own answer (from the panel or from the
 // conversation), or the note beside a listed answer.
 const noteLine = (c) => (c.status === "withdrawn" ? `Why: ${c.note}`
@@ -1682,6 +1684,7 @@ export default class ProjectAgent extends View {
       [entry.id, c.task, open ? "open" : c.status === "withdrawn" ? "withdrawn" : `answered: ${c.answer}`, when(open ? c.created : c.answered)].filter(Boolean).join(" · "),
       String(c.question),
       ...(isPush(c) ? pushLines : c.context ? String(c.context).split("\n") : []),
+      ...(!isPush(c) && copyText(c) !== null ? ["To copy:", ...copyText(c).split("\n")] : []),
       ...(options.length ? ["Options:", ...options.map((o) => `  ${o.label}${o.detail ? `: ${o.detail}` : ""}${c.recommendation === o.label ? " (recommended)" : ""}`)] : []),
       ...(evidence ? [`Evidence: ${evidence}`] : []),
       ...(!open && c.status !== "withdrawn" && c.answer ? [isOther(c) ? `Answer: ${OTHER} (the person's own words)` : `Answer: ${c.answer}`] : []),
@@ -1756,6 +1759,10 @@ export default class ProjectAgent extends View {
       // Selectable (t-026): the question, the context rows and the closing lines below; never the option rows.
       .when(!push && Boolean(c.context) && !String(c.context).includes("\n"), (el) => el.child(div().text_size(12).text_color(t.muted).child(sel(`sel-ctx-${entry.id}`, String(c.context)))))
       .when(!push && String(c.context ?? "").includes("\n"), (el) => el.child(this.blocks(t, String(c.context), `sel-ctx-${entry.id}`)))
+      .when(!push && copyText(c) !== null, (el) => el.child(h_flex().gap(6).items_start()
+        .child(div().flex_1().min_w(0).px(8).py(6).rounded(6).border(1).border_color(t.border).bg(t.background).text_size(12)
+          .text_color(t.foreground).child(sel(`sel-copy-${entry.id}`, copyText(c))))
+        .child(this.copier.button(t, `copy-cmd-${entry.id}`, () => copyText(c)))))
       .when(!push && cardLinks(c).length > 0, (el) => el.child(h_flex().flex_wrap().gap(6).children(cardLinks(c).map((url, i) =>
         div().id(`card-link-${entry.id}-${i}`).flex_none().text_size(11.5).text_color(t.accent).cursor_pointer().on_click((_e, cx) => this.openLink(url, cx)).child(`${url} ↗`)))))
       .when(Boolean(task), (el) => el.children(this.actions(t, task, space)))
