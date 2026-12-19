@@ -39,7 +39,7 @@ class LinkCreates(T.Inbox):
         self.assertEqual(sl.read_config()["channels"], {SPACE: NEW})
         self.assertEqual(got, ["Linked: this channel talks to Proj.", "Created and linked <#{}> to Proj.".format(NEW)])
         linked = [b for b in self.api.bodies() if b["channel"] == NEW][0]
-        self.assertEqual([e["value"] for e in linked["blocks"][-1]["elements"]], ["-:" + SPACE])  # its Reply button
+        self.assertFalse([b for b in linked.get("blocks") or [] if b["type"] == "actions"])  # no Reply button
 
     def test_r1_a_taken_name_is_tried_once_more_with_a_suffix(self):
         self.api.replies = [{"ok": False, "error": "name_taken"}, self.created(), {"ok": True}]
@@ -119,12 +119,11 @@ class ChannelTalk(T.Inbox):
             p["container"]["thread_ts"] = thread
         return p
 
-    def test_r4_agent_messages_in_the_channel_carry_reply(self):
+    def test_r4_agent_messages_in_the_channel_carry_no_reply_button(self):
         sl.say(SPACE, "news")
         self.lst.flush_outbox()
         b = [b for b in self.api.bodies() if b["channel"] == CH][-1]
-        self.assertEqual(b["blocks"][-1]["elements"][0]["value"], "-:" + SPACE)
-        self.assertEqual(b["blocks"][-1]["block_id"], "reply")
+        self.assertFalse([x for x in b.get("blocks") or [] if x["type"] == "actions" or x.get("block_id") == "reply"])
 
     def test_r5_a_reply_click_opens_the_box_for_that_thread_only(self):
         got = self.lst.click_check(self.reply_env("-:" + SPACE, thread="1797500000.000001"))
@@ -163,14 +162,23 @@ class ChannelTalk(T.Inbox):
 
 
 class Waiting(H.HomeBase):
-    def message(self, words="hi", value=None):
-        token = self.opened_box("home-msg", value or "-:" + SPACE)["private_metadata"]
-        return self.submit(token, words, "pa-message")
+    def message(self, words="hi"):
+        """An item for Proj handed by deliver (the Message box made these; an app space's DM still does), rooted on
+        the person's own message; the texts posted."""
+        ts = "{:.6f}".format(self.clock.t)
+        item = {"space": SPACE, "name": "Proj", "words": words, "sent": self.clock.t, "channel": DM, "root": ts,
+                "thread": None}
+        self.lst.here, self.lst.thread, self.lst.event_ts = DM, None, ts
+        row = next(r for r in self.lst.rows() if r["space"] == SPACE)
+        before = len(self.api.bodies())
+        self.lst.deliver(row, item)
+        return [b["text"] for b in self.api.bodies()[before:]]
 
     def test_u2_kept_with_the_hourglass_then_delivered_and_the_hourglass_removed(self):
         self.lst.api = H.scoped(self.api, "chat:write,reactions:write")
+        self.lst.react = True
         self.hc.status = "blocked"
-        self.assertEqual(self.message(), ["Proj: hi"])  # no text: the reaction says it waits
+        self.assertEqual(self.message(), [])  # no text: the reaction on the person's message says it waits
         root = self.lst.state["waiting"][0]["root"]
         adds = [b for m, _t, b in self.api.calls if m == "reactions.add"]
         self.assertEqual(adds, [{"channel": DM, "timestamp": root, "name": "hourglass_flowing_sand"}])
@@ -187,7 +195,7 @@ class Waiting(H.HomeBase):
     def test_u2_a_stopped_agent_keeps_it_across_a_restart_and_nothing_starts_it(self):
         real = self.lst.rows
         self.lst.rows = lambda: [dict(r, status="stopped", terminal=None) for r in real()]
-        self.assertEqual(self.message(), ["Proj: hi", "Waiting: Proj is stopped; it gets this when it is next running."])
+        self.assertEqual(self.message(), ["Waiting: Proj is stopped; it gets this when it is next running."])
         self.lst.save_state()
         self.assertEqual([w["words"] for w in sl.read_state()["waiting"]], ["hi"])
         calls = len(self.hc.calls)
@@ -260,7 +268,7 @@ class HomeMachines(T.Two):
         self.put("mac", r)
         t = self.view()
         self.assertTrue(any(x.endswith("*{}* \u00b7 idle".format(TLA)) for x in t), t)
-        self.assertIn(("home-msg", "mac:" + MAC_SPACE), H.buttons(self.m["desktop"].home_view()))
+        self.assertIn(("home-start", "mac:" + MAC_SPACE), H.buttons(self.m["desktop"].home_view()))
 
     def test_roster_cap_counts_what_is_left_and_under_it_every_agent_shows(self):
         many = [(SPACE, "agent {:03d} {}".format(k, "x" * 50), "/d") for k in range(300)]
@@ -430,8 +438,8 @@ class HomeMachines(T.Two):
         r["agents"][0]["name"] = "Proj"
         self.put("mac", r)
         b = H.buttons(self.m["desktop"].home_view())
-        self.assertIn(("home-msg", "desktop:" + SPACE), b)
-        self.assertIn(("home-msg", "mac:" + MAC_SPACE), b)
+        self.assertIn(("home-start", "desktop:" + SPACE), b)
+        self.assertIn(("home-start", "mac:" + MAC_SPACE), b)
         self.assertNotIn("names more than one agent", " ".join(self.view()))
 
     def test_section_order_from_the_look_file_else_this_machine_first(self):
@@ -456,7 +464,7 @@ class TaskThreads(T.Inbox):
         posts = [(b["text"], b.get("thread_ts")) for b in self.api.bodies() if b["channel"] == CH]
         roots = {t: ts for t, ts in self.lst.state["tasks"][SPACE].items()}
         self.assertEqual(posts, [("[Proj] started", None), ("[Proj] halfway", roots["t-1"]), ("[Proj] no task", None),
-                                 ("[Proj] other task", None), ("To copy, the next message:", roots["t-2"]),
+                                 ("[Proj] other task", None), (sl.COPY_HEAD, roots["t-2"]),
                                  ("pa-install-all", roots["t-2"])])
         self.lst.save_state()
         self.assertEqual(sl.read_state()["tasks"], {SPACE: roots})
@@ -468,7 +476,7 @@ class TaskThreads(T.Inbox):
         self.lst.flush_outbox()
         posts = [(b["text"], b.get("thread_ts")) for b in self.api.bodies() if b["channel"] == CH]
         head = self.lst.state["tasks"][SPACE]["t-3"]
-        self.assertEqual(posts, [("To copy, the next message:", None), ("pa-install-all", head), ("[Proj] done", head)])
+        self.assertEqual(posts, [(sl.COPY_HEAD, None), ("pa-install-all", head), ("[Proj] done", head)])
 
     def test_no_channel_the_dm_as_before(self):
         sl.say(SPACE, "started", task="t-1")
@@ -646,7 +654,7 @@ class DoneWhenMention(T.Inbox):
 
 
 class DoneWhenReply(T.Inbox):
-    """spec.md Done when: the channel Reply button is on top-level channel posts and cards only."""
+    """spec.md Done when: no post carries the channel Reply button (R2: the person types in the thread)."""
 
     def cards(self):
         return (T.card("d-24", options=[{"label": "O{}".format(i), "detail": ""} for i in range(24)]),)
@@ -660,7 +668,7 @@ class DoneWhenReply(T.Inbox):
         post = [b for b in self.api.bodies() if b["channel"] == CH and b.get("blocks")][-1]
         actions = [b for b in post["blocks"] if b["type"] == "actions"]
         self.assertTrue(all(len(b["elements"]) <= 25 for b in actions), [len(b["elements"]) for b in actions])
-        self.assertEqual(actions[-1]["block_id"], "reply")
+        self.assertNotIn("reply", [b["block_id"] for b in actions])  # no Reply button: the person types in the thread
 
     def test_no_reply_on_copy_thread_or_dm_posts(self):
         sl.say(SPACE, "news")
@@ -675,16 +683,13 @@ class DoneWhenReply(T.Inbox):
         self.lst.flush_outbox()
         later = self.api.bodies()[n:]
         self.assertTrue(later)
-        for b in later:
-            if b["channel"] == CH and not b.get("thread_ts") and b.get("mrkdwn") is not False:
-                continue
+        for b in [root] + later:  # a top-level channel post too: no post carries a Reply button
             with self.subTest(text=b["text"][:30]):
                 self.assertFalse([x for x in b.get("blocks") or [] if x.get("block_id") == "reply"], b)
-        self.assertTrue(root["blocks"][-1]["block_id"] == "reply")
 
 
 class DoneWhenHome(H.HomeBase):
-    """spec.md Done when: Home Message values dropped silently, Message in channel when the channel is gone."""
+    """spec.md Done when: an older view's Message values dropped silently."""
 
     def test_values_dropped_silently(self):
         row = "-:" + SPACE
@@ -698,20 +703,6 @@ class DoneWhenHome(H.HomeBase):
                 before, sends = len(self.api.calls), len(self.hc.sends())
                 self.assertEqual(self.press(aid, row), [])
                 self.assertEqual((self.api.calls[before:], len(self.hc.sends())), ([], sends))
-
-    def test_message_in_channel_unlinked_or_refused(self):
-        token = self.opened_box("home-msg", "-:{}:channel".format(SPACE))["private_metadata"]
-        self.lst.config["channels"] = {}
-        sends = len(self.hc.sends())
-        self.assertEqual(self.submit(token, "hi", "pa-message"), ["Not sent: Proj has no channel now; click Message in DM."])
-        self.assertEqual(len(self.hc.sends()), sends)
-        self.lst.config = sl.read_config()
-        self.api.errors[("chat.postMessage", T.CH)] = "is_archived"
-        token = self.opened_box("home-msg", "-:{}:channel".format(SPACE))["private_metadata"]
-        self.assertEqual(self.submit(token, "hi", "pa-message")[-1], "Not sent: channel {} refused it (is_archived).".format(T.CH))
-        self.assertEqual(self.api.bodies()[-1]["channel"], DM)
-        self.assertEqual(len(self.hc.sends()), sends)
-
 
 class TsDocs(unittest.TestCase):
     def test_the_agent_is_told_to_answer_in_the_messages_thread(self):

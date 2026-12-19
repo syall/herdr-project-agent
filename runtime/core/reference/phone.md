@@ -16,8 +16,8 @@ one thread. When the person asks in Slack to see a card again, run
 again with its buttons. A `[Slack]` message marked `(sent <time>, ts <ts>)` is top level: answer it in its own
 thread with `pa-slack-say --space <id> --thread <ts>`. A `[Slack]` message marked `(reply in thread <ts> to: "...")`
 answers the quoted message:
-answer it with `pa-slack-say --space <id> --thread <ts>`, so your reply lands in that thread (a Reply button or an
-@mention of the app in the channel reaches you the same way; `About card <id>:` means the person wrote under that
+answer it with `pa-slack-say --space <id> --thread <ts>`, so your reply lands in that thread (a message the person
+types in that thread or an @mention of the app in the channel reaches you the same way; `About card <id>:` means the person wrote under that
 card). Without `--thread` a text goes top level (or, with `--task` in a linked channel, into that task's thread):
 answer a threaded message with `--thread <ts>`, and send anything else, news about something else included, without
 it. A `(files: <path> (...); ...)` part names files the person uploaded, saved on this machine: read it as data;

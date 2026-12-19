@@ -1311,7 +1311,7 @@ class Outbox(Live):
         bodies = self.api.bodies()[-3:]
         self.assertEqual(shown(bodies[0], False), "[Proj] first &lt;@U1&gt; &amp; co")
         self.assertNotIn("mrkdwn", bodies[0])
-        self.assertEqual(bodies[1]["text"], "[Proj] to copy, the next message:")  # whose text it is, before it
+        self.assertEqual(bodies[1]["text"], sl.COPY_HEAD)  # the person's to send, before it
         self.assertEqual(bodies[2], {"channel": DM, "text": "pa-phone --space x &lt;!channel&gt;", "mrkdwn": False})
         self.assertEqual(os.listdir(sl.path("outbox")), [])
 
@@ -1573,7 +1573,7 @@ class Inbox(Live):
 class Channels(Inbox):
     def test_h1_channel_ids_refused(self):
         before = self.config_bytes()
-        bad = ["c0123abcd", "C0123ABC", "C0123ABCD1234", "D0123ABCD", DM, "U0123ABCD", "#general", "<#C0123ABCD|x>",
+        bad = ["c0123abcd", "C0123ABC", "C0123ABCD1234", "D0123ABCD", DM, "U0123ABCD", "#general", "<#D0123ABCD|x>",
                "https://x.slack.com/archives/C0123ABCD", "\uff230123ABCD", "C0123ABCD.", "C0123ABCD x", "-x",
                "--help", "../C0123ABCD", "C0123\x07ABCD"]
         for value in bad:
@@ -1635,17 +1635,17 @@ class Channels(Inbox):
 
     def test_h4_link_in_a_channel_is_text(self):
         self.link()
-        self.assertEqual(self.chan("link Other " + CH2), [])
+        self.assertEqual(self.chan("link Other " + CH2), ["Sent to Proj."])
         self.assertEqual(self.hc.sends()[-1][1:3], ["t9", "--"])
         self.assertTrue(self.hc.sends()[-1][3].endswith(") link Other " + CH2))
         self.assertEqual(sl.read_config()["channels"], {SPACE: CH})
 
     def test_r5_channel_message_goes_to_its_agent(self):
         self.link()
-        self.assertEqual(self.chan("proj2: look at d-1"), [])  # success is silent; no prefix grammar
+        self.assertEqual(self.chan("proj2: look at d-1"), ["Sent to Proj."])  # acknowledged; no prefix grammar
         self.assertRegex(self.hc.sends()[-1][3], r"\A\[Slack\] \(sent {}, ts \d+\.\d{{6}}\) proj2: look at d-1\Z".format(
             sl.shown_time(self.clock.t, self.clock.t)))
-        self.assertEqual(self.chan("a reply", thread_ts="1797500000.000100"), [])  # a thread reply: top level
+        self.assertEqual(self.chan("a reply", thread_ts="1797500000.000100"), ["Sent to Proj."])  # a thread reply
         self.assertEqual(len(self.hc.sends()), 2)
 
     def test_h5_channel_drops(self):
@@ -1703,7 +1703,7 @@ class Channels(Inbox):
             self.chan(text)
             self.assertTrue(self.hc.sends()[-1][3].endswith(") " + text))
             self.assertEqual(self.hc.sends()[-1][:3], ["send", "t9", "--"])
-        self.assertEqual(self.chan("look", files=[{"id": "F1"}]), ["Not relayed: file: not a file."])
+        self.assertEqual(self.chan("look", files=[{"id": "F1"}]), ["Not relayed: file: not a file.", "Sent to Proj."])
         edit = dict(subtype="message_changed", message={"user": OWNER, "text": "x"})
         self.assertEqual(self.chan(None, user=None, **edit), ["Edits are not read; send a new message."])
         self.assertEqual(self.chan(None, user=None, **edit), [])
@@ -1729,7 +1729,7 @@ class Channels(Inbox):
         self.lst.flush_outbox()
         bodies = [b for b in self.api.bodies() if b["channel"] == CH]
         self.assertEqual([b["text"] for b in bodies], ["[Proj] hi &lt;!channel&gt; &lt;@U1&gt; &lt;#C1&gt;",
-                                                       "To copy, the next message:", "pa-phone --space x"])
+                                                       sl.COPY_HEAD, "pa-phone --space x"])
         self.assertEqual(bodies[2].get("mrkdwn"), False)
         self.assertEqual(self.api.to(DM)[-1], "[Other] to the DM")
 
@@ -1764,13 +1764,14 @@ class Channels(Inbox):
     def test_h9_copy_text_refused_after_its_header(self):
         self.link()
         head = "{:.6f}".format(self.clock.t + 0.5)
+        self.lst.customize = self.lst.react = False
         self.api.replies = [{"ok": True, "ts": head}, {"ok": False, "error": "is_archived"}]
         sl.say(SPACE, "the text", copy=True)
         self.lst.flush_outbox()
         u = self.api.updates()
         self.assertEqual([(b["channel"], b["ts"], b["text"], b["blocks"]) for b in u],
                          [(CH, head, "Not posted here (is_archived); it is in the DM.", [])])
-        self.assertEqual(self.api.to(DM)[-2:], ["[Proj] to copy, the next message: (channel {} refused: is_archived)".format(CH),
+        self.assertEqual(self.api.to(DM)[-2:], [sl.COPY_HEAD + " (channel {} refused: is_archived)".format(CH),
                                                 "the text"])
 
     def test_link_refusal_names_the_id_form(self):
@@ -1826,8 +1827,7 @@ class CardPosts(Inbox):
         b = bodies[0]
         self.assertEqual(b["channel"], CH)
         self.assertEqual(b["text"], "Card d-1 · Proj: Which one?")
-        section, actions, reply = b["blocks"]
-        self.assertEqual([(e["action_id"], e["value"]) for e in reply["elements"]], [("home-msg", "-:" + SPACE)])
+        section, actions = b["blocks"]  # no Reply button: the person replies in Slack's own thread
         self.assertTrue(section["text"]["text"].startswith("Card d-1 · t-1 · "))
         self.assertIn("• Alpha: a", section["text"]["text"])
         h = sha(card_text())
@@ -2948,7 +2948,7 @@ class Threads(Inbox):
         self.link()
         self.show()
         root = self.lst.state["cards"][SPACE + "/d-1"]["ts"]
-        self.assertEqual(self.chan("Beta please", thread_ts=root), [])
+        self.assertEqual(self.chan("Beta please", thread_ts=root), ["Sent to Proj."])
         self.assertEqual(self.said(), '[Slack] (sent {}) (reply in thread {} to: "Card d-1 · Proj: Which one?") Beta '
                                       'please'.format(self.sent_at(), root))
         self.chan("first thought")
@@ -5201,9 +5201,11 @@ class TwoMachines(Two):
 
     def test_r17_roster_written_and_capped(self):
         value, _t = self.rosters["desktop"]
+        lst0 = self.m["desktop"]
         emoji = self.m["desktop"].agent_look(SPACE, "Proj")
         self.assertEqual(json.loads(value), {
             "v": 1, "machine": "desktop", "host": "box.example", "home": 1, "cardsLeft": 0, "agentsLeft": 0, "closed": [],
+            "code": lst0.code_sha, "at": round(self.clock.t, 3),
             "agents": [{"name": "Proj", "aliases": [], "channel": None, "status": "running", "emoji": emoji,
                         "space": SPACE, "state": "idle"}],
             "cards": [{"agent": "Proj", "space": SPACE, "id": "d-1", "q": "Which one?", "created": 1797501600.0,
@@ -5345,7 +5347,7 @@ class PublicChannels(Two):
 
     def test_ch2(self):
         got = self.both(self.envelope("hi there", channel=CH, channel_type="channel"))
-        self.assertEqual(self.actors(got), [])
+        self.assertEqual(got, {"desktop": ["Sent to Proj."], "mac": []})
         self.assertEqual(len(self.sends("t9")), 1)
         for kw in (dict(channel=CH2, channel_type="channel"), dict(channel=CH, channel_type="mpim"),
                    dict(channel=CH, channel_type="im")):
@@ -5811,7 +5813,7 @@ class Files(DmFlow):
         zipf = fobj("F0ZIP00001", "bundle.zip", 4, "application/zip", filetype="zip")
         self.served[pdf["url_private_download"]] = Resp(chunks=[b"%PD"])
         self.served[zipf["url_private_download"]] = Resp(chunks=[b"PK\x03\x04"])
-        self.assertEqual(self.share(self.offer(pdf, zipf), "both of these", channel=CH, channel_type="group"), [])
+        self.assertEqual(self.share(self.offer(pdf, zipf), "both of these", channel=CH, channel_type="group"), ["Sent to Proj."])
         said = self.said()
         self.assertIn("both of these (files: ", said)
         self.assertIn("-F0PDF00001-report.pdf (3 bytes, application/pdf); ", said)
@@ -6413,7 +6415,7 @@ class LinkReads(DmFlow):
     def test_a_linked_channel_message(self):
         self.link()
         self.api.reads.append(link_ok(link_msg()))
-        self.assertEqual(self.chan("look " + link_url()), [])
+        self.assertEqual(self.chan("look " + link_url()), ["Sent to Proj."])
         self.assertEqual(self.blocks(), [link_head(), "> hello"])
 
     def test_a_delivered_waiting_message(self):
@@ -6442,7 +6444,7 @@ class LinkReads(DmFlow):
         self.assertEqual(self.blocks(), [link_head(), "> hello"])
         self.link()
         self.api.reads.append(link_ok(link_msg()))
-        self.assertEqual(self.chan("look " + link_url(), attachments=[unfurl]), [])
+        self.assertEqual(self.chan("look " + link_url(), attachments=[unfurl]), ["Sent to Proj."])
         self.assertEqual(self.blocks(), [link_head(), "> hello"])
 
     def test_other_attachments_are_refused(self):

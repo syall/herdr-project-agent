@@ -63,7 +63,8 @@ class Slack(T.Inbox):
     def test_posted_in_full_the_copy_is_a_code_block_and_its_own_message_in_the_thread(self):
         self.link()
         ts = self.lst.repost(SPACE, "d-act", CH)
-        card_post, copy_post = [b for b in self.api.bodies() if b["channel"] == CH][-2:]
+        card_post, head, copy_post = [b for b in self.api.bodies() if b["channel"] == CH][-3:]
+        self.assertEqual((head["thread_ts"], head["text"]), (ts, sl.COPY_HEAD))  # marked as the person's to send
         self.assertEqual(card_post["ts"] if "ts" in card_post else ts, ts)
         texts = [b["text"]["text"] for b in card_post["blocks"] if b["type"] == "section"]
         self.assertIn("```pa-install-all --profile work &amp;&amp; echo 'done &lt;ok&gt;'```", texts)
@@ -111,7 +112,8 @@ class Slack(T.Inbox):
         c = action(copy=long)
         pa.write_json(os.path.join(self.d, "decisions", "d-act.json"), c)
         self.lst.repost(SPACE, "d-act", DM)
-        card_post, copy_post = self.api.bodies()[-2:]
+        card_post, head, copy_post = self.api.bodies()[-3:]
+        self.assertEqual(head["text"], sl.COPY_HEAD)
         self.assertTrue(all(len(b["text"]["text"]) <= sl.SECTION_MAX for b in card_post["blocks"] if b["type"] == "section"))
         self.assertEqual(copy_post["text"], long[:sl.SAY_MAX])
 

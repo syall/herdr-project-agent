@@ -103,6 +103,13 @@ class Offline(T.Two):
         self.assertEqual(self.reactions(before), [])
 
 
+def unstamped(text):
+    """A put roster text without the put's time, which it must carry."""
+    r = json.loads(text)
+    assert isinstance(r.pop("at"), float)
+    return r
+
+
 class Rosters(T.Two):
     """A roster as a head (ROSTER_HEAD_MAX, what an older listener reads) and a full text (ROSTER_MAX)."""
 
@@ -117,7 +124,8 @@ class Rosters(T.Two):
         put = self.puts()[-1]
         self.assertEqual(sorted(put), ["machine", "roster"])
         head, full, left = self.m["desktop"].roster()
-        self.assertEqual((head, full, left), (put["roster"], put["roster"], 0))
+        self.assertEqual((head, left), (full, 0))
+        self.assertEqual(unstamped(put["roster"]), json.loads(head))
 
     def test_r9_head_and_full_from_one_fill_at_the_two_caps(self):
         lst = self.m["desktop"]
@@ -135,7 +143,8 @@ class Rosters(T.Two):
         lst.roster_check_at = None
         lst.roster_due()
         put = self.puts()[-1]
-        self.assertEqual((put["roster"], put["full"]), (head, full))
+        self.assertEqual((unstamped(put["roster"]), unstamped(put["full"])), (json.loads(head), json.loads(full)))
+        self.assertLessEqual((len(put["roster"].encode()), len(put["full"].encode())), (4096, 16000))
         lst.spaces = lambda: self.many(300)
         head, full, left = lst.roster()
         self.assertLessEqual(len(full.encode()), 16000)
@@ -411,14 +420,14 @@ class Gui(T.Two):
         t = H.texts(blocks)
         self.assertTrue(any("*App Proj \u00b7 Proj* \u00b7 idle" in x for x in t), t)
         self.assertTrue(any("*App Mac \u00b7 MacAgent* \u00b7 idle" in x for x in t), t)
-        for name, space, token in (("No PA", NO_PA, "desktop"), ("Mac only", MAC_ONLY, "mac")):
+        # no agent to start a thread with: the DM hint, only where that DM waits (this machine's own app space)
+        for name, hint in (("No PA", ["In the DM write `No PA: &lt;text&gt;`"]), ("Mac only", [])):
             row = self.row(blocks, "*{}* \u00b7 no Project Agent".format(name))
             self.assertEqual(len(row), 1, t)
             k = blocks.index(row[0])
-            self.assertEqual(row[0]["accessory"]["value"], "{}:{}".format(token, space))
-            self.assertEqual(H.buttons(blocks[k:k + 2]), [("home-refresh", "{}:{}".format(token, space)),
-                                                          ("home-msg", "{}:{}".format(token, space))])
-            self.assertEqual([e["action_id"] for e in blocks[k + 1]["elements"]], ["home-msg"])  # no links
+            self.assertNotIn("accessory", row[0])
+            self.assertEqual(H.buttons(blocks[k:k + 2]), [])
+            self.assertEqual([x for x in H.texts(blocks[k + 1:k + 2]) if x.startswith("In the DM")], hint)
         on_mac = H.texts(self.view("mac"))
         self.assertTrue(set(x for x in t if "no Project Agent" in x) <= set(on_mac), on_mac)
 
@@ -484,47 +493,6 @@ class Gui(T.Two):
         self.assertEqual(mac.click_check(p)[0], "drop")  # desktop's own
         mac.gui_cover = lambda: {}  # an older listener: no cover
         self.assertEqual(mac.home_box(self.got(MAC_ONLY)), (None, "Not done: no agent is named {}.".format(MAC_ONLY)))
-
-    def test_r19_the_message_waits_for_a_project_agent(self):
-        lst = self.m["desktop"]
-        lst.react = lst.customize = True
-        box, _c = lst.home_box(self.got(NO_PA))
-        before = len(lst.t_api.calls)
-        lst.home_message(box, "hello there")
-        calls = lst.t_api.calls[before:]
-        root = [b for m, _t, b in calls if m == "chat.postMessage"]
-        self.assertEqual([(b["channel"], b["text"]) for b in root], [(DM, "No PA: hello there")])
-        self.assertNotIn("thread_ts", root[0])
-        self.assertEqual([b["name"] for m, _t, b in calls if m == "reactions.add"], [sl.WAIT_EMOJI])
-        w = lst.state["waiting"][-1]
-        self.assertEqual((w["space"], w["name"], w["words"], w["channel"]), (NO_PA, "No PA", "hello there", DM))
-        self.assertTrue(sl.waiting_item(w))
-        lst.react = False
-        lst.home_message(box, "again")
-        self.assertEqual(lst.t_api.posts()[-1], "Waiting: No PA has no Project Agent yet; it gets this when one runs.")
-        sends = len(self.hc.sends())
-        lst.waiting_at = None
-        lst.waiting_due()
-        self.assertEqual(len(self.hc.sends()), sends)  # never starts an agent
-        T.make_space(NO_PA, name="Fresh", terminal="t7")
-        lst.rows = lambda: [r for r in sl.Listener.rows(lst) if r["space"] in (SPACE, NO_PA)]
-
-        def hc(argv, timeout=30):
-            if argv[0] == "get" and argv[1] == "t7":
-                self.hc.calls.append(argv)
-                return 0, json.dumps({"state": "live", "labels": {"herdr.pa": NO_PA}, "status": {"state": "idle"}}), ""
-            return self.hc(argv, timeout)
-        with T.mock.patch.object(T.pa_phone, "call_hc", hc):
-            lst.react, lst.waiting_at, lst.statuses_at = True, None, None
-            lst.waiting_due()
-            got = [c for c in self.hc.sends() if c[1] == "t7"]
-            self.assertEqual(len(got), 2, self.hc.sends())
-            self.assertIn("hello there", " ".join(got[0]))
-            self.assertEqual(lst.state["waiting"], [])
-            lst.waiting_at = None
-            lst.waiting_due()
-            self.assertEqual(len([c for c in self.hc.sends() if c[1] == "t7"]), 2)  # handed once
-
 
 class Readme(unittest.TestCase):
     def test_r7_r8_r20_the_readme_says_so(self):
