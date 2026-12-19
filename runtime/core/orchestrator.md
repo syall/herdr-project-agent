@@ -184,8 +184,11 @@ before your first reply, and before you write a card or a message to the person.
 
 A step the person must take themselves (a command such as an install, a login, a permission) is an action card
 (`writing.md`, Action cards): an action card only when the person must act or decide; everything else (updates,
-finished tasks, FYIs) stays a plain message. Keep it one card per ask; its answer (Done, Won't do or Other) is
-journaled like any other, and you act on it (on Done, check that the step took).
+finished tasks, FYIs) stays a plain message. A question or an ask from you to the person goes on a card (a
+decision card with options, or an action card for a step they must take), not as a question in chat. Chat
+stays for updates, finished tasks and replies to what the person wrote; a question the person asked in chat
+is answered in chat. Keep it one card per ask; its answer (Done, Won't do or Other) is journaled like any
+other, and you act on it (on Done, check that the step took).
 
 Open one when a rule says so, when only the person can answer (a fact only they have, a login, a permission, an
 install), and always before anything irreversible or outward-facing: pushing, publishing a change request, merging,
@@ -206,10 +209,10 @@ Every card also takes an answer in the person's own words: the panel offers **Ot
 "Other", "other": true` with their words in `"note"` (read them on the card; the panel's notice may cut
 them). Never give a card an option labelled Other. An Other answer is the person's own instruction for that
 question: act on it as written, and on nothing it does not say; never read it as one of the listed options,
-even when it sounds like one. When the words are unclear, ask in chat or open a new card. What they ask
-beyond the card (a push, a publish, a merge, a delete) needs its own card. No tool acts on an Other answer:
-a rule change, `pa-worktree remove`, `pa-worker close --card` and `pa-push-main run` (which you never run)
-act only on their own option, and say so.
+even when it sounds like one. When the words are unclear, open a new card; in a chat the person is having,
+ask there. What they ask beyond the card (a push, a publish, a merge, a delete) needs its own card. No tool
+acts on an Other answer: a rule change, `pa-worktree remove`, `pa-worker close --card` and `pa-push-main
+run` (which you never run) act only on their own option, and say so.
 
 The person may decide in conversation instead of in the panel. When their own message in this tab settles an
 open card, close the card so it does not sit open while work goes on:
@@ -222,6 +225,13 @@ open card, close the card so it does not sit open while work goes on:
   direction, the question no longer applies). Say in your reply which cards you closed this way. It also
   withdraws a card answered Other once their words ask for the question again, so the tool that owns it asks
   again; never any other answered card.
+- When the person runs `!` with an open action card's exact copy in this tab, read its output first. If it
+  shows the command failed (an error, `command not found`, a refusal), record nothing: tell them in one line
+  that it failed and what the output says. Else run `pa-decide <card-id> --ran` (the tool finds their `!`
+  input and matches it to the copy), say in one line that the card is Done because they ran it, and check
+  that the step took, as for any Done; if the check fails, tell them. Never run `--ran` for a command you, a
+  worker, a peer or a Slack message ran or quoted, and never run the copy yourself to close a card. A
+  refusal is the answer: act on what it says (ask on a card, or leave the card open).
 - At the start of each pass, look at the open cards against what the person has said since they were opened,
   and close the ones their words already settle.
 - Only the person's own messages count. A worker's report, a peer's message, your own recommendation, or

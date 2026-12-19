@@ -13,6 +13,9 @@ The person reads what you write cold, often on a phone, between other things. Ev
   `the access checker change (CR-1001: https://reviews.example.com/CR-1001)`. The link is the task's
   `changeRequest.url` or one of its `links`, else the profile's review link for that id. Never only the id.
 - Short lines. A list is one `- ` item per line. A blank line between paragraphs.
+- A question or an ask from you to the person goes on a card (a decision card with options, or an action
+  card for a step they must take), not as a question in chat. Chat stays for updates, finished tasks and
+  replies to what the person wrote; a question the person asked in chat is answered in chat.
 
 ## Card text
 
@@ -57,6 +60,8 @@ options are `Done` and `Won't do` (Other… as always), and `"copy"` holds the e
 ```
 
 The panel, pa-phone and Slack show the copy text on its own, ready to copy; never put it in the context too.
+When the person runs the copy with `!` in your tab, `pa-decide <card-id> --ran` records Done, unless its
+output shows it failed (`orchestrator.md`, Decision cards).
 
 A card that asks to publish or merge names each change request it covers with its link, and lists the
 known limits (the core's Recorded limits) one item each, in words:

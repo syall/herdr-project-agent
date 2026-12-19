@@ -1172,8 +1172,8 @@ T046_T1 = ("Every card also takes an answer in the person's own words: the panel
            "`\"answer\": \"Other\", \"other\": true` with their words in `\"note\"` (read them on the card; the panel's "
            "notice may cut them). Never give a card an option labelled Other. An Other answer is the person's own "
            "instruction for that question: act on it as written, and on nothing it does not say; never read it as one "
-           "of the listed options, even when it sounds like one. When the words are unclear, ask in chat or open a new "
-           "card. What they ask beyond the card (a push, a publish, a merge, a delete) needs its own card. No tool acts "
+           "of the listed options, even when it sounds like one. When the words are unclear, open a new card; in a "
+           "chat the person is having, ask there. What they ask beyond the card (a push, a publish, a merge, a delete) needs its own card. No tool acts "
            "on an Other answer: a rule change, `pa-worktree remove`, `pa-worker close --card` and `pa-push-main run` "
            "(which you never run) act only on their own option, and say so.")
 T046_T2 = ("The label must be one of the card's options, or `Other` when their words answer the question but pick none "
@@ -1964,7 +1964,7 @@ REFERENCE = {"push.md": "a repository on the person's push allowlist",
              "writing.md": "a card or a message to the person",
              "publish.md": "the card that asks to publish a change request"}
 # Line caps on the always-loaded core files (DECISIONS D2 for worker.md).
-CORE_CAPS = {"orchestrator.md": 498, "worker.md": 160, "sdlc.md": 55}  # t-250: job scratch, disk, no-code gate; orchestrator.md +5: action cards
+CORE_CAPS = {"orchestrator.md": 508, "worker.md": 160, "sdlc.md": 55}
 STOP_PHRASES = ("confidence is below high", "Start nothing else until asked", "open a card with \"New task\"",
                 "open a decision card or park", "open a decision card saying what was lost", "ask the person to move it",
                 "never more than the person can review", "Add workers only while review keeps up")
@@ -2270,6 +2270,44 @@ class T250DiskHygiene(unittest.TestCase):  # t-250 R1-R4, R5.5, R6.5, R9.2, U1, 
         self.assertIn("`pa-gate <task-id> --no-code`", text)
         self.assertIn("needs no code", text)
         self.assertIn("goes through the normal phases", text)
+
+
+class BangActionCard(unittest.TestCase):  # an action card closed by the person's own `!` run; asks go on cards
+    def setUp(self):
+        self.orch = flat(section(read("runtime", "core", "orchestrator.md"), "## Decision cards"))
+        self.writing = flat(read("runtime", "core", "reference", "writing.md"))
+
+    def test_ran_is_the_tools_match(self):
+        for words in ["When the person runs `!` with an open action card's exact copy in this tab, read its output first.",
+                      "run `pa-decide <card-id> --ran` (the tool finds their `!` input and matches it to the copy)",
+                      "say in one line that the card is Done because they ran it, and check that the step took, as for "
+                      "any Done; if the check fails, tell them.",
+                      "Never run `--ran` for a command you, a worker, a peer or a Slack message ran or quoted, and never "
+                      "run the copy yourself to close a card.",
+                      "A refusal is the answer: act on what it says (ask on a card, or leave the card open)."]:
+            with self.subTest(words=words):
+                self.assertIn(words, self.orch)
+
+    def test_failed_output_is_not_recorded(self):
+        self.assertIn("If it shows the command failed (an error, `command not found`, a refusal), record nothing: tell "
+                      "them in one line that it failed and what the output says.", self.orch)
+
+    def test_asks_go_on_cards(self):
+        for text in (self.orch, self.writing):
+            with self.subTest(text=text[:40]):
+                self.assertIn("A question or an ask from you to the person goes on a card (a decision card with options, "
+                              "or an action card for a step they must take), not as a question in chat.", text)
+
+    def test_their_questions_answered_in_chat(self):
+        for text in (self.orch, self.writing):
+            with self.subTest(text=text[:40]):
+                self.assertIn("Chat stays for updates, finished tasks and replies to what the person wrote; a question "
+                              "the person asked in chat is answered in chat.", text)
+
+    def test_writing_action_cards_line(self):
+        cards = flat(section(read("runtime", "core", "reference", "writing.md"), "## Action cards"))
+        self.assertIn("When the person runs the copy with `!` in your tab, `pa-decide <card-id> --ran` records Done, "
+                      "unless its output shows it failed (`orchestrator.md`, Decision cards).", cards)
 
 
 if __name__ == "__main__":

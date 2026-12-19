@@ -17,6 +17,7 @@ One file, selected by the name it is invoked as (symlinks in ~/.local/bin):
   pa-task list|done|reopen|park|next|pause|unpause|delete|restore|purge|archive|unarchive   the person's own changes to tasks
   pa-decide <card> --answer LABEL|Other --quote TEXT   record a decision the person made in conversation
   pa-decide <card> --withdraw --why TEXT         close a card the conversation made moot (or answered Other)
+  pa-decide <card> --ran                         record Done: the person ran the card's copy with ! in this tab
   pa-sync --on MACHINE [--dry-run]               copy core/, tools/ and profiles/ to another Herdr machine
   pa-core-check                                  fail if the generic core names a profile's tools
   pa-stamp [--commit C] [--dirty]                write installed.json: hashes of the installed tools, core, mods
@@ -1816,11 +1817,15 @@ def transcript_path(project, sid):
 def read_tail(path, limit):
     """At most `limit` bytes from the end of the file, starting at a line (a cut first line is dropped)."""
     with open(path, "rb") as f:
-        f.seek(0, 2)
-        size = f.tell()
-        start = max(0, size - limit)
-        f.seek(start)
-        data = f.read(limit)
+        return tail_of(f, limit)
+
+
+def tail_of(f, limit):
+    f.seek(0, 2)
+    size = f.tell()
+    start = max(0, size - limit)
+    f.seek(start)
+    data = f.read(limit)
     if start:
         cut = data.find(b"\n")
         data = data[cut + 1:] if cut >= 0 else b""
@@ -6942,6 +6947,95 @@ def push_card_lock(directory):
             time.sleep(0.1)
 
 
+RAN_BY = "person, with ! in the Project Agent's tab"
+BANG_INPUT = re.compile(r"<bash-input>(.*)</bash-input>", re.S)
+BANG_TAIL = 4 << 20  # bytes of the transcript read: the end of the current session
+
+
+def bang_inputs(directory):
+    """The person's own `!` inputs in the Project Agent's current session, oldest first: [(epoch, command)], or None
+    when there is no transcript. Claude Code writes one as a main-chain user record whose content is the string
+    `<bash-input>CMD</bash-input>`, then its output as a later user record parented on it, starting `<bash-stdout>`.
+    Tool results, hc and Slack messages and pasted text never have that shape."""
+    agent = read_json_safe(os.path.join(directory, "agent.json"))
+    path = transcript_path(agent.get("project"), agent.get("sessionId")) if isinstance(agent, dict) else None
+    if not path or not os.path.lexists(path):
+        return None
+    try:
+        # O_NONBLOCK: opening a FIFO planted in its place must not hang.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        fd = None
+    data = None
+    if fd is not None:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022:
+            with os.fdopen(fd, "rb") as f:
+                data = tail_of(f, BANG_TAIL)
+        else:
+            os.close(fd)
+    if data is None:
+        raise Problem("this session's transcript is not a regular file of yours that only you can write; "
+                      "nothing was written")
+    seen, ran = {}, []
+    for line in data.split(b"\n"):
+        try:
+            r = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            continue
+        if (not isinstance(r, dict) or r.get("type") != "user" or r.get("isSidechain") is not False
+                or r.get("isMeta", False) is not False or "toolUseResult" in r or not isinstance(r.get("message"), dict)):
+            continue
+        content = r["message"].get("content")
+        if not isinstance(content, str):
+            continue
+        m = BANG_INPUT.fullmatch(content)
+        at = parse_stamp(r.get("timestamp"))
+        if m and at is not None and isinstance(r.get("uuid"), str):
+            seen[r["uuid"]] = (at, m.group(1))
+        elif content.startswith("<bash-stdout>") and r.get("parentUuid") in seen:
+            ran.append(seen.pop(r["parentUuid"]))
+    return sorted(ran, key=lambda pair: pair[0])
+
+
+def ran_command(directory, card_id, card):
+    """The person's `!` command that answers open action card `card` Done: the newest input after the card was made
+    whose text equals the card's copy (both stripped of surrounding whitespace only). Refuses anything else."""
+    copy = card.get("copy")
+    options = card.get("options")
+    labels = [o.get("label") for o in options if isinstance(o, dict)] if isinstance(options, list) else []
+    if not hand_written(card) or not isinstance(copy, str) or not copy.strip() or "Done" not in labels:
+        raise Problem("{} is not an action card (a copy text and a Done option); nothing was written".format(card_id))
+    created = parse_stamp(card.get("created"))
+    if created is None:
+        raise Problem("{} has no UTC created time; nothing was written".format(card_id))
+    folder = os.path.join(directory, "decisions")
+    same = []
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        other = read_json_safe(os.path.join(folder, name)) if name.endswith(".json") else None
+        if (name != card_id + ".json" and isinstance(other, dict) and other.get("status") == "open"
+                and isinstance(other.get("copy"), str) and other["copy"].strip() == copy.strip()):
+            same.append(name[:-len(".json")])
+    if same:
+        raise Problem("{} and {} are open with the same copy: withdraw the duplicate or ask. Nothing was written".format(
+            card_id, ", ".join(same)))
+    inputs = bang_inputs(directory)
+    if inputs is None:
+        raise Problem("no transcript of this Project Agent's session; nothing was written")
+    # A stamp names an interval as wide as its last digit (a whole second without fractions): only an input at or
+    # after its end is surely after the card.
+    fraction = STAMP.match(card["created"]).group(2)
+    made_by = created + (10.0 ** (1 - len(fraction)) if fraction else 1.0)
+    since = [command for at, command in inputs if at >= made_by]
+    if not since:
+        raise Problem("no ! input in this tab since {} was made; nothing was written".format(card_id))
+    match = [command for command in since if command.strip() == copy.strip()]
+    if not match:
+        raise Problem("the last ! input since {} was made differs from its copy: {}. Nothing was written".format(
+            card_id, json.dumps(since[-1].strip()[:200])))
+    return match[-1].strip()
+
+
 def cmd_decide(args):
     """Closes an open decision card from the conversation: with the person's answer in their own
     words, or as withdrawn. For the orchestrator; every use is journaled and shown on the card.
@@ -6990,6 +7084,14 @@ def decide_card(directory, path, args):
             raise Problem("a queue card that pushes is answered in the panel, not in conversation (its answer runs the push)")
         if card.get("kind") == "leftovers":
             raise Problem("a card that closes workers is answered in the panel, not in conversation")
+        if getattr(args, "ran", False) is True:
+            command = ran_command(directory, args.card, card)
+            card.update(status="answered", answer="Done", note=command, answered=stamp, answeredBy=RAN_BY)
+            write_card(directory, path, card)
+            journal_decision(directory, stamp, "orchestrator", "! command", card.get("task"), args.card,
+                             "answered Done: {}".format(words_cut(command)))
+            print("{} answered Done ({}).".format(args.card, RAN_BY))
+            return
         labels = [o.get("label") for o in card.get("options") or []]
         wanted = str(args.answer or "").strip().lower()
         match = OTHER if wanted == OTHER.lower() else next((l for l in labels if str(l).lower() == wanted), None)
@@ -7292,10 +7394,14 @@ def main():
         parser.add_argument("--quote", help="the person's own words that decide it")
         parser.add_argument("--withdraw", action="store_true", help="close the card without an answer")
         parser.add_argument("--why", help="why it no longer applies (with --withdraw)")
+        parser.add_argument("--ran", action="store_true",
+                            help="Done: the person ran the action card's copy with ! in this tab (read from the transcript)")
         parser.add_argument("--space")
         args = parser.parse_args()
-        if not args.withdraw and not args.answer:
-            raise Problem("give --answer LABEL --quote TEXT, or --withdraw --why TEXT")
+        if args.ran and (args.answer is not None or args.quote is not None or args.withdraw or args.why is not None):
+            raise Problem("--ran takes no --answer, --quote, --withdraw or --why")
+        if not args.ran and not args.withdraw and not args.answer:
+            raise Problem("give --answer LABEL --quote TEXT, --withdraw --why TEXT, or --ran")
         return cmd_decide(args)
     if kind == "pa-slack-watch":
         parser.description = ("The Slack conversation ids the person gave, per space (slack-watch.json). add: save one "
