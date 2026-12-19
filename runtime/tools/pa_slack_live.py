@@ -116,6 +116,11 @@ THREADS_KEPT, QUOTE_MAX = 500, 300  # messages a thread reply can answer, and th
 POST_GAP = 1.1  # seconds between Slack writes
 ROTATE_DAYS, ROTATE_LIMIT = 80, 90
 EDIT_REPLY = 600  # seconds between replies to edits, per conversation
+HANDED_KEPT = 500  # the person's messages handed to an agent, kept so an edit of one reaches the same agent
+EDIT_AGE = 86400  # seconds: an edit of an older message is not handed
+EDITS_PER_MINUTE = 10  # edits handed per space in any 60 s (monotonic)
+HEX16 = re.compile(r"[0-9a-f]{16}", re.ASCII)
+HANDED_FIELDS = ("channel", "space", "thread", "text", "sha")
 OUTBOX_NAME = re.compile(r"\d+-(.+)-[0-9a-f]{8}\.json")  # <ns epoch>-<space>-<random>.json
 # The queue transport: envelopes from the relay through this machine's queue, by way of the queue program
 MACHINE = re.compile(r"[a-z][a-z0-9-]{0,15}", re.ASCII)
@@ -519,13 +524,18 @@ def read_state():
         if parse_ts(ts) is not None and isinstance(r, dict) \
                 and all(isinstance(r.get(k), str) for k in ("channel", "space", "thread", "text")) and parse_ts(r["thread"]):
             posts[ts] = {k: r[k] for k in ("channel", "space", "thread", "text")}
+    handed = {}
+    for ts, r in s["handed"].items() if isinstance(s.get("handed"), dict) else ():
+        if parse_ts(ts) is not None and isinstance(r, dict) and all(isinstance(r.get(k), str) for k in HANDED_FIELDS) \
+                and parse_ts(r["thread"]) is not None and HEX16.fullmatch(r["sha"]):
+            handed[ts] = {k: r[k] for k in HANDED_FIELDS}
     made = {k: v for k, v in s["made"].items() if isinstance(k, str) and SPACE_ID.fullmatch(k) and isinstance(v, str)
             and CHANNEL_ID.fullmatch(v) and v != dm} if isinstance(s.get("made"), dict) else {}
     menus = [t for t in s["menus"] if parse_ts(t) is not None][-THREADS_KEPT:] if isinstance(s.get("menus"), list) else []
     state = {"dm": dm, "highWater": high, "seen": seen, "cards": cards,
              "threads": dict(list(threads.items())[-THREADS_KEPT:]), "home": s.get("home") is True, "lines": lines,
              "waiting": waiting, "tasks": tasks, "made": made, "menus": menus,
-             "posts": dict(list(posts.items())[-POSTS_KEPT:])}
+             "posts": dict(list(posts.items())[-POSTS_KEPT:]), "handed": dict(list(handed.items())[-HANDED_KEPT:])}
     if is_app_id(s.get("app")):
         state["app"] = s["app"]
     return state
@@ -1423,6 +1433,8 @@ class Listener:
         self.state.setdefault("menus", [])  # ts of the new command's menus a pick started a thread from (one use each)
         self.state.setdefault("posts", {})  # ts -> {channel, space, thread, text}: agent messages a reaction can be on
         self.reacted = {}  # space -> monotonic times of the reactions handed in the last 60 s
+        self.state.setdefault("handed", {})  # ts -> {channel, space, thread, text, sha}: the person's messages handed
+        self.edited = {}  # space -> monotonic times of the edits handed in the last 60 s
         self.seen = set(self.state["seen"])
         self.shown = {}  # (space, card) -> (the card file's text the person was shown, the push check's seen)
         self.post_lock, self.last_post, self.last_code = threading.Lock(), None, None
@@ -1593,6 +1605,17 @@ class Listener:
         posts[ts] = {"channel": channel, "space": space, "thread": thread, "text": cut(one_line(text), QUOTE_SHORT)}
         for old in list(posts)[:-POSTS_KEPT]:
             del posts[old]
+        self.kept = True
+
+    def keep_handed(self, ts, channel, space, thread, body):
+        """The person's message at ts as handed to space's agent: what an edit of it is checked and quoted against;
+        written to state.json at the end of the pass (save_kept)."""
+        handed = self.state["handed"]
+        handed.pop(ts, None)
+        handed[ts] = {"channel": channel, "space": space, "thread": thread, "text": cut(one_line(body), QUOTE_SHORT),
+                      "sha": sha(body.strip())[:16]}
+        for old in list(handed)[:-HANDED_KEPT]:
+            del handed[old]
         self.kept = True
 
     def thread_root(self, owned=False):
@@ -2185,6 +2208,8 @@ class Listener:
             return self.home_opened(event_id, ev, p.get("api_app_id"))
         if isinstance(ev, dict) and ev.get("type") in ("reaction_added", "reaction_removed"):
             return self.reaction(event_id, ev)
+        if isinstance(ev, dict) and ev.get("type") == "message" and ev.get("subtype") == "message_changed":
+            return self.edit(event_id, ev)
         if isinstance(ev, dict) and ev.get("type") == "app_mention":  # a mention counts only in a channel linked here
             ev = dict(ev, type="message", channel_type="group")
         if not isinstance(ev, dict) or ev.get("type") != "message":
@@ -2199,15 +2224,6 @@ class Listener:
             return self.drop("conversation")
         by_bot = any(k in ev for k in ("bot_id", "bot_profile", "app_id", "hidden"))
         if "subtype" in ev and ev.get("subtype") != "file_share":  # a file_share is a plain message with files
-            m = ev.get("message") if isinstance(ev.get("message"), dict) else {}
-            if ev.get("subtype") == "message_changed" and here and (dm or space) and not by_bot \
-                    and m.get("user") == self.config["user"] and not any(k in m for k in ("bot_id", "bot_profile", "app_id")):
-                self.remember(event_id, None)
-                last = self.last_edit_reply.get(channel)
-                if (last is None or self.mono() - last > EDIT_REPLY) and (space or self.primary()):
-                    self.last_edit_reply[channel] = self.mono()
-                    self.reply("Edits are not read; send a new message.", channel)
-                return
             return self.drop("subtype")
         if by_bot or ev.get("user") != self.config["user"] or not isinstance(ev.get("text"), str):
             return self.drop("sender")
@@ -2248,7 +2264,7 @@ class Listener:
         self.save_kept()
 
     def remember(self, event_id, ts, conversation=None, key=None):
-        self.state["seen"] = (self.state["seen"] + [event_id] + ([key] if key else []))[-SEEN_KEPT:]
+        self.state["seen"] = (self.state["seen"] + ([event_id] if event_id else []) + ([key] if key else []))[-SEEN_KEPT:]
         self.seen = set(self.state["seen"])
         if ts is not None:
             self.state["highWater"][conversation] = ts
@@ -2436,6 +2452,9 @@ class Listener:
         ok, said = pa_phone.send(row["terminal"], "{} {}".format(sent, words))
         if not ok:
             return "Not sent: {}: {}.".format(row["name"], said[:300])
+        channel = self.here or self.state.get("dm")
+        if parse_ts(self.event_ts) is not None and channel:
+            self.keep_handed(self.event_ts, channel, row["space"], self.thread or self.event_ts, body)
         if problems:
             self.reply("Not relayed: {}.".format("; ".join(problems)))
         if not self.thread:
@@ -2516,6 +2535,91 @@ class Listener:
         ok, _said = pa_phone.send(row["terminal"], line)
         if not ok:
             self.drop("reaction not sent")
+
+    def edit(self, event_id, ev):
+        """The person's edit of a message this machine handed to an agent, to that agent as one [Slack] (edit at ...)
+        line. It calls only remember, pa_phone.send and edit_reply: an edit is never a command, a card's answer, a
+        retarget, or more than a new message with its text would be."""
+        self.remember(event_id, None)
+        m, user = ev.get("message"), self.config["user"]
+        if any(k in ev for k in ("bot_id", "bot_profile", "app_id")) or not isinstance(m, dict) \
+                or any(k in m for k in ("bot_id", "bot_profile", "app_id")):
+            return self.drop("edit sender")
+        edited = m.get("edited")
+        if m.get("user") != user or not isinstance(edited, dict) or edited.get("user") != user:
+            return self.drop("edit sender")
+        channel, ts, at = ev.get("channel"), m.get("ts"), parse_ts(edited.get("ts"))
+        if parse_ts(ts) is None or at is None or not isinstance(m.get("text"), str) or not isinstance(channel, str):
+            return self.drop("edit shape")
+        key = "edit/{}/{}/{}".format(channel, ts, edited["ts"])
+        if key in self.seen:
+            return self.drop("edit same")
+        self.remember(None, None, key=key)
+        rec, dm, linked = self.state["handed"].get(ts), self.state.get("dm"), self.linked()
+        if rec is None or rec["channel"] != channel or channel not in (dm, linked.get(rec["space"])):
+            # Another machine may hold the record: only a lone machine says why, and only where it reads.
+            if (channel == dm or channel in linked.values()) and not self.others():
+                thread = m.get("thread_ts") if parse_ts(m.get("thread_ts")) is not None else ts
+                self.edit_reply(channel, thread, "Edit not sent: that message did not go to an agent from here; "
+                                                 "send a new message.")
+            return self.drop("edit not handed")
+        rows = self.rows()
+        row = next((r for r in rows if r["space"] == rec["space"]), None)
+        name, target = row["name"] if row else "its agent", None
+        if channel == dm:
+            body = render(link_ids(m["text"])).strip()
+            p = re.match(r"([^\s:]*):(.*)\Z", body, re.S) if rec["thread"] == ts else None
+            if p:
+                hit, _why = self.resolve(p.group(1), rows)
+                if hit is not None and hit["space"] == rec["space"]:
+                    body = p.group(2).strip()
+                elif hit is not None or (TARGET.fullmatch(p.group(1)) and self.where(p.group(1))):
+                    target = p.group(1)
+        else:
+            body = render(self.unmention(m["text"])).strip()
+        if sha(body)[:16] == rec["sha"]:
+            return self.drop("edit same text")
+        now = self.now()
+
+        def refuse(text):
+            self.edit_reply(channel, rec["thread"], text)
+            return self.drop("edit refused")
+        if now - at > RELAY_AGE or at - now > 60:
+            return refuse("Edit not sent (edited {}, older than 10 min): send a new message.".format(shown_time(at, now)))
+        if now - parse_ts(ts) > EDIT_AGE:
+            return refuse("Edit not sent: that message is older than a day; send a new message.")
+        if target is not None:
+            return refuse("Edit not sent: an edit goes to {}, which got the message; send a new message to {}.".format(
+                name, target))
+        why = text_refusal(body)
+        if why:
+            return refuse("Edit not sent: {}; send a new message.".format(why))
+        if row is None:
+            return refuse("Edit not sent: its agent is not on this machine; send a new message.")
+        if not running(row) or not row["terminal"]:
+            return refuse("Edit not sent: {} is {}; send a new message.".format(name, row["status"]))
+        if row["status"] == "blocked":
+            return refuse("Edit not sent: {} is waiting on a prompt; send a new message.".format(name))
+        mono = self.mono()
+        times = [t for t in self.edited.get(rec["space"], []) if mono - t < 60]
+        if len(times) >= EDITS_PER_MINUTE:
+            return refuse("Edit not sent: too many edits at once; send a new message.")
+        self.edited[rec["space"]] = times + [mono]
+        line = '[Slack] (edit at {} of your message ts {}, sent {}; reply in thread {}{}) {}'.format(
+            shown_time(at, now), ts, shown_time(parse_ts(ts), now), rec["thread"],
+            '; it was: "{}"'.format(rec["text"]) if rec["text"] else "", body)
+        ok, said = pa_phone.send(row["terminal"], line)
+        if not ok:
+            return refuse("Edit not sent: {}: {}.".format(name, said[:300]))
+        self.keep_handed(ts, channel, rec["space"], rec["thread"], body)
+        self.save_kept()
+
+    def edit_reply(self, channel, thread, text):
+        """One reply to an edit, in its conversation and thread: at most one per conversation per EDIT_REPLY."""
+        last = self.last_edit_reply.get(channel)
+        if last is None or self.mono() - last > EDIT_REPLY:
+            self.last_edit_reply[channel] = self.mono()
+            self.post(text, channel=channel, thread=thread)
 
     def agent_message(self, channel, ts):
         """(the kept agent message at ts, its card id when it is a card's live message), or (None, None)."""
@@ -4392,7 +4496,9 @@ A new card is posted here in full, with a button per option and Other…; card, 
 Post card on Home post it again; one click answers it. Only its newest message has live buttons. A reply in a
 message's thread goes to the agent the message is from, with it quoted, and the agent answers in that thread (a
 command word there is still a command). A linked channel talks to its agent: the app reads there only what
-@mentions it, unless it has groups:history (README); your message there gets a 📤 once it is sent."""
+@mentions it, unless it has groups:history (README); your message there gets a 📤 once it is sent.
+Edit a message you sent to an agent (within 10 min, the message less than a day old) and the agent gets the new
+text as an edit; not in a private channel the app reads by @mention only."""
 
 
 # ---- aliases and channels (config.json under a lock) -------------------------------------------------------------

@@ -537,6 +537,10 @@ the DM or its linked channel, reaches that agent if it is free, within 10 minute
 agent, as one `[Slack reaction]` line naming the emoji, the message's ts and thread and a short quote of it (the
 listener's own record, 500 kept); the agent reads it freely, and a reaction never answers a card or approves
 anything. Anyone else's reactions are ignored.
+Your edit of a message the app handed to an agent (in the DM or a linked channel; a private channel only with
+`groups:history`) goes to that agent as a `[Slack] (edit at …)` message with the old text quoted, once per real text
+change, within 10 minutes of the edit and a day of the message, at most 10 a minute; an edit can not retarget the
+message, run a command or answer a card, and a refused one gets one reply that says why. No new scope.
 
 Files: a file you send in the DM (with `<agent>: <text>`, or in a thread) or in a linked channel (`files:read`) is
 saved on the agent's machine in its space's `slack-files/` folder (mode 700; each file mode 600, named

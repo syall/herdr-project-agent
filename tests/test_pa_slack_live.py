@@ -856,15 +856,24 @@ class Events(Live):
             self.assertEqual(len(self.api.posts()), before)
         self.assertEqual(self.hc.sends(), [])
 
-    def test_h5_edit_gets_one_reply(self):
+    def test_h5_edit_of_a_handed_message_is_handed(self):
         self.first()
-        edit = dict(subtype="message_changed", message={"user": OWNER, "text": "Proj: x"})
-        self.assertEqual(self.send(None, user=None, **edit), ["Edits are not read; send a new message."])
-        self.assertEqual(self.send(None, user=None, **edit), [])  # at most once per 10 min
-        self.clock.m += 601
-        self.assertEqual(len(self.send(None, user=None, **edit)), 1)
-        self.assertEqual(self.send(None, user=None, subtype="message_changed", message={"user": OTHER_USER}), [])
-        self.assertEqual(self.hc.sends(), [])
+        ts = "{:.6f}".format(self.clock.t + 1)
+        self.send("Proj: x", ts=ts)
+        self.assertEqual(len(self.hc.sends()), 1)
+        before = len(self.api.posts())
+        edited = {"user": OWNER, "ts": "{:.6f}".format(self.clock.t)}
+        self.assertEqual(self.send(None, user=None, subtype="message_changed", hidden=True,
+                                   message={"user": OWNER, "text": "Proj: y", "ts": ts, "edited": edited}), [])
+        self.assertEqual(len(self.hc.sends()), 2)
+        self.assertTrue(self.hc.sends()[-1][3].startswith("[Slack] (edit at "))
+        self.assertTrue(self.hc.sends()[-1][3].endswith('it was: "x") y'))
+        unfurl = dict(subtype="message_changed", hidden=True, message={"user": OWNER, "text": "Proj: y", "ts": ts})
+        self.assertEqual(self.send(None, user=None, **unfurl), [])  # no edited: Slack's own update
+        self.assertEqual(self.send(None, user=None, subtype="message_changed", hidden=True,
+                                   message={"user": OTHER_USER, "ts": ts, "edited": edited}), [])
+        self.assertEqual(len(self.hc.sends()), 2)
+        self.assertEqual(len(self.api.posts()), before)
 
     def test_h6_forged_text(self):
         self.first()
@@ -1703,11 +1712,19 @@ class Channels(Inbox):
             self.assertTrue(self.hc.sends()[-1][3].endswith(") " + text))
             self.assertEqual(self.hc.sends()[-1][:3], ["send", "t9", "--"])
         self.assertEqual(self.chan("look", files=[{"id": "F1"}]), ["Not relayed: file: not a file.", "Sent to Proj."])
-        edit = dict(subtype="message_changed", message={"user": OWNER, "text": "x"})
-        self.assertEqual(self.chan(None, user=None, **edit), ["Edits are not read; send a new message."])
+        ts = "{:.6f}".format(self.clock.t + 1)
+        self.chan("first words", ts=ts)
+        sends = len(self.hc.sends())
+        edited = {"user": OWNER, "ts": "{:.6f}".format(self.clock.t)}
+        edit = dict(subtype="message_changed", hidden=True, message={"user": OWNER, "text": "x", "ts": ts, "edited": edited})
         self.assertEqual(self.chan(None, user=None, **edit), [])
-        self.assertEqual(self.send(None, user=None, **edit), ["Edits are not read; send a new message."])  # per conversation
-        self.assertEqual(self.api.to(CH)[-1], "Edits are not read; send a new message.")
+        self.assertEqual(len(self.hc.sends()), sends + 1)
+        self.assertTrue(self.hc.sends()[-1][3].endswith('it was: "first words") x'))
+        self.assertEqual(self.chan(None, user=None, **edit), [])  # the same edit again
+        self.assertEqual(len(self.hc.sends()), sends + 1)
+        edit["message"] = dict(edit["message"], text="a\x00b", edited=dict(edited, ts="{:.6f}".format(self.clock.t)))
+        self.assertEqual(self.chan(None, user=None, **edit), ["Edit not sent: it has a control character; send a new message."])
+        self.assertEqual(self.api.to(CH)[-1], "Edit not sent: it has a control character; send a new message.")
 
     def test_h8_stopped_blocked_or_failing(self):
         self.link()
@@ -4171,7 +4188,12 @@ class SameAsSocket(QueueLive):
         out = [self.envelope("Proj: x", **kw) for kw in cases]
         once = self.envelope("Proj: one")
         out += [once, once, dict(once, envelope_id="env-again"), self.envelope("Proj: two", ts=once["payload"]["event"]["ts"])]
-        out.append(self.envelope(None, user=None, subtype="message_changed", message={"user": OWNER, "text": "Proj: x"}))
+        once_ts = once["payload"]["event"]["ts"]
+        out.append(self.envelope(None, user=None, subtype="message_changed", hidden=True, message={
+            "user": OWNER, "text": "Proj: one more", "ts": once_ts, "edited": {"user": OWNER, "ts": once_ts}}))
+        out.append(self.envelope(None, user=None, subtype="message_changed", hidden=True, message={
+            "user": OWNER, "text": "Proj: x", "ts": "{:.6f}".format(self.clock.t - 5),
+            "edited": {"user": OWNER, "ts": once_ts}}))
         out.append(self.envelope("Proj: old", ts="{:.6f}".format(self.clock.t - 15 * 60)))
         out.append(self.envelope("help"))
         return out
@@ -4204,8 +4226,10 @@ class SameAsSocket(QueueLive):
         self.pump()
         self.assertEqual(self.api.posts(), socket_posts)
         self.assertEqual(self.hc.sends(), socket_sends)
-        self.assertEqual(len(socket_sends), 1)
-        self.assertIn("Edits are not read; send a new message.", socket_posts)
+        self.assertEqual(len(socket_sends), 2)
+        self.assertTrue(socket_sends[1][3].startswith("[Slack] (edit at "))
+        self.assertTrue(socket_sends[1][3].endswith('it was: "one") one more'))
+        self.assertIn("Edit not sent: that message did not go to an agent from here; send a new message.", socket_posts)
 
 
 # ---- QH3, V3, R19: the relay's Other box ------------------------------------------------------------------------
@@ -5385,7 +5409,8 @@ class NoOneButThePerson(Two):
             cases.append(("WH1", msg(text, user=OTHER_USER, user_profile={"display_name": "the person"})))
         cases.append(("WH2", msg("reply", user=OTHER_USER, thread_ts=self.card["ts"])))
         cases.append(("WH2", msg("reply", user=OTHER_USER, subtype="thread_broadcast", thread_ts=self.card["ts"])))
-        cases.append(("WH3", msg(None, user=None, subtype="message_changed", message={"user": OTHER_USER, "text": "x"})))
+        cases.append(("WH3", msg(None, user=None, subtype="message_changed", hidden=True, message={
+            "user": OTHER_USER, "text": "x", "ts": "1797499990.000100", "edited": {"user": OTHER_USER, "ts": "1797499995.000100"}})))
         cases.append(("WH3", msg(None, user=None, subtype="message_deleted", previous_message={"user": OWNER})))
         cases.append(("WH4", msg(bot + " help", user=OTHER_USER, channel=CH2)))
         cases.append(("WH5", self.envelope("Proj: hi", user=OTHER_USER, channel="D0OTHER01")))
@@ -5451,7 +5476,8 @@ class NoOneButThePerson(Two):
         old = "{:.6f}".format(self.clock.t - 11 * 60)
         envs = [self.envelope("nosuch: hi", user=OTHER_USER), self.envelope("proj: hi", user=OTHER_USER),
                 self.envelope("MacAgent: hi", user=OTHER_USER), self.envelope("help", user=OTHER_USER, ts=old),
-                self.envelope(None, user=None, subtype="message_changed", message={"user": OTHER_USER}),
+                self.envelope(None, user=None, subtype="message_changed", hidden=True, message={
+                    "user": OTHER_USER, "ts": "1797499990.000100", "edited": {"user": OTHER_USER, "ts": "1797499995.000100"}}),
                 click_env_for(self.card, "opt-0", self.clock.t - 180, user=OTHER_USER), submit_env("f" * 32, user=OTHER_USER),
                 self.envelope("hello", user=OTHER_USER, channel=CH, channel_type="channel")]
         for env in envs:

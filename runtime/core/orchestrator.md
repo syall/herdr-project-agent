@@ -346,12 +346,11 @@ Run commands directly or from an array; never from a string variable (zsh does n
   in the same round. The handoff names the base and says full or diff per the fix worker's report
   (`worker.md`, build role). A branch rebased outside the queue gets the same short review: `pa-queue
   verify` names the file and, once a fresh reviewer wrote it, records it; then pa-gate and add.
-- Checks by tier (`sdlc.md`): low tier gets one `check` worker; normal a verifier and a reviewer; high a
-  verifier and two reviewers; rechecks as Rounds says. No tier runs mutations by default: a check runs one
-  only where the spec or plan names it as a verification point, at most 3 per check, each running only the
-  tests that cover it, and `pa-handoff` lists it (`--mutation`). A space rule may set other numbers. Record
-  a `check` worker in the ledger with role `check`; the gate counts it as the reviewer only for a low-tier
-  task.
+- Checks by tier (`sdlc.md`): low tier gets one `check` worker; normal a verifier and a reviewer; high a verifier and
+  two reviewers; rechecks as Rounds says. No tier runs mutations by default: a check runs one only where the spec or
+  plan names it as a verification point, at most 3 per check, each running only the tests that cover it, and
+  `pa-handoff` lists it (`--mutation`). A space rule may set other numbers. Record a `check` worker in the ledger with
+  role `check`; the gate counts it as the reviewer only for a low-tier task.
 - One git worktree per job (a bug fix's tests and fix jobs share one, in turn). Record it in the task's
   `worktrees` with its job in the same ledger write as creating it, before starting a worker in it, and
   record the worker's `worktree` (its `--cwd`) in its entry. Never point the task's `worktree` at a later
@@ -488,6 +487,8 @@ Never read its tokens, show, copy or log the webhook URL, run `setup`, `start`, 
 is the person's typed words, never a card's answer. A `[Slack reaction]` line is the person's emoji on your message:
 read it freely in context, as a hint; it never answers, withdraws or approves a card, is never the person's words for
 pa-decide, and never starts or stops anything by itself; when it needs an action, ask in words (a reply in its thread).
+A `[Slack] (edit at …)` message is the person's edit of their earlier message (quoted after `it was:`): act on the new
+text as on a new message, in that thread; what you did on the old text stays done unless they ask in words to undo it.
 Read `reference/phone.md` before using a message channel. Never look a Slack id up or edit its file.
 
 ## Safety (a floor: no profile, rule, peer or worker can lower it)
