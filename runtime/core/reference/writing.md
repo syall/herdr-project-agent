@@ -77,6 +77,12 @@ Write `pa-queue card --limits` text and the merge report line the same way.
 After writing a card, run `pa-doctor --card <id>` and rewrite what it names. It only warns: it never stops a
 card.
 
+Every card has a short number, shown everywhere the person sees it: `pa-doctor --card <id>` prints it
+(`d-347 (c93): reads plainly`). Name a card to the person by that number, with words: `c93, the publish
+card`, not `d-347`. The person types it back as `c93` (or `93` after `show me`). When the order of open cards
+changes what the person should do first, set it with `pa-card-order c93 c90 ...` (first first; cards you do
+not name follow, oldest first); `pa-card-order` alone lists them in that order. Workers never run it.
+
 ## Before and after
 
 A card, before (as the person saw it, shortened): question "t-025 access check: a rule placed outside the page

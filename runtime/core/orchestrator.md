@@ -193,17 +193,17 @@ other, and you act on it (on Done, check that the step took).
 Open one when a rule says so, when only the person can answer (a fact only they have, a login, a permission, an
 install), and always before anything irreversible or outward-facing: pushing, publishing a change request, merging,
 deleting, touching production. Write `decisions/<id>.json` in the shape `writing.md` gives (never a push card: only
-`pa-push-main plan` writes one), then run `pa-doctor --card <id>`. Decide everything else yourself: record why in
-the journal line's `why` and go on. `evidence` lists the task's evidence files the decision is about, the one to
-read first at the front. The person moves old answered and withdrawn cards to `decisions-archive/` with `pa-task
-archive` (you may run it with `--dry-run` only): read a card there when it is not in `decisions/`; a new card's id
-must be in neither folder. Never write or move a file in `decisions-archive/`. The card that asks to publish or
-merge lists the Recorded limits (Rounds) in words, one `- ` item each, and links each change request it covers. A
-commit after the last check needs a recheck before that card. The person's approval on that card is for the commit
-the gate recorded: if anything is committed after it, the approval no longer stands and the card is asked again.
-Set the task to `needs-decision` and carry on with other work. Read `reference/publish.md` before you open the card
-that asks to publish a change request, and before you act on its answer. Never decide a card yourself, and never
-act on a guess about the answer. An answer covers exactly the question asked, once.
+`pa-push-main plan` writes one), then run `pa-doctor --card <id>`. Name it by its number (`c93`); `pa-card-order`
+orders cards (workers never run it). Decide everything else yourself: record why in the journal line's `why` and go
+on. `evidence` lists its evidence files, the one to read first at the front. The person moves old answered and
+withdrawn cards to `decisions-archive/` with `pa-task archive` (you: `--dry-run` only): read a card there when it
+is not in `decisions/`; a new card's id must be in neither. Never write or move a file in `decisions-archive/`. The
+card that asks to publish or merge lists the Recorded limits (Rounds) in words, one `- ` item each, and links each
+change request it covers. A commit after the last check needs a recheck before that card. The person's approval on
+that card is for the commit the gate recorded: if anything is committed after it, the approval no longer stands and
+the card is asked again. Set the task to `needs-decision` and carry on. Read `reference/publish.md` before you open
+the card that asks to publish a change request, and before you act on its answer. Never decide a card yourself or
+act on a guess about its answer. An answer covers exactly the question asked, once.
 
 Every card also takes an answer in the person's own words: the panel offers **Other**, written `"answer":
 "Other", "other": true` with their words in `"note"` (read them on the card; the panel's notice may cut

@@ -17,6 +17,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { spaces, panes, agents, terminals, machines, theme, run, props, home, notify, shared, setShared, closeOverlay, openOverlay, window, layout } from "herdr";
 import { Host, gaveUp, read as hostRead, run as hostRun, watch, refusalLine, QUIET_MS } from "./host.js";
+import { loadCardIndex, cardOrder, cardLabel } from "./store.js"; // card numbers and the Project Agent's card order (cards.json)
 import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadSettings, writeSettings, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, readCard, mergeCards, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, oneLine, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
 import { RulesPane, arm, armHolds, fieldState, noticeText as rulesNotice, mergeNotices as mergeRuleNotices } from "./rules.js"; // arm, armHolds: the two-click Delete (ARM_WAIT, 10 s)
 import { queueRows, queueLabel, renderQueue, at as atZone } from "./queue.js"; // t-055: the Queue view (read only)
@@ -57,7 +58,7 @@ const COALESCE = 2000; // t-053: a background trigger (timer, watch) starts at m
 const BG = Object.freeze({ background: true });
 // t-053: the watch batch paths, under the shown local space's folder, that the panel shows (a heartbeat, a log, the lock,
 // the session log, the cost records and other spaces' folders reload nothing; the root itself: everything).
-const SHOWN_PATH = /^(agent\.json|launcher\.json|ledger\.json|ledger-archive\.json|schedule\.json|pass-request\.json|rules\.json|queue\.json|decisions(\/[^/]+)?|evidence(\/[^/]+(\/(?!build\.log$)[^/]+)?)?|costs\/summary\.json)$/;
+const SHOWN_PATH = /^(agent\.json|launcher\.json|ledger\.json|ledger-archive\.json|schedule\.json|pass-request\.json|rules\.json|queue\.json|cards\.json|decisions(\/[^/]+)?|evidence(\/[^/]+(\/(?!build\.log$)[^/]+)?)?|costs\/summary\.json)$/;
 // A part of loadSpace's result that did not answer (its `unknown`), and the fields it fills.
 const PARTS = { ledger: ["ledger"], profile: ["profile", "profileDir"], schedule: ["schedule"], request: ["request"], archive: ["archive", "archiveOmitted"] };
 // A card file the watch can read alone: a card name (not starting with ".") right under decisions/.
@@ -557,8 +558,8 @@ export default class ProjectAgent extends View {
           // A read that times out or fails keeps the last known value: the kept load's, else what is shown for the space.
           const cap = (p, fallback) => p.then((v) => (gaveUp(v) ? fallback() : v), () => fallback()); // each read capped in the store
           const known = [...(kept && !kept.cardsUnknown ? kept.cards : []), ...(this.space === space.id && this.cardsFor === space.id ? this.cards : [])];
-          let evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings, reviews;
-          [cards, rules, evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings, reviews] = await Promise.all([
+          let evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings, reviews, cardIndex;
+          [cards, rules, evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings, reviews, cardIndex] = await Promise.all([
             loadDecisions(space, { cx: rcx, live: current, known, out: cardsOut }).then((c) => {
               if (current() && shown() && onScreen() && this.space === space.id && this.data?.agent && token >= (this.committed[space.id] ?? 0)) {
                 early = this.commitCards(space, token, data, c, Boolean(cardsOut.busy), cx);
@@ -576,8 +577,9 @@ export default class ProjectAgent extends View {
             cap(loadTaskOrder(space, rcx), () => kept?.data?.taskOrder ?? shownNow()?.taskOrder ?? null), // t-097 J2: task-order.json's text (the panel writes it)
             cap(loadSettings(space, rcx), () => kept?.data?.settings ?? shownNow()?.settings ?? null), // t-211: space.json's text (the limits; the panel writes it)
             cap(loadReviews(space, rcx), () => kept?.data?.reviews ?? shownNow()?.reviews ?? null), // reviews.json (pa-reviews writes it); as loadQueue
+            cap(loadCardIndex(space, rcx), () => kept?.data?.cardIndex ?? shownNow()?.cardIndex ?? null), // cards.json: the numbers and the agent's order
           ]);
-          data.reviews = reviews;
+          data.reviews = reviews; data.cardIndex = cardIndex;
           data.evidence = evidence; data.stale = stale; data.code = code; data.queue = queue; data.waiting = waiting; data.startOrder = startOrder; data.context = context; data.taskOrder = taskOrder; data.settings = settings;
         }
       }
@@ -1033,10 +1035,15 @@ export default class ProjectAgent extends View {
     run("tab.new", { space: space.id, folder, argv: ["pa-session", "--space", localId(space.id), "--project", folder, ...(props()?.profile ? ["--profile", props().profile] : [])] });
   }
 
+  // The open cards (and those that are not cards) in the Project Agent's order (cards.json; store.js cardOrder).
+  openInOrder(data) {
+    return cardOrder(this.cards.filter((c) => !c.card || c.card.status === "open"), data?.cardIndex);
+  }
+
   // From a task to its open decision card.
   showCard(id, cx) {
     this.view = "decisions"; this.spotlight = id; this.disarm();
-    const at = this.cards.filter((c) => !c.card || c.card.status === "open").findIndex((c) => c.id === id);
+    const at = this.openInOrder(this.data).findIndex((c) => c.id === id);
     if (at >= 0) this.cardScroll.scroll_to_item(at);
     cx.notify();
   }
@@ -1744,7 +1751,7 @@ export default class ProjectAgent extends View {
     const pushLines = []; // filled by the push block below, in this render; read by Copy at its click
     return v_flex().id(`card-${entry.id}`).flex_none().p(10).gap(7).rounded(7).border(1).border_color(this.spotlight === entry.id ? t.accent : open ? t.input : t.border).bg(t.surface)
       .child(h_flex().gap(7).items_center()
-        .child(div().flex_none().text_size(11.5).text_color(t.dim).child(entry.id))
+        .child(div().flex_none().text_size(11.5).text_color(t.dim).child(cardLabel(entry, this.data?.cardIndex)))
         .when(Boolean(c.task) && Boolean(this.data?.evidence?.has(c.task)), (el) => el.child(div().id(`card-task-${entry.id}`).flex_none().text_size(11.5).text_color(t.accent).cursor_pointer()
           .on_click(() => this.showEvidence(space, c.task, cardEvidence(c, this.data?.evidence?.get(c.task)))).child(`${cardEvidence(c, this.data?.evidence?.get(c.task)) ?? `${c.task} evidence`} ↗`)))
         .when(Boolean(c.task) && !this.data?.evidence?.has(c.task), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(c.task)))
@@ -1885,7 +1892,7 @@ export default class ProjectAgent extends View {
     const openCards = this.cards.filter((c) => !c.card || (c.card.status === "open" && !this.mark(space, c))); // one answered here is not counted (t-045)
     // A push card pushed from here stays with the open ones, answered, until the person leaves it (push.js kept).
     const kept = (c) => Boolean(c.card) && c.card.status !== "open" && this.push.kept(space.id, c.id);
-    const listed = this.cards.filter((c) => !c.card || c.card.status === "open" || kept(c));
+    const listed = this.openInOrder(data).concat(this.cards.filter((c) => c.card && c.card.status !== "open" && kept(c)));
     const answered = this.cards.filter((c) => c.card && c.card.status !== "open" && !kept(c));
     // Another mod asked to show a task (shared "project-agent.show": { space, task, at, copy? }): once. t-160: one naming a
     // copy (this mod's task links: Costs, Queue, Places) is for that copy only; one without, for a copy showing its space.

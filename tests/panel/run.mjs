@@ -225,6 +225,21 @@ cases["R8-later"] = async () => { // an alive target appears: each queued notice
   check(!/Answer saved|hasn't been told/.test(look(v).text), "no message left");
 };
 
+cases["P255-card-numbers-and-order"] = async () => { // the Decisions list: the agent's order, c<n> in place of the id
+  world();
+  const put = (id, created) => { g.__files[`:${DIR}/decisions/${id}.json`] = JSON.stringify({ id, status: "open", question: `Q ${id}?`, options: [{ label: "A" }], created }); };
+  put("d-x", "2026-11-16T10:00:00Z"); put("d-y", "2026-11-16T11:00:00Z"); put("d-z", "2026-11-16T09:00:00Z"); put("d-w", "2026-11-16T08:00:00Z");
+  g.__ls[`:${DIR}/decisions`] = ["d-w.json", "d-x.json", "d-y.json", "d-z.json"];
+  g.__files[`:${DIR}/cards.json`] = JSON.stringify({ version: 1, last: 3, numbers: { "d-x": 1, "d-y": 2, "d-z": 3 }, order: ["d-y", "../x", "d-gone"] });
+  const v = await mount();
+  v.view = "decisions";
+  const text = look(v).text, at = (s) => text.indexOf(s);
+  check(["Q d-y?", "Q d-w?", "Q d-z?", "Q d-x?"].every((q) => at(q) >= 0), `every open card is listed (got ${text.slice(0, 400)})`);
+  check(at("Q d-y?") < at("Q d-w?") && at("Q d-w?") < at("Q d-z?") && at("Q d-z?") < at("Q d-x?"), "placed first, then oldest first");
+  check(/c2[\s\S]*Q d-y\?/.test(text) && /c3[\s\S]*Q d-z\?/.test(text) && /d-w[\s\S]*Q d-w\?/.test(text), "c<n> heads; a card with no number shows its id");
+  check(!text.slice(0, at("Q d-y?")).includes("d-y"), "the numbered card's head is its number, not its id");
+};
+
 cases["R8-stale"] = async () => { // agent.json names a dead t30; the alive record names t4w: only t4w
   const v = await cardsWorld({ agentTerminal: "t30", records: alive("t4w") });
   await answerCard(v, "d-x");

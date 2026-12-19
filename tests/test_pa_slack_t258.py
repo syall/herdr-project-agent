@@ -35,6 +35,11 @@ def actions(blocks):
                                         [b["accessory"]] if "accessory" in b else [])]
 
 
+def shown_head(d, cid, agent):
+    """Card cid's head (number or id, then its agent) as json.dumps writes it in a view."""
+    return json.dumps(H.card_start(d, cid) + "\u00b7 " + agent + " ")[1:-1]
+
+
 class Base(H.HomeBase):
     """HomeBase (socket transport, machine "-"): Proj (SPACE) linked to CH, Other (SPACE2) unlinked; every card
     posted in CH; pa-push-main's check gives SEEN."""
@@ -203,7 +208,7 @@ class R12Rows(Base):
         out, card = [blocks[k]], False
         for b in blocks[k + 1:]:  # the row, then its cards (each a section and its actions), then its tail
             if b["type"] == "section":
-                if not b["text"]["text"].startswith("Card "):
+                if not H.CARD_SECTION.match(b["text"]["text"]):
                     break
                 card = True
             elif b["type"] == "actions" and card:
@@ -234,7 +239,7 @@ class R12Rows(Base):
 
     def test_r12_a_card_has_its_options_other_and_open_thread(self):
         blocks = self.lst.home_view()
-        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith("Card d-1 "))
+        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith(H.card_start(self.d, "d-1")))
         els = blocks[k + 1]["elements"]
         self.assertEqual([e["action_id"] for e in els], ["home-opt-0", "home-opt-1", "home-other", "home-card-open"])
         self.assertEqual(els[-1]["text"]["text"], "Open thread")
@@ -379,7 +384,7 @@ class R4AppSpace(T.Two):
 class R6CardLinks(Base):
     def card_els(self, cid):
         blocks = self.lst.home_view()
-        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith("Card {} ".format(cid)))
+        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith(H.card_start(self.d, cid)))
         return blocks[k + 1]["elements"]
 
     def test_r6_a_gone_card_gets_post_card_and_it_reposts(self):
@@ -390,7 +395,7 @@ class R6CardLinks(Base):
         before = len(self.api.bodies())
         self.press("home-card-post", self.value("d-1"))
         posted = self.api.bodies()[before:]
-        self.assertTrue([b for b in posted if b["channel"] == CH and b["text"].startswith("Card d-1 ")], posted)
+        self.assertTrue([b for b in posted if b["channel"] == CH and b["text"].startswith(H.card_start(self.d, "d-1"))], posted)
         self.assertFalse(self.entry("d-1")["gone"])
         self.assertEqual(self.card_els("d-1")[-1]["action_id"], "home-card-open")
 
@@ -438,7 +443,7 @@ class R7Push(Base):
 
     def test_r7_home_shows_the_facts_and_values_carry_seen12(self):
         blocks = self.lst.home_view()
-        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith("Card d-p "))
+        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith(H.card_start(self.d, "d-p")))
         self.assertIn("Ready to push.", blocks[k]["text"]["text"])
         els = blocks[k + 1]["elements"]
         self.assertEqual([e["action_id"] for e in els][:3], ["home-opt-0", "home-opt-1", "home-other"])
@@ -513,7 +518,7 @@ class R7Push(Base):
         self.assertTrue(sl.facts_ok(facts))
         self.lst.state["cards"][SPACE + "/d-p"]["facts"] = facts
         blocks = self.lst.home_view()
-        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith("Card d-p "))
+        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith(H.card_start(self.d, "d-p")))
         self.assertLessEqual(len(blocks[k]["text"]["text"]), sl.SECTION_MAX)
         self.assertTrue(all(len(b["text"]["text"]) <= sl.SECTION_MAX for b in blocks if b["type"] == "section"))
         els = blocks[k + 1]["elements"] if blocks[k + 1]["type"] == "actions" else []
@@ -523,7 +528,7 @@ class R7Push(Base):
         facts = ["<&>" * 20] * 8  # 960 characters escaped
         self.lst.state["cards"][SPACE + "/d-p"]["facts"] = facts
         blocks = self.lst.home_view()
-        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith("Card d-p "))
+        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith(H.card_start(self.d, "d-p")))
         self.assertIn(sl.escape("<&>" * 20), blocks[k]["text"]["text"])
         self.assertEqual([e["action_id"] for e in blocks[k + 1]["elements"]][:3], ["home-opt-0", "home-opt-1", "home-other"])
 
@@ -664,7 +669,7 @@ class R10Answered(T.Two):
         desk.answer(row, entry, "Alpha", None, None)
         pubs = [c for c in desk.t_api.calls if c[0] == "views.publish"][before:]
         self.assertEqual(len(pubs), 1)
-        self.assertNotIn("Card d-1 ", json.dumps(pubs[0][2]))
+        self.assertNotIn(shown_head(self.d1, "d-1", "Proj"), json.dumps(pubs[0][2]))
 
 
 # ---- R11: Open channel whichever machine links it; a stale stored full is not read -------------------------------
@@ -734,6 +739,10 @@ class R10Follow(T.Two):
             self.passes(1)
         self.fail("not within {} s: {}".format(most, self.published()[:300]))
 
+    def head(self, cid):
+        """How the published view shows card cid's head: Proj's d-* on desktop, MacAgent's d-9 and d-10 on mac."""
+        return shown_head(self.d1, cid, "Proj") if cid == "d-1" else shown_head(self.d2, cid, "MacAgent")
+
     def card_file(self, d, cid, **kw):
         p = os.path.join(d, "decisions", cid + ".json")
         c = json.load(open(p)) if os.path.exists(p) else T.card(cid)
@@ -741,13 +750,13 @@ class R10Follow(T.Two):
         pa.write_json(p, c)
 
     def test_r10_the_other_machines_answered_withdrawn_and_new_cards_follow(self):
-        self.assertIn("Card d-9 ", self.published())
+        self.assertIn(self.head("d-9"), self.published())
         self.card_file(self.d2, "d-9", status="answered", answer="Alpha")
-        self.until(lambda v: "Card d-9 " not in v, sl.ROSTER_READ_EVERY + 2 * sl.SCAN_EVERY + 2)
+        self.until(lambda v: self.head("d-9") not in v, sl.ROSTER_READ_EVERY + 2 * sl.SCAN_EVERY + 2)
         self.card_file(self.d2, "d-10", created="2026-12-17T12:00:00Z")
-        self.until(lambda v: "Card d-10 " in v, sl.ROSTER_READ_EVERY + 2 * sl.SCAN_EVERY + 2)
+        self.until(lambda v: self.head("d-10") in v, sl.ROSTER_READ_EVERY + 2 * sl.SCAN_EVERY + 2)
         self.card_file(self.d2, "d-10", status="withdrawn")
-        self.until(lambda v: "Card d-10 " not in v, sl.ROSTER_READ_EVERY + 2 * sl.SCAN_EVERY + 2)
+        self.until(lambda v: self.head("d-10") not in v, sl.ROSTER_READ_EVERY + 2 * sl.SCAN_EVERY + 2)
 
     def test_r11_a_store_that_keeps_an_older_full_does_not_keep_the_card(self):
         prog, kept = self.m["mac"].t_prog, {}
@@ -768,14 +777,14 @@ class R10Follow(T.Two):
         self.rosters["mac"] = (self.rosters["mac"][0], self.rosters["mac"][1], json.dumps(dict(r, at=r["at"] - 1)))
         prog.full_error = "TooLarge"
         self.card_file(self.d2, "d-9", status="answered", answer="Alpha")
-        self.until(lambda v: "Card d-9 " not in v, sl.ROSTER_READ_EVERY + 2 * sl.SCAN_EVERY + 2)
+        self.until(lambda v: self.head("d-9") not in v, sl.ROSTER_READ_EVERY + 2 * sl.SCAN_EVERY + 2)
         self.assertTrue(kept)
         self.assertIn(json.dumps(sl.channel_link(CH, T.TEAM))[1:-1], self.published())
 
     def test_r10_the_primarys_own_cards_follow_within_a_scan(self):
-        self.assertIn("Card d-1 ", self.published())
+        self.assertIn(self.head("d-1"), self.published())
         self.card_file(self.d1, "d-1", status="answered", answer="Alpha")
-        self.until(lambda v: "Card d-1 " not in v, sl.SCAN_EVERY + 2)
+        self.until(lambda v: self.head("d-1") not in v, sl.SCAN_EVERY + 2)
 
 
 class R19TopOpenDm(Base):

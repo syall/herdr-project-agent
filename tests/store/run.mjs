@@ -1940,6 +1940,54 @@ cases["S226-card-links"] = async () => {
     === JSON.stringify(["https://reviews.example.test/r/CR-3", "https://a.example/x"]), "a hand-written card's context and details");
 };
 
+// Card numbers and the Project Agent's card order (store.js cardIndex, cardOrder, cardLabel, loadCardIndex): the
+// same cases tests/test_pa_card_numbers.py runs through pa.card_index_of and pa.card_order.
+cases["S255-card-order-shared"] = async () => {
+  check(typeof store.cardIndex === "function" && typeof store.cardOrder === "function" && typeof store.cardLabel === "function" && typeof store.parseCardsJson === "function", "store.js exports cardIndex, cardOrder, cardLabel, parseCardsJson");
+  // Read as loadCardIndex reads cards.json: a 1.0 or 5.0 in the file stays a float, as Python's json reads it.
+  const doc = store.parseCardsJson(fs.readFileSync(path.join(here, "..", "samples", "card-order-cases.json"), "utf8"));
+  check(doc.version === 1 && doc.cases.length >= 8, "the cases file has its cases");
+  for (const c of doc.cases) {
+    const index = store.cardIndex(c.doc);
+    const numbers = Object.fromEntries(index.numbers);
+    check(same(numbers, c.numbers), `${c.name}: numbers ${JSON.stringify(c.numbers)} (got ${JSON.stringify(numbers)})`);
+    const entries = c.cards.map(({ id, ...card }) => ({ id, card: { status: "open", ...card } }));
+    const got = store.cardOrder(entries, index).map((e) => e.id);
+    check(same(got, c.order), `${c.name}: ${JSON.stringify(c.order)} (got ${JSON.stringify(got)})`);
+  }
+};
+
+cases["S255-card-label"] = async () => {
+  const index = store.cardIndex({ version: 1, last: 93, numbers: { "d-347": 93 } });
+  check(store.cardLabel({ id: "d-347" }, index) === "c93", "a numbered card: c93");
+  check(store.cardLabel({ id: "d-1" }, index) === "d-1", "no number: its id");
+  check(store.cardLabel({ id: "d-347" }, null) === "d-347", "no index: its id");
+};
+
+cases["S255-load-card-index"] = async () => { // one keyed read, as loadQueue; a broken file reads as no numbers
+  check(typeof store.loadCardIndex === "function", "store.loadCardIndex exists");
+  world();
+  const CK = (space) => keyOf(space, "/cards.json");
+  let r = await store.loadCardIndex(remote, cx);
+  check(!store.gaveUp(r) && r.numbers.size === 0 && r.order.length === 0, `missing: empty (got ${JSON.stringify(r)})`);
+  check(g.__issued.some((x) => x.on === M && x.kind === "read" && x.path === `${rdir}/cards.json`), "read on the space's machine");
+  g.__files[CK(local)] = JSON.stringify({ version: 1, last: 2, numbers: { "d-1": 1, "d-2": 2 }, order: ["d-2"] });
+  r = await store.loadCardIndex(local, cx);
+  check(r.numbers.get("d-2") === 2 && same(r.order, ["d-2"]), "valid: its numbers and order");
+  g.__files[CK(local)] = '{"version": 1, "last": 2.0, "numbers": {"d-1": 5.0, "d-2": 2, "d-3": 1e0, "d\\"4.0": 3, "d-5": [1.5, 7]}}';
+  r = await store.loadCardIndex(local, cx);
+  check(same([...r.numbers], [["d-2", 2]]), `float numbers dropped (got ${JSON.stringify([...r.numbers])})`);
+  for (const body of ["{x", "[]", JSON.stringify({ version: 2, numbers: { "d-1": 1 } }), '{"version": 1.0, "numbers": {"d-1": 1}}', '{"version": 1e0, "numbers": {"d-1": 1}}']) {
+    g.__files[CK(local)] = body;
+    r = await store.loadCardIndex(local, cx);
+    check(!store.gaveUp(r) && r.numbers.size === 0, `${body}: no numbers`);
+  }
+  g.__hang = [CK(remote)];
+  const { done, value } = await within(store.loadCardIndex(remote, cx), 12000, 12);
+  check(done && store.gaveUp(value), `a hung read gives up (got ${JSON.stringify(value)})`);
+  g.__hang = [];
+};
+
 const pick = process.argv.slice(2);
 let failed = 0;
 for (const [name, fn] of Object.entries(cases)) {

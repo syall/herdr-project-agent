@@ -18,6 +18,8 @@ One file, selected by the name it is invoked as (symlinks in ~/.local/bin):
   pa-decide <card> --answer LABEL|Other --quote TEXT   record a decision the person made in conversation
   pa-decide <card> --withdraw --why TEXT         close a card the conversation made moot (or answered Other)
   pa-decide <card> --ran                         record Done: the person ran the card's copy with ! in this tab
+                                                 (<card>: its number c12, C12 or 12, or its id)
+  pa-card-order [--space ID] [<card> ...]        the Project Agent's order of open cards; alone: list them in it
   pa-sync --on MACHINE [--dry-run]               copy core/, tools/ and profiles/ to another Herdr machine
   pa-core-check                                  fail if the generic core names a profile's tools
   pa-stamp [--commit C] [--dirty]                write installed.json: hashes of the installed tools, core, mods
@@ -226,9 +228,19 @@ def cmd_card_check(args):
         print("no card {}".format(card_id))
         sys.exit(1)
     hints = card_hints(card)
-    print("{}: {}".format(card_id, "reads plainly" if not hints else "hints (rewrite what they name)"))
+    if isinstance(card_word(card_id), int):
+        hints.append("its id {} reads as a card number: the person can never name it by its id in Slack; "
+                     "name it by its number".format(card_id))
+    try:
+        number, why = card_numbers(directory, [card_id]).get(card_id), None
+    except (Problem, OSError) as e:
+        number, why = None, str(e)
+    print("{}{}: {}".format(card_id, " (c{})".format(number) if number else "",
+                            "reads plainly" if not hints else "hints (rewrite what they name)"))
     for h in hints:
         print("  " + h)
+    if why:
+        print("  no number: " + why)
     sys.exit(0)
 
 
@@ -271,9 +283,14 @@ def card_for_write(directory, card_id):
 
 def put_card(directory, card_id, card):
     """Writes card `card_id` to decisions/ under .archive.lock (t-131): pa-task archive moves cards only under that lock,
-    so it never moves the card between this write's path and the write itself (which would leave two copies)."""
+    so it never moves the card between this write's path and the write itself (which would leave two copies). A card
+    with no number gets one first (card_numbers); a numbering failure never stops the card's write."""
     lock = archive_lock(directory)
     try:
+        try:
+            card_numbers(directory, [card_id])
+        except (Problem, OSError):
+            pass
         live = os.path.join(directory, "decisions", card_id + ".json")
         old = os.path.join(directory, ARCHIVE, card_id + ".json")
         if not os.path.lexists(live) and os.path.lexists(old):
@@ -282,6 +299,187 @@ def put_card(directory, card_id, card):
     finally:
         lock.close()
     return live
+
+
+# ---- card numbers and the Project Agent's card order: <space>/cards.json ----------------------------------------
+# {"version": 1, "last": n, "numbers": {card id: n}, "order": [card ids], "orderAt": UTC}. The number lives here only,
+# never in the card file, so a card's text (and its sha) does not change when it gets one. Numbers are never removed
+# or given twice. Lock order: the push lock, .archive.lock, .cards.lock.
+CARDS_FILE = "cards.json"
+CARDS_MAX = 1 << 20
+CARD_NUMBER_MAX = 999999999
+CARD_NUMBER = re.compile(r"[cC]?([1-9][0-9]{0,8})", re.ASCII)
+
+
+def card_number_ok(value):
+    return type(value) is int and 1 <= value <= CARD_NUMBER_MAX
+
+
+def card_word(word):
+    """A typed card word: its number (int) when the whole word is c12, C12 or 12, else the word itself (an id to
+    check with CARD_ID). A word of the number form is never an id."""
+    m = CARD_NUMBER.fullmatch(word) if isinstance(word, str) else None
+    return int(m.group(1)) if m else word
+
+
+def card_label(card_id, number):
+    return "c{}".format(number) if card_number_ok(number) else card_id
+
+
+def read_cards_doc(directory):
+    """(doc, why): cards.json's object, None when there is no file; why (one line naming the file) when it exists
+    and cannot be used: a link, not a regular file, over 1 MiB, not JSON, not an object, not version 1, numbers not an
+    object. Such a file is never written."""
+    path = os.path.join(directory, CARDS_FILE)
+    if not os.path.lexists(path):
+        return None, None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None, "{} cannot be read (a link, or not a file)".format(path)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None, "{} is not a regular file".format(path)
+    with os.fdopen(fd, "rb") as f:
+        data = f.read(CARDS_MAX + 1)
+    if len(data) > CARDS_MAX:
+        return None, "{} is over 1 MiB".format(path)
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None, "{} is not valid JSON".format(path)
+    if not isinstance(doc, dict) or doc.get("version") != 1 or type(doc.get("version")) is not int:
+        return None, "{} is not a version 1 cards file".format(path)
+    if not isinstance(doc.get("numbers", {}), dict):
+        return None, "{} has no numbers object".format(path)
+    return doc, None
+
+
+def card_index_of(doc):
+    """The readers' view of a cards.json value: {numbers: {id: n}, order: [ids]}, bad entries left out; a value that
+    cannot be used gives neither."""
+    usable = isinstance(doc, dict) and type(doc.get("version")) is int and doc["version"] == 1 \
+        and isinstance(doc.get("numbers", {}), dict)
+    numbers = {k: v for k, v in (doc.get("numbers") or {}).items()
+               if isinstance(k, str) and CARD_ID.match(k) and card_number_ok(v)} if usable else {}
+    order = doc.get("order") if usable and isinstance(doc.get("order"), list) else []
+    return {"numbers": numbers, "order": [x for x in order if isinstance(x, str) and CARD_ID.match(x)]}
+
+
+def card_index(directory):
+    return card_index_of(read_cards_doc(directory)[0])
+
+
+def numbered(index, number):
+    """The card ids holding `number` (more than one only in a hand-edited file)."""
+    return sorted(k for k, v in index["numbers"].items() if v == number)
+
+
+def card_ids(directory, word):
+    """The card ids a typed word names in a space: by its number through cards.json only, else [word] for a card id;
+    None for a word that is neither."""
+    n = card_word(word)
+    if isinstance(n, int):
+        return numbered(card_index(directory), n) if directory else []
+    return [word] if isinstance(word, str) and CARD_ID.match(word) else None
+
+
+def cards_lock(directory):
+    f = open(os.path.join(directory, ".cards.lock"), "a")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def card_created(card):
+    created = parse_stamp(card.get("created")) if isinstance(card, dict) else None
+    return (created is None, created or 0)
+
+
+def seed_ids(directory):
+    """Every card file now in decisions/ (regular, not a link), oldest `created` first, unparseable last, then by id."""
+    folder = os.path.join(directory, "decisions")
+    found = []
+    for name in os.listdir(folder) if os.path.isdir(folder) and not os.path.islink(folder) else []:
+        cid, path = name[:-len(".json")], os.path.join(folder, name)
+        if name.endswith(".json") and CARD_ID.match(cid) and not os.path.islink(path) and os.path.isfile(path):
+            found.append((card_created(read_json_safe(path)), cid))
+    return [cid for _key, cid in sorted(found)]
+
+
+def assign_numbers(directory, doc, ids):
+    """Gives each id in `ids` with no entry in doc (None: no file yet, seeded from decisions/ first) the next number.
+    Returns (doc, changed). The caller holds .cards.lock."""
+    seed = doc is None
+    if seed:
+        doc = {"version": 1, "last": 0, "numbers": {}, "order": [], "orderAt": None}
+    numbers = doc.setdefault("numbers", {})
+    top = max([doc.get("last") if card_number_ok(doc.get("last")) else 0]
+              + [v for v in numbers.values() if card_number_ok(v)])
+    changed = False
+    for cid in (seed_ids(directory) if seed else []) + list(ids):
+        if not isinstance(cid, str) or not CARD_ID.match(cid) or cid in numbers:
+            continue
+        if top >= CARD_NUMBER_MAX:
+            raise Problem("{} has used every card number".format(os.path.join(directory, CARDS_FILE)))
+        top += 1
+        numbers[cid] = top
+        changed = True
+    if changed:
+        doc["last"] = top
+    return doc, changed
+
+
+def card_numbers(directory, ids):
+    """Numbers the cards `ids` that have none, under .cards.lock; returns {id: number} for the ids that have one.
+    A cards.json that cannot be used is refused (Problem) and never written."""
+    lock = cards_lock(directory)
+    try:
+        doc, why = read_cards_doc(directory)
+        if why:
+            raise Problem(why + "; no number was given")
+        doc, changed = assign_numbers(directory, doc, ids)
+        if changed:
+            write_json(os.path.join(directory, CARDS_FILE), doc)
+    finally:
+        lock.close()
+    index = card_index_of(doc)["numbers"]
+    return {cid: index[cid] for cid in ids if cid in index}
+
+
+def number_open(directory, entries):
+    """The readers' safety net: numbers the open cards in `entries` that have none (oldest first), then sets each
+    entry's `number` (None when it has none). Never raises: a card shows by its id instead."""
+    index = card_index(directory)
+    missing = [e for e in entries if isinstance(e.get("id"), str) and CARD_ID.match(e["id"]) and e["id"] not in index["numbers"]]
+    if missing:
+        try:
+            card_numbers(directory, [e["id"] for e in sorted(missing, key=lambda e: (card_created(e.get("card")), e["id"]))])
+        except Exception:  # noqa: BLE001 - a reader never fails for a number
+            pass
+        index = card_index(directory)
+    for e in entries:
+        e["number"] = index["numbers"].get(e.get("id"))
+    return index
+
+
+def card_order(entries, index):
+    """Open cards in the Project Agent's order: first those `order` names, in that order (a name that is not one of
+    `entries` is skipped), then the rest by created (UTC; unparseable last), number, id. store.js cardOrder is the
+    same rule (tests/samples/card-order-cases.json)."""
+    by_id = {}
+    for e in entries:
+        by_id.setdefault(e.get("id"), e)
+    placed, seen = [], set()
+    for cid in index["order"]:
+        if cid in by_id and cid not in seen:
+            seen.add(cid)
+            placed.append(by_id[cid])
+    numbers = index["numbers"]
+
+    def key(e):
+        n = numbers.get(e.get("id"))
+        return card_created(e.get("card")) + ((0, n) if n else (1, 0), str(e.get("id")))
+    return placed + sorted((e for e in entries if e.get("id") not in seen), key=key)
 
 
 def write_card(directory, path, card):
@@ -1796,7 +1994,7 @@ NUDGE_CAP = ("[launcher] context at {}k, over the cap: if this is a clean point,
              "checkpoint and end your turn")
 NUDGE_ASKED = ("[launcher] context: a fresh context was asked for: if this is a clean point, write the ledger's "
                "context checkpoint and end your turn")
-STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z$")
+STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z\Z")
 SESSION_ID = re.compile(r"^[A-Za-z0-9-]{8,80}$")
 
 
@@ -6251,6 +6449,12 @@ def cmd_doctor(args):
             if hand_written(card) and card_hints(card):
                 notes.append("card {0} does not read plainly: run pa-doctor --card {0}".format(name[:-5]))
     notes.append("{} open decision(s)".format(open_cards))
+    try:
+        card_numbers(directory, seed_ids(directory))
+    except Problem as e:
+        problems.append("cards.json: {}".format(e))
+    except OSError as e:
+        notes.append("cards.json: not numbered ({})".format(e))
     archived = os.path.join(directory, ARCHIVE)
     if os.path.isdir(archived):
         count = 0
@@ -6511,16 +6715,17 @@ def task_record_above(start):
         folder = parent
 
 
-def refuse_ledger_worker(ledger):
-    """Workers never move tasks between the ledger files: a task record above this folder, or this terminal is a
-    worker of a ledger task."""
+def refuse_ledger_worker(ledger, what="pa-ledger archive"):
+    """Workers never run `what` (moving tasks between the ledger files, setting the card order): a task record above
+    this folder, or this terminal is a worker of a ledger task."""
     if task_record_above(os.getcwd()):
-        raise Problem("workers do not run pa-ledger archive (this folder is a task's worktree); say in your report what is done")
+        raise Problem("workers do not run {} (this folder is a task's worktree); say in your report what is done".format(what))
     me = local_id(os.environ.get("HC_TERMINAL_ID") or "")
-    for t in ledger.get("tasks") or [] if me else []:
+    tasks = ledger.get("tasks") if isinstance(ledger.get("tasks"), list) else []
+    for t in tasks if me else []:
         for w in (t.get("workers") or []) if isinstance(t, dict) and isinstance(t.get("workers"), list) else []:
             if isinstance(w, dict) and local_id(str(w.get("address") or "")) == me:
-                raise Problem("workers do not run pa-ledger archive ({} is a worker of {} in the ledger)".format(me, t.get("id")))
+                raise Problem("workers do not run {} ({} is a worker of {} in the ledger)".format(what, me, t.get("id")))
 
 
 def queued_task_ids(directory):
@@ -7036,11 +7241,99 @@ def ran_command(directory, card_id, card):
     return match[-1].strip()
 
 
+def card_by_word(directory, word):
+    """The card id a typed word names in the space: a number form (c12, C12, 12) through cards.json only, else the
+    word itself. Refuses an unknown number and one held by two cards."""
+    n = card_word(word)
+    if not isinstance(n, int):
+        return word
+    ids = numbered(card_index(directory), n)
+    if not ids:
+        raise Problem("no card is numbered c{}; nothing was written".format(n))
+    if len(ids) > 1:
+        raise Problem("c{} names more than one card ({}): give its id; nothing was written".format(n, ", ".join(ids)))
+    return ids[0]
+
+
+def open_card_files(directory):
+    """[(id, card)] of the open cards in decisions/: regular files (not links) named by a card id."""
+    folder = os.path.join(directory, "decisions")
+    out = []
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) and not os.path.islink(folder) else []:
+        cid, path = name[:-len(".json")], os.path.join(folder, name)
+        if name.endswith(".json") and CARD_ID.match(cid) and not os.path.islink(path) and os.path.isfile(path):
+            card = read_json_safe(path)
+            if isinstance(card, dict) and card.get("status") == "open":
+                out.append((cid, card))
+    return out
+
+
+def cmd_card_order(argv):
+    """pa-card-order [--space S] [<card> ...]: with cards, the Project Agent's order of open cards (cards.json order,
+    orderAt); alone, the open cards in the order every view shows them. Workers never run it."""
+    space, words, rest = None, [], list(argv)
+    while rest:
+        word = rest.pop(0)
+        if word == "--space" and space is None and rest and rest[0] and not rest[0].startswith("-"):
+            space = rest.pop(0)
+        elif not word or word.startswith("-"):
+            raise Problem("{!r} is not a card (an option-like or empty word); nothing was written".format(word[:80]))
+        else:
+            words.append(word)
+    directory, _agent = space_for_command(space)
+    if not words:
+        entries = [{"id": cid, "card": card} for cid, card in open_card_files(directory)]
+        index = number_open(directory, entries)
+        placed = set(index["order"])
+        for e in card_order(entries, index):
+            first = one_line(str(e["card"].get("question") or "").split("\n")[0], 120)
+            print("{} {} {} {}".format(card_label("-", e["number"]), e["id"], "placed" if e["id"] in placed else "not placed",
+                                       first))
+        return
+    refuse_ledger_worker(read_json_safe(os.path.join(directory, "ledger.json")) or {}, "pa-card-order")
+    lock = cards_lock(directory)
+    try:
+        doc, why = read_cards_doc(directory)
+        if why:
+            raise Problem(why + "; nothing was written")
+        index = card_index_of(doc)
+        ids = []
+        for word in words:
+            n = card_word(word)
+            if isinstance(n, int):
+                held = numbered(index, n)
+                if len(held) != 1:
+                    raise Problem("{}; nothing was written".format("no card is numbered c{}".format(n) if not held else
+                                  "c{} names more than one card ({})".format(n, ", ".join(held))))
+                cid = held[0]
+            elif CARD_ID.match(word):
+                cid = word
+            else:
+                raise Problem("{!r} is not a card id or number; nothing was written".format(word[:80]))
+            path = os.path.join(directory, "decisions", cid + ".json")
+            if os.path.islink(path) or not os.path.isfile(path):
+                raise Problem("no card file decisions/{}.json (or it is a link); nothing was written".format(cid))
+            card = read_json_safe(path)
+            if not isinstance(card, dict) or card.get("status") != "open":
+                raise Problem("{} is not an open card; nothing was written".format(cid))
+            if cid in ids:
+                raise Problem("{} is named twice; nothing was written".format(cid))
+            ids.append(cid)
+        doc, _changed = assign_numbers(directory, doc, ids)
+        doc["order"], doc["orderAt"] = ids, now()
+        write_json(os.path.join(directory, CARDS_FILE), doc)
+    finally:
+        lock.close()
+    numbers = card_index_of(doc)["numbers"]
+    print("Order set: {}.".format(", ".join(card_label(cid, numbers.get(cid)) for cid in ids)))
+
+
 def cmd_decide(args):
     """Closes an open decision card from the conversation: with the person's answer in their own
     words, or as withdrawn. For the orchestrator; every use is journaled and shown on the card.
     A push card is read and written under the space's push lock."""
     directory, agent = space_for_command(args.space)
+    args.card = card_by_word(directory, args.card)
     ident(args.card, "card id")
     path = card_file(directory, args.card)  # an archived card too (t-054)
     card = read_json(path)
@@ -7294,6 +7587,8 @@ def main():
         kind, sys.argv = "pa-" + sys.argv[1], [sys.argv[0]] + sys.argv[2:]
     if kind in ("pa-claude", "pa-codex"):
         return cmd_launch(kind[3:], sys.argv[1:])
+    if kind == "pa-card-order":
+        return cmd_card_order(sys.argv[1:])
     parser = argparse.ArgumentParser(prog=kind)
     if kind == "pa-start":
         parser.add_argument("folder", nargs="?", help="the project folder (default: here)")
@@ -7469,7 +7764,7 @@ def main():
         parser.add_argument("--dirty", action="store_true", help="the checkout had uncommitted changes")
         parser.add_argument("--synced-from", help="the machine pa-sync copied from")
         return cmd_stamp(parser.parse_args())
-    raise Problem("invoke as pa-start, pa-session, pa-claude, pa-codex, pa-profile, pa-peers, pa-pass, pa-cleanup, pa-doctor, pa-task, pa-ledger, pa-decide, pa-slack-watch, pa-sync, pa-core-check, pa-stamp, pa-restart or pa-context")
+    raise Problem("invoke as pa-start, pa-session, pa-claude, pa-codex, pa-profile, pa-peers, pa-pass, pa-cleanup, pa-doctor, pa-task, pa-ledger, pa-decide, pa-card-order, pa-slack-watch, pa-sync, pa-core-check, pa-stamp, pa-restart or pa-context")
 
 
 if __name__ == "__main__":

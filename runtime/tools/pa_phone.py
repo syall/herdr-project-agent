@@ -351,8 +351,9 @@ def space_folder(space):
 
 
 def open_cards(directory):
-    """The open cards of a space, newest first: [{id, path, text, card, why}]; why says why one is not answerable
-    (a bad file name, a link, a broken card)."""
+    """The open cards of a space, in the Project Agent's order (pa.card_order): [{id, path, text, card, why,
+    number}]; why says why one is not answerable (a bad file name, a link, a broken card); number is its card number
+    or None. A card with none is numbered here (pa.number_open, never raising)."""
     folder = os.path.join(directory, "decisions")
     if os.path.islink(folder) or not os.path.isdir(folder):
         return []
@@ -385,8 +386,17 @@ def open_cards(directory):
         why = None if isinstance(card.get("question"), str) and isinstance(card.get("options"), list) else \
             "broken: no question or no options list"
         out.append(dict(entry, text=text, card=card, why=why))
-    out.sort(key=lambda e: str((e["card"] or {}).get("created") or ""), reverse=True)
-    return out
+    if not out:
+        return out
+    return pa.card_order(out, pa.number_open(directory, out))
+
+
+def card_item(entry):
+    """A card's line in pa-phone's list: its number (else its id), its task and its question's first line."""
+    c = entry["card"] or {}
+    first = str(c.get("question") or "").split("\n")[0][:120]
+    return "{} {} {}{}".format(pa.card_label(entry["id"], entry.get("number")), c.get("task") or "", first,
+                               " (not answerable: {})".format(entry["why"]) if entry["why"] else "")
 
 
 def agents():
@@ -773,13 +783,8 @@ class App:
     def cards_screen(self, row):
         while True:
             cards = row["cards"]
-            items = []
-            for e in cards:
-                c = e["card"] or {}
-                first = str(c.get("question") or "").split("\n")[0][:120]
-                items.append("{} {} {}{}".format(e["id"], c.get("task") or "", first,
-                                                  " (not answerable: {})".format(e["why"]) if e["why"] else ""))
-            got = choose(self.term, ["Open cards, newest first:" if cards else "No open cards."], items)
+            items = [card_item(e) for e in cards]
+            got = choose(self.term, ["Open cards, in the agent's order:" if cards else "No open cards."], items)
             if got == "b":
                 return
             if got != "r" and not cards[got]["why"]:
@@ -790,7 +795,8 @@ class App:
 
     def card_body(self, entry):
         c, now = entry["card"], self.now()
-        body = ["Card {} ({}), made {}".format(entry["id"], c.get("task") or "no task", ago(c.get("created"), now)),
+        head = "c{}".format(entry["number"]) if pa.card_number_ok(entry.get("number")) else "Card " + entry["id"]
+        body = ["{} ({}), made {}".format(head, c.get("task") or "no task", ago(c.get("created"), now)),
                 str(c.get("question"))]
         if c.get("context"):
             body.append(c["context"] if isinstance(c["context"], str) else json.dumps(c["context"]))

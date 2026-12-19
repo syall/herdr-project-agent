@@ -7,6 +7,7 @@ The fakes are tests/test_pa_slack_live.py's (temp homes, a Slack API recorder, h
 """
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -469,6 +470,15 @@ def heads(blocks):
     return [b["text"]["text"].strip("*") for b in blocks if b.get("block_id", "").startswith("m")]
 
 
+CARD_SECTION = re.compile(r"(Card \S+|c\d+) \u00b7 ")
+
+
+def card_start(d, cid):
+    """The start of a Home card section's text for card cid of the space in d: its number when cards.json gives it."""
+    n = pa.card_index(d)["numbers"].get(cid)
+    return "c{} ".format(n) if n else "Card {} ".format(cid)
+
+
 def status_of(blocks, name):
     """The status line under a space's row (named name), else None."""
     k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and "*{}* \u00b7 ".format(name) in b["text"]["text"]
@@ -476,7 +486,7 @@ def status_of(blocks, name):
     for b in blocks[k + 1:]:
         if b["type"] == "context" and b["elements"][0]["text"].startswith("Status "):
             return b["elements"][0]["text"][len("Status "):]
-        if b["type"] == "section" and not b["text"]["text"].startswith("Card "):  # the next row or machine
+        if b["type"] == "section" and not CARD_SECTION.match(b["text"]["text"]):  # the next row or machine
             return None
     return None
 
@@ -533,11 +543,11 @@ class HomeView(HomeBase):
         self.assertTrue(t[proj].endswith("*Proj* \u00b7 idle"), t[proj])
         self.assertTrue(t[other].endswith("*Other* \u00b7 idle"), t[other])
         under = t[proj + 1:other]
-        self.assertTrue(all(x.startswith("Card ") for x in under), under)
-        self.assertEqual(sorted(x.split(" ")[1] for x in under), ["d-1", "d-new", "d-p", "d-r", "d-wt"])
-        self.assertTrue(under[0].startswith("Card d-new \u00b7 Proj \u00b7 2026-12-17 11:00Z\n&lt;!here&gt; *new*"), under[0])
-        self.assertNotIn("second line", under[0])
-        self.assertEqual(len([x for x in t if x.startswith("Card ")]), 5)  # each card once
+        # numbered oldest first (d-p, then d-1, d-r, d-wt by id, then d-new), listed in that order
+        self.assertEqual([x.split(" ")[0] for x in under], ["c1", "c2", "c3", "c4", "c5"])
+        self.assertTrue(under[4].startswith("c5 \u00b7 Proj \u00b7 2026-12-17 11:00Z\n&lt;!here&gt; *new*"), under[4])
+        self.assertNotIn("second line", under[4])
+        self.assertEqual(len([x for x in t if " \u00b7 Proj \u00b7 2026-12-17" in x]), 5)  # each card once
         b = buttons(blocks)
         row = "-:" + SPACE
         self.assertEqual([x for x in b if x[1] in (row, row + ":channel")],
@@ -727,7 +737,7 @@ class HomeLinks(HomeBase):
                 a = {"type": "button", "action_id": "home-show", "value": value, "block_id": "h2",
                      "action_ts": "{:.6f}".format(self.at()), "url": "slack://channel?team={}&id={}".format(TEAM, DM)}
                 got = self.deliver(home_env("home-show", None, None, actions=[a]))
-                self.assertEqual(got, ["Card d-r · Proj: Which one?"])
+                self.assertEqual(got, ["c3 · Proj: Which one?"])
                 self.assertEqual(self.api.bodies()[-1]["channel"], DM)
 
 
@@ -794,9 +804,9 @@ class AppId(HomeBase):
         self.assertEqual(len(posts), 5)
         for b in posts:
             self.assertEqual(b["channel"], DM)
-            self.assertTrue(b["text"].startswith("Card d-"), b["text"])
+            self.assertRegex(b["text"], r"^c[1-5] \u00b7 Proj: ")
             self.assertFalse([e for x in b["blocks"] if x["type"] == "actions" for e in x["elements"] if "url" in e])
-        self.assertTrue(any(x.startswith("Card d-1") for x in texts(self.lst.home_view())))  # and still on Home
+        self.assertTrue(any(x.startswith("c2 \u00b7 Proj") for x in texts(self.lst.home_view())))  # and still on Home
 
 
 class HomePublish(HomeBase):
@@ -907,14 +917,14 @@ class HomeButtons(HomeBase):
         self.assertEqual(self.hc.sends()[-1], ["send", "t9", "--", "decision d-1 answered"])
         self.assertTrue(self.api.updates()[-1]["text"].startswith("Card d-1 · answered Beta"))  # its message closed
         self.assertEqual(got, [])
-        self.assertNotIn("Card d-1 \u00b7", " ".join(texts(self.lst.home_view())))
+        self.assertNotIn("c2 \u00b7", " ".join(texts(self.lst.home_view())))
         self.assertEqual(self.press("home-opt-0", self.value("d-new")), [])
         self.assertEqual(T.card_json("d-new")["answer"], "Alpha")
         token = self.opened_box("home-other", self.value("d-wt"))["private_metadata"]
         self.assertEqual(self.submit(token, "  my words  ", "pa-other"), [])
         self.assertEqual((T.card_json("d-wt")["answer"], T.card_json("d-wt")["note"]), ("Other", "my words"))
         got = self.press("home-show", self.value("d-r"))
-        self.assertEqual(got, ["Card d-r · Proj: Which one?"])
+        self.assertEqual(got, ["c3 · Proj: Which one?"])
         self.assertEqual(self.api.bodies()[-1]["channel"], DM)
 
     def test_h10_stale_or_unanswerable_cards_write_nothing(self):
@@ -983,7 +993,7 @@ class HomeLayout(HomeBase):
         title = part[0]
         self.assertNotIn("accessory", title)  # no Refresh space: the machine's Refresh does the same
         self.assertTrue(title["text"]["text"].endswith("*Proj* \u00b7 idle"), title["text"]["text"])
-        kinds = [("card" if b["type"] == "section" and b["text"]["text"].startswith("Card ") else b["type"]) for b in part[1:]]
+        kinds = [("card" if b["type"] == "section" and " \u00b7 Proj \u00b7 " in b["text"]["text"] else b["type"]) for b in part[1:]]
         n = kinds.count("card")
         self.assertEqual(n, 5)
         self.assertEqual(kinds[-2:], ["context", "actions"])  # the status, then the space's buttons
@@ -996,7 +1006,7 @@ class HomeLayout(HomeBase):
         T.make_space(cards=[T.card("d-1", recommendation="Beta", context="long context here")])
         self.lst.statuses_at = None
         blocks = self.lst.home_view()
-        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith("Card d-1 "))
+        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith("c1 "))
         section, actions = blocks[k], blocks[k + 1]
         self.assertEqual(section["text"]["text"].split("\n")[1:], ["Which one?", "Recommended: Beta"])
         self.assertNotIn("long context", json.dumps(blocks))
@@ -1017,7 +1027,7 @@ class HomeLayout(HomeBase):
                 for e in b["elements"] if "url" in e]
 
     def card_ids(self, blocks, cid):
-        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith("Card {} ".format(cid)))
+        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith(card_start(self.d, cid)))
         return [e["action_id"] for e in blocks[k + 1]["elements"]] if blocks[k + 1]["type"] == "actions" else []
 
     def asked_for(self, before, ts):
@@ -1219,7 +1229,7 @@ class HomeTwo(T.Two):
         names = [x.split(" \u00b7 ")[0] for x in heads(blocks)]
         self.assertEqual(names, ["Big box", "Mac"])
         mac = next(k for k, x in enumerate(t) if x.startswith("*Mac"))
-        self.assertTrue(any(x.startswith("Card d-9 \u00b7 MacAgent") for x in t[mac:]), t)
+        self.assertTrue(any(x.startswith("c1 \u00b7 MacAgent") for x in t[mac:]), t)
         b = buttons(blocks)
         self.assertIn(("home-start", "mac:" + T.MAC_SPACE), b)
         self.assertIn(("home-start", "desktop:" + SPACE), b)
@@ -1230,8 +1240,8 @@ class HomeTwo(T.Two):
         t = texts(lst.home_view())
         mac = next(k for k, x in enumerate(t) if x.startswith("*mac"))
         self.assertEqual(t[mac], "*mac \u00b7 \u270b 1 need you*")
-        self.assertIn("Card d-9", " ".join(t[mac:]))
-        self.assertNotIn("Card d-9", " ".join(t[:mac]))
+        self.assertIn("c1 \u00b7 MacAgent", " ".join(t[mac:]))
+        self.assertNotIn("c1 \u00b7 MacAgent", " ".join(t[:mac]))
         v = self.value("mac", T.MAC_SPACE, "d-9", T.MAC_SPACE)
         self.assertEqual(len([x for x in buttons(lst.home_view()) if x == ("home-opt-0", v)]), 1)
         r = json.loads(self.rosters["mac"][0])
@@ -1249,7 +1259,7 @@ class HomeTwo(T.Two):
         mac = next(k for k, x in enumerate(t) if "mac" in x and x.startswith("*\U0001f4a4"))
         self.assertTrue(t[mac].startswith("*\U0001f4a4 mac"), t[mac])
         self.assertTrue(any(x.endswith("*MacAgent* \u00b7 \U0001f4a4 blocked \u00b7 machine offline") for x in t[mac:]), t)
-        self.assertIn("Card d-9", " ".join(t[mac:]))
+        self.assertIn("c1 \u00b7 MacAgent", " ".join(t[mac:]))
         self.assertFalse([x for x in buttons(blocks) if x[0].startswith("home-opt") and x[1].startswith("mac:")])
         self.assertIn(("home-start", "mac:" + T.MAC_SPACE), buttons(blocks))  # an offline machine's row keeps Start thread
     def test_r24_status_lines_in_the_roster(self):
@@ -1287,13 +1297,13 @@ class HomeTwo(T.Two):
         self.assertTrue(any("line" not in a for a in r["agents"]) and any("line" in a for a in r["agents"]))
 
     def test_d4b_answered_on_the_other_machine_leaves_the_view(self):
-        self.assertIn("Card d-9", " ".join(texts(self.m["desktop"].home_view())))
+        self.assertIn("c1 \u00b7 MacAgent", " ".join(texts(self.m["desktop"].home_view())))
         c = T.card_json("d-9", T.MAC_SPACE)
         c.update(status="answered", answer="Beta", answered=T.today("09:00"), answeredBy="person, in the panel")
         pa.write_json(os.path.join(self.d2, "decisions", "d-9.json"), c)
         self.clock.m += sl.SCAN_EVERY
         self.sync()
-        self.assertNotIn("Card d-9", " ".join(texts(self.m["desktop"].home_view())))
+        self.assertNotIn("c1 \u00b7 MacAgent", " ".join(texts(self.m["desktop"].home_view())))
 
     def test_h14_offline_and_older_code(self):
         self.age("mac", 700)
@@ -1346,7 +1356,7 @@ class HomeTwo(T.Two):
         self.assertEqual((left, r["home"], [a["name"] for a in r["agents"]]), (0, 1, ["Proj"]))
         self.assertGreater(r["cardsLeft"], 0)
         self.assertEqual(len(r["cards"]) + r["cardsLeft"], 40)
-        self.assertEqual(r["cards"][0]["id"], "d-39")
+        self.assertEqual(r["cards"][0]["id"], "d-00")  # the agent's order: oldest first by default
         self.rosters["desktop"] = (text, self.clock.t)
         self.sync("mac")
         self.assertIn("and {} more cards: send `cards` in the DM".format(r["cardsLeft"]), texts(self.m["mac"].home_view()))
@@ -1406,7 +1416,7 @@ class HomeTwo(T.Two):
         got = self.dm("show me d-zz")
         self.assertEqual(got, {"desktop": ["No card d-zz on desktop, and no open card d-zz on mac."], "mac": []})
         got = self.dm("show me d-9")
-        self.assertEqual((got["desktop"], got["mac"]), ([], ["Card d-9 · MacAgent: Which one?"]))
+        self.assertEqual((got["desktop"], got["mac"]), ([], ["c1 · MacAgent: Which one?"]))
         c = T.card_json("d-9", T.MAC_SPACE)
         c.update(status="answered", answer="Beta", answered=T.today("09:00"), answeredBy="person, in the panel")
         pa.write_json(os.path.join(self.d2, "decisions", "d-9.json"), c)
@@ -1420,7 +1430,7 @@ class HomeTwo(T.Two):
         self.assertTrue(got["desktop"][0].startswith("No card d-zz on desktop, and no open card d-zz on mac (mac is "
                                                      "offline, last check-in "), got)
         got = self.dm("show me")
-        self.assertEqual(got, {"desktop": ["Write: show me <card-id>."], "mac": []})
+        self.assertEqual(got, {"desktop": ["Write: show me <card>."], "mac": []})
 
 
 # ---- show me on one machine (R21, H21 to H24), threads under agent posts (R16) ------------------------------------
@@ -1428,24 +1438,24 @@ class HomeTwo(T.Two):
 class ShowMe(T.ClickBase):
     def test_h21_grammar(self):
         for text in ("show me", "show me d-1 now", "show d-1", "show"):
-            self.assertEqual(self.send(text), ["Write: show me <card-id>."], text)
+            self.assertEqual(self.send(text), ["Write: show me <card>."], text)
         for cid in ("../x", "/etc/passwd", "d-1.json", "d-1/", "-x", ".", "d" * 81, "*d-1*", "`d-1`", "d\u20101"):
             self.assertEqual(self.send("show me " + cid), ["{} is not a card id.".format(cid[:80])], cid)
-        self.assertEqual(self.send("show me d 1"), ["Write: show me <card-id>."])
-        self.assertEqual(self.send("show me <mailto:d@x|d-1>"), ["Write: show me <card-id>."])  # rendered: d-1 (mailto:d@x)
+        self.assertEqual(self.send("show me d 1"), ["Write: show me <card>."])
+        self.assertEqual(self.send("show me <mailto:d@x|d-1>"), ["Write: show me <card>."])  # rendered: d-1 (mailto:d@x)
         self.assertEqual(self.send("show me <mailto:d@x>"), ["mailto:d@x is not a card id."])
         self.assertTrue(self.send("show me d\u200b-1")[0].startswith("Not delivered"))
 
     def test_r21_open_closed_and_case(self):
         got = self.send("SHOW ME d-1")
-        self.assertEqual(got, ["Card d-1 · Proj: Which one?"])
+        self.assertEqual(got, ["c1 · Proj: Which one?"])
         self.assertEqual(len(self.api.bodies()[-1]["blocks"]), 2)
         self.assertEqual(self.send("show me D-1"), ["No card D-1."])  # H22: exact name only
         c = T.card_json()
         c.update(status="answered", answer="Alpha", answered=T.today("09:35"), answeredBy="person, in the panel")
         pa.write_json(os.path.join(self.d, "decisions", "d-1.json"), c)
         self.assertEqual(self.send("show me d-1"), ["Card d-1 · answered Alpha (person, in the panel, 09:35Z)"])
-        self.assertIn("show me <card-id>  one card (its answer if it is closed)", sl.HELP)
+        self.assertIn("show me <card>  one card (its answer if it is closed); c12 alone too", sl.HELP)
 
     def test_r21_a_card_shown_then_answered_closes_its_earlier_message(self):
         old = self.entry("d-1")
@@ -1471,7 +1481,7 @@ class ShowMe(T.ClickBase):
         got = self.send("show me d-1", ts="{:.6f}".format(self.clock.t - 200))
         self.assertTrue(got[0].startswith("Not acted on (sent "), got)
         ts = self.entry("d-1")["ts"]
-        self.assertEqual(self.send("show me d-1", thread_ts=ts), ["Card d-1 · Proj: Which one?"])
+        self.assertEqual(self.send("show me d-1", thread_ts=ts), ["c1 · Proj: Which one?"])
 
 
 class Docs(unittest.TestCase):

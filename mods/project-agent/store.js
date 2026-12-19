@@ -130,6 +130,52 @@ export async function loadQueue(space, cx) {
   return { doc: v, error: null, missing: false };
 }
 
+// Card numbers and the Project Agent's card order: the space's cards.json (pa.py writes it; the panel only reads).
+// cardIndex is pa.card_index_of and cardOrder pa.card_order (tests/samples/card-order-cases.json holds their cases).
+const CARD_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
+const STAMP = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z$/;
+const numberOk = (v) => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 999999999;
+const plain = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+// { numbers: Map(id -> number), order: [ids] }, bad entries left out; a value that cannot be used gives neither.
+export function cardIndex(value) {
+  const usable = plain(value) && value.version === 1 && (value.numbers === undefined || plain(value.numbers));
+  const numbers = new Map(usable && value.numbers ? Object.entries(value.numbers).filter(([k, v]) => CARD_ID.test(k) && numberOk(v)) : []);
+  const order = usable && Array.isArray(value.order) ? value.order.filter((x) => typeof x === "string" && CARD_ID.test(x)) : [];
+  return { numbers, order };
+}
+// Valid JSON text parsed as Python's json reads it for cardIndex: JSON.parse makes 1.0 and 5.0 the integers 1 and 5,
+// where Python keeps floats that no number check takes, so each number literal with a fraction or exponent is null.
+const JSON_TOKEN = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+export const parseCardsJson = (text) => JSON.parse(text.replace(JSON_TOKEN, (t) => (t[0] !== '"' && /[.eE]/.test(t) ? "null" : t)));
+// One keyed read, as loadQueue; a missing or broken file is an empty index. A give-up returns TIMED_OUT.
+export async function loadCardIndex(space, cx) {
+  const r = await readJson(`${stateDir(space)}/cards.json`, space.machine ?? null, cx);
+  if (r.timedOut) return TIMED_OUT;
+  return cardIndex(r.error || r.text === null ? null : parseCardsJson(r.text));
+}
+// Date.parse rolls 2026-02-31 over into March and takes 24:00 and year 0000; pa.parse_stamp refuses them.
+const stampOf = (text) => {
+  const m = typeof text === "string" ? STAMP.exec(text) : null;
+  const base = m && !m[1].startsWith("0000") ? Date.parse(`${m[1]}Z`) : NaN;
+  if (Number.isNaN(base) || new Date(base).toISOString().slice(0, 19) !== m[1]) return null;
+  return base / 1000 + (m[2] ? Number(m[2]) : 0);
+};
+const byCode = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+// Open cards ({ id, card }) in the Project Agent's order: those `order` names first, in that order, then the rest by
+// created (unparseable last), number (none after), id.
+export function cardOrder(entries, index) {
+  const numbers = index?.numbers ?? new Map(), byId = new Map();
+  for (const e of entries) if (!byId.has(e.id)) byId.set(e.id, e);
+  const placed = [], seen = new Set();
+  for (const id of index?.order ?? []) if (byId.has(id) && !seen.has(id)) { seen.add(id); placed.push(byId.get(id)); }
+  const key = (e) => { const t = stampOf(e.card?.created), n = numbers.get(e.id); return [t === null ? 1 : 0, t ?? 0, n ? 0 : 1, n ?? 0]; };
+  const rest = entries.filter((e) => !seen.has(e.id)).map((e) => [key(e), e]);
+  rest.sort(([a, x], [b, y]) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3] || byCode(String(x.id), String(y.id)));
+  return [...placed, ...rest.map(([, e]) => e)];
+}
+// c93 for a card with a number, else its id.
+export const cardLabel = (entry, index) => { const n = index?.numbers?.get(entry.id); return n ? `c${n}` : entry.id; };
+
 // Worker places (places.js, t-083 J2): the Project Agent's waiting.json (pa-places is its only writer) and the person's
 // start-order.json (this panel is its only writer, writeStartOrder). One keyed, capped read each; a give-up returns
 // TIMED_OUT (never "missing"). loadWaiting: { doc, error, missing }, each job checked as pa_places.load_waiting does.

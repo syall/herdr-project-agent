@@ -786,6 +786,10 @@ def roster_of(entry, now):
                 cards[-1]["space"] = c["space"]
             if permalink_ok(c.get("link")):
                 cards[-1]["link"] = c["link"]
+            if pa.card_number_ok(c.get("number")):
+                cards[-1]["number"] = c["number"]
+            if type(c.get("rank")) is int and 0 <= c["rank"] <= 10 ** 6:
+                cards[-1]["rank"] = c["rank"]
     left, more, closed = r.get("cardsLeft"), r.get("agentsLeft"), r.get("closed")
     code = r.get("code") if isinstance(r.get("code"), str) and SHA12.fullmatch(r["code"]) else None
     return {"machine": m, "host": r["host"], "modified": at, "code": code, "agents": agents, "home": type(r.get("home")) is int
@@ -794,6 +798,18 @@ def roster_of(entry, now):
             "closed": [{"id": x["id"], "at": x["at"]} for x in closed if isinstance(x, dict) and isinstance(x.get("id"), str)
                        and SPACE_ID.fullmatch(x["id"]) and is_number(x.get("at"))][:CLOSED_KEPT]
             if isinstance(closed, list) else [], "gui": gui_lists(r.get("gui")) if now - at < GUI_PAST else {}}
+
+
+def card_rank(c):
+    """A roster or section card's place: its rank in its space's order, then created; a card with no rank (an older
+    roster) after, oldest first."""
+    rank = c.get("rank")
+    return (rank is None, rank or 0, c.get("created") or 0)
+
+
+def card_head(c):
+    """c93 for a card with a number, else Card <id>."""
+    return "c{}".format(c["number"]) if pa.card_number_ok(c.get("number")) else "Card {}".format(c["id"])
 
 
 def card_target(c):
@@ -1616,13 +1632,16 @@ class Listener:
         """With another machine's roster in use, whether this machine answers the person's DM message: True, False
         (another machine does, or no one), or the one reply that answers it."""
         word, words = first_word(text), text.split()
-        if word in ("agents", "show") or (word == "cards" and len(words) == 1):
+        if word in ("agents", "show") or (word == "cards" and len(words) == 1) \
+                or (len(words) == 1 and words[0][0] in "cC" and isinstance(pa.card_word(words[0]), int)):
             return True  # each machine its own part
         target = None
         if word in ("card", "answer", "other", "link", "unlink", "cards") and len(words) > 1:
             target = words[1]
         elif word == "alias" and len(words) > 2:
             target = words[2]
+        elif word not in WORDS and len(words) == 2 and TARGET.fullmatch(words[0]) and isinstance(pa.card_word(words[1]), int):
+            target = words[0]  # <agent> <card>: its agent's machine
         elif word not in WORDS:
             m = re.match(r"([^\s:]*):(.*)\Z", text, re.S)
             target = m.group(1) if m else None
@@ -1685,9 +1704,10 @@ class Listener:
 
     def section(self):
         """This machine's part of the Home tab, its open spaces only: {agents: [{name, aliases, channel, status, emoji,
-        space[, spaceName, line]}], cards: [{agent, space, id, q, created, sha, opts[, link, facts, seen12]}] newest
-        first}; opts None when Home shows the card without option buttons; link: the permalink of the card's tracked
-        message. A push card has opts only with its tracked message's seen and the facts that message shows."""
+        space[, spaceName, line]}], cards: [{agent, space, id, q, created, sha, opts, rank[, number, link, facts,
+        seen12]}]}, rank its place in its space's order (pa.card_order), sorted by (rank, created); opts None when Home
+        shows the card without option buttons; link: the permalink of the card's tracked message. A push card has opts
+        only with its tracked message's seen and the facts that message shows."""
         aliases, words = self.config.get("aliases") or {}, self.status_words()
         linked = linked_channels(self.config, self.state.get("dm"))[0]
         agents, cards = [], []
@@ -1703,6 +1723,7 @@ class Listener:
                 agents[-1]["state"] = self.states[space]
             if (self.state.get("lines") or {}).get(space):
                 agents[-1]["line"] = self.state["lines"][space]
+            rank = 0
             for e in pa_phone.open_cards(d):
                 c = e["card"]
                 if c is None:
@@ -1716,7 +1737,11 @@ class Listener:
                 cards.append({"agent": name, "space": space, "id": e["id"], "q": one_line(str(c.get("question") or "").split("\n")[0])[:CARD_Q],
                               "created": created if is_number(created) else None, "sha": sha(e["text"])[:12],
                               "opts": None if e["why"] or pa.is_push(c) and not bound or not options
-                              or len(options) > HOME_BUTTONS else [one_line(label)[:75] or "?" for label, _d in options]})
+                              or len(options) > HOME_BUTTONS else [one_line(label)[:75] or "?" for label, _d in options],
+                              "rank": rank})
+                rank += 1
+                if pa.card_number_ok(e.get("number")):
+                    cards[-1]["number"] = e["number"]
                 if pa.is_push(c) and cards[-1]["opts"]:
                     cards[-1].update(facts=list(t["facts"]), seen12=seen[:12])
                 link = self.permalink(t["ts"], t["channel"]) if shown else None
@@ -1725,7 +1750,7 @@ class Listener:
                 rec = [i for i, (label, _d) in enumerate(options) if label == c.get("recommendation")]
                 if cards[-1]["opts"] and rec:
                     cards[-1]["rec"] = rec[0]
-        cards.sort(key=lambda c: c["created"] or 0, reverse=True)
+        cards.sort(key=card_rank)
         return {"agents": agents, "cards": cards}
 
     def permalink(self, ts, channel):
@@ -1779,7 +1804,7 @@ class Listener:
     def fill(self, sec, closed, gui, cap):
         """The roster as compact JSON text of at most cap bytes and how many agents did not fit: its blocked agents,
         then the other live ones, then the rest, while they fit (agentsLeft: how many did not, which Home names), then
-        its cards newest first while they fit (cardsLeft), then the app's spaces (gui) whole when they fit, then each
+        its cards by (rank, created) while they fit (cardsLeft), then the app's spaces (gui) whole when they fit, then each
         agent's status line and then its thread link while they fit."""
         r, left = {"v": 1, "machine": self.machine, "host": self.config["host"], "agents": [], "home": 1, "cards": [],
                    "cardsLeft": 0, "agentsLeft": 0, "closed": closed, "code": self.code_sha}, 0
@@ -1796,7 +1821,7 @@ class Listener:
             else:
                 extras += [(r["agents"][-1], "line", a["line"])] if a.get("line") else []
         names = {a["name"] for a in r["agents"]}
-        for c in sec["cards"]:
+        for c in sorted(sec["cards"], key=card_rank):
             r["cards"].append(c)
             if c["agent"] not in names or over():
                 r["cards"].pop()
@@ -1886,7 +1911,7 @@ class Listener:
         offline machine's too), then a row for each open space of the
         machine's registry, whatever its status, under the Herdr app's name of the space when its terminal carries
         one, with ✋ when its agent is blocked (💤 and "machine offline" on an offline machine) and its status line
-        only while it is live; right under a row, that space's open cards, newest first. Few buttons (a phone shows
+        only while it is live; right under a row, that space's open cards, in its agent's order (card_rank). Few buttons (a phone shows
         each on its own line): a row's Open channel where it has one, and Start thread where its machine's code knows
         it (a roster with a code), else a line saying how to write to it in the DM (on a row with no Project Agent,
         only the publishing machine's own); a card's options, Other… and Open thread (its
@@ -1937,7 +1962,7 @@ class Listener:
             return b
 
         def card_unit(token, c, live, new):
-            text = escape("Card {} \u00b7 {} \u00b7 {}".format(c["id"], c["agent"], full_time(c["created"])))
+            text = escape("{} \u00b7 {} \u00b7 {}".format(card_head(c), c["agent"], full_time(c["created"])))
             rec = escape("\nRecommended: " + cut(c["opts"][c["rec"]], 75)) if "rec" in c else ""
             facts = escape("\n" + "\n".join(c["facts"])) if c.get("opts") and c.get("facts") else ""
             if facts and len(text) + len(rec) + len(facts) + 2 > SECTION_MAX:  # no option bound to facts not shown
@@ -2026,7 +2051,7 @@ class Listener:
                     tails[id(units[-1])] = id(units[-2])
                 mine_cards = [c for c in card_list if id(c) not in placed and (
                     c.get("space") == a.get("space") if c.get("space") else c["agent"] == a["name"])]
-                for k, c in enumerate(sorted(mine_cards, key=lambda c: c["created"] or 0, reverse=True)):
+                for k, c in enumerate(sorted(mine_cards, key=card_rank)):
                     placed.add(id(c))
                     units.append((0, i, card_unit(token, c, live, new), (j, k + 1), "card"))
             j = len(agent_list)
@@ -2255,8 +2280,22 @@ class Listener:
         why = self.hand(row, text, ts, now) if row else "Not sent: this channel's agent is not on this machine."
         return self.reply(why) if why else self.ack(row["name"], text)
 
+    def card_words(self, text):
+        """A DM message naming a card by its number alone, as the command it stands for: `c12` is show me c12, and
+        `<agent> <card>` (a number form, the agent resolving here) is card <agent> <card>; else None."""
+        words = text.split()
+        if len(words) == 1 and words[0][0] in "cC" and isinstance(pa.card_word(words[0]), int):
+            return ["show", "me", words[0]]
+        if len(words) == 2 and first_word(text) not in WORDS and isinstance(pa.card_word(words[1]), int) \
+                and self.resolve(words[0], self.rows())[0] is not None:
+            return ["card"] + words
+        return None
+
     def dispatch(self, text, ts, now):
         word, words = first_word(text), text.split()
+        shortcut = None if word in WORDS else self.card_words(text)
+        if shortcut:
+            word, words = shortcut[0], shortcut
         if word in WORDS and self.files and self.primary():
             self.reply("Not relayed: {}: files go only with a message to an agent.".format(file_labels(self.files)))
         if word in CARD_WORDS and now - ts > CARD_AGE:
@@ -2735,45 +2774,48 @@ class Listener:
             if row is None:
                 return self.reply("{}. Agents: {}.".format(why[:1].upper() + why[1:], self.agent_list(rows)))
             rows = [row]
-        entries = [(r, e) for r in rows for e in r["cards"]]
-        entries.sort(key=lambda re_: str((re_[1]["card"] or {}).get("created") or ""), reverse=True)
+        entries = [(r, e) for r in rows for e in r["cards"]]  # each agent's cards in its order (open_cards)
         head = "{}: ".format(self.machine) if self.others() and not args else ""  # each machine's own part
         if not entries:
             return self.reply(head + "No open cards.")
         shown = [(r, e) for r, e in entries if e["card"] is not None][:CARDS_SHOWN]
         for r, e in shown:
             self.repost(r["space"], e["id"], self.here)
-        rest = ["{} {}{}".format(r["name"], e["id"], " ({})".format(e["why"]) if e["card"] is None else "")
+        rest = ["{} {}{}".format(r["name"], pa.card_label(e["id"], e.get("number")), " ({})".format(e["why"]) if e["card"] is None else "")
                 for r, e in entries if (r, e) not in shown]
         if rest:
-            self.reply(cut("{}{} more: {}; card <agent> <id> shows one.".format(head, len(rest), ", ".join(rest)), CHUNK - 1))
+            self.reply(cut("{}{} more: {}; card <agent> <card> shows one.".format(head, len(rest), ", ".join(rest)), CHUNK - 1))
         elif head:
             self.reply("{}{} open card{} shown.".format(head, len(shown), "" if len(shown) == 1 else "s"))
 
     def cmd_show(self, words):
-        """show me <card-id>: each machine posts that card from every space that has its file (an exact name in
-        decisions/, never a path built from the id), open with its buttons, else how it ended; an id no machine has
-        gets one line from the primary."""
+        """show me <card>: each machine posts that card from every space that has its file (an exact name in
+        decisions/, never a path built from the word; a number through that space's cards.json), open with its
+        buttons, else how it ended; a card no machine has gets one line from the primary."""
         primary = self.primary()
         if len(words) != 3 or words[1].lower() != "me":
-            return self.reply("Write: show me <card-id>.") if primary else None
-        cid = words[2]
-        if not pa.CARD_ID.match(cid):
+            return self.reply("Write: show me <card>.") if primary else None
+        cid, n = words[2], pa.card_word(words[2])
+        if not isinstance(n, int) and not pa.CARD_ID.match(cid):
             return self.reply("{} is not a card id.".format(cid[:80])) if primary else None
+        if isinstance(n, int):
+            cid = "c{}".format(n)
         found = []
         for space, name, d in self.spaces():
             folder = os.path.join(d, "decisions")
-            if not os.path.islink(folder) and os.path.isdir(folder) and cid + ".json" in os.listdir(folder):
-                found.append((space, name, os.path.join(folder, cid + ".json")))
-        for space, name, p in found:
+            if not os.path.islink(folder) and os.path.isdir(folder):
+                listed = os.listdir(folder)
+                found += [(space, name, os.path.join(folder, x + ".json"), x) for x in pa.card_ids(d, words[2])
+                          if x + ".json" in listed]
+        for space, name, p, x in found:
             if not os.path.islink(p) and not os.path.isfile(p):
-                self.reply("Card {} of {} cannot be shown: it is not a file.".format(cid, name))
+                self.reply("Card {} of {} cannot be shown: it is not a file.".format(x, name))
             else:
-                self.repost(space, cid, self.here)
+                self.repost(space, x, self.here)
         if found or not primary:
             return None
         others = sorted(self.others().items())
-        if any(c["id"] == cid for _m, r in others for c in r["cards"]):
+        if any((c.get("number") == n) if isinstance(n, int) else (c["id"] == cid) for _m, r in others for c in r["cards"]):
             return None  # the machine that has it open posts it
         if not others:
             return self.reply("No card {}.".format(cid))
@@ -2787,11 +2829,15 @@ class Listener:
         row, why = self.resolve(target, rows)
         if row is None:
             return None, None, "{}. Agents: {}.".format(why, self.agent_list(rows))
-        if not isinstance(cid, str) or not pa.CARD_ID.match(cid):
+        ids = pa.card_ids(row["directory"], cid)
+        if ids is None:
             return row, None, "{} is not a card id.".format(cid[:80] if isinstance(cid, str) else "")
-        entry = next((e for e in row["cards"] if e["id"] == cid), None)
+        if len(ids) > 1:
+            return row, None, "{} names more than one card in {} ({}): give its id.".format(cid, row["name"], ", ".join(ids))
+        entry = next((e for e in row["cards"] if ids and e["id"] == ids[0]), None)
         if entry is None:
             return row, None, "No open card {} in {}.".format(cid, row["name"])
+        cid = entry["id"]
         if entry["why"]:
             return row, None, "Card {} is not answerable here: {}.".format(cid, entry["why"])
         return row, entry, None
@@ -2809,15 +2855,19 @@ class Listener:
 
     def cmd_card(self, args):
         if len(args) != 2:
-            return self.reply("Write: card <agent> <card-id>.")
+            return self.reply("Write: card <agent> <card>.")
         rows = self.rows()
         row, why = self.resolve(args[0], rows)
         if row is None:
             return self.reply("{}. Agents: {}.".format(why, self.agent_list(rows)))
-        cid = args[1]
-        if not pa.CARD_ID.match(cid):
+        cid, ids = args[1], pa.card_ids(row["directory"], args[1])
+        if ids is None:
             return self.reply("{} is not a card id.".format(cid[:80]))
-        if not any(e["id"] == cid for e in row["cards"]) and read_card(row["space"], cid) is None:
+        if len(ids) > 1:
+            return self.reply("{} names more than one card in {} ({}): give its id.".format(cid, row["name"], ", ".join(ids)))
+        if ids:
+            cid = ids[0]
+        if not ids or not any(e["id"] == cid for e in row["cards"]) and read_card(row["space"], cid) is None:
             return self.reply("No card {} in {}.".format(cid, row["name"]))
         self.repost(row["space"], cid, self.here)
 
@@ -2838,7 +2888,7 @@ class Listener:
         head, sep, note = text.partition(" -- ")
         words = head.split()
         if len(words) < 4:
-            return self.reply("Write: answer <agent> <card-id> <option> [-- <note>].")
+            return self.reply("Write: answer <agent> <card> <option> [-- <note>].")
         label = " ".join(words[3:])
         if label.lower() == pa.OTHER.lower():
             return self.reply("For your own words write: other {} {} <your words>.".format(words[1], words[2]))
@@ -2861,7 +2911,7 @@ class Listener:
     def cmd_other(self, text):
         words = text.split(None, 3)
         if len(words) < 4 or not words[3].strip():
-            return self.reply("Write: other <agent> <card-id> <your words>.")
+            return self.reply("Write: other <agent> <card> <your words>.")
         row, entry, why = self.find_card(words[1], words[2])
         if why:
             return self.reply(why)
@@ -3161,7 +3211,8 @@ class Listener:
             _code, check, said = self.push_tool(pa_phone.check_argv(cid, space), pa_phone.CHECK_TIMEOUT)
             facts = pa_phone.check_lines(check, said)[:8]
             seen = check.get("seen") if isinstance(check, dict) and isinstance(check.get("seen"), str) else None
-        head = ["Card {}{}".format(cid, " in " + name if in_dm else "")]
+        head_label = card_head(entry)
+        head = ["{}{}".format(head_label, " in " + name if in_dm else "")]
         if c.get("task"):
             head.append(one_line(c["task"]))
         head.append(shown_time(pa.parse_stamp(c.get("created")), self.now()))
@@ -3197,7 +3248,7 @@ class Listener:
             blocks.append({"type": "actions", "block_id": "card", "elements": buttons})
         first = one_line(str(c.get("question") or "").split("\n")[0])[:150]
         kept = [cut(one_line(f), FACT_MAX - 1) for f in facts if one_line(f)][:FACTS_MAX] if seen else []
-        return "Card {} · {}: {}".format(cid, name, first), blocks, seen, kept if facts_ok(kept) else None
+        return "{} · {}: {}".format(head_label, name, first), blocks, seen, kept if facts_ok(kept) else None
 
     # -- clicks --
 
@@ -4227,11 +4278,12 @@ def run_push_tool(argv, timeout):
 HELP = """Commands (one per message, in this DM):
 <agent>: <text>  send text to that agent
 agents  the running agents (agents all: every one)
-cards [<agent>]  the newest open cards (25 at most per machine), each with its buttons
-card <agent> <card-id>  one card again, with its buttons
-show me <card-id>  one card (its answer if it is closed)
-answer <agent> <card-id> <option> [-- <note>]  answer a card card or cards showed you here
-other <agent> <card-id> <your words>  answer in your own words
+<card> is its number (c12, or 12) or its id
+cards [<agent>]  the open cards, in the agent's order (25 at most per machine), each with its buttons
+card <agent> <card>  one card again, with its buttons (<agent> c12 too)
+show me <card>  one card (its answer if it is closed); c12 alone too
+answer <agent> <card> <option> [-- <note>]  answer a card card or cards showed you here
+other <agent> <card> <your words>  answer in your own words
 alias <alias> <agent>  a short name for an agent
 link <agent>  the app makes that agent's private channel, invites you and links it
 link <agent> <channel-id>  link a private channel you made (invite the app to it first)
@@ -4254,6 +4306,8 @@ def set_alias(alias, space, rows=None):
         return "an alias is a lower-case letter and then 1 to 31 lower-case letters, digits or -"
     if alias in WORDS:
         return "{} is a command word".format(alias)
+    if isinstance(pa.card_word(alias), int):
+        return "{} reads as a card number".format(alias)
     rows = pa_phone.agents() if rows is None else rows
     if any(r["name"].lower() == alias and r["space"] != space for r in rows):
         return "{} is another agent's name".format(alias)

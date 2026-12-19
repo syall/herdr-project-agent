@@ -30,7 +30,7 @@ TOOLS = os.path.dirname(os.path.realpath(__file__))
 COMMANDS = {}
 for _tool, _names in (
         ("pa", "pa-start pa-session pa-claude pa-codex pa-profile pa-peers pa-pass pa-cleanup pa-doctor pa-task pa-ledger "
-               "pa-decide pa-sync pa-core-check pa-stamp pa-restart pa-context pa-slack-watch pa-space"),
+               "pa-decide pa-sync pa-core-check pa-stamp pa-restart pa-context pa-slack-watch pa-space pa-card-order"),
         ("pa_hooks", "pa-gate pa-hooks pa-hook pa-full-suite pa-run pa-worktree pa-worktree-allow pa-worker pa-trust"),
         ("pa_costs", "pa-costs"),
         ("pa_places", "pa-places"),

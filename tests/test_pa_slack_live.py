@@ -1016,7 +1016,7 @@ class Cards(Live):
         self.assertIn("Read it first: card Proj d-1.", got[0])
         self.assertEqual(card_json()["status"], "open")
         shown = self.send("card proj d-1")
-        self.assertEqual(shown, ["Card d-1 · Proj: Which one?"])
+        self.assertEqual(shown, ["c1 · Proj: Which one?"])
         b = self.api.bodies()[-1]
         self.assertEqual(b["channel"], DM)
         self.assertIn("• Beta: b", b["blocks"][0]["text"]["text"])
@@ -1243,8 +1243,7 @@ class Cards(Live):
     def test_cards_list(self):
         before = len(self.api.bodies())
         got = self.send("cards")
-        self.assertEqual(sorted(got), ["Card d-1 · Proj: Which one?", "Card d-r · Proj: Which one?",
-                                       "Card d-wt · Proj: Which one?"])
+        self.assertEqual(got, ["c1 · Proj: Which one?", "c2 · Proj: Which one?", "c3 · Proj: Which one?"])
         self.assertTrue(all(len(b["blocks"]) == 2 for b in self.api.bodies()[before:]))
         self.assertEqual(self.send("cards Other"), ["No open cards."])
         self.assertEqual(self.send("answer Proj d-wt Delete"), ["d-wt answered Delete."])  # shown by cards
@@ -1257,10 +1256,10 @@ class Cards(Live):
         got = self.send("cards proj")
         bodies = self.api.bodies()[before:]
         self.assertEqual([b["text"] for b in bodies[:25]],
-                         ["Card d-{:02d} · Proj: Which one?".format(k) for k in range(30, 5, -1)])
+                         ["c{} · Proj: Which one?".format(k) for k in range(1, 26)])
         self.assertTrue(all(len(b["blocks"]) == 2 and b["channel"] == DM for b in bodies[:25]))
-        self.assertEqual(got[25:], ["6 more: Proj d-05, Proj d-04, Proj d-03, Proj d-02, Proj d-01, Proj d-x (broken: not "
-                                    "a JSON card); card <agent> <id> shows one."])
+        self.assertEqual(got[25:], ["6 more: Proj c26, Proj c27, Proj c28, Proj c29, Proj c30, Proj c31 (broken: not "
+                                    "a JSON card); card <agent> <card> shows one."])
         self.assertNotIn("blocks", bodies[25])
         self.assertEqual(len(bodies), 26)
 
@@ -1826,9 +1825,9 @@ class CardPosts(Inbox):
         self.assertEqual(len(bodies), 1)
         b = bodies[0]
         self.assertEqual(b["channel"], CH)
-        self.assertEqual(b["text"], "Card d-1 · Proj: Which one?")
+        self.assertEqual(b["text"], "c1 · Proj: Which one?")
         section, actions = b["blocks"]  # no Reply button: the person replies in Slack's own thread
-        self.assertTrue(section["text"]["text"].startswith("Card d-1 · t-1 · "))
+        self.assertTrue(section["text"]["text"].startswith("c1 · t-1 · "))
         self.assertIn("• Alpha: a", section["text"]["text"])
         h = sha(card_text())
         self.assertEqual([(e["action_id"], e["value"], e["text"]["text"]) for e in actions["elements"]],
@@ -1843,7 +1842,7 @@ class CardPosts(Inbox):
         self.show()
         b = self.posted()[0]
         self.assertEqual(b["channel"], DM)
-        self.assertTrue(b["blocks"][0]["text"]["text"].startswith("Card d-1 in Proj · t-1 · "))
+        self.assertTrue(b["blocks"][0]["text"]["text"].startswith("c1 in Proj · t-1 · "))
         fresh = self.listener()
         before = len(self.api.calls)
         fresh.scan_cards()
@@ -1954,9 +1953,9 @@ class CardPosts(Inbox):
         pa.write_json(os.path.join(self.d, "decisions", "d-3.json"), c3)
         os.unlink(os.path.join(self.d, "decisions", "d-4.json"))
         self.lst.scan_cards()
-        ups = {u["text"].split(" ")[1]: u for u in self.api.updates()}
-        self.assertIn("Which one, really?", ups["d-1"]["blocks"][0]["text"]["text"])
-        self.assertEqual(len(ups["d-1"]["blocks"][1]["elements"]), 4)
+        ups = {u["text"].split(" ")[1 if u["text"].startswith("Card ") else 0]: u for u in self.api.updates()}
+        self.assertIn("Which one, really?", ups["c1"]["blocks"][0]["text"]["text"])
+        self.assertEqual(len(ups["c1"]["blocks"][1]["elements"]), 4)
         self.assertEqual(ups["d-2"]["text"],
                          'Card d-2 · answered Other: "ask &lt;!channel&gt; later" (person, in the panel, 09:41Z)')
         self.assertEqual(ups["d-3"]["text"], "Card d-3 · withdrawn (09:42Z): not needed")
@@ -2015,7 +2014,7 @@ class CardRefusals(Inbox):
         return [b for b in self.api.bodies() if b.get("blocks") and (channel is None or b["channel"] == channel)]
 
     def told(self):
-        return [t for t in self.api.to(DM) if not t.startswith("Card d-1 · Proj: ") and "This DM is" not in t]
+        return [t for t in self.api.to(DM) if not t.startswith("c1 · Proj: ") and "This DM is" not in t]
 
     def rewrite(self, **kw):
         c = card_json()
@@ -2030,7 +2029,7 @@ class CardRefusals(Inbox):
         self.assertEqual(self.posted(CH), [])  # the DM, even for a space with a channel
         dm = self.posted(DM)
         self.assertEqual(len(dm), 1)
-        self.assertEqual(dm[0]["text"], "Card d-1 · Proj: Which one?")
+        self.assertEqual(dm[0]["text"], "c1 · Proj: Which one?")
         values = [e.get("value") for b in dm[0]["blocks"] if b["type"] == "actions" for e in b["elements"]]
         self.assertEqual(values[:3], [sha(card_text())[:12] + ":0", sha(card_text())[:12] + ":1", sha(card_text())[:12]])
         entry = sl.read_state()["cards"][SPACE + "/d-1"]
@@ -2607,8 +2606,8 @@ class AgentsList(Inbox):
             self.assertIn(word, sl.HELP)
 
     def test_help_says_card_and_cards_post_buttons(self):
-        self.assertIn("card <agent> <card-id>  one card again, with its buttons", sl.HELP)
-        self.assertIn("cards [<agent>]  the newest open cards (25 at most per machine), each with its buttons", sl.HELP)
+        self.assertIn("card <agent> <card>  one card again, with its buttons", sl.HELP)
+        self.assertIn("cards [<agent>]  the open cards, in the agent's order (25 at most per machine), each with its buttons", sl.HELP)
 
     def set_channels(self, channels, aliases=None):
         config = sl.read_config()
@@ -2792,14 +2791,14 @@ class Again(ClickBase):
         self.lst.flush_outbox()
         b = self.api.bodies()[-1]
         self.assertEqual(b["channel"], DM)
-        self.assertTrue(b["blocks"][0]["text"]["text"].startswith("Card d-9 in Other · "))
+        self.assertTrue(b["blocks"][0]["text"]["text"].startswith("c1 in Other · "))
 
     def test_h8_requests_in_a_row_leave_one_live_posting(self):
         sl.say(SPACE, None, card="d-1")
         sl.say(SPACE, None, card="d-1")
         self.lst.work(None)
         self.send("card Proj d-1")
-        posts = [b for b in self.api.bodies() if b.get("blocks") and b["text"].startswith("Card d-1 ·")]
+        posts = [b for b in self.api.bodies() if b.get("blocks") and b["text"].startswith("c1 ·")]
         self.assertEqual(len(posts), 4)  # the first posting and three again
         sup = self.superseded()
         self.assertEqual(len(sup), 3)
@@ -2879,7 +2878,7 @@ class Again(ClickBase):
     def test_h16_dm_card_moves_a_channel_posting(self):
         old = dict(self.entry())
         got = self.send("card Proj d-1")
-        self.assertEqual(got, ["Card d-1 · Proj: Which one?"])
+        self.assertEqual(got, ["c1 · Proj: Which one?"])
         b = self.api.bodies()[-1]
         self.assertEqual((b["channel"], len(b["blocks"])), (DM, 2))
         self.assertEqual([(u["channel"], u["ts"]) for u in self.superseded()], [(CH, old["ts"])])
@@ -2949,7 +2948,7 @@ class Threads(Inbox):
         self.show()
         root = self.lst.state["cards"][SPACE + "/d-1"]["ts"]
         self.assertEqual(self.chan("Beta please", thread_ts=root), ["Sent to Proj."])
-        self.assertEqual(self.said(), '[Slack] (sent {}) (reply in thread {} to: "Card d-1 · Proj: Which one?") Beta '
+        self.assertEqual(self.said(), '[Slack] (sent {}) (reply in thread {} to: "c1 · Proj: Which one?") Beta '
                                       'please'.format(self.sent_at(), root))
         self.chan("first thought")
         mine = self.root("first thought")
@@ -4795,7 +4794,7 @@ class SetupQueue(Base):
                               sleep=clock.sleep, push_tool=Push(), queue=self.prog, state=dict(sl.read_state(), dm=DM))
             lst.scan_cards()
             lst.scan_cards()
-        self.assertEqual(sorted(api.posts()), ["Card d-1 · Proj: Which one?", "Card d-2 · Proj: Which one?"])
+        self.assertEqual(sorted(api.posts()), ["c1 · Proj: Which one?", "c2 · Proj: Which one?"])
 
     def test_sh6_socket_setup_moves_too_and_a_link_is_refused(self):
         out, asks, secs = [], ["y", OWNER], [APP_TOKEN, BOT_TOKEN]
@@ -5029,8 +5028,8 @@ class TwoMachines(Two):
         got = self.dm("cards")
         self.assertTrue(any(p.startswith("desktop: ") for p in got["desktop"]))
         self.assertTrue(any(p.startswith("mac: ") for p in got["mac"]))
-        self.assertTrue(any(p.startswith("Card d-1") for p in got["desktop"]))
-        self.assertFalse(any(p.startswith("Card d-1") for p in got["mac"]))
+        self.assertTrue(any(p.startswith("c1 · Proj") for p in got["desktop"]))
+        self.assertFalse(any(p.startswith("c1 · Proj") for p in got["mac"]))
         for text, owner in (("card proj d-1", "desktop"), ("card macagent d-9", "mac"), ("cards macagent", "mac"),
                             ("answer proj d-1 Alpha", "desktop"), ("other macagent d-9 mine", "mac"),
                             ("unlink macagent", "mac"), ("alias pp proj", "desktop")):
@@ -5210,7 +5209,7 @@ class TwoMachines(Two):
             "agents": [{"name": "Proj", "aliases": [], "channel": None, "status": "running", "emoji": emoji,
                         "space": SPACE, "state": "idle"}],
             "cards": [{"agent": "Proj", "space": SPACE, "id": "d-1", "q": "Which one?", "created": 1797501600.0,
-                       "sha": sha(card_text("d-1"))[:12], "opts": ["Alpha", "Beta"]}]})
+                       "sha": sha(card_text("d-1"))[:12], "opts": ["Alpha", "Beta"], "rank": 0, "number": 1}]})
         lst = self.m["desktop"]
         put = [r for op, r in lst.t_prog.calls if op == "roster-put"][-1]
         self.assertEqual(put, {"machine": "desktop", "roster": value})
