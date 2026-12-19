@@ -298,12 +298,17 @@ function ledgerWorker(ledger, task, address) {
   const ws = (obj(t) && Array.isArray(t.workers) ? t.workers : []).filter((w) => obj(w) && String(w.address ?? "") === address);
   return ws.filter((w) => !w.finished).pop() ?? ws.pop() ?? null;
 }
+// The holder's space name as pa-full-suite gives it, drawn as one line of plain text, or null; cut at 60 code points,
+// as pa-full-suite cuts it, so never inside a surrogate pair.
+const spaceName = (s) => (typeof s === "string" ? [...s.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").split(/\s+/).filter(Boolean).join(" ")].slice(0, 60).join("").trimEnd() || null : null);
 function slotLines(place, holders, isLive, statusOf, ledger) {
   return (Array.isArray(holders) ? holders : []).filter(obj).map((h, i) => {
     const worker = typeof h.worker === "string" && h.worker ? h.worker : null, live = Boolean(worker && isLive(worker));
     const task = h.task ?? "?", since = `since ${h.start ? at(h.start) : "?"}`, w = worker && ledgerWorker(ledger, h.task, worker);
-    const text = worker ? [`${worker} · ${task} ${w ? jobWord(h.task, w.name) : ""}`.trimEnd(), (w && w.role) ?? "?", since].join(" · ")
-      : [task, "no worker recorded", since].join(" · ");
+    const space = !w && spaceName(h.space);
+    const text = !worker ? [task, "no worker recorded", since].join(" · ")
+      : space ? [worker, space, task, since, ...(live ? [] : ["terminal not live"])].join(" · ")
+      : [`${worker} · ${task} ${w ? jobWord(h.task, w.name) : ""}`.trimEnd(), (w && w.role) ?? "?", since].join(" · ");
     return { key: `slot:${place}:${i}`, id: live ? SLOT_ID(place, i) : null, worker: live ? worker : null, live, status: live ? statusOf(worker) : null, text: live ? `${text} ↗` : text };
   });
 }

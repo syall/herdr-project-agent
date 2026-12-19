@@ -9505,6 +9505,31 @@ cases["P155-1-no-command"] = async () => { // a long, multi-line command: the on
     `each holder under its machine (got ${text.slice(at("Suite machines"), at("Suite machines") + 600)})`);
 };
 
+cases["P252-1-space-name"] = async () => { // t-252: another space's holder by its space's name; this space's as before; unreadable: ?
+  const doc = P119.doc({ local: { cap: 4, holders: [P119.holder("t-250", "t88", { space: "Herdr" }), P119.holder("t-249", "t89", { space: null }),
+    P119.holder("t-248", "t87", { space: "<b>x</b>\n\ty\u0001z" + "w".repeat(80) }), P119.holder("t-247", "t86", { space: 7 })] } });
+  doc.machines[0].holders = [P119.holder("t-020", "t53", { space: "Mine" })];
+  const { v } = await placesWorld({ exec: suiteExec(doc), terms: ["t51", "t53", "t54", "t59x", "t88"] });
+  const { text, clicks } = look(v);
+  check(text.includes("t88 · Herdr · t-250 · since 11-19 10:05 ↗") && !text.includes("t88 · t-250 · ?"), `another space's holder: its space's name, a link (got ${text.slice(0, 1600)})`);
+  check(text.includes("t53 · t-020 verify · verifier · since 11-19 10:05 ↗") && !text.includes("Mine"), `this space's holder: as before (got ${text.slice(0, 1600)})`);
+  check(text.includes("t89 · t-249 · ? · since 11-19 10:05 |") && text.includes("t86 · t-247 · ? · since 11-19 10:05 |"), `no space name: today's ? line, unchanged (got ${text.slice(0, 1600)})`);
+  const odd = `t87 · <b>x</b> y z${"w".repeat(48)} · t-248 · since 11-19 10:05 · terminal not live`;
+  check(text.includes(odd), `an odd name: plain text, one line, 60 characters (got ${text.slice(0, 1600)})`);
+  check(!clicks["places-slot-@local-1"] && !clicks["places-slot-@local-2"], "a holder whose terminal is not live: no link");
+  g.__runs = [];
+  await click(v, "places-slot-@local-0");
+  check(g.__runs.some(([n, a]) => n === "terminal.peek" && a?.terminal === "t88"), `opens the other space's worker t88 (got ${JSON.stringify(g.__runs)})`);
+};
+
+cases["P252-2-astral-name"] = async () => { // t-252: a name of astral characters is cut at 60 code points, never inside one
+  const doc = P119.doc({ local: { cap: 1, holders: [P119.holder("t-250", "t88", { space: "a" + "\u{1F600}".repeat(80) })] } });
+  const PL = await import(path.join(dst, "places.js"));
+  const h = PL.machinesRows({ doc, error: null, at: 0 }, { isLive: () => false }).places.flatMap((p) => p.holders).find((x) => x.text.startsWith("t88 "));
+  const want = `t88 · a${"\u{1F600}".repeat(59)} · t-250 · `;
+  check(h && h.text.startsWith(want) && !/[\ud800-\udbff](?![\udc00-\udfff])/.test(h.text), `60 code points, no lone surrogate (got ${JSON.stringify(h?.text)})`);
+};
+
 cases["P123-1-local-machine"] = async () => { // t-123 (t-119 REVIEW R1): a suite machine named `local` and this Mac's slots never share an id or a key
   const doc = P119.doc({ local: { cap: 1, holders: [P119.holder("t-041", "t54")] } });
   doc.machines = [{ machine: "local", cap: 1, reachable: true, reason: null, os: "Linux", arch: "x86_64", seconds: 0.4, holders: [P119.holder("t-020", "t53")] }];

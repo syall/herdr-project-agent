@@ -700,7 +700,8 @@ class X17Places(Remote):
         self.assertEqual((box1["cap"], box1["reachable"], box1["reason"]), (2, True, None))
         self.assertTrue(box1["os"])
         self.assertEqual([(h["task"], h["worker"], h["start"]) for h in box1["holders"]], [("t-holder", "t9", "now")])
-        self.assertEqual(set(box1["holders"][0]), {"task", "worker", "pid", "start", "what", "dir"})
+        self.assertEqual(set(box1["holders"][0]), {"task", "worker", "pid", "start", "what", "dir", "space"})
+        self.assertIsNone(box1["holders"][0]["space"])  # no dir: no space
         self.assertEqual((box2["cap"], box2["reachable"], box2["holders"]), (1, False, []))
         self.assertIn("needs_login", box2["reason"])
         self.assertEqual(doc["local"]["cap"], pa_suite.cap())
@@ -749,6 +750,56 @@ class X17Places(Remote):
         pa_suite.fcntl.flock = real
         self.assertEqual([h.get("task") for h in holders], ["t-8"], holders)
         self.assertNotIn("slot-0", [name for name, _ in locked], locked)
+
+    def test_x17f_places_json_space_name(self):
+        """t-252: a holder's `space` is the display name of the space whose worktree holds its dir."""
+        import fcntl
+        path = os.path.join(pa_suite.slot_dir(), "slot-0")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        held = open(path, "a+")
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held.seek(0)
+        held.truncate()
+        held.write(json.dumps({"task": "t-1", "worker": "t9", "pid": os.getpid(), "start": "now",
+                               "dir": os.path.join(self.wt, "tests")}))
+        held.flush()
+        code, out = self.main("--places", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([h["space"] for h in json.loads(out)["local"]["holders"]], ["S"], out)
+
+    def test_x17g_space_name_hostile(self):
+        """t-252: odd names come back as one plain line of at most 60 characters; anything unreadable is None."""
+        agent = os.path.join(self.dir, "agent.json")
+        base = pa.read_json(agent)
+        for name, want in (("Herdr", "Herdr"), ("  <b>a</b>\n\tb\x01c\x7f ", "<b>a</b> b c"), ("x" * 80, "x" * 60),
+                           ("", None), ("  \n ", None), (7, None), (None, None), (["a"], None)):
+            dump(dict(base, name=name), agent)
+            self.assertEqual(pa_suite.space_name(self.wt), want, repr(name))
+            self.assertEqual(pa_suite.holder_json({"dir": self.wt})["space"], want, repr(name))
+        dump(dict(base, name="S"), agent)
+        self.assertEqual(pa_suite.space_name(os.path.join(self.wt, "a", "b")), "S")  # a folder inside, even a missing one
+        for folder in (None, "", 5, "wt", "./wt", os.path.join(self.tmp, "nowhere"), "/a\x00b", "/a\udcffb",
+                       "/" + "x" * 5000, "/x" * 5000):
+            self.assertIsNone(pa_suite.space_name(folder), repr(folder[:12] if isinstance(folder, str) else folder))
+            self.assertIsNone(pa_suite.holder_json({"dir": folder})["space"])
+        marker = os.path.join(self.wt, ".claude", "pa-task.json")
+        for space in ("..", "../sp1", "a/..", "-x", "", "sp 1", "sp1\n", 5, None, "nosuch"):
+            write(marker, json.dumps({"task": "t-1", "space": space}))
+            self.assertIsNone(pa_suite.space_name(self.wt), repr(space))
+        write(marker, json.dumps({"task": "t-1", "space": "box-1/sp1"}))  # a machine/ prefix: the local id
+        self.assertEqual(pa_suite.space_name(self.wt), "S")
+        write(marker, json.dumps({"task": "t-1", "space": "sp1"}))
+        for text in ("{", "[1]", "\"S\"", ""):
+            write(agent, text)
+            self.assertIsNone(pa_suite.space_name(self.wt), repr(text))
+        os.remove(agent)
+        self.assertIsNone(pa_suite.space_name(self.wt))
+        dump(base, agent)
+        write(marker, "[" * 100000 + "]" * 100000)  # too deep for json: no record, never an exception
+        self.assertIsNone(pa_suite.space_name(self.wt))
+        self.assertIsNone(pa_suite.holder_json({"dir": self.wt})["space"])
+        write(marker, json.dumps({"task": "t-1", "space": "sp1"}))
 
 
 class X18Docs(unittest.TestCase):

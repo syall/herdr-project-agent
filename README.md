@@ -887,9 +887,12 @@ only, as `pa-full-suite --places` does (the panel runs `pa-full-suite --places -
 machine, at most once a minute while the section is open in the Tasks tab, and also when the section has
 nothing else to show yet, since its answer decides whether the section is drawn): each configured machine,
 reachable or why not, how many of its cap are held and by whom (worker, task and job, role, since when;
-never the holder's command), then this Mac's own slot. A holder whose worker's terminal is live opens it in
-the Agents view. The read takes no slot; a free slot is read without a lock, so it never delays a run that
-takes that slot.
+never the holder's command), then this Mac's own slot. The slots are shared by every space: a holder
+from another space shows that space's name in place of its job and role (`worker · Herdr · t-250 ·
+since …`, read from its worktree's `.claude/pa-task.json` and that space's `agent.json`; `?` when they
+can't be read) and, when its terminal is not live, says `terminal not live`. A holder whose worker's
+terminal is live, of any space, opens it in the Agents view. The read takes no slot; a free slot is read
+without a lock, so it never delays a run that takes that slot.
 
 **Task order** (the Tasks tab's ranked sections). One ranking of the space's tasks, shown within each
 section: Review, In progress, Investigating and Queued list their tasks in rank order, numbered, with

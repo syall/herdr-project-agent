@@ -20,7 +20,8 @@ folder; the pa_hooks module is passed in (`h`) for its helpers, so nothing here 
   pa-full-suite --places --json                    the same as one JSON object (t-119; the panel's Places section):
                                                    {version 1, notes, machines [{machine, cap, reachable, reason, os,
                                                    arch, seconds, holders}], local {cap, holders}}; a holder is
-                                                   {task, worker, pid, start, what, dir}
+                                                   {task, worker, pid, start, what, dir, space}; space: the
+                                                   display name of the space whose worktree holds dir, or null
 
 A run (t-076) names its output file first (evidence/<task>/full-suite-<run>.out, the whole output) and keeps a
 progress file, HERDR_PA_HOME/suite-runs/<run>.json, which its tests/run-all.sh fills in with its parts; every
@@ -437,14 +438,17 @@ def caller_slot(marker):
 
 def task_record(start):
     """The task record of the worktree around start (pa-hooks install marks it in .claude/pa-task.json), else {}."""
-    folder = os.path.realpath(start)
+    try:
+        folder = os.path.realpath(start)
+    except (OSError, ValueError):  # a NUL or a lone surrogate in a recorded dir
+        return {}
     while True:
         try:
             with open(os.path.join(folder, ".claude", "pa-task.json")) as f:
                 record = json.load(f)
             if isinstance(record, dict) and record.get("task"):
                 return record
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
         parent = os.path.dirname(folder)
         if parent == folder:
@@ -2308,12 +2312,39 @@ def mac_os():
 
 
 HOLDER_KEYS = ("task", "worker", "pid", "start", "what", "dir")
+SPACE_ID = re.compile(r"^[A-Za-z0-9_-]+\Z")
+SPACE_NAME_MAX = 60
+
+
+def space_name(folder):
+    """The display name of the space whose worktree holds folder (an absolute path), one line, at most
+    SPACE_NAME_MAX characters; None when anything on the way cannot be read."""
+    if not isinstance(folder, str) or not os.path.isabs(folder):
+        return None
+    space = task_record(folder).get("space")
+    parts = space.split("/") if isinstance(space, str) else [""]
+    if len(parts) > 2 or not all(SPACE_ID.match(p) for p in parts):  # <id> or <machine>/<id>, each a plain word
+        return None
+    space = parts[-1]
+    try:
+        with open(os.path.join(home(), "spaces", space, "agent.json")) as f:
+            agent = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return None
+    name = agent.get("name") if isinstance(agent, dict) else None
+    if not isinstance(name, str):
+        return None
+    name = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", name).split())[:SPACE_NAME_MAX].rstrip()
+    return name or None
 
 
 def holder_json(holder):
-    """t-119 R1: one slot holder as --places --json prints it: the known keys, each a string, a number or null."""
-    return {k: (holder.get(k) if isinstance(holder.get(k), (str, int, float)) and not isinstance(holder.get(k), bool)
-                else None) for k in HOLDER_KEYS}
+    """t-119 R1: one slot holder as --places --json prints it: the known keys, each a string, a number or null, and
+    the name of its space (space_name of its dir)."""
+    out = {k: (holder.get(k) if isinstance(holder.get(k), (str, int, float)) and not isinstance(holder.get(k), bool)
+               else None) for k in HOLDER_KEYS}
+    out["space"] = space_name(out["dir"])
+    return out
 
 
 def places_json(good, bad):
