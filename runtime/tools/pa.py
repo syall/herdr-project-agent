@@ -2764,7 +2764,7 @@ def installed_stamp():
 def read_json_safe(path):
     try:
         return read_json(path)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 

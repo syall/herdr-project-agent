@@ -296,10 +296,26 @@ def look_path():
     return os.path.join(pa.ROOT, "slack-look.json")
 
 
+def look_labels(machines):
+    """The {machine: label} entries whose label is 1 to 60 characters with no control character."""
+    return {m: label for m, label in (machines if isinstance(machines, dict) else {}).items()
+            if isinstance(label, str) and 0 < len(label.strip()) <= 60 and not any(pa_phone.is_control(c) for c in label)}
+
+
+def profile_labels():
+    """The default profile's slackLook.machines labels; {} when it gives none or cannot be loaded."""
+    try:
+        p = pa.load_profile()
+    except (pa.Problem, OSError, ValueError, RecursionError, AttributeError, TypeError):
+        return {}
+    spec = p.get("slackLook") if isinstance(p, dict) else None
+    return look_labels(spec.get("machines") if isinstance(spec, dict) else None)
+
+
 def read_look():
     """{"agents": {name: {"emoji", "color"}}, "machines": {machine: label}} from the look file, each value kept only
     when it fits (an emoji shortcode, #rrggbb, a label of 1 to 60 characters with no control character); {} parts
-    when there is no file or it is not JSON."""
+    when there is no file or it is not JSON. The default profile's labels fill the machines the file does not label."""
     p = look_path()
     raw = pa.read_json_safe(p) if not os.path.islink(p) and os.path.isfile(p) else None
     raw = raw if isinstance(raw, dict) else {}
@@ -310,9 +326,7 @@ def read_look():
                    if isinstance(v.get(k), str) and rx.fullmatch(v[k])}
             if got:
                 agents[name] = got
-    machines = {m: label for m, label in (raw.get("machines") if isinstance(raw.get("machines"), dict) else {}).items()
-                if isinstance(label, str) and 0 < len(label.strip()) <= 60 and not any(pa_phone.is_control(c) for c in label)}
-    return {"agents": agents, "machines": machines}
+    return {"agents": agents, "machines": dict(profile_labels(), **look_labels(raw.get("machines")))}
 
 
 def is_number(v):

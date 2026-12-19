@@ -7,9 +7,11 @@ The fakes are tests/test_pa_slack_live.py's (temp homes, a Slack API recorder, h
 """
 import json
 import os
+import shutil
 import sys
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_pa_slack_live as T  # noqa: E402
@@ -239,6 +241,89 @@ class Look(T.Inbox):
         self.lst.look_at = None
         self.assertIn(self.lst.agent_look(SPACE, "Proj")[0], sl.EMOJI)
         os.unlink(sl.look_path())
+
+    def profile(self, body, name="tl"):
+        """Writes profiles/<name>/profile.json (a dict gets the fields load_profile needs) and returns the env that
+        makes it the default profile."""
+        d = os.path.join(pa.ROOT, "profiles", name)
+        os.makedirs(d, exist_ok=True)
+        if isinstance(body, dict):
+            body = dict({"name": name, "claude": ["claude"], "codex": ["codex"]}, **body)
+        with open(os.path.join(d, "profile.json"), "w") as f:
+            f.write(body if isinstance(body, str) else json.dumps(body))
+        self.addCleanup(lambda: os.path.lexists(sl.look_path()) and os.unlink(sl.look_path()))
+        self.addCleanup(shutil.rmtree, d, True)
+        return mock.patch.dict(os.environ, {"HERDR_PA_PROFILE": name})
+
+    def look_file(self, value):
+        if os.path.lexists(sl.look_path()):
+            os.unlink(sl.look_path())
+        if value is not None:
+            with open(sl.look_path(), "w") as f:
+                f.write(value if isinstance(value, str) else json.dumps(value))
+
+    def test_u3_profile_labels_when_the_look_file_has_none(self):
+        with self.profile({"slackLook": {"machines": {"desktop": "Work box", "mac": "Mac"}}}):
+            self.look_file(None)
+            self.assertEqual(sl.read_look(), {"agents": {}, "machines": {"desktop": "Work box", "mac": "Mac"}})
+            self.look_file({"agents": {"Proj": {"emoji": ":tada:", "color": "#123456"}}})
+            self.assertEqual(sl.read_look(), {"agents": {"Proj": {"emoji": ":tada:", "color": "#123456"}},
+                                              "machines": {"desktop": "Work box", "mac": "Mac"}})
+            for raw in ([1, 2], "\"machines\"", "not json", 3, None):
+                with self.subTest(look=raw):
+                    self.look_file(raw)
+                    self.assertEqual(sl.read_look()["machines"], {"desktop": "Work box", "mac": "Mac"})
+            self.lst.look_at = None
+            self.assertEqual([self.lst.machine_label(m) for m in ("desktop", "mac", "box")],
+                             ["Work box", "Mac", "box"])
+
+    def test_u3_the_look_file_wins_for_each_machine_it_names(self):
+        with self.profile({"slackLook": {"machines": {"desktop": "Work box", "mac": "Mac", "x": "X"}}}):
+            self.look_file({"machines": {"desktop": "Big box", "mac": "\x1b", "x": "", "y": "x" * 61, "new": "New"}})
+            self.assertEqual(sl.read_look()["machines"],
+                             {"desktop": "Big box", "mac": "Mac", "x": "X", "new": "New"})
+
+    def test_u3_bad_profile_labels_are_dropped(self):
+        labels = {"ok": "Fine", "n": 3, "none": None, "e": "", "sp": "   ", "long": "x" * 61, "ctl": "a\x07b",
+                  "nl": "a\nb", "list": ["Mac"], "sixty": "y" * 60}
+        with self.profile({"slackLook": {"machines": labels}}):
+            self.look_file(None)
+            self.assertEqual(sl.read_look()["machines"], {"ok": "Fine", "sixty": "y" * 60})
+
+    def test_u3_profile_shapes_that_give_no_labels(self):
+        today = {"agents": {}, "machines": {"box": "My box"}}
+        for body in ({}, {"slackLook": None}, {"slackLook": []}, {"slackLook": "Mac"}, {"slackLook": {}},
+                     {"slackLook": {"machines": None}}, {"slackLook": {"machines": ["mac", "Mac"]}},
+                     {"slackLook": {"machines": "Mac"}}, {"name": "other", "slackLook": {"machines": {"box": "P"}}},
+                     [{"slackLook": {"machines": {"box": "P"}}}], "\"tl\"", "not json", "", "\xff"):
+            with self.subTest(profile=body), self.profile(body):
+                self.look_file({"machines": {"box": "My box"}})
+                self.assertEqual(sl.read_look(), today)
+        for env in ({"HERDR_PA_PROFILE": "../x"}, {"HERDR_PA_PROFILE": "nosuch"}):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                self.assertEqual(sl.read_look(), today)
+        self.look_file(None)
+
+    def test_u3_deeply_nested_files_give_defaults(self):
+        deep = "[" * 100000 + "]" * 100000
+        with self.profile(deep):
+            self.look_file({"machines": {"box": "My box"}})
+            self.assertEqual(sl.read_look(), {"agents": {}, "machines": {"box": "My box"}})
+        with self.profile({"slackLook": {"machines": {"desktop": "Work box"}}}):
+            self.look_file(deep)
+            self.assertEqual(sl.read_look(), {"agents": {}, "machines": {"desktop": "Work box"}})
+            self.lst.look_at = None
+            self.assertEqual(self.lst.machine_label("desktop"), "Work box")
+        self.look_file(None)
+
+    def test_u3_a_linked_look_file_is_ignored_and_profile_labels_stay(self):
+        with self.profile({"slackLook": {"machines": {"desktop": "Work box"}}}):
+            self.look_file(None)
+            target = os.path.join(pa.ROOT, "elsewhere-look.json")
+            pa.write_json(target, {"machines": {"desktop": "Linked", "mac": "Linked"}, "agents": {"Proj": {"emoji": ":x:"}}})
+            os.symlink(target, sl.look_path())
+            self.assertEqual(sl.read_look(), {"agents": {}, "machines": {"desktop": "Work box"}})
+            os.unlink(target)
 
     def test_h20_names_with_markup(self):
         make = T.make_space

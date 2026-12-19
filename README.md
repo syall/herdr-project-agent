@@ -531,7 +531,9 @@ else under a header line naming the agent. `--copy` posts `To copy, the next mes
 agent's emoji and colour are picked from its space id; to choose your own, and each machine's name on the Home tab,
 write `~/.config/herdr-pa/slack-look.json` on that machine: `{"agents": {"<agent name>": {"emoji": ":rocket:",
 "color": "#2eb67d"}}, "machines": {"<machine>": "<label>"}}` (read every 30 seconds; a value that is not an emoji
-code, a `#rrggbb` colour or a label of up to 60 characters is ignored). Asked in its channel for a card again, an
+code, a `#rrggbb` colour or a label of up to 60 characters is ignored). A machine the file does not label takes the
+default profile's label, from `"slackLook": {"machines": {"<machine>": "<label>"}}` in its `profile.json`, which
+pa-sync copies to each machine it syncs to. Asked in its channel for a card again, an
 agent runs `pa-slack-say --space <id> --card <card-id>` (nothing on stdin, a card file of its own space only): the
 listener posts that card again, with its buttons, where the space's texts go (an answered or withdrawn card: how it
 ended). A channel that refuses the post (the app left it, it was archived) sends it to the DM with the reason; the
