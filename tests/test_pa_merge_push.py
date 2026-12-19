@@ -1206,6 +1206,90 @@ class A14Push(Standing):
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 
 
+class ArchivedTask(Standing):
+    """A merge record of a task pa-ledger archive moved to ledger-archive.json is that task's, not an unknown task's."""
+
+    merged_two = A14Push.merged_two
+
+    def move(self, *tids, archive=True):
+        """Takes tids out of ledger.json; into ledger-archive.json when archive, else nowhere."""
+        led = self.ledger()
+        moved = [t for t in led["tasks"] if t["id"] in tids]
+        led["tasks"] = [t for t in led["tasks"] if t["id"] not in tids]
+        self.set_ledger(led)
+        if archive:
+            path = os.path.join(self.dir, "ledger-archive.json")
+            kept = (pa.read_json(path) or {}).get("tasks") or [] if os.path.exists(path) else []
+            dump({"version": 1, "tasks": kept + [dict(t, state="done", archived=pa.now()) for t in moved]}, path)
+
+    def archive_done(self, *tids):
+        """As the work of tids ends and pa-ledger archive moves them: worktrees removed and marked removed, workers
+        finished, state done, then pa-ledger archive itself."""
+        led = self.ledger()
+        for t in led["tasks"]:
+            if t["id"] in tids:
+                sh(self.proj, "git", "worktree", "remove", "--force", t["worktree"])
+                t.update(state="done", worktrees=[{"path": t["worktree"], "job": "main", "removed": pa.now()}],
+                         workers=[dict(w, finished=True) for w in t["workers"]])
+        self.set_ledger(led)
+        with mock.patch("sys.stdout"):
+            pa.cmd_ledger(args_of(space=SPACE, dry_run=False))
+        self.assertEqual(sorted(t["id"] for t in pa.read_ledger_archive(self.dir)[0]), sorted(tids))
+        self.assertEqual([t["id"] for t in self.ledger()["tasks"] if t["id"] in tids], [])
+
+    def test_already_after_pa_ledger_archive(self):
+        a, b = self.merged_two()
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.archive_done("t-A", "t-B")
+        code, out = self.spush()
+        self.assertEqual((code, out["result"]["state"], out["result"]["to"]), (0, "already", b), out)
+        self.assertEqual(self.remote(), "refs/heads/main " + b)
+        self.assertEqual(self.stops(), [])
+
+    def test_new_commits_of_an_archived_task_keep_every_check(self):
+        self.merged_two()
+        self.archive_done("t-A", "t-B")
+        code, out = self.spush()
+        self.assertEqual((code, out["refusal"]["check"]), (1, "C8g"), out)
+        self.assertIn("not found", out["refusal"]["message"])
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+        self.assertEqual(len(self.stops()), 1)
+
+    def test_move_keeps_what_an_earlier_move_archived(self):
+        self.merged_two()
+        self.move("t-A")
+        self.move("t-B")
+        self.assertEqual([t["id"] for t in pa.read_ledger_archive(self.dir)[0]], ["t-A", "t-B"])
+
+    def test_archived_tasks_of_the_push_are_found(self):
+        a, b = self.merged_two()
+        self.move("t-A", "t-B")
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote(), "refs/heads/main " + b)
+        self.assertEqual(self.stops(), [])
+
+    def test_an_archived_last_merge_already_pushed_is_already(self):
+        a, b = self.merged_two()
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.move("t-A", "t-B")
+        code, out = self.spush()
+        self.assertEqual((code, out["result"]["state"]), (0, "already"), out)
+        self.assertEqual(self.stops(), [])
+
+    def test_a_task_in_neither_file_is_still_refused(self):
+        self.merged_two()
+        self.move("t-A")
+        self.move("t-B", archive=False)
+        code, out = self.spush()
+        self.assertEqual((code, out["refusal"]["check"]), (1, "C8a"), out)
+        self.assertEqual(out["refusal"]["message"], "no task t-B in this space's ledger")
+        self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
+        self.assertEqual(len(self.stops()), 1)
+
+
 class LimitForms(unittest.TestCase):
     """REVIEW r4 F1, VERIFY r4 F2: every spelling of a Recorded limit finding line in this space's evidence is listed;
     prose and section titles that only name the label are not."""

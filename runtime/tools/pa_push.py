@@ -1152,7 +1152,7 @@ def implied_job(s, real, directory, task, common, local):
 def batch_gates(s, real, directory, tasks, task, job, common, batch, commit):
     """The gate of each task and job that the queue merged into the push (task's own job: only that the push commit holds
     each of its merges, see the end): its worktree's settings, its gate now, and its GATE file (phase review, passed,
-    pinning the merged tip with nothing uncommitted). tasks: the ledger's tasks. Raises Refused at the first that fails,
+    pinning the merged tip with nothing uncommitted). tasks: the ledger's and the archive's (pa.all_tasks). Raises Refused at the first that fails,
     in the order of each task and job's first merge. A task and job merged more than once is checked at its last merge,
     the tip its GATE file pins now; an earlier merge of it is covered by that gate only when the last merged tip holds
     it (else C8e). The pushed task's job is gated by gather at the push commit; each of its merges here gets the same
@@ -1165,7 +1165,7 @@ def batch_gates(s, real, directory, tasks, task, job, common, batch, commit):
     earlier, first, todo = {}, {}, []
     for n, item in reversed(list(enumerate(batch))):
         tid = item.get("task")
-        t = task if tid == task["id"] else next((x for x in tasks if isinstance(x, dict) and x.get("id") == tid), None)
+        t = task if tid == task["id"] else next((x for x in tasks if x.get("id") == tid), None)
         other = job_word(item.get("job"))
         why = None
         if not t:
@@ -1218,12 +1218,13 @@ def batch_gates(s, real, directory, tasks, task, job, common, batch, commit):
                                          tid, other or "main", e.get("tip"), item.get("tip"), files[2], short(item.get("tip"))))
 
 
-def gather(s, directory, space, push, facts, plan=False, ontos=None):
+def gather(s, directory, space, push, facts, plan=False, ontos=None, settled=None):
     """Checks C6-C11 in order, filling facts as it goes. Raises Refused at the first that fails. plan: the card does
     not exist yet, so its fields are taken from what is read now (and push is filled in), instead of compared.
     ontos (t-140 R2, the check of a queue card that pushes, which writes nothing): C8h also takes the branch of an
-    entry ahead that the card's own merge would put on main first. Returns "already" when the remote branch is at
-    the commit already, else None."""
+    entry ahead that the card's own merge would put on main first. settled (the standing run): the last merge's commit;
+    a remote branch at it is "already" after C7, before C8 reads the task's gate or worktree, since nothing is pushed.
+    Returns "already" when the remote branch is at the commit already, else None."""
     path = push["path"]
     real = os.path.realpath(path)
     facts["path"] = path
@@ -1279,10 +1280,14 @@ def gather(s, directory, space, push, facts, plan=False, ontos=None):
             raise Refused("C7c", "a URL rewrite ({} = {}) applies to {}; remove it, or put the rewritten URL on the allowlist".format(key, value, url))
     code, origin, _ = s.git(real, ["config", "--get", "remote.origin.url"])
     facts["originUrl"] = origin.strip() if not code else None
+    if settled is not None and remote_tip(s, real, url, branch) == settled:
+        facts.update(commit=settled, remoteNow=settled, commits=[], count=0)
+        return "already"
     # C8: the gate, now and as recorded
     task_id = push["task"]
     ledger = pa.read_json(os.path.join(directory, "ledger.json"), {}) or {}
-    task = next((t for t in ledger.get("tasks", []) if isinstance(t, dict) and t.get("id") == task_id), None)
+    tasks = pa.all_tasks(directory, ledger.get("tasks") or [])
+    task = next((t for t in tasks if t.get("id") == task_id), None)
     if not task:
         raise Refused("C8a", "no task {} in this space's ledger".format(task_id))
     # t-192 R2: a repository only a recorded job's worktree holds is gated as that job (pa-gate --job: its worktree,
@@ -1391,13 +1396,8 @@ def gather(s, directory, space, push, facts, plan=False, ontos=None):
             raise Refused("C10b", "{} has {} uncommitted change(s) to tracked files; the local fast-forward needs a clean checkout".format(
                 path, "some" if changed is None else len(changed)))
     # C11: the remote branch, read now
-    code, out, err = s.git(real, ["ls-remote", url, "refs/heads/" + branch], 30)
-    if code:
-        raise Refused("C11a", "could not read {} ({}); nothing was pushed".format(url, (err.strip().splitlines() or ["exit {}".format(code)])[-1][-200:]))
-    remote = next((l.split()[0] for l in out.splitlines() if l.split()[1:2] == ["refs/heads/" + branch]), None)
+    remote = remote_tip(s, real, url, branch)
     facts["remoteNow"] = remote
-    if not remote or not HEX.match(remote):
-        raise Refused("C11a", "{} has no branch {}; creating a main branch is not done here".format(url, branch))
     if remote == commit:
         if plan:
             raise Refused("C11b", "nothing to push: {} {} is already at {}".format(url, branch, short(commit)))
@@ -1419,7 +1419,7 @@ def gather(s, directory, space, push, facts, plan=False, ontos=None):
         raise Refused("C11d", "{} commits to push ({}..{}); a card lists at most {} commits, and it never pushes a commit it does "
                               "not list: push fewer at a time".format(facts["count"], short(remote), short(commit), COMMITS_MAX))
     labels, batch = queue_labels(s, real, remote, commit, queue_merged(directory, common))
-    batch_gates(s, real, directory, ledger.get("tasks") or [], task, job, common, batch, commit)
+    batch_gates(s, real, directory, tasks, task, job, common, batch, commit)
     for c in facts["commits"]:
         if c["sha"] in labels:
             c["queueTask"], c["queueJob"] = labels[c["sha"]]
@@ -1428,6 +1428,17 @@ def gather(s, directory, space, push, facts, plan=False, ontos=None):
         if batch:
             push["batch"] = batch
     return None
+
+
+def remote_tip(s, real, url, branch):
+    """The commit of url's branch, read now. Raises Refused C11a when it cannot be read or is not a commit id."""
+    code, out, err = s.git(real, ["ls-remote", url, "refs/heads/" + branch], 30)
+    if code:
+        raise Refused("C11a", "could not read {} ({}); nothing was pushed".format(url, (err.strip().splitlines() or ["exit {}".format(code)])[-1][-200:]))
+    remote = next((l.split()[0] for l in out.splitlines() if l.split()[1:2] == ["refs/heads/" + branch]), None)
+    if not remote or not HEX.match(remote):
+        raise Refused("C11a", "{} has no branch {}; creating a main branch is not done here".format(url, branch))
+    return remote
 
 
 def queue_merged(directory, common):
@@ -2855,13 +2866,17 @@ def run_standing(space, repo, env, ancs, cwd=None, deadline=None):
                                       message="nothing merged on the permission; nothing to push ({})".format(repo))
                 task = last.get("task")
                 push = {"version": 1, "space": space, "task": task, "path": repo, "job": last.get("job") or "main"}
+                to = last.get("to")
                 try:
-                    gather(s, directory, space, push, facts, plan=True)
+                    state = gather(s, directory, space, push, facts, plan=True,
+                                   settled=to if isinstance(to, str) and HEX.match(to) else None)
                 except Refused as r:
-                    if r.check == "C11b" and facts.get("remoteNow") and facts.get("remoteNow") == facts.get("commit"):
-                        return 0, outcome(True, True, None, result={"state": "already", "to": facts["commit"]},
-                                          message="already on the remote: {} {} is at {}".format(facts["url"], facts["branch"], short(facts["commit"])))
-                    raise
+                    if r.check != "C11b" or not facts.get("remoteNow") or facts.get("remoteNow") != facts.get("commit"):
+                        raise
+                    state = "already"
+                if state == "already":
+                    return 0, outcome(True, True, None, result={"state": "already", "to": facts["commit"]},
+                                      message="already on the remote: {} {} is at {}".format(facts["url"], facts["branch"], short(facts["commit"])))
                 if last.get("standing") != "merge-push":  # after gather, so a merge already pushed is not a stop
                     raise Refused("standing", "the last merge of {} was not made on the standing permission (approved by "
                                               "{}): commits not merged on the permission; a push card lists them".format(
