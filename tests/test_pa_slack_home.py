@@ -497,6 +497,78 @@ class HomeView(HomeBase):
         self.assertEqual(t[-1], "{} more not shown: send `agents all` or `cards` in the DM".format(80 + 60 - listed - cards))
 
 
+class ShowInDmLink(HomeBase):
+    URL = "https://slack.com/app_redirect?channel={}&team={}".format(DM, TEAM)
+
+    def setUp(self):
+        super().setUp()
+        self.lst.state["dm"] = DM
+        self.lst.config["team"] = TEAM
+
+    def elements(self, blocks):
+        return [e for b in blocks if b["type"] == "actions" for e in b["elements"]]
+
+    def test_d1_show_in_dm_buttons_carry_the_dm_link(self):
+        blocks = self.lst.home_view()
+        els = self.elements(blocks)
+        shows = [e for e in els if e["action_id"] == "home-show"]
+        self.assertTrue(shows)
+        for e in shows:
+            self.assertEqual(e["url"], self.URL)
+        self.assertFalse([e for e in els if e["action_id"] != "home-show" and "url" in e])
+        b = buttons(blocks)
+        v, vp = self.value(), self.value("d-p")
+        self.assertEqual([x for x in b if x[1] == v], [("home-opt-0", v), ("home-opt-1", v), ("home-other", v), ("home-show", v)])
+        self.assertEqual([x for x in b if x[1] == vp], [("home-show", vp)])  # a push card: Show in DM only
+
+    def test_d3_dm_and_team_patterns_are_spelled_once(self):
+        with open(sl.__file__, encoding="utf-8") as f:
+            src = f.read()
+        for pattern in ('r"D[A-Z0-9]{2,20}"', 'r"T[A-Z0-9]{2,20}"'):
+            self.assertEqual(src.count(pattern), 1, pattern)
+
+    def test_d2_a_click_carrying_the_url_reposts_as_before(self):
+        a = {"type": "button", "action_id": "home-show", "value": self.value("d-r"), "block_id": "h2",
+             "action_ts": "{:.6f}".format(self.at()), "url": self.URL}
+        got = self.deliver(home_env("home-show", None, None, actions=[a]))
+        self.assertEqual(got, ["Card d-r · Proj: Which one?"])
+        self.assertEqual(self.api.bodies()[-1]["channel"], DM)
+
+    def test_d3_hostile_dm_or_team_give_no_url_and_the_view_publishes(self):
+        teams = [None, "", "E123ABC", "t123abc", "T12" + "&x=1", "T123\n", "T" + "A" * 21, "../T123", " T123", 123]
+        dms = [None, "", "C123ABC", "D123&team=T9", "D123/../x", "javascript:alert(1)", "D" + "A" * 21, "-D123",
+               "D123\n", ["D123"]]
+        for dm, team in [(DM, t) for t in teams] + [(d, TEAM) for d in dms]:
+            with self.subTest(dm=dm, team=team):
+                self.assertIsNone(sl.dm_link(dm, team))
+                self.lst.state["dm"], self.lst.config["team"] = dm, team
+                before = len(self.api.calls)
+                self.lst.home_due(force=True)
+                pub = [c[2] for c in self.api.calls[before:] if c[0] == "views.publish"]
+                self.assertEqual(len(pub), 1)
+                els = self.elements(pub[0]["view"]["blocks"])
+                self.assertTrue([e for e in els if e["action_id"] == "home-show"])
+                self.assertFalse([e for e in els if "url" in e])
+
+    def test_d5_view_within_the_publish_size_with_urls(self):
+        name = "A" * 64
+        sec = {"agents": [{"name": name, "status": "running", "emoji": ":gear:"}],
+               "cards": [{"agent": name, "id": "c{:02d}".format(k) + "x" * 76, "q": "&" * 150, "created": NOW - k,
+                          "sha": "0" * 12, "opts": ["o{:02d}".format(i) + "y" * 69 for i in range(23)]}
+                         for k in range(120)]}
+        self.lst.section = lambda: sec
+        blocks = self.lst.home_view()
+        size = len(json.dumps({"type": "home", "blocks": blocks}).encode("utf-8"))
+        self.assertLessEqual(size, sl.HOME_BYTES)
+        self.assertGreater(size, sl.HOME_BYTES - 6000)  # cut by bytes, not by blocks
+        self.assertLessEqual(len(blocks), 100)
+        shows = [e for e in self.elements(blocks) if e["action_id"] == "home-show"]
+        self.assertTrue(shows)
+        self.assertTrue(all(e["url"] == self.URL for e in shows))
+        shown = len([x for x in texts(blocks) if x.startswith("Card ")])
+        self.assertEqual(texts(blocks)[-1], "{} more not shown: send `cards` in the DM".format(120 - shown))
+
+
 class HomePublish(HomeBase):
     def publishes(self):
         return [b for m, _t, b in self.api.calls if m == "views.publish"]
@@ -1027,6 +1099,7 @@ class Docs(unittest.TestCase):
             with open(os.path.join(T.REPO, *parts), encoding="utf-8") as f:
                 self.assertIn("--task <", f.read(), parts[-1])
         self.assertIn("**Needs you**", section)
+        self.assertIn("**Show in DM** opens the DM", section)
         self.assertIn("--status", section)
         for parts in (("runtime", "core", "orchestrator.md"), ("runtime", "core", "reference", "phone.md")):
             with open(os.path.join(T.REPO, *parts), encoding="utf-8") as f:

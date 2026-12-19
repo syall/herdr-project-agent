@@ -514,7 +514,8 @@ its buttons and shown only there (else `Nothing needs you.`). Then it shows ever
 machine (offline machines with their last check-in, and no buttons), each running agent with **Message** (a box;
 your words are posted in the DM as `<agent>: <words>` and sent to it, and a reply under that message goes to it too)
 and **Start thread** (posts `<agent>: reply here`; reply under it). Below them the open cards, newest first, with a
-button per option, Other… and **Show in DM** (push cards and cards with more than 23 options: Show in DM only). A
+button per option, Other… and **Show in DM** (push cards and cards with more than 23 options: Show in DM only).
+**Show in DM** opens the DM and posts the card there with its buttons, as the DM's newest message. A
 Home button is acted on by the machine that holds the agent, under the same checks as a card message's; an answer
 there closes the card's DM message too, and an answer anywhere else drops the card from Home within seconds. The
 primary machine publishes the tab, at once when you open it and whenever it changes; past 100 blocks or about 240

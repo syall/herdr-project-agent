@@ -58,6 +58,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 sys.dont_write_bytecode = True  # keep tools/ free of caches
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -77,6 +78,7 @@ PREFIX = {"app": "xapp-", "bot": "xoxb-"}
 TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", re.ASCII)
 ALIAS = re.compile(r"[a-z][a-z0-9-]{1,31}", re.ASCII)
 DM_ID = re.compile(r"D[A-Z0-9]{2,20}", re.ASCII)
+TEAM_ID = re.compile(r"T[A-Z0-9]{2,20}", re.ASCII)
 CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{8,11}", re.ASCII)
 WORDS = ("help", "agents", "cards", "card", "answer", "other", "alias", "link", "unlink", "show")
 CARD_WORDS = ("card", "answer", "other", "show")
@@ -582,7 +584,7 @@ def switch_workspace(old, team):
     slack-live/prev-<old team>-<UTC stamp>/ (mode 700, never over a folder that exists). True when they moved."""
     if not old.get("team") or old["team"] == team:
         return False
-    was = old["team"] if re.fullmatch(r"T[A-Z0-9]{2,20}", old["team"], re.ASCII) else "unknown"
+    was = old["team"] if TEAM_ID.fullmatch(old["team"]) else "unknown"
     base = path("prev-{}-{}".format(was, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())))
     d, n = base, 1
     while True:
@@ -798,6 +800,13 @@ def sha(text):
 def cut(text, limit):
     text = str(text)
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def dm_link(dm, team):
+    """Slack's link that opens the DM in that workspace, or None unless both ids are well formed."""
+    if not (isinstance(dm, str) and DM_ID.fullmatch(dm) and isinstance(team, str) and TEAM_ID.fullmatch(team)):
+        return None
+    return "https://slack.com/app_redirect?" + urllib.parse.urlencode({"channel": dm, "team": team})
 
 
 def one_line(text):
@@ -1302,6 +1311,7 @@ class Listener:
                 note = "update this machine for buttons"
             parts.append((m, r["agents"], r["cards"], r["cardsLeft"], note, fresh, fresh and r["home"]))
         n = [0]
+        link = dm_link(self.state.get("dm"), self.config.get("team"))
 
         def block_id():
             n[0] += 1
@@ -1319,8 +1329,11 @@ class Listener:
                 if c["opts"]:
                     buttons.append({"type": "button", "action_id": "home-other", "value": value,
                                     "text": {"type": "plain_text", "text": "Other\u2026"}})
-                buttons.append({"type": "button", "action_id": "home-show", "value": value,
-                                "text": {"type": "plain_text", "text": "Show in DM"}})
+                show = {"type": "button", "action_id": "home-show", "value": value,
+                        "text": {"type": "plain_text", "text": "Show in DM"}}
+                if link:
+                    show["url"] = link
+                buttons.append(show)
                 unit.append({"type": "actions", "block_id": block_id(), "elements": buttons})
             return unit
 
@@ -3195,8 +3208,7 @@ def cmd_setup(ask=input, secret=getpass.getpass, api=call_api, out=print, fqdn=s
 
 def workspace_of(who):
     """(team, enterprise, app name) from auth.test's reply, team None when it gives none."""
-    team = who.get("team_id") if isinstance(who.get("team_id"), str) and re.fullmatch(r"T[A-Z0-9]{2,20}", who["team_id"], re.ASCII) \
-        else None
+    team = who.get("team_id") if isinstance(who.get("team_id"), str) and TEAM_ID.fullmatch(who["team_id"]) else None
     enterprise = who.get("enterprise_id") if isinstance(who.get("enterprise_id"), str) and \
         re.fullmatch(r"E[A-Z0-9]{2,20}", who["enterprise_id"], re.ASCII) else None
     app_name = who.get("user") if isinstance(who.get("user"), str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", who["user"]) else "app"
