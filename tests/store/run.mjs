@@ -114,28 +114,28 @@ cases["S-content"] = async () => { // AC2.3: awkward contents survive; a vanishe
   check(!list.some((c) => c.id === "gone") && list.length === 2, `vanished file skipped (got ${list.map((c) => c.id)})`);
 };
 
-cases["S-real-sh"] = async () => { // AC2.3: the real script under sh: quoting, NULs, a leading dash, the name filter, a missing folder
+cases["S-real-sh"] = async () => { // AC2.3: the real script under python3: argv words, NULs, a leading dash, the name filter, a missing folder
   world();
   cards({ "x.json": card("x") });
   await store.loadDecisions(remote, { cx });
-  const call = g.__execs.find(([c, a]) => c === "sh" && stubs.execKind(c, a) === "batch");
-  check(Boolean(call), "the batch was an sh -c call");
+  const call = g.__execs.find(([c, a]) => stubs.execKind(c, a) === "batch");
+  check(Boolean(call) && call[0] === "python3", "the batch was a python3 -c call");
   const [, args] = call;
-  check(args[0] === "-c" && args[2] === "sh" && args[3] === `${rdir}/decisions` && !args[1].includes(rdir), `path passed as $1, not in the script (got ${JSON.stringify(args)})`);
+  check(args.length === 4 && args[0] === "-c" && args[2] === `${rdir}/decisions` && !args[1].includes(rdir), `path passed as an argv word, not in the script (got ${JSON.stringify(args)})`);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t012-sh-")), d = path.join(tmp, "dir with 'quote' $x");
   fs.mkdirSync(d);
   const texts = { "a.json": card("a", { question: "multi\nline\t\"q\" `b` $y é" }), "-lead.json": card("-lead"), "b c.json": card("bc"), "sub.json": null, "z.txt": "zz" };
   for (const [n, t] of Object.entries(texts)) { if (t === null) fs.mkdirSync(path.join(d, n)); else fs.writeFileSync(path.join(d, n), t); }
-  const out = execFileSync("sh", [args[0], args[1], args[2], d]).toString("utf8");
+  const out = execFileSync("python3", ["-c", args[1], d, ""]).toString("utf8");
   g.__batchFail = { [M]: { code: 0, stdout: out } };
   g.__issued = [];
   const list = await store.loadDecisions(remote, { cx });
   check(remoteCalls().length === 1, `one call (got ${JSON.stringify(remoteCalls().map((x) => x.kind))})`);
   check(JSON.stringify(list.map((c) => c.id).sort()) === JSON.stringify(["-lead", "a"]), `a and -lead only: "b c.json" is never read, a folder is skipped (got ${list.map((c) => c.id)})`);
   check(!out.includes("bc"), "the filtered name's file was not printed");
-  check(list.find((c) => c.id === "a").card.question === "multi\nline\t\"q\" `b` $y é", "text intact through the real shell");
+  check(list.find((c) => c.id === "a").card.question === "multi\nline\t\"q\" `b` $y é", "text intact through the real script");
   let code = 0;
-  try { execFileSync("sh", [args[0], args[1], args[2], path.join(tmp, "missing")]); } catch (e) { code = e.status; }
+  try { execFileSync("python3", ["-c", args[1], path.join(tmp, "missing"), ""]); } catch (e) { code = e.status; }
   check(code === 3, `a missing folder exits 3 (got ${code})`);
   fs.rmSync(tmp, { recursive: true, force: true });
 };
@@ -220,7 +220,7 @@ cases["S-timeout"] = async () => { // AC5.1: a hung agent.json ends after 10 s w
 };
 
 // ---- t-012 Part P fix round ----
-const batchOut = (ids) => ids.map((id) => `${id}.json\0${card(id)}\0`).join("");
+const batchOut = (ids) => ids.map((id) => `${id}.json\0${stubs.fileKey(card(id))}\0+${card(id)}\0`).join("");
 cases["S-batch-nonzero"] = async () => { // AC2.4 (review P-M1): a batch that exits non-zero is not taken, even with whole-looking output
   const m = {}; for (const id of ["d-1", "d-2", "d-3"]) m[`${id}.json`] = card(id);
   world(); cards(m); g.__batchFail = { [M]: { code: 143, stdout: batchOut(["d-1"]) } }; // killed after one card
@@ -346,7 +346,7 @@ cases["S-push-refuse"] = async () => { // AC5.3 (t-007b): answerDecision refuses
       let err = null;
       try { await store.answerDecision(space, entry, "Push", "a note"); } catch (e) { err = e; }
       check(err && err.message === "A push card is answered with its own Submit; its answer runs pa-push-main.", `${space.machine ?? "local"} ${name}: refused (got ${err?.message ?? "no error"})`);
-      check(g.__files[k] === text && !(g.__writes ?? []).length && !g.__execs.some(([c, a]) => c === "python3" && a[0] === "-c"), `${space.machine ?? "local"} ${name}: the file is unchanged, nothing written`);
+      check(g.__files[k] === text && !(g.__writes ?? []).length && !g.__execs.some(([c, a]) => c === "python3" && a[0] === "-c" && a.length === 5), `${space.machine ?? "local"} ${name}: the file is unchanged, nothing written`);
     }
   }
   check(store.isPush({ push: {} }) && store.isPush({ kind: "push" }) && !store.isPush({ id: "d-1" }) && !store.isPush(null) && !store.isPush({ push: "x" }), "isPush by the push object or kind");
@@ -1585,6 +1585,330 @@ cases["S119-3-load-machines-hung"] = async () => { // R2: a hung call gives up a
   const { done, value } = await within(store.loadMachines(remote, cx), store.MACHINES_TIMEOUT + store.GRACE + 1000, 20);
   check(done && store.gaveUp(value), `gave up (got ${JSON.stringify(value)})`);
   g.__execHang = [];
+};
+
+// ---- the listing scripts under the real python3 (one process per listing) ----
+// Today's scripts (before the python3 listings), kept here to compare their answers on the same folders.
+const OLD_CARDS = 'export LC_ALL=C; cd "$1" 2>/dev/null || exit 3; for f in *.json; do case "$f" in *[!A-Za-z0-9_.-]*) continue ;; esac; [ -f "$f" ] || continue; printf "%s\\0" "$f"; cat -- "$f" 2>/dev/null; printf "\\0"; done';
+const OLD_EVIDENCE = 'cd "$1" 2>/dev/null || exit 0; for t in */; do [ -d "$t" ] || continue; ls -t "$t" 2>/dev/null | while read -r f; do [ -s "$t$f" ] && [ -f "$t$f" ] && printf "%s\\t%s\\n" "${t%/}" "$f"; done; done';
+const py = (script, ...argv) => spawnSyncP("python3", ["-c", script, ...argv], { maxBuffer: 64 * 1024 * 1024 });
+const { spawnSync: spawnSyncP } = await import("child_process");
+// The batch output through loadDecisions (the stubs hand it back as the exec's answer).
+async function viaStore(stdout, code = 0) {
+  g.__batchFail = { [M]: { code, stdout } }; g.__issued = [];
+  const list = await store.loadDecisions(remote, { cx });
+  g.__batchFail = {};
+  return list;
+}
+const triples = (out) => { const p = out.split("\0"); const r = []; for (let i = 0; i + 2 < p.length; i += 3) r.push({ name: p[i], key: p[i + 1], body: p[i + 2] }); return r; };
+
+cases["S249-cards-real"] = async () => { // R1 H1 H5 H7: the cards the python3 listing gives equal today's sh script's, on one folder
+  world();
+  check(typeof store.CARDS_SCRIPT === "string" && /# pa-cards\b/.test(store.CARDS_SCRIPT), "store.js exports the cards script with its marker");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t249-cards-")), d = path.join(tmp, "decisions");
+  fs.mkdirSync(d);
+  const files = { "a.json": card("a"), "-x.json": card("-x", { kind: "push", push: {} }), "b c.json": card("bc"), "z.txt": "zz", ".dot.json": card("dot"),
+    "half.json": card("half").slice(0, 20), "nojson.json": "not json at all", "notcard.json": JSON.stringify({ id: "nc" }), "é.json": card("u"), "semi;x.json": card("semi") };
+  for (const [n, t] of Object.entries(files)) fs.writeFileSync(path.join(d, n), t);
+  fs.mkdirSync(path.join(d, "dir.json"));
+  fs.symlinkSync(path.join(d, "a.json"), path.join(d, "link.json"));
+  fs.symlinkSync(path.join(d, "missing.json"), path.join(d, "dangling.json"));
+  fs.symlinkSync(path.join(d, "dir.json"), path.join(d, "dirlink.json"));
+  fs.mkdirSync(path.join(d, "sub")); fs.writeFileSync(path.join(d, "sub", "deep.json"), card("deep"));
+  const now = py(store.CARDS_SCRIPT, d, ""), old = spawnSyncP("sh", ["-c", OLD_CARDS, "sh", d]);
+  check(now.status === 0 && old.status === 0, `both exit 0 (got ${now.status} ${now.stderr} / ${old.status})`);
+  const a = await viaStore(now.stdout.toString("utf8")), b = await viaStore(old.stdout.toString("utf8").split("\0").reduce((acc, x, i, all) => (i % 2 === 0 && i + 1 < all.length ? acc + `${x}\0${stubs.fileKey(all[i + 1])}\0+${all[i + 1]}\0` : acc), ""));
+  check(Array.isArray(a) && remoteCalls("ls").length === 0, `the python3 output was taken whole (no fallback; got ${JSON.stringify(g.__issued.map((x) => x.kind))})`);
+  check(norm(a) === norm(b), `the same cards as today's script\n  now ${norm(a)}\n  old ${norm(b)}`);
+  const names = a.map((c) => c.path.split("/").pop()).sort(byteSort);
+  check(JSON.stringify(names) === JSON.stringify(["-x.json", "a.json", "half.json", "link.json", "nojson.json", "notcard.json"]), `H5 H7: the names kept (got ${names})`);
+  check(a.find((c) => c.path.endsWith("/-x.json"))?.dash === true, "a push card named like an option keeps its dash flag");
+  check(a.find((c) => c.path.endsWith("/half.json"))?.card === null && a.find((c) => c.path.endsWith("/nojson.json"))?.error, "H1/H5: truncated and non-JSON files are error entries");
+  const t = triples(now.stdout.toString("utf8"));
+  check(t.every((x) => /^[A-Za-z0-9_.-]+\.json$/.test(x.name) && /^\d+:\d+:\d+:\d+:\d+$/.test(x.key) && x.body.startsWith("+")), `name, key, text for every entry (got ${JSON.stringify(t.map((x) => [x.name, x.key]))})`);
+  check(JSON.stringify(t.map((x) => x.name)) === JSON.stringify(t.map((x) => x.name).sort(byteSort)), "byte order");
+  fs.rmSync(tmp, { recursive: true, force: true });
+};
+const byteSort = (x, y) => Buffer.compare(Buffer.from(x), Buffer.from(y));
+
+cases["S249-cards-keys"] = async () => { // R1 H8: a known key prints "="; a rewrite of the same size with the old mtime still changes the key
+  world();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t249-keys-"));
+  fs.writeFileSync(path.join(tmp, "a.json"), card("a")); fs.writeFileSync(path.join(tmp, "b.json"), card("b"));
+  const first = triples(py(store.CARDS_SCRIPT, tmp, "").stdout.toString("utf8"));
+  const known = first.map((x) => `${x.name}:${x.key}`).join("\n");
+  const again = triples(py(store.CARDS_SCRIPT, tmp, known).stdout.toString("utf8"));
+  check(again.length === 2 && again.every((x) => x.body === "="), `unchanged: "=" and no text (got ${JSON.stringify(again)})`);
+  const st = fs.statSync(path.join(tmp, "a.json"));
+  await new Promise((r) => setTimeout(r, 20));
+  fs.writeFileSync(path.join(tmp, "a.json"), card("a").replace("Q a?", "R a?"));
+  fs.utimesSync(path.join(tmp, "a.json"), st.atime, st.mtime); // touch -r: the old mtime back
+  check(fs.statSync(path.join(tmp, "a.json")).size === st.size, "same size");
+  const third = triples(py(store.CARDS_SCRIPT, tmp, known).stdout.toString("utf8"));
+  const a3 = third.find((x) => x.name === "a.json"), b3 = third.find((x) => x.name === "b.json");
+  check(a3 && a3.key !== first.find((x) => x.name === "a.json").key && a3.body.includes("R a?"), `H8: re-read (got ${JSON.stringify(a3)})`);
+  check(b3?.body === "=", "the other stays unchanged");
+  fs.writeFileSync(path.join(tmp, "nul.json"), "{\"a\":1}\0x");
+  const nul = py(store.CARDS_SCRIPT, tmp, "");
+  check(nul.status !== 0 && nul.status !== 3, `a text with a NUL fails the run (exit ${nul.status})`);
+  fs.rmSync(tmp, { recursive: true, force: true });
+};
+
+cases["S249-cards-argv"] = async () => { // H9: a folder and a known list shaped like options or code are only argv words
+  world();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t249-argv-")), d = path.join(tmp, "-dir $(touch pwned) 'q\" `x`\nline");
+  fs.mkdirSync(d); fs.writeFileSync(path.join(d, "a.json"), card("a"));
+  const r = py(store.CARDS_SCRIPT, d, "a.json:$(touch pwned2)\n-x.json:--help");
+  check(r.status === 0 && triples(r.stdout.toString("utf8")).length === 1 && triples(r.stdout.toString("utf8"))[0].body.startsWith("+"), `listed as a path (got ${r.status} ${r.stderr})`);
+  check(!fs.existsSync(path.join(tmp, "pwned")) && !fs.existsSync("pwned") && !fs.existsSync("pwned2"), "nothing ran");
+  const dash = py(store.CARDS_SCRIPT, "--version", "");
+  check(dash.status === 3, `an option-like folder is a folder that is not there (exit ${dash.status}, ${dash.stdout})`);
+  fs.rmSync(tmp, { recursive: true, force: true });
+};
+
+cases["S249-cards-cache"] = async () => { // R2 H2 H3: the cache follows the listing; "=" for a name not cached is not taken
+  world();
+  cards({ "a.json": card("a"), "b.json": card("b"), "c.json": card("c") });
+  const one = await store.loadDecisions(remote, { cx });
+  const knownOf = () => String(g.__execs.filter(([c, a]) => stubs.execKind(c, a) === "batch").at(-1)[1][3]);
+  const two = await store.loadDecisions(remote, { cx });
+  check(norm(one) === norm(two), "the same cards from the cache");
+  check(knownOf().split("\n").map((l) => l.split(":")[0]).sort().join() === "a.json,b.json,c.json", `known names every cached card (got ${knownOf()})`);
+  g.__ls[keyOf(remote, "/decisions")] = ["a.json", "d.json"]; g.__files[keyOf(remote, "/decisions/d.json")] = g.__files[keyOf(remote, "/decisions/b.json")].replace('"b"', '"d"');
+  delete g.__files[keyOf(remote, "/decisions/b.json")]; delete g.__files[keyOf(remote, "/decisions/c.json")];
+  const three = await store.loadDecisions(remote, { cx });
+  check(JSON.stringify(three.map((c) => c.id).sort()) === '["a","d"]', `H2/H3: deleted gone, renamed shown (got ${three.map((c) => c.id)})`);
+  await store.loadDecisions(remote, { cx });
+  check(knownOf().split("\n").map((l) => l.split(":")[0]).sort().join() === "a.json,d.json", `dropped from the cache (got ${knownOf()})`);
+  world(); cards({ "a.json": card("a") });
+  const forged = await viaStore(`zz.json\0${stubs.fileKey("x")}\0=\0`);
+  check(remoteCalls("ls").length === 1 && forged.length === 1 && forged[0].id === "a", `"=" for a name never cached: the fallback (got ${JSON.stringify(g.__issued.map((x) => x.kind))})`);
+  world(); cards({ "a.json": card("a") }); g.__batchFail = { [M]: { code: 1, stdout: "" } };
+  await store.loadDecisions(remote, { cx });
+  const sent = knownOf();
+  g.__batchFail = {};
+  await store.loadDecisions(remote, { cx });
+  check(sent && knownOf() === sent, `a failed listing leaves the cache as it was (sent ${sent}, then ${knownOf()})`);
+};
+
+cases["S249-evidence-real"] = async () => { // R6 H10: the python3 evidence listing equals today's script, but for names with a tab or newline
+  world();
+  check(typeof store.EVIDENCE_SCRIPT === "string" && /# pa-evidence\b/.test(store.EVIDENCE_SCRIPT), "store.js exports the evidence script with its marker");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t249-ev-")), e = path.join(tmp, "evidence");
+  fs.mkdirSync(e);
+  const put = (rel, text, mtime) => { const p = path.join(e, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); if (mtime) fs.utimesSync(p, mtime, mtime); };
+  put("t-1/a.md", "a", 1000); put("t-1/b.md", "b", 1000); put("t-1/c.md", "c", 2000); put("t-1/.dot", "d", 3000); put("t-1/empty", "", 3000);
+  put("t-1/tab\tname", "t", 1500); put("t-1/new\nline", "n", 1500);
+  fs.mkdirSync(path.join(e, "t-1", "sub")); fs.symlinkSync(path.join(e, "t-1", "c.md"), path.join(e, "t-1", "link.md")); fs.symlinkSync(path.join(e, "nope"), path.join(e, "t-1", "dangling"));
+  put(".hidden/x.md", "x", 1000); put("t-2/only.md", "o", 1000); fs.mkdirSync(path.join(e, "t-4")); put("file.txt", "f", 1000);
+  fs.symlinkSync(path.join(e, "t-2"), path.join(e, "t-3"));
+  put("t-5/x.md", "x", 1000); fs.chmodSync(path.join(e, "t-5"), 0o000);
+  const now = py(store.EVIDENCE_SCRIPT, e), old = spawnSyncP("sh", ["-c", OLD_EVIDENCE, "sh", e]);
+  fs.chmodSync(path.join(e, "t-5"), 0o755);
+  check(now.status === 0, `exit 0 (got ${now.status} ${now.stderr})`);
+  const parse = (out) => { const m = {}; for (const l of out.toString("utf8").split("\n").filter(Boolean)) { const [t, f, more] = l.split("\t"); if (more !== undefined) continue; (m[t] ??= []).push(f); } return m; };
+  const sortKeys = (m) => JSON.stringify(Object.fromEntries(Object.entries(m).sort(([x], [y]) => (x < y ? -1 : 1))));
+  const oldMap = parse(old.stdout); for (const t of Object.keys(oldMap)) oldMap[t] = oldMap[t].filter((f) => !f.includes("\n") && f !== "new" && f !== "line");
+  check(sortKeys(parse(now.stdout)) === sortKeys(oldMap), `the same map\n  now ${sortKeys(parse(now.stdout))}\n  old ${sortKeys(oldMap)}`);
+  check(!now.stdout.toString("utf8").includes("tab") && !now.stdout.toString("utf8").includes("line"), "names with a tab or newline left out");
+  check(JSON.stringify(parse(now.stdout)["t-1"]) === '["link.md","c.md","a.md","b.md"]', `newest first (a symlink by its own time, as ls -t), ties by name (got ${JSON.stringify(parse(now.stdout)["t-1"])})`);
+  const none = py(store.EVIDENCE_SCRIPT, path.join(tmp, "missing"));
+  check(none.status === 0 && none.stdout.length === 0, "no folder: nothing");
+  g.__execOut = { [`${M}:evidence`]: { stdout: now.stdout.toString("utf8") } };
+  const map = await store.evidenceTasks(remote, cx);
+  check(remoteCalls("evidence").length === 1 && map instanceof Map && JSON.stringify(map.get("t-1")) === '["link.md","c.md","a.md","b.md"]', `one exec, the map (got ${JSON.stringify([...(map ?? new Map())])})`);
+  const call = g.__issued.find((x) => x.kind === "evidence");
+  check(call.path === `${rdir}/evidence`, `the folder is one argv word (got ${call.path})`);
+  fs.rmSync(tmp, { recursive: true, force: true });
+};
+
+cases["S249-archive-real"] = async () => { // R8 R10 H11: the archive script: none, same, invalid, 1.5 MiB, the 4 MiB cut
+  world();
+  check(typeof store.ARCHIVE_SCRIPT === "string" && /# pa-archive\b/.test(store.ARCHIVE_SCRIPT), "store.js exports the archive script with its marker");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t249-ar-")), f = path.join(tmp, "ledger-archive.json");
+  const run = (known = "") => { const r = py(store.ARCHIVE_SCRIPT, f, known); check(r.status === 0, `exit 0 (got ${r.status} ${r.stderr})`); return r.stdout.toString("utf8"); };
+  check(run() === "none\n", "missing: none");
+  fs.writeFileSync(f, "{\"tasks\": [");
+  check(/^invalid \d+:\d+:\d+:\d+:\d+\n$/.test(run()), `truncated: invalid (got ${run()})`);
+  fs.writeFileSync(f, Buffer.from([0xff, 0xfe, 0x7b, 0x7d]));
+  check(/^invalid /.test(run()), "not UTF-8: invalid");
+  const task = (i, pad) => ({ id: `t-${i}`, title: `Task ${i} é`, state: "done", updated: `2026-${String(1 + (i % 12)).padStart(2, "0")}-01T00:00:00Z`, created: "2025-01-01T00:00:00Z", workers: [{ note: "x".repeat(pad) }] });
+  const mid = { version: 1, tasks: Array.from({ length: 400 }, (_, i) => task(i, 5000)) };
+  fs.writeFileSync(f, JSON.stringify(mid, null, 1));
+  check(fs.statSync(f).size > 1.5 * 1024 * 1024, "over 1.5 MiB on disk");
+  const out = run(), nl = out.indexOf("\n"), head = out.slice(0, nl).split(" ");
+  check(head[0] === "ok" && /^\d+:\d+:\d+:\d+:\d+$/.test(head[1]) && head[2] === "0", `ok <key> 0 (got ${out.slice(0, 80)})`);
+  check(JSON.stringify(JSON.parse(out.slice(nl + 1))) === JSON.stringify(mid) && !out.slice(nl + 1).includes(", "), "every task, printed compact");
+  check(run(head[1]) === "same\n", "the same key: same");
+  const big = { version: 1, tasks: Array.from({ length: 1200 }, (_, i) => task(i, 5000)) };
+  fs.writeFileSync(f, JSON.stringify(big));
+  const bout = run(), bnl = bout.indexOf("\n"), bhead = bout.slice(0, bnl).split(" "), body = bout.slice(bnl + 1);
+  const kept = JSON.parse(body).tasks, omitted = Number(bhead[2]);
+  check(Buffer.byteLength(body) <= 4 * 1024 * 1024 && omitted > 0 && kept.length + omitted === 1200, `cut to 4 MiB (got ${Buffer.byteLength(body)} B, ${kept.length} kept, ${omitted} left out)`);
+  const newestLeft = big.tasks.filter((t) => !kept.some((k) => k.id === t.id)).map((t) => t.updated).sort().at(-1);
+  check(kept.every((t) => t.updated >= newestLeft), "the newest are kept");
+  check(JSON.stringify(kept.map((t) => t.id)) === JSON.stringify(big.tasks.filter((t) => kept.some((k) => k.id === t.id)).map((t) => t.id)), "in the file's order");
+  fs.rmSync(tmp, { recursive: true, force: true });
+};
+
+cases["S249-archive-store"] = async () => { // R9 H11: loadSpace reads the archive by one exec; same: no parse; a time-out keeps it unknown
+  world();
+  const dir = rdir, at = (n) => `${M}:${dir}/${n}`;
+  g.__files[at("agent.json")] = JSON.stringify({ space: S, profile: "test", name: "proj" }); g.__files[at("ledger.json")] = JSON.stringify({ tasks: [] });
+  g.__files[`${M}:.config/herdr-pa/profiles/test/profile.json`] = JSON.stringify({ name: "test" });
+  const doc = { version: 1, tasks: [{ id: "t-1", state: "done" }] };
+  g.__files[at("ledger-archive.json")] = JSON.stringify(doc);
+  const a = await store.loadSpace(remote, null, cx);
+  check(remoteCalls("archive").length === 1 && !g.__issued.some((x) => x.kind === "read" && x.path.endsWith("ledger-archive.json")), `one archive exec, no readTextFile (got ${JSON.stringify(g.__issued.map((x) => x.kind))})`);
+  check(JSON.stringify(a.archive) === JSON.stringify(doc.tasks) && !a.unknown.includes("archive") && !a.archiveOmitted, `its tasks (got ${JSON.stringify(a.archive)})`);
+  const b = await store.loadSpace(remote, null, cx);
+  check(b.archive === a.archive, "unchanged: the same tasks, not parsed again");
+  check(String(g.__issued.filter((x) => x.kind === "archive").length) === "2", "one exec per load");
+  g.__files[at("ledger-archive.json")] = JSON.stringify({ version: 1, tasks: [...doc.tasks, { id: "t-2", state: "done" }] });
+  const c = await store.loadSpace(remote, null, cx);
+  check(c.archive.length === 2 && c.archive !== a.archive, "a rewrite: parsed once");
+  g.__files[at("ledger-archive.json")] = "{nope";
+  const d = await store.loadSpace(remote, null, cx);
+  check(Array.isArray(d.archive) && d.archive.length === 0 && !d.unknown.includes("archive") && !d.errors.length, `invalid: none, not unknown, no line (got ${JSON.stringify(d)})`);
+  delete g.__files[at("ledger-archive.json")];
+  const e = await store.loadSpace(remote, null, cx);
+  check(e.archive.length === 0 && !e.unknown.includes("archive"), "missing: none");
+  g.__files[at("ledger-archive.json")] = JSON.stringify(doc);
+  g.__execHang = [`${M}:archive`];
+  const { done, value } = await within(store.loadSpace(remote, null, cx), 16000, 4);
+  check(done && value.unknown.includes("archive"), `a run that times out: unknown, so the last known is shown (got ${JSON.stringify(value?.unknown)})`);
+  g.__execHang = [];
+  g.__execOut = { [`${M}:archive`]: { stdout: `ok 1:2:3:4:5 7\n${JSON.stringify(doc)}` } };
+  const f = await store.loadSpace(remote, null, cx);
+  check(f.archiveOmitted === 7 && f.archive.length === 1, `the count left out (got ${f.archiveOmitted})`);
+};
+
+// ---- round 2: the listings as today's scripts left them, and the remote and over-cap paths ----
+cases["S249-r2-unreadable-card"] = async () => { // R12 H2: a card listed but not readable is an error entry, as today's cat failure was
+  world();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t249-unread-")), d = path.join(tmp, "decisions");
+  fs.mkdirSync(d); fs.writeFileSync(path.join(d, "a.json"), card("a")); fs.writeFileSync(path.join(d, "b.json"), card("b"));
+  fs.chmodSync(path.join(d, "b.json"), 0o000);
+  let readable = true;
+  try { fs.readFileSync(path.join(d, "b.json")); } catch { readable = false; }
+  const now = py(store.CARDS_SCRIPT, d, ""), old = spawnSyncP("sh", ["-c", OLD_CARDS, "sh", d]);
+  const t = triples(now.stdout.toString("utf8"));
+  const again = py(store.CARDS_SCRIPT, d, t.map((x) => `${x.name}:${x.key}`).join("\n"));
+  fs.chmodSync(path.join(d, "b.json"), 0o644);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  if (readable) return; // as root the file reads: nothing to compare
+  check(now.status === 0 && old.status === 0, `both exit 0 (got ${now.status} ${now.stderr} / ${old.status})`);
+  check(t.find((x) => x.name === "b.json")?.body === "+", `b.json listed with no text (got ${JSON.stringify(t.map((x) => [x.name, x.body.slice(0, 5)]))})`);
+  const a = await viaStore(now.stdout.toString("utf8")), b = await viaStore(old.stdout.toString("utf8").split("\0").reduce((acc, x, i, all) => (i % 2 === 0 && i + 1 < all.length ? acc + `${x}\0${stubs.fileKey(all[i + 1])}\0+${all[i + 1]}\0` : acc), ""));
+  check(norm(a) === norm(b), `the same entries as today's script\n  now ${norm(a)}\n  old ${norm(b)}`);
+  const e = a.find((c) => c.path.endsWith("/b.json"));
+  check(e && e.card === null && e.error, `an error entry (got ${JSON.stringify(e)})`);
+  check(triples(again.stdout.toString("utf8")).find((x) => x.name === "b.json")?.body === "=", "unchanged: the same answer from the cache");
+};
+
+cases["S249-r2-merge-omitted"] = async () => { // R3 R10: a patch of a card the cap had left out keeps `omitted` equal to a full load's
+  const name = (i) => `d-${String(i).padStart(3, "0")}.json`;
+  const entry = (i, created, status = "answered", question = "q") => ({ name: name(i), path: `/x/${name(i)}`, text: JSON.stringify({ id: `d-${i}`, status, question, options: [], created }) });
+  const at = (i) => `2026-01-01T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`;
+  const files = Array.from({ length: store.MAX_CARDS + 5 }, (_, i) => entry(i, at(i)));
+  const full = (list) => store.capCards(store.parseCards(list));
+  const list = full(files);
+  const left = files.filter((f) => !list.some((c) => c.path === f.path)).map((f) => Number(f.name.slice(2, 5)));
+  check(list.omitted === 5 && left.length === 5, `5 left out (got ${list.omitted})`);
+  const swap = (f) => files.map((x) => (x.path === f.path ? f : x));
+  for (const [what, f] of [
+    ["a left-out card rewritten newer", entry(left[0], "2099-01-01T00:00:00Z")],
+    ["a left-out card rewritten, still old", entry(left[1], at(left[1]), "answered", "q2")],
+    ["a left-out card opened", entry(left[2], at(left[2]), "open")],
+  ]) {
+    const m = store.mergeCards(list, new Map([[f.path, store.parseCards([f])[0]]]));
+    const truth = full(swap(f));
+    check(m.length === truth.length && m.omitted === truth.omitted, `${what}: ${m.length} shown, omitted ${m.omitted}; a full load ${truth.length}, ${truth.omitted}`);
+  }
+  const gone = (...ix) => full(files.filter((f) => !ix.includes(Number(f.name.slice(2, 5)))));
+  const del = store.mergeCards(list, new Map([[`/x/${name(left[3])}`, null]]));
+  check(del.omitted === gone(left[3]).omitted, `a left-out card deleted: omitted ${del.omitted}, a full load ${gone(left[3]).omitted}`);
+  const twice = store.mergeCards(store.mergeCards(list, new Map([[`/x/${name(left[0])}`, null]])), new Map([[`/x/${name(left[4])}`, null]]));
+  check(twice.omitted === gone(left[0], left[4]).omitted, `two patches in a row: omitted ${twice.omitted}, a full load ${gone(left[0], left[4]).omitted}`);
+  const shown = Number(list.at(-1).path.slice(5, 8));
+  const shownDel = store.mergeCards(list, new Map([[list.at(-1).path, null]]));
+  check(shownDel.length === gone(shown).length && shownDel.omitted === gone(shown).omitted, `a shown card deleted: ${shownDel.length} shown, omitted ${shownDel.omitted}; a full load ${gone(shown).length}, ${gone(shown).omitted}`);
+};
+
+cases["S249-r2-evidence-space"] = async () => { // R6 H10: names with a leading or trailing space give what today's `read -r` gave
+  world();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t249-evsp-")), e = path.join(tmp, "evidence");
+  const put = (rel, text, mtime) => { const p = path.join(e, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); fs.utimesSync(p, mtime, mtime); };
+  put("t-1/ lead.txt", "x", 1000); put("t-1/trail.txt ", "x", 1100); put("t-1/trail.txt", "x", 1200); put("t-1/  ", "x", 1300); put("t-1/ both ", "x", 1400);
+  put("t-1/both", "x", 1500); put("t-1/plain.txt", "x", 1600); put("t-1/back\\slash.txt", "x", 1700); put("t-1/ empty", "x", 1800); put("t-1/empty", "", 1900);
+  put("t-1/ .dot", "x", 2000); put("t-1/.dot", "x", 2100);
+  const now = py(store.EVIDENCE_SCRIPT, e), old = spawnSyncP("sh", ["-c", OLD_EVIDENCE, "sh", e]);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  check(now.status === 0, `exit 0 (got ${now.status} ${now.stderr})`);
+  check(now.stdout.toString("utf8") === old.stdout.toString("utf8"), `the same lines in the same order\n  now ${JSON.stringify(now.stdout.toString("utf8"))}\n  old ${JSON.stringify(old.stdout.toString("utf8"))}`);
+};
+
+cases["S249-r2-evidence-fail"] = async () => { // R6 R9: a run that fails (exit not 0, python3 missing, a throw) is unknown, not "no evidence"
+  world();
+  const shape = (r) => JSON.stringify(r instanceof Map ? [...r] : r);
+  for (const code of [1, 127]) {
+    g.__execOut = { [`${M}:evidence`]: { code, stdout: "t-1\ta.md\n" } };
+    const r = await store.evidenceTasks(remote, cx);
+    check(store.gaveUp(r), `exit ${code}: a give-up (got ${shape(r)})`);
+  }
+  g.__execOut = {}; g.__execFail = [`${M}:evidence`];
+  const thrown = await store.evidenceTasks(remote, cx);
+  check(store.gaveUp(thrown), `a call that throws: a give-up (got ${shape(thrown)})`);
+  g.__execFail = []; g.__execOut = { [`${M}:evidence`]: { stdout: "t-1\ta.md\n" } };
+  const ok = await store.evidenceTasks(remote, cx);
+  check(ok instanceof Map && JSON.stringify(ok.get("t-1")) === '["a.md"]', `exit 0: the map (got ${shape(ok)})`);
+  g.__execOut = { [`${M}:evidence`]: { stdout: "" } };
+  const none = await store.evidenceTasks(remote, cx);
+  check(none instanceof Map && none.size === 0, `exit 0 with nothing: no evidence (got ${shape(none)})`);
+};
+
+cases["S249-r2-remote-argv"] = async () => { // R1 R8: a remote space's first load sends an empty <known>; the scripts answer the same if the word is dropped
+  world();
+  const fresh = { ...remote, id: `m249/${S}`, machine: "m249" }; // a machine no other case read: the module's caches are empty for it
+  g.__ls[`m249:${rdir}/decisions`] = ["a.json"]; g.__files[`m249:${rdir}/decisions/a.json`] = card("a");
+  g.__files[`m249:${rdir}/ledger-archive.json`] = JSON.stringify({ version: 1, tasks: [] });
+  const sent = [];
+  g.__execFn = (c, a, on) => { if (on === "m249") sent.push([stubs.execKind(c, a), a]); return undefined; };
+  await store.loadDecisions(fresh, { cx }); await store.loadArchive(fresh, cx);
+  g.__execFn = null;
+  for (const kind of ["batch", "archive"]) {
+    const a = sent.find(([k]) => k === kind)?.[1];
+    check(a && a.length === 4 && a[3] === "", `${kind}: python3 -c <script> <path> "" (got ${JSON.stringify(a?.slice(2))})`);
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t249-argv2-")), d = path.join(tmp, "decisions"), f = path.join(tmp, "ledger-archive.json");
+  fs.mkdirSync(d); fs.writeFileSync(path.join(d, "a.json"), card("a")); fs.writeFileSync(f, JSON.stringify({ version: 1, tasks: [{ id: "t-1" }] }));
+  const out = (r) => `${r.status} ${r.stdout.toString("utf8")} ${r.stderr.toString("utf8")}`;
+  const c2 = py(store.CARDS_SCRIPT, d, ""), c1 = py(store.CARDS_SCRIPT, d);
+  const a2 = py(store.ARCHIVE_SCRIPT, f, ""), a1 = py(store.ARCHIVE_SCRIPT, f);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  check(c2.status === 0 && out(c1) === out(c2), `cards: the same with the empty word dropped\n  with ${out(c2).slice(0, 120)}\n  without ${out(c1).slice(0, 300)}`);
+  check(a2.status === 0 && /^ok /.test(a2.stdout.toString("utf8")) && out(a1) === out(a2), `archive: the same with the empty word dropped\n  with ${out(a2).slice(0, 120)}\n  without ${out(a1).slice(0, 300)}`);
+};
+
+cases["S249-r2-batch-over-cap"] = async () => { // R1 H4: a batch output over exec's 8 MiB (cut, failed or thrown) takes the fallback
+  world();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t249-big-"));
+  const pad = "x".repeat(1024 * 1024);
+  for (let i = 0; i < 9; i++) fs.writeFileSync(path.join(tmp, `c${i}.json`), card(`c${i}`, { pad }));
+  const r = py(store.CARDS_SCRIPT, tmp, "");
+  fs.rmSync(tmp, { recursive: true, force: true });
+  const full = r.stdout.toString("utf8"), CAP = 8 * 1024 * 1024;
+  check(r.status === 0 && Buffer.byteLength(full) > CAP, `the output is over 8 MiB (got ${Buffer.byteLength(full)} B)`);
+  const cut = Buffer.from(full).subarray(0, CAP).toString("utf8");
+  for (const [what, reply] of [["cut at 8 MiB, exit 0", { code: 0, stdout: cut }], ["cut at 8 MiB, exit 1", { code: 1, stdout: cut }], ["killed", { code: -1, stdout: cut }]]) {
+    world(); cards({ "a.json": card("a"), "b.json": card("b") });
+    g.__batchFail = { [M]: reply };
+    const list = await store.loadDecisions(remote, { cx });
+    check(remoteCalls("ls").length === 1 && list?.length === 2, `${what}: the fallback reads the cards (got ${JSON.stringify(g.__issued.map((x) => x.kind))})`);
+  }
+  world(); cards({ "a.json": card("a") }); g.__execFail = [`${M}:batch`];
+  const thrown = await store.loadDecisions(remote, { cx });
+  check(remoteCalls("ls").length === 1 && thrown?.length === 1, `a call that throws (over the cap): the fallback (got ${JSON.stringify(g.__issued.map((x) => x.kind))})`);
 };
 
 // The card text convention (cardtext.js): the same cases tests/test_pa_card_text.py runs through pa.card_blocks.

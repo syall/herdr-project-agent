@@ -15,8 +15,12 @@
 //   __execFail     ["<machine>:<kind>"]  exec of that kind throws (a failed call)
 //   __execFn       (command, args, on, options) => reply | undefined  a case's own answer for an exec (t-007b: the
 //                  pa-push-main and pa-push-allow stand-ins; a reply may be a promise); recorded in __execs with its options
-// The batched card read (`sh -c <script with "for f in *.json"> sh <dir>`) answers from __ls and __files:
-// each listed name the card-name filter takes that has a file, in byte order, as "name\0text\0". No __ls entry: exit 3 (no folder).
+// The three listing scripts (`python3 -c <script> ...`, told apart by their marker: "# pa-cards" batch, "# pa-evidence"
+// evidence, "# pa-archive" archive) are recorded in __issued with their kind (the evidence and archive ones with their
+// path: the first argv word after the script). The batch (`<dir> <known>`) answers from __ls and __files: each listed name the card-name filter takes that
+// has a file, in byte order, as "name\0key\0=\0" when <known> holds that key (fileKey of its text), else
+// "name\0key\0+text\0". No __ls entry: exit 3 (no folder). The evidence listing answers __execOut, else nothing (an
+// empty map). The archive (`<path> <known key>`) answers from __files (archiveReply) unless __execOut names it.
 // cx / makeCx(): the keeper stubs' spawn (flush() awaits it) plus sleep(ms) on the __now clock and a timer that
 // records every(ms, fn) in __timers ([{ ms, fn }]) and after(ms, fn) in __afters, so a case can fire them;
 // write_to_clipboard(text) appends text to __clipboard (t-026); notify() counts into __notifies (t-028).
@@ -40,10 +44,13 @@ const waitFor = async (ms) => {
   while (g.__now < until) { if (g.__gen !== gen) throw new Error("an old world"); await new Promise((r) => setTimeout(r, 1)); }
 };
 export const execKind = (command, args = []) => {
-  if (command !== "sh") return command === "ls" ? "ls" : command;
   const script = String(args[1] ?? "");
-  return /for f in \*\.json/.test(script) ? "batch" : /session\.log/.test(script) ? "stale" : /ls -t/.test(script) ? "evidence" : "sh";
+  if (command === "python3" && args[0] === "-c") return /# pa-cards\b/.test(script) ? "batch" : /# pa-evidence\b/.test(script) ? "evidence" : /# pa-archive\b/.test(script) ? "archive" : "python3";
+  if (command !== "sh") return command === "ls" ? "ls" : command;
+  return /session\.log/.test(script) ? "stale" : "sh";
 };
+// The key the stubs give a file: derived from its text, so the same text keeps its key and any change makes a new one.
+export const fileKey = (text) => { let h = 2166136261; for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619) >>> 0; return `1:${h}:0:0:${text.length}`; };
 // __draining: set between cases; every call fails at once, so work left over from a case ends there.
 const drained = () => { if (g.__draining) throw new Error("an old world"); };
 // t-053: the pool. hold(kind) takes a slot (or throws the runtime's RangeError) and returns its release.
@@ -96,7 +103,7 @@ export const readTextFile = pooled("read", async (path, options = {}) => {
 export const exec = pooled("exec", async (command, args = [], options = {}) => {
   drained();
   const on = options?.on ?? null, kind = execKind(command, args);
-  if (!(command === "python3" && args[0] === "-c")) (g.__issued ??= []).push({ at: g.__now, on, kind });
+  if (kind !== "python3") (g.__issued ??= []).push({ at: g.__now, on, kind, ...(kind === "evidence" || kind === "archive" ? { path: args[2] } : {}) });
   if (waits(on)) await machineWait(on);
   if ((g.__execFail ?? []).includes(`${on ?? ""}:${kind}`)) throw new Error("exec failed");
   if ((g.__execHang ?? []).includes(`${on ?? ""}:${kind}`)) { // settles only once the case takes it off the list (t-053), then as usual
@@ -109,21 +116,40 @@ export const exec = pooled("exec", async (command, args = [], options = {}) => {
   if (own !== undefined) { (g.__execs ??= []).push([command, args, on, options]); return own; }
   const canned = (g.__execOut ?? {})[`${on ?? ""}:${kind}`];
   if (canned && kind !== "batch") { if ((g.__offline ?? []).includes(on)) throw new Error(`machine ${on} is unreachable`); return { code: 0, stderr: "", ...canned }; }
+  if (kind === "archive") return archiveReply(on, args[2], args[3]);
   if (kind !== "batch") return baseExec(command, args, options);
   if ((g.__offline ?? []).includes(on)) throw new Error(`machine ${on} is unreachable`);
   (g.__execs ??= []).push([command, args, on]);
   const forced = (g.__batchFail ?? {})[on ?? ""];
   if (forced) return { code: forced.code ?? 1, stdout: forced.stdout ?? "", stderr: forced.stderr ?? "" };
-  const dir = args[3], names = (g.__ls ?? {})[`${on ?? ""}:${dir}`];
+  const dir = args[2], names = (g.__ls ?? {})[`${on ?? ""}:${dir}`];
   if (!names) return { code: 3, stdout: "", stderr: "" };
+  const known = new Map(String(args[3] ?? "").split("\n").filter(Boolean).map((l) => [l.slice(0, l.indexOf(":")), l.slice(l.indexOf(":") + 1)]));
   let out = "";
   for (const n of [...names].filter((n) => /^[A-Za-z0-9_.-]+\.json$/.test(n) && !n.startsWith(".")).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))) {
     const text = (g.__files ?? {})[`${on ?? ""}:${dir}/${n}`];
-    if (text === undefined || text === null) continue; // gone between the glob and the read
-    out += `${n}\0${text}\0`;
+    if (text === undefined || text === null) continue; // gone between the listing and the read
+    const k = fileKey(text);
+    out += known.get(n) === k ? `${n}\0${k}\0=\0` : `${n}\0${k}\0+${text}\0`;
   }
   return { code: 0, stdout: out, stderr: "" };
 });
+// The archive script from __files: "none", "same", "invalid <key>", or "ok <key> 0" and the compact JSON. A path in
+// __fail fails the run (exit 1); one in __hang answers once it leaves the list.
+async function archiveReply(on, path, known) {
+  const at = `${on ?? ""}:${path}`;
+  if ((g.__offline ?? []).includes(on)) throw new Error(`machine ${on} is unreachable`);
+  const gen = g.__gen;
+  while ((g.__hang ?? []).includes(at)) { if (g.__gen !== gen) throw new Error("an old world"); await new Promise((r) => setTimeout(r, 1)); }
+  if ((g.__fail ?? []).includes(at)) return { code: 1, stdout: "", stderr: "read failed" };
+  const text = (g.__files ?? {})[at];
+  if (text === undefined || text === null) return { code: 0, stdout: "none\n", stderr: "" };
+  const k = fileKey(text);
+  if (k === known) return { code: 0, stdout: "same\n", stderr: "" };
+  let value;
+  try { value = JSON.parse(text); } catch { return { code: 0, stdout: `invalid ${k}\n`, stderr: "" }; }
+  return { code: 0, stdout: `ok ${k} 0\n${JSON.stringify(value)}`, stderr: "" };
+}
 // makeCx(): a cx for one world. Its spawns run only while that world lasts (__gen unchanged), so a
 // view mounted by an earlier case cannot start work in a later one.
 export function makeCx(extra = {}) {

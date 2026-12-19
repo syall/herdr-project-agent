@@ -17,7 +17,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { spaces, panes, agents, terminals, machines, theme, run, props, home, notify, shared, setShared, closeOverlay, openOverlay, window, layout } from "herdr";
 import { Host, gaveUp, read as hostRead, run as hostRun, watch, refusalLine, QUIET_MS } from "./host.js";
-import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadSettings, writeSettings, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, oneLine, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
+import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadSettings, writeSettings, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, readCard, mergeCards, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, oneLine, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
 import { RulesPane, arm, armHolds, fieldState, noticeText as rulesNotice, mergeNotices as mergeRuleNotices } from "./rules.js"; // arm, armHolds: the two-click Delete (ARM_WAIT, 10 s)
 import { queueRows, queueLabel, renderQueue, at as atZone } from "./queue.js"; // t-055: the Queue view (read only)
 import { loadReviews, reviewRows, reviewsOf, reviewMatcher, renderReviews, reviewLine, runReviews, firstLine, REVIEWS_BUSY } from "./reviews.js"; // the Reviews section
@@ -59,7 +59,9 @@ const BG = Object.freeze({ background: true });
 // the session log, the cost records and other spaces' folders reload nothing; the root itself: everything).
 const SHOWN_PATH = /^(agent\.json|launcher\.json|ledger\.json|ledger-archive\.json|schedule\.json|pass-request\.json|rules\.json|queue\.json|decisions(\/[^/]+)?|evidence(\/[^/]+(\/(?!build\.log$)[^/]+)?)?|costs\/summary\.json)$/;
 // A part of loadSpace's result that did not answer (its `unknown`), and the fields it fills.
-const PARTS = { ledger: ["ledger"], profile: ["profile", "profileDir"], schedule: ["schedule"], request: ["request"], archive: ["archive"] };
+const PARTS = { ledger: ["ledger"], profile: ["profile", "profileDir"], schedule: ["schedule"], request: ["request"], archive: ["archive", "archiveOmitted"] };
+// A card file the watch can read alone: a card name (not starting with ".") right under decisions/.
+const CARD_FILE = /^(?!\.)[A-Za-z0-9_.-]+\.json$/;
 const NOTE = "Note for the Project Agent (optional)";
 // t-046: the Other row every card has, and the hints under Submit while it is picked (the field is the answer then).
 const OTHER_DETAIL = "Your own answer, in your words. The Project Agent acts on it as written; no tool's action runs on it.";
@@ -192,6 +194,7 @@ export default class ProjectAgent extends View {
     this.hidden = {}; // space id -> { at, busy, seq }: the hidden panel's last count and ledger read
     this.wrote = {}; // space id -> the seq (start order) of the last read, full load or hidden, whose data went to its shared keys; an older one writes none
     this.again = {}; // space id -> a reload came while its load was in flight: one more when it ends (if the space is still shown)
+    this.patched = {}; // space id -> Map(card path -> { seq, entry | null }): cards the watch read alone; a load older than the read keeps them
     this.profiles = {}; // space id -> { at, busy, done, profile }: its profile, read once per session (a full load's counts)
     this.asleep = false; // not on screen: only the open-card count is read
     this.view = null; // "decisions" | "tasks" | "queue" | "rules" | "costs"; null: decisions when any is open
@@ -298,7 +301,9 @@ export default class ProjectAgent extends View {
           continue;
         }
         backoff = QUIET_MS;
-        if (this.watched(paths)) this.reload(cx, BG);
+        const cards = this.cardPaths(paths);
+        if (cards.length) this.patchCards(cx, cards);
+        if (this.watched(cards.length ? paths.filter((p) => !cards.includes(p)) : paths)) this.reload(cx, BG);
       }
     }, { what: "the folder watch", background: false });
   }
@@ -314,6 +319,55 @@ export default class ProjectAgent extends View {
     if (!space || space.machine) return false;
     const dir = `${root}/${localId(space.id)}`;
     return paths.some((p) => { const x = trim(p); return x === dir || (x.startsWith(`${dir}/`) && SHOWN_PATH.test(x.slice(dir.length + 1))); });
+  }
+
+  // The card files a watch batch names in the shown local space, while its cards are known and it is on screen: each
+  // is read alone (patchCards), with no load. Any other path (deeper, ".", "..", another space) is not one.
+  cardPaths(paths) {
+    const space = spaces().find((s) => s.active);
+    if (!Array.isArray(paths) || !space || space.machine || this.space !== space.id || this.cardsFor !== space.id || !onScreen()) return [];
+    const dir = `${paHome(null)}/spaces/${localId(space.id)}/decisions/`;
+    return [...new Set(paths.filter((p) => typeof p === "string" && p.startsWith(dir) && CARD_FILE.test(p.slice(dir.length))))];
+  }
+
+  // Reads each card file alone (no process) and patches the shown list: replaced, added, or removed when it is gone.
+  // A read that is busy, gives up or fails starts a background load instead, so the change is never lost.
+  patchCards(cx, paths) {
+    const space = spaces().find((s) => s.active), seq = ++this.seq;
+    const ok = this.host.spawn(cx, async (cx) => {
+      const rcx = this.host.ctx(cx, { origin: "watch" });
+      const got = await Promise.all(paths.map((p) => readCard(space, p, rcx).catch(() => TIMED_OUT)));
+      const patches = new Map(paths.map((p, i) => [p, got[i]]).filter(([, e]) => !gaveUp(e)));
+      if (patches.size) this.applyPatches(space, seq, patches, cx);
+      if (patches.size < paths.length) this.reload(cx, BG);
+    }, { what: "the card read" });
+    if (!ok) this.reload(cx, BG);
+  }
+
+  // The watch's card reads (seq: when they started) into the shown list and the kept entry, with the card side
+  // effects a commit has: marks, note fields, the open count, a push card's first check.
+  applyPatches(space, seq, patches, cx) {
+    const mine = (this.patched[space.id] ??= new Map());
+    for (const [p, entry] of patches) mine.set(p, { seq, entry });
+    const kept = this.cache.get(space.id), was = this.cards;
+    const shownHere = this.space === space.id && this.cardsFor === space.id;
+    if (shownHere) this.cards = mergeCards(this.cards, patches);
+    if (kept && !kept.cardsUnknown) kept.cards = shownHere && kept.cards === was ? this.cards : mergeCards(kept.cards, patches);
+    if (!shownHere) return;
+    const read = [...patches.values()].filter(Boolean);
+    this.resolveMarks(space, seq, read, new Set(patches.keys()));
+    for (const c of read) this.push.wantCheck(space, c, cx);
+    this.shareOpen(space, this.syncNotes(space, this.cards, true));
+    cx.notify();
+  }
+
+  // `cards` (a load's list, token: its load) with the watch's card reads that started after that load did.
+  withPatches(space, token, cards) {
+    const mine = this.patched[space.id];
+    if (!mine?.size) return cards;
+    const newer = new Map();
+    for (const [p, x] of mine) { if (x.seq > token) newer.set(p, x.entry); else mine.delete(p); }
+    return newer.size ? mergeCards(cards, newer) : cards;
   }
 
   // A background reload that waited for its space's 2 s window (COALESCE): from the 1 s timer, once the window ended.
@@ -478,7 +532,7 @@ export default class ProjectAgent extends View {
     const started = this.host.spawn(cx, async (cx) => {
       const rcx = this.host.ctx(cx, { origin: "load", background, wait: !background, progress: () => { load.at = Date.now(); } }); // the store's reads move `at`
       const cardsOut = {}; // cardsOut.busy: the card read was skipped (a call of its kind still pending): no "did not answer" line
-      let data, cards = [], rules = null, missed = []; // missed: the parts that did not answer (shown from the last known value, written nowhere)
+      let data, cards = [], rules = null, missed = [], early = null; // missed: the parts that did not answer (shown from the last known value, written nowhere); early: the cards committed before the rest
       const kept = this.cache.get(space.id);
       const shownNow = () => (this.space === space.id && this.data?.agent ? this.data : null); // what is shown for this space, if it is
       const lastKnown = (part) => [kept?.data, shownNow()].find((d) => d?.agent && !(d.unknown ?? []).includes(part)) ?? null;
@@ -503,7 +557,12 @@ export default class ProjectAgent extends View {
           const known = [...(kept && !kept.cardsUnknown ? kept.cards : []), ...(this.space === space.id && this.cardsFor === space.id ? this.cards : [])];
           let evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings, reviews;
           [cards, rules, evidence, stale, code, queue, waiting, startOrder, context, taskOrder, settings, reviews] = await Promise.all([
-            loadDecisions(space, { cx: rcx, live: current, known, out: cardsOut }),
+            loadDecisions(space, { cx: rcx, live: current, known, out: cardsOut }).then((c) => {
+              if (current() && shown() && onScreen() && this.space === space.id && this.data?.agent && token >= (this.committed[space.id] ?? 0)) {
+                early = this.commitCards(space, token, data, c, Boolean(cardsOut.busy), cx);
+              }
+              return c;
+            }),
             cap(loadRules(space, rcx), () => kept?.rules ?? (this.space === space.id && this.cardsFor === space.id ? this.rules.data : null) ?? null), // null: the Rules view says Loading…
             cap(evidenceTasks(space, rcx), () => kept?.data?.evidence ?? shownNow()?.evidence), // undefined: unknown
             cap(staleInstructions(space, data.agent.profile, rcx), () => kept?.data?.stale ?? shownNow()?.stale ?? []),
@@ -529,7 +588,7 @@ export default class ProjectAgent extends View {
       const refused = this.host.refusalSince(at0);
       if (refused) data.errors = [...(data.errors ?? []).filter((e) => !/^Too many calls waiting/.test(e)), refusalLine(refused, this.space === space.id ? this.dataAt : null)];
       // Given up with its card fallback skipped (no result), or a newer load of this space has committed.
-      if (!((cards === null && !wasCurrent) || token < (this.committed[space.id] ?? 0))) this.commit(space, token, data, cards, rules, cx, missed, Boolean(cardsOut.busy));
+      if (!((cards === null && !wasCurrent) || token < (this.committed[space.id] ?? 0))) this.commit(space, token, data, cards, rules, cx, missed, Boolean(cardsOut.busy), early);
       if (wasCurrent && this.again[space.id]) { delete this.again[space.id]; if (shown()) this.reload(cx); }
     }, { what: "the panel's load", background });
     if (!started) { if (current()) delete this.loads[space.id]; this.showRefusal(space, cx); }
@@ -587,6 +646,32 @@ export default class ProjectAgent extends View {
     setShared("project-agent.costsShown", { ...(shared("project-agent.costsShown") ?? {}), [space.id]: now });
   }
 
+  // A load's cards as commit() takes them: a list that did not answer is the last known (else unknown), its line added
+  // to data.errors unless quiet; a listed one with the watch's newer card reads (withPatches).
+  loadCards(space, token, data, cards, quiet) {
+    const kept = this.cache.get(space.id), same = this.space === space.id, listed = cards !== null;
+    if (listed) return { cards: this.withPatches(space, token, cards), cardsUnknown: false, listed };
+    const src = kept && !kept.cardsUnknown ? kept.cards : same && this.cardsFor === space.id ? this.cards : null;
+    if (!quiet) data.errors = [...(data.errors ?? []), src ? "decision cards: did not answer; the last known are shown" : "decision cards: did not answer"]; // quiet: skipped (BUSY), t-053
+    return src ? { cards: src, cardsUnknown: false, listed } : { cards: [], cardsUnknown: true, listed };
+  }
+
+  // The cards of the shown load, committed as soon as they are read: what commit() does for them. The end of the
+  // load commits the rest and does not do this again.
+  commitCards(space, token, data, cards, quiet, cx) {
+    const before = data.errors;
+    const r = this.loadCards(space, token, data, cards, quiet);
+    if (data.errors !== before) this.data = { ...this.data, errors: [...(this.data.errors ?? []), data.errors.at(-1)] };
+    this.committed[space.id] = token;
+    this.cards = r.cards; this.cardsFor = r.cardsUnknown ? null : space.id;
+    if (r.listed) this.resolveMarks(space, token, r.cards);
+    for (const c of r.cards) this.push.wantCheck(space, c, cx);
+    const open = this.syncNotes(space, r.cards, r.listed);
+    if (r.listed && token > (this.wrote[space.id] ?? 0)) this.shareOpen(space, open);
+    cx.notify();
+    return r;
+  }
+
   // A finished load of `space` (newest so far). Branches:
   // - nothing answered (agent.json timed out, or a first-round read threw): if shown, what is kept or
   //   shown for the space stays, with the error ("did not answer" with neither); nothing is kept,
@@ -598,7 +683,7 @@ export default class ProjectAgent extends View {
   //   cards that did not answer write no count and leave the kept cards as they were;
   // - not shown: only kept (for the way back); nothing drawn or written;
   // - shown: drawn, kept, and the shared keys written unless a newer read of the space wrote them.
-  commit(space, token, data, cards, rules, cx, missed = [], quiet = false) {
+  commit(space, token, data, cards, rules, cx, missed = [], quiet = false, early = null) {
     const kept = this.cache.get(space.id), same = this.space === space.id;
     const shown = spaces().find((s) => s.active)?.id === space.id;
     if (data.timedOut || data.failed) {
@@ -613,15 +698,12 @@ export default class ProjectAgent extends View {
       cx.notify();
       return;
     }
-    let cardsUnknown = false;
-    const listed = cards !== null;
-    if (!listed) {
-      const src = kept && !kept.cardsUnknown ? kept.cards : same && this.cardsFor === space.id ? this.cards : null;
-      if (src) cards = src; else { cards = []; cardsUnknown = true; }
-      if (!quiet) data.errors = [...(data.errors ?? []), src ? "decision cards: did not answer; the last known are shown" : "decision cards: did not answer"]; // quiet: skipped (BUSY), t-053
-    }
+    // early: the cards were committed when they were read; only the watch's reads since are added (no line again).
+    const r = early?.listed ? { ...early, cards: this.withPatches(space, token, early.cards) } : this.loadCards(space, token, data, cards, quiet || Boolean(early));
+    const { cardsUnknown, listed } = r;
+    cards = r.cards;
     this.committed[space.id] = token;
-    if (listed) this.resolveMarks(space, token, cards); // t-045
+    if (listed && !early) this.resolveMarks(space, token, cards); // t-045
     // The kept entry takes only what answered: a missed part keeps the kept entry's value, else is unknown there.
     const keptKnows = (part) => Boolean(kept?.data?.agent && !(kept.data.unknown ?? []).includes(part));
     const keptData = { ...data, unknown: [...(data.unknown ?? []), ...missed.filter((p) => !keptKnows(p) && !(data.unknown ?? []).includes(p))] };
@@ -631,10 +713,10 @@ export default class ProjectAgent extends View {
     if (rules) this.rules.data = rules;
     this.keep(space.id, { data: keptData, ...keptCards, rules: rules ?? this.rules.data, at: this.dataAt });
     if (data.agent && !keptData.unknown.includes("profile")) this.profiles[space.id] = { done: true, profile: data.profile ?? null }; // read once per session
-    for (const c of cards) this.push.wantCheck(space, c, cx); // an open push card's first check (push.js)
+    if (!early) for (const c of cards) this.push.wantCheck(space, c, cx); // an open push card's first check (push.js)
     if (this.view === "rules") this.rules.wantAllow(space, cx); // the Rules view's push allowlist, at most every 30 s
-    const open = listed ? this.syncNotes(space, cards, true) : null; // cards that did not answer write no count
-    if (!listed) this.syncNotes(space, cards, false);
+    const open = !listed ? null : early ? cards.filter((c) => c.card?.status === "open").length : this.syncNotes(space, cards, true); // cards that did not answer write no count
+    if (!listed && !early) this.syncNotes(space, cards, false);
     if (token > (this.wrote[space.id] ?? 0)) { this.wrote[space.id] = token; this.share(space, data.agent ? { ...data, unknown: [...(data.unknown ?? []), ...missed] } : { ...data, evidence: new Map() }, { open }); }
     cx.notify();
   }
@@ -656,10 +738,13 @@ export default class ProjectAgent extends View {
     const unknown = data.unknown ?? [];
     if (writeMains && !unknown.includes("profile")) this.shareMains(space, data.profile);
     if (!unknown.includes("ledger")) this.shareLedger(space, data);
-    if (open !== null) {
-      const counts = { ...(shared("project-agent.open") ?? {}) };
-      if ((counts[space.id] ?? 0) !== open) { if (open) counts[space.id] = open; else delete counts[space.id]; setShared("project-agent.open", counts); }
-    }
+    if (open !== null) this.shareOpen(space, open);
+  }
+
+  // The shared open-card count of a space, written only when it changed.
+  shareOpen(space, open) {
+    const counts = { ...(shared("project-agent.open") ?? {}) };
+    if ((counts[space.id] ?? 0) !== open) { if (open) counts[space.id] = open; else delete counts[space.id]; setShared("project-agent.open", counts); }
   }
 
   shareLedger(space, data) {
@@ -1059,7 +1144,8 @@ export default class ProjectAgent extends View {
   // From commit() of a load of `space` that listed its cards (token: the load's): each of this copy's marks there.
   // Only a read of the card file made by this load resolves a mark: a card whose read failed (its last known copy,
   // `fallback`, or left out and named in `cards.unread`) never does (t-045 round 2).
-  resolveMarks(space, token, cards) {
+  // only (a Set of paths): the cards read now are only those (the watch's); a mark on any other card stays as it is.
+  resolveMarks(space, token, cards, only = null) {
     // An unknown push result's shared mark (round 3): a read of the card made now that shows it no longer open ends it.
     for (const [k, x] of Object.entries(shared(ANSWERING) ?? {})) {
       if (x?.unknown !== true || !k.startsWith(noteKey(space.id, ""))) continue;
@@ -1068,7 +1154,7 @@ export default class ProjectAgent extends View {
     }
     for (const [k, m] of Object.entries(this.sent)) {
       if (!k.startsWith(noteKey(space.id, ""))) continue;
-      if (m.state === "saving") continue; // the write is in flight
+      if (m.state === "saving" || (only && !only.has(m.path))) continue; // the write is in flight, or this card was not read
       const entry = cards.find((c) => noteKey(space.id, c.id) === k);
       if (entry?.fallback || (!entry && m.path && cards.unread?.has(m.path))) continue; // not read now
       // Gone, not a card, read answered, or the text written: the file shows it now.
@@ -1894,7 +1980,7 @@ export default class ProjectAgent extends View {
             h_flex().id(`tasks-${s.state}`).h(24).px(4).gap(6).flex_none().items_center().cursor_pointer().text_size(11.5).text_color(t.dim).hover((x) => x.text_color(t.foreground))
               .on_click((_e, cx) => { folded ? this.folded.delete(s.state) : this.folded.add(s.state); cx.notify(); })
               .child(div().child(folded ? "▸" : "▾")).child(div().font_semibold().child(String(s.state ?? "no state").replace(/-/g, " ")))
-              .child(div().child(capped ? finishedCounts(FINISHED_SHOWN, s.items.length - FINISHED_SHOWN) : String(count))), // t-157
+              .child(div().child(`${capped ? finishedCounts(FINISHED_SHOWN, s.items.length - FINISHED_SHOWN) : String(count)}${s.state === "done" && data.archiveOmitted > 0 ? ` · ${data.archiveOmitted} older archived not loaded` : ""}`)), // t-157
             ...(folded ? [] : items.flatMap((i) => {
               if (i === "archived") return archived;
               if (i.kind !== "fold") return [row(i)];

@@ -3149,7 +3149,7 @@ cases["P-costs-actions"] = async () => { // R12: across every click the only pa-
   const subs = [...new Set(costsExecs().map(([, a]) => (a[0] === "billed" ? `billed ${a[1]}` : a[0] === "report" ? `report ${a[1]}` : a[0])))].sort();
   const allowed = ["billed compare", "billed disable", "collect", "reconstruct", "report --account-wide"];
   check(subs.every((x) => allowed.includes(x)) && subs.includes("collect") && subs.includes("billed disable"), `only ${allowed} (got ${JSON.stringify(subs)})`);
-  check(!(g.__writes ?? []).length && !g.__execs.some(([c, a]) => c === "python3" && a[0] === "-c"), `nothing written (got ${JSON.stringify(g.__writes)})`);
+  check(!(g.__writes ?? []).length && !g.__execs.some(([c, a]) => c === "python3" && a[0] === "-c" && a.length === 5), `nothing written (got ${JSON.stringify(g.__writes)})`);
   check(!g.__costsUnexpected.length, `no unanswered pa-costs call (got ${JSON.stringify(g.__costsUnexpected)})`);
   // The collect's zone (t-036) is the one value besides them: a checked offset table and zone name.
   const zoneValue = (a, i) => (a[i - 1] === "--zone-offsets" && /^\d+:-?\d+(,\d+:-?\d+)*$/.test(a[i])) || (a[i - 1] === "--zone-name" && /^[A-Za-z0-9_+\-/:.]{1,64}$/.test(a[i])) || (a[i - 1] === "--zone-from" && /^\d{1,12}$/.test(a[i]));
@@ -4953,9 +4953,9 @@ cases["P45-old-read-after-write"] = async () => { // W2: a refresh that read the
   await click(v, "view-decisions");
   let releaseRead; const heldRead = new Promise((r) => { releaseRead = r; });
   g.__execFn = (command, args) => {
-    if (stubs.execKind(command, args) !== "batch" || !String(args[3]).includes(`/${S}/`)) return undefined;
+    if (stubs.execKind(command, args) !== "batch" || !String(args[2]).includes(`/${S}/`)) return undefined;
     const old = g.__files[R1];
-    return heldRead.then(() => ({ code: 0, stdout: `d-01.json\0${old}\0`, stderr: "" }));
+    return heldRead.then(() => ({ code: 0, stdout: `d-01.json\0${stubs.fileKey(old)}\0+${old}\0`, stderr: "" }));
   };
   advance(11000); v.reload(cx); await settle(); // the 10 s refresh: its card read holds the open copy
   await click(v, "opt-d-01-0"); await click(v, "submit-d-01"); await settle();
@@ -4965,8 +4965,8 @@ cases["P45-old-read-after-write"] = async () => { // W2: a refresh that read the
   locked(v, "d-01", "Yes", "the old read landed");
   // Another old read, from the timer, while the mark is not yet resolved.
   let releaseRead2; const heldRead2 = new Promise((r) => { releaseRead2 = r; });
-  g.__execFn = (command, args) => (stubs.execKind(command, args) === "batch" && String(args[3]).includes(`/${S}/`)
-    ? heldRead2.then(() => ({ code: 0, stdout: `d-01.json\0${openCard("d-01")}\0`, stderr: "" })) : undefined);
+  g.__execFn = (command, args) => (stubs.execKind(command, args) === "batch" && String(args[2]).includes(`/${S}/`)
+    ? heldRead2.then(() => ({ code: 0, stdout: `d-01.json\0${stubs.fileKey(openCard("d-01"))}\0+${openCard("d-01")}\0`, stderr: "" })) : undefined);
   await fire(10000);
   locked(v, "d-01", "Yes", "timer refresh in flight");
   // A space switch away and back: the kept copy of sp1 (read open) is shown at once.
@@ -6032,9 +6032,13 @@ cases["P53-watch-filter"] = async () => { // AC4.1: watch batches the panel does
   await batches([`${DIR}/heartbeat`, `${DIR}/evidence/t-1/build.log`, `${DIR}/keeper.lock`, `${DIR}/session.log`, `${DIR}/costs/sessions.jsonl`, `/home/u/.config/herdr-pa/spaces/sp9/agent.json`]);
   check(loadsLocal() === before, `heartbeat and log batches start no load (got ${loadsLocal() - before})`);
   const mid = loadsLocal();
-  await batches([`${DIR}/decisions/d-1.json`]);
+  await batches([`${DIR}/ledger.json`]);
   advance(3000); fireOnly1s(); await settle();
-  check(loadsLocal() - mid >= 1 && loadsLocal() - mid <= 6, `100 card batches in 10 s: 1 to 6 loads (got ${loadsLocal() - mid})`);
+  check(loadsLocal() - mid >= 1 && loadsLocal() - mid <= 6, `100 ledger batches in 10 s: 1 to 6 loads (got ${loadsLocal() - mid})`);
+  const cardOnly = loadsLocal();
+  await batches([`${DIR}/decisions/d-001.json`]);
+  advance(3000); fireOnly1s(); await settle();
+  check(loadsLocal() === cardOnly, `100 card-only batches start no load: each card is read alone (got ${loadsLocal() - cardOnly})`);
   const end = loadsLocal();
   g.__watchers.shift()?.resolve([`/home/u/.config/herdr-pa/spaces`]); await turn(2); advance(3000); fireOnly1s(); await settle();
   check(loadsLocal() > end, "a batch naming the watched root reloads");
@@ -8481,7 +8485,7 @@ cases["P211-archived-in-done"] = async () => { // archived tasks show in Done an
   check(!text.includes("Old copy of three"), `the live copy wins (got ${text})`);
   const done = text.indexOf("▾ | done | 1 |");
   check(done >= 0 && text.indexOf("Archived nine") > done, `in Done (got ${text})`);
-  check(g.__issued.some((x) => x.kind === "read" && String(x.path).endsWith("/ledger-archive.json")), "the archive is read");
+  check(g.__issued.some((x) => x.kind === "archive" && String(x.path).endsWith("/ledger-archive.json")), "the archive is read");
   ({ v } = await orderWorld({ tasks, archive: "{nope", unfold: ["done"] })); await settle();
   text = look(v).text;
   check(text.includes("waits for t-9, t-3 (after)") && !text.includes("Archived nine"), `a broken archive is no archive (got ${text})`);
@@ -9959,6 +9963,156 @@ cases["P-reconnect-lease"] = async () => {
   g.__shared["project-agent.timer"] = { id: "K", at: g.__now };
   advance(10000); await fire(10000);
   check(JSON.stringify(seen) === JSON.stringify(["idle"]) && lsCalls() === 1, `idle again once the lease is elsewhere (got ${JSON.stringify(seen)}, ${lsCalls()} reads)`);
+};
+
+// ---- the panel shows a change fast: the watch reads a card alone, the cards commit first ----
+const watchBatch = async (paths) => { const w = g.__watchers.shift(); check(Boolean(w), "a watch is waiting"); w.resolve(paths); await settle(); await settle(); };
+const fire1s = () => { for (const tm of g.__timers.filter((x) => x.ms === 1000)) tm.fn(cx); };
+const afterWindow = async () => { advance(2500); fire1s(); await settle(); await settle(); };
+const openCardText = (id, question = `Q ${id}?`) => JSON.stringify({ id, status: "open", question, options: [{ label: "Yes" }, { label: "No" }], created: "2026-12-01T10:00:00Z" });
+const textCount = (text, part) => text.split(part).length - 1;
+
+cases["P249-watch-card"] = async () => { // R3 R11 (M1, T1's path): 600 cards; a batch naming a new card draws it after one readTextFile, 0 exec, no load
+  world(); localCards(600, { open: 2 }); g.__watchers = [];
+  const v = await mount(); await settle();
+  check(v.cards.length === 200 && v.cards.omitted === 400, `600 cards listed, capped (got ${v.cards.length}, omitted ${v.cards.omitted})`);
+  const at = g.__issued.length, loads = loadsLocal(), n0 = g.__notifies ?? 0;
+  const P = `${DIR}/decisions/d-601.json`;
+  g.__files[`:${P}`] = openCardText("d-601"); g.__ls[`:${DIR}/decisions`].push("d-601.json");
+  await watchBatch([P]);
+  const since = g.__issued.slice(at);
+  check(since.length === 1 && since[0].kind === "read" && since[0].path === P, `one readTextFile, no exec (got ${JSON.stringify(since.map((x) => [x.kind, x.path]))})`);
+  check(loadsLocal() === loads, "no full load");
+  check(look(v).text.includes("Q d-601?") && (g.__notifies ?? 0) > n0, "drawn, and a redraw asked for");
+  check(v.cards.length === 200 && v.cards.omitted === 401, `re-capped, the omitted count carried over (got ${v.cards.length}, ${v.cards.omitted})`);
+  check(g.__shared["project-agent.open"]?.[S] === 3, `the open count (got ${JSON.stringify(g.__shared["project-agent.open"])})`);
+  check(v.cache.get(S)?.cards.some((c) => c.id === "d-601"), "the kept entry has it");
+  await afterWindow();
+  check(loadsLocal() === loads, "and no load after the window");
+};
+
+cases["P249-watch-mixed"] = async () => { // R3: a batch with a card and another shown path still reloads; the card is read at once
+  world(); localCards(3, { open: 1 }); g.__watchers = [];
+  const v = await mount(); await settle();
+  const P = `${DIR}/decisions/d-004.json`, loads = loadsLocal();
+  g.__files[`:${P}`] = openCardText("d-004"); g.__ls[`:${DIR}/decisions`].push("d-004.json");
+  await watchBatch([P, `${DIR}/ledger.json`]);
+  check(look(v).text.includes("Q d-004?"), "the card drawn before the load");
+  await afterWindow();
+  check(loadsLocal() === loads + 1, `one background load (got ${loadsLocal() - loads})`);
+};
+
+cases["P249-watch-fallback"] = async () => { // R3 H4: a read that fails, is busy or gives up falls back to a background full load
+  world(); localCards(3, { open: 1 }); g.__watchers = [];
+  const v = await mount(); await settle();
+  const P = `${DIR}/decisions/d-002.json`;
+  let loads = loadsLocal();
+  g.__fail = [`:${P}`];
+  await watchBatch([P]); await afterWindow();
+  check(loadsLocal() === loads + 1, `a failed read (over 1 MiB, say): a background load (got ${loadsLocal() - loads})`);
+  g.__fail = []; g.__hang = [`:${P}`];
+  loads = loadsLocal();
+  await watchBatch([P]); await watchBatch([P]); await afterWindow();
+  check(loadsLocal() === loads + 1, `a read still pending (BUSY): a background load (got ${loadsLocal() - loads})`);
+  loads = loadsLocal();
+  advance(11000); await settle(); await settle(); await afterWindow();
+  check(loadsLocal() === loads + 1, `the hung read given up: a background load (got ${loadsLocal() - loads})`);
+  g.__hang = [];
+  check(Boolean(v.cards.length), "the cards stay");
+};
+
+cases["P249-watch-odd"] = async () => { // H6: odd paths never take the card read; each goes through watched() as today; -x.json does
+  world(); localCards(3, { open: 1 }); g.__watchers = [];
+  const v = await mount(); await settle(); await afterWindow();
+  const odd = [`${DIR}/decisions/sub/x.json`, `${DIR}/decisions/../ledger.json`, `${DIR}/decisions/./x.json`, `/home/u/.config/herdr-pa/spaces/sp9/decisions/x.json`,
+    `${DIR}/decisions`, `${DIR}/decisions/x.json/`, "decisions/x.json", `${DIR}/decisions/.x.json`, `${DIR}/decisions/a b.json`, `${DIR}/decisions/x.txt`, `${DIR}/decisions/x.json\n`];
+  for (const p of odd) {
+    const at = g.__issued.length, loads = loadsLocal(), want = v.watched([p]);
+    await watchBatch([p]); await afterWindow();
+    check(!g.__issued.slice(at).some((x) => x.kind === "read" && x.path === p), `${JSON.stringify(p)}: not read alone`);
+    check(loadsLocal() - loads === (want ? 1 : 0), `${JSON.stringify(p)}: ${want ? "reloads" : "ignored"}, as today (got ${loadsLocal() - loads} loads)`);
+  }
+  const D = `${DIR}/decisions/-x.json`, at = g.__issued.length, loads = loadsLocal();
+  g.__files[`:${D}`] = JSON.stringify({ id: "-x", status: "open", kind: "push", push: {}, question: "Push -x?", options: [{ label: "Push" }], created: "2026-12-01T10:00:00Z" });
+  await watchBatch([D]);
+  check(g.__issued.slice(at).some((x) => x.kind === "read" && x.path === D) && loadsLocal() === loads, "-x.json: read alone, by path, no load");
+  check(v.cards.find((c) => c.path === D)?.dash === true, "a push card named like an option keeps its dash flag");
+};
+
+cases["P249-watch-delete-rename"] = async () => { // H2 H3: a deleted card goes (its note field released); a rename removes one name and adds the other
+  world(); localCards(3, { open: 3 }); g.__watchers = [];
+  const v = await mount(); await settle();
+  check(look(v).text.includes("Q d-002?") && Object.keys(v.notes).length === 3, `3 open cards, 3 note fields (got ${Object.keys(v.notes)})`);
+  delete g.__files[`:${DIR}/decisions/d-002.json`];
+  await watchBatch([`${DIR}/decisions/d-002.json`]);
+  check(!look(v).text.includes("Q d-002?") && Object.keys(v.notes).length === 2, `gone, its field released (got ${Object.keys(v.notes)})`);
+  check(g.__shared["project-agent.open"]?.[S] === 2, "the open count");
+  const t3 = g.__files[`:${DIR}/decisions/d-003.json`];
+  delete g.__files[`:${DIR}/decisions/d-003.json`]; g.__files[`:${DIR}/decisions/d-009.json`] = t3;
+  await watchBatch([`${DIR}/decisions/d-003.json`, `${DIR}/decisions/d-009.json`]);
+  check(v.cards.some((c) => c.path.endsWith("/d-009.json")) && !v.cards.some((c) => c.path.endsWith("/d-003.json")), `renamed (got ${v.cards.map((c) => c.path.split("/").pop())})`);
+};
+
+cases["P249-no-revert"] = async () => { // R3: a load that started before the card read cannot revert it (changed or removed)
+  world(); localCards(2, { open: 2 }); g.__watchers = [];
+  const v = await mount(); await settle();
+  const P1 = `${DIR}/decisions/d-001.json`, P2 = `${DIR}/decisions/d-002.json`, t1 = g.__files[`:${P1}`], t2 = g.__files[`:${P2}`];
+  const stale = `d-001.json\0${stubs.fileKey(t1)}\0+${t1}\0d-002.json\0${stubs.fileKey(t2)}\0+${t2}\0`;
+  g.__execHang = [":batch"];
+  v.reload(cx); await settle(); // a load whose card listing is held
+  check(Boolean(v.loads[S]), "the load is in flight");
+  g.__files[`:${P1}`] = t1.replace("Q d-001?", "Q new d-001?"); delete g.__files[`:${P2}`];
+  await watchBatch([P1, P2]);
+  check(look(v).text.includes("Q new d-001?") && !look(v).text.includes("Q d-002?"), "patched");
+  g.__batchFail = { "": { code: 0, stdout: stale } }; g.__execHang = [];
+  await settle(); await settle(); await settle();
+  check(!v.loads[S], "the load ended");
+  const text = look(v).text;
+  check(text.includes("Q new d-001?") && !text.includes("Q d-001?") && !text.includes("Q d-002?"), `the older load did not revert it (got ${text.slice(0, 400)})`);
+  check(v.cache.get(S).cards.length === 1, "nor the kept entry");
+  g.__batchFail = {};
+};
+
+cases["P249-early-cards"] = async () => { // R5: the cards are drawn when they are read, before the evidence listing answers; one "did not answer" line
+  world(); localCards(3, { open: 1 }); g.__execHang = [":evidence"];
+  const v = await mount(); await settle();
+  check(Boolean(v.loads[S]), "the load waits for the evidence listing");
+  check(look(v).text.includes("Q d-001?"), `the cards drawn meanwhile (got ${look(v).text.slice(0, 300)})`);
+  check(g.__shared["project-agent.open"]?.[S] === 1 && Object.keys(v.notes).length === 1, "the open count and the note field");
+  g.__execHang = []; await settle(); await settle();
+  check(!v.loads[S] && look(v).text.includes("Q d-001?"), "the rest commits; the cards stay");
+  world(); g.__batchFail = { "": { code: 1 } }; g.__execFail = [":ls"]; g.__execHang = [":evidence"];
+  const w = await mount(); await settle();
+  check(textCount(look(w).text, "decision cards: did not answer") === 1, `the line once while the load waits (got ${look(w).text.slice(0, 400)})`);
+  g.__execHang = []; await settle(); await settle();
+  check(!w.loads[S] && textCount(look(w).text, "decision cards: did not answer") === 1, `and once after (got ${look(w).text.slice(0, 400)})`);
+};
+
+cases["P249-r2-early-throws"] = async () => { // R5: an error in the early card commit is shown, never swallowed
+  world(); localCards(3, { open: 1 });
+  const v = await mount(); await settle();
+  v.commitCards = () => { throw new Error("early commit broke"); };
+  v.reload(cx); await settle(); await settle();
+  check(!v.loads[S] && look(v).text.includes("early commit broke"), `the error is shown (got ${look(v).text.slice(0, 400)})`);
+};
+
+cases["P249-steady-execs"] = async () => { // R11 T3: a full load of a local space starts exactly 4 processes: the cards, the evidence, the archive, the stale check
+  world(); localCards(5, { open: 1 });
+  const v = await mount(); await settle();
+  const at = g.__issued.length;
+  v.reload(cx); await settle(); await settle();
+  const kinds = g.__issued.slice(at).filter((x) => x.on === null && x.kind !== "read").map((x) => x.kind).sort();
+  check(JSON.stringify(kinds) === '["archive","batch","evidence","stale"]', `one of each (got ${JSON.stringify(kinds)})`);
+};
+
+cases["P249-archive-line"] = async () => { // R10: the Tasks view's done heading says how many older archived tasks were not loaded
+  const doc = JSON.stringify({ version: 1, tasks: [{ id: "t-9", title: "Nine", state: "done", updated: "2026-12-01T00:00:00Z" }] });
+  for (const [n, want] of [[7, true], [0, false]]) {
+    world(); g.__execOut = { ":archive": { stdout: `ok 1:2:3:4:5 ${n}\n${doc}` } };
+    const v = await mount(); await settle(); await click(v, "view-tasks"); await settle();
+    const text = look(v).text;
+    check(/\| done \| 1( ·|$| \|)/.test(text) && text.includes("· 7 older archived not loaded") === want, `${n} left out: ${want ? "said" : "nothing"} (got ${text.slice(0, 400)})`);
+  }
 };
 
 // --list prints the names that would run and runs none. An unknown name or option exits 2.

@@ -242,16 +242,84 @@ export async function loadSpace(space, profileProp, cx) {
     }
     return name ? readJson(`${root}/profiles/${name}/profile.json`, on, cx) : { value: null };
   };
-  const [ledger, profile, schedule, request, archive] = await Promise.all([readJson(`${dir}/ledger.json`, on, cx), profileRead(), readJson(`${dir}/schedule.json`, on, cx), readJson(`${dir}/pass-request.json`, on, cx), readJson(`${dir}/ledger-archive.json`, on, cx)]);
+  const [ledger, profile, schedule, request, archive] = await Promise.all([readJson(`${dir}/ledger.json`, on, cx), profileRead(), readJson(`${dir}/schedule.json`, on, cx), readJson(`${dir}/pass-request.json`, on, cx), loadArchive(space, cx)]);
   if (ledger.error) errors.push(`ledger.json: ${ledger.error}`);
   if (schedule.error) errors.push(`schedule.json: ${schedule.error}`);
   if (profile.error) errors.push(`profile ${name}: ${profile.error}`);
   if (nameUnknown === "timed out") errors.push("config.json: timed out");
   const unanswered = (r) => Boolean(r.timedOut || r.error);
   const unknown = [["ledger", unanswered(ledger)], ["profile", Boolean(nameUnknown) || unanswered(profile)], ["schedule", unanswered(schedule)], ["request", unanswered(request)], ["archive", Boolean(archive.timedOut)]].filter(([, u]) => u).map(([part]) => part);
-  // ledger-archive.json (pa-ledger archive): its tasks; missing or not an object with a tasks list reads as none
-  const archived = Array.isArray(archive.value?.tasks) ? archive.value.tasks : [];
-  return { agent: agent.value, ledger: ledger.value, profile: profile.value, schedule: schedule.value, request: request.value, archive: archived, profileDir: `${root}/profiles/${name}`, errors, dir, unknown };
+  return { agent: agent.value, ledger: ledger.value, profile: profile.value, schedule: schedule.value, request: request.value, archive: archive.tasks ?? [], archiveOmitted: archive.omitted ?? 0, profileDir: `${root}/profiles/${name}`, errors, dir, unknown };
+}
+
+// ledger-archive.json (pa-ledger archive), read by one process on the space's machine (it may be past readTextFile's
+// 1 MiB): argv is <path> <known key> (a missing <known key> is taken as empty). It prints "none" (no file), "same" (the
+// key is <known key>), "invalid <key>" (not UTF-8 JSON), or "ok <key> <left out>" and the JSON, compact. Printed past
+// LIMIT bytes (exec's output cap is 8 MiB), it keeps the newest tasks by updated, then created, that fit, in the file's
+// order, and says how many it left out.
+export const ARCHIVE_SCRIPT = `# pa-archive
+import json, os, sys
+path, known = sys.argv[1], (sys.argv + [""])[2]
+LIMIT = 4 * 1024 * 1024
+out = sys.stdout.buffer
+try:
+    f = open(path, "rb")
+except FileNotFoundError:
+    out.write(b"none\\n")
+    sys.exit(0)
+with f:
+    st = os.fstat(f.fileno())
+    key = "%d:%d:%d:%d:%d" % (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    if key == known:
+        out.write(b"same\\n")
+        sys.exit(0)
+    data = f.read()
+try:
+    value = json.loads(data.decode("utf-8"))
+except ValueError:
+    out.write(("invalid %s\\n" % key).encode())
+    sys.exit(0)
+def enc(v):
+    try:
+        return json.dumps(v, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(v, separators=(",", ":")).encode("utf-8")
+body, omitted = enc(value), 0
+if len(body) > LIMIT:
+    tasks = value.get("tasks") if isinstance(value, dict) else None
+    if not isinstance(tasks, list):
+        value, tasks = {}, []
+    stamp = lambda t: (str(t.get("updated") or ""), str(t.get("created") or "")) if isinstance(t, dict) else ("", "")
+    room, keep = LIMIT - len(enc(dict(value, tasks=[]))), set()
+    for i in sorted(range(len(tasks)), key=lambda i: stamp(tasks[i]), reverse=True):
+        size = len(enc(tasks[i])) + 1
+        if size > room:
+            break
+        room -= size
+        keep.add(i)
+    omitted = len(tasks) - len(keep)
+    body = enc(dict(value, tasks=[t for i, t in enumerate(tasks) if i in keep]))
+out.write(("ok %s %d\\n" % (key, omitted)).encode() + body)
+`;
+// `<machine>:<path>` -> { key, tasks, omitted }: the archive as last read, parsed once per key.
+const archiveCache = new Map();
+// { tasks, omitted } (no file or not JSON: no tasks), or { timedOut: true } when the run did not answer whole (the
+// caller shows the last known value).
+export async function loadArchive(space, cx) {
+  const on = space.machine ?? null, path = `${stateDir(space)}/ledger-archive.json`, at = `${on ?? ""}:${path}`, kept = archiveCache.get(at);
+  let r;
+  try { r = await capped(cx, () => run("python3", ["-c", ARCHIVE_SCRIPT, path, kept?.key ?? ""], { on, timeout: READ_LIMIT }), { key: `archive:${on ?? ""}:${path}`, what: "the ledger-archive.json read" }); } catch { r = null; }
+  if (!r || gaveUp(r) || r.code !== 0) return { timedOut: true };
+  const text = String(r.stdout), nl = text.indexOf("\n"), head = (nl < 0 ? text : text.slice(0, nl)).split(" ");
+  if (head.length === 1 && head[0] === "none") { archiveCache.delete(at); return { tasks: [], omitted: 0 }; }
+  if (head.length === 1 && head[0] === "same" && kept) return kept;
+  if (head.length === 2 && head[0] === "invalid" && FILE_KEY.test(head[1])) { const e = { key: head[1], tasks: [], omitted: 0 }; archiveCache.set(at, e); return e; }
+  if (head.length !== 3 || head[0] !== "ok" || !FILE_KEY.test(head[1]) || !/^\d+$/.test(head[2])) return { timedOut: true };
+  let value;
+  try { value = JSON.parse(text.slice(nl + 1)); } catch { return { timedOut: true }; }
+  const e = { key: head[1], tasks: Array.isArray(value?.tasks) ? value.tasks : [], omitted: Number(head[2]) };
+  archiveCache.set(at, e);
+  return e;
 }
 
 // Fills "{a.b}" from the task. Returns null when a field is missing or unsafe: a value
@@ -561,14 +629,48 @@ export function taskLinks(profile, task) {
 
 // Each task's evidence files that are not empty, newest first: Map(task id -> [file names]).
 // A task without such a file is not in the map.
+// One process on the space's machine, the folder its one argv word. A task is a folder (symlinks followed) not starting
+// with "."; its files are its entries not starting with ".", regular files after following symlinks and not empty,
+// newest first by their own mtime (as ls -t: a symlink by its own), ties by name. A name holding a tab or newline is
+// left out (the line format cannot hold it); a folder that cannot be read is skipped; no folder prints nothing.
+// As today's `read -r`, a name's leading and trailing spaces are dropped: that trimmed name is tested and printed.
+export const EVIDENCE_SCRIPT = `# pa-evidence
+import os, stat, sys
+root = os.fsencode(sys.argv[1])
+try:
+    tasks = sorted(os.listdir(root))
+except OSError:
+    sys.exit(0)
+plain = lambda n: not n.startswith(b".") and b"\\t" not in n and b"\\n" not in n
+out = sys.stdout.buffer
+for t in tasks:
+    td = os.path.join(root, t)
+    if not plain(t) or not os.path.isdir(td):
+        continue
+    try:
+        names = os.listdir(td)
+    except OSError:
+        continue
+    files = []
+    for f in filter(plain, names):
+        g = f.strip(b" ")
+        try:
+            own, st = os.lstat(os.path.join(td, f)), os.stat(os.path.join(td, g))
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+            files.append((-own.st_mtime_ns, f, g))
+    for _, _, g in sorted(files):
+        out.write(t + b"\\t" + g + b"\\n")
+`;
 export async function evidenceTasks(space, cx) {
-  const script = 'cd "$1" 2>/dev/null || exit 0; for t in */; do [ -d "$t" ] || continue; ls -t "$t" 2>/dev/null | while read -r f; do [ -s "$t$f" ] && [ -f "$t$f" ] && printf "%s\\t%s\\n" "${t%/}" "$f"; done; done';
   const out = new Map();
   try {
-    const r = await capped(cx, () => run("sh", ["-c", script, "sh", `${stateDir(space)}/evidence`], { on: space.machine ?? null, timeout: 10000 }), { key: `evidence:${space.machine ?? ""}:${localId(space.id)}`, what: "the evidence listing" });
+    const r = await capped(cx, () => run("python3", ["-c", EVIDENCE_SCRIPT, `${stateDir(space)}/evidence`], { on: space.machine ?? null, timeout: 10000 }), { key: `evidence:${space.machine ?? ""}:${localId(space.id)}`, what: "the evidence listing" });
     if (gaveUp(r)) return r; // with a cx: the caller keeps the last known
+    if (r.code !== 0) return TIMED_OUT;
     for (const line of r.stdout.split("\n").filter(Boolean)) { const [task, file] = line.split("\t"); if (!out.has(task)) out.set(task, []); out.get(task).push(file); }
-  } catch {}
+  } catch { return TIMED_OUT; }
   return out;
 }
 
@@ -592,12 +694,13 @@ const CARD_NAME = /^[A-Za-z0-9_.-]+\.json$/;
 // answered and withdrawn cards are dropped, the oldest first, and the list's `omitted` says how many.
 export const MAX_CARDS = 200;
 const closed = (c) => Boolean(c.card) && (c.card.status === "answered" || c.card.status === "withdrawn");
-// parseCards' list (open first, newest first) capped as above. The order is kept.
+// parseCards' list (open first, newest first) capped as above. The order is kept; `left` holds the entries left out.
 export function capCards(list) {
   const room = Math.max(0, MAX_CARDS - list.filter((c) => !closed(c)).length);
   let seen = 0, omitted = 0;
-  const out = list.filter((c) => { if (!closed(c)) return true; if (seen++ < room) return true; omitted += 1; return false; });
-  out.omitted = omitted;
+  const left = [];
+  const out = list.filter((c) => { if (!closed(c)) return true; if (seen++ < room) return true; omitted += 1; left.push(c); return false; });
+  out.omitted = omitted; out.left = left;
   return out;
 }
 
@@ -620,16 +723,70 @@ export function parseCards(files) {
   return cards.sort((a, b) => Number(b.card?.status === "open") - Number(a.card?.status === "open") || when(b).localeCompare(when(a)) || b.id.localeCompare(a.id));
 }
 
-// Every card in one call on the space's machine: for each *.json the name filter takes, in byte
-// order, "name\0text\0". The folder goes in as $1, never into the script. Exit 3: no folder.
-const CARDS_SCRIPT = 'export LC_ALL=C; cd "$1" 2>/dev/null || exit 3; for f in *.json; do case "$f" in *[!A-Za-z0-9_.-]*) continue ;; esac; [ -f "$f" ] || continue; printf "%s\\0" "$f"; cat -- "$f" 2>/dev/null; printf "\\0"; done';
+// A file's key on its machine: dev:ino:mtime_ns:ctime_ns:size (symlinks followed). ctime is in it because no user
+// command can set it back: a rewrite of the same size with its old mtime restored still changes the key.
+const FILE_KEY = /^\d+:\d+:\d+:\d+:\d+$/;
+// Every card in one process on the space's machine: argv is <dir> <known>, never spliced into the script. <known> is
+// "name:key" lines (a missing word is taken as empty). For each name the card filter takes (not starting with "."), in
+// byte order, that is a regular file after following symlinks: "name\0key\0=\0" when <known> has that key, else
+// "name\0key\0+text\0". A file gone before its stat is left out (as `[ -f ]`); one that then cannot be opened or read
+// is listed with an empty text (an error entry, as cat's failure gave). Exit 3: no folder. A text holding a NUL ends
+// the run (exit 4): the caller's fallback reads it.
+export const CARDS_SCRIPT = `# pa-cards
+import os, re, stat, sys
+d, known = os.fsencode(sys.argv[1]), (sys.argv + [""])[2]
+seen = {}
+for line in known.split("\\n"):
+    name, _, key = line.partition(":")
+    if key:
+        seen[name] = key
+try:
+    names = sorted(os.listdir(d))
+except OSError:
+    sys.exit(3)
+card = re.compile(rb"[A-Za-z0-9_.-]+\\.json")
+key_of = lambda st: ("%d:%d:%d:%d:%d" % (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)).encode()
+out = sys.stdout.buffer
+for n in names:
+    if n.startswith(b".") or not card.fullmatch(n):
+        continue
+    p = os.path.join(d, n)
+    try:
+        st = os.stat(p)
+    except OSError:
+        continue
+    if not stat.S_ISREG(st.st_mode):
+        continue
+    if seen.get(n.decode("ascii")) == key_of(st).decode():
+        out.write(n + b"\\0" + key_of(st) + b"\\0=\\0")
+        continue
+    try:
+        with open(p, "rb") as f:
+            st, text = os.fstat(f.fileno()), f.read()
+    except OSError:
+        text = b""
+    if b"\\0" in text:
+        sys.exit(4)
+    out.write(n + b"\\0" + key_of(st) + b"\\0+" + text + b"\\0")
+`;
+// Linux refuses one argv word over 128 KiB: <known> stops below that; a name past it is sent as unknown (its text printed).
+const KNOWN_MAX = 100000;
+// `<machine>:<dir>` -> Map(name -> { key, text }): the last whole listing of each folder.
+const cardCache = new Map();
 
-// [{ name, text }] from the script's output, or null when it cannot be read as such.
-function splitBatch(stdout) {
+// [{ name, key, text }] from the script's output, or null when it cannot be read as such. "=" takes the text from
+// `snap` (the cache as it was sent), and only for that name and key.
+function splitBatch(stdout, snap) {
   const parts = String(stdout).split("\0");
-  if (parts.length % 2 !== 1 || parts[parts.length - 1] !== "") return null;
+  if (parts.length % 3 !== 1 || parts[parts.length - 1] !== "") return null;
   const out = [];
-  for (let i = 0; i + 1 < parts.length; i += 2) { if (!CARD_NAME.test(parts[i])) return null; out.push({ name: parts[i], text: parts[i + 1] }); }
+  for (let i = 0; i + 2 < parts.length; i += 3) {
+    const [name, key, body] = [parts[i], parts[i + 1], parts[i + 2]];
+    if (!CARD_NAME.test(name) || !FILE_KEY.test(key)) return null;
+    if (body === "=") { const e = snap.get(name); if (e?.key !== key) return null; out.push({ name, key, text: e.text }); }
+    else if (body.startsWith("+")) out.push({ name, key, text: body.slice(1) });
+    else return null;
+  }
   return out;
 }
 const byteOrder = (a, b) => (a < b ? -1 : a > b ? 1 : 0); // names are ASCII: code units are bytes
@@ -651,12 +808,19 @@ export const CARD_READS = 8;
 // folder (t-054): "decisions-archive" reads the archive pa-task archive fills, on request only (main.js readArchive).
 export async function loadDecisions(space, { cx, batchOnly = false, live, known = [], out = {}, folder = "decisions" } = {}) {
   const on = space.machine ?? null, dir = `${stateDir(space)}/${folder === "decisions-archive" ? folder : "decisions"}`;
+  const at = `${on ?? ""}:${dir}`, snap = new Map(cardCache.get(at) ?? []);
+  const lines = [];
+  let size = 0;
+  for (const [name, e] of snap) { size += name.length + e.key.length + 2; if (size > KNOWN_MAX) break; lines.push(`${name}:${e.key}`); }
   let r = null;
-  try { r = await capped(cx, () => run("sh", ["-c", CARDS_SCRIPT, "sh", dir], { on, timeout: READ_LIMIT }), { key: `batch:${on ?? ""}:${dir}`, what: "the decision cards read" }); } catch { r = null; }
+  try { r = await capped(cx, () => run("python3", ["-c", CARDS_SCRIPT, dir, lines.join("\n")], { on, timeout: READ_LIMIT }), { key: `batch:${on ?? ""}:${dir}`, what: "the decision cards read" }); } catch { r = null; }
   if (r?.busy) { out.busy = true; return null; } // the last batch is still pending: skipped, quietly
-  if (r && !gaveUp(r) && r.code === 3 && !r.stdout) return []; // no decisions folder: no cards (as a failing ls)
-  const files = r && !gaveUp(r) && r.code === 0 ? splitBatch(r.stdout) : null;
-  if (files) return Object.assign(capCards(parseCards(files.sort((a, b) => byteOrder(a.name, b.name)).map((f) => ({ ...f, path: `${dir}/${f.name}` })))), { missing: 0 });
+  if (r && !gaveUp(r) && r.code === 3 && !r.stdout) { cardCache.delete(at); return []; } // no decisions folder: no cards (as a failing ls)
+  const files = r && !gaveUp(r) && r.code === 0 ? splitBatch(r.stdout, snap) : null;
+  if (files) {
+    cardCache.set(at, new Map(files.map((f) => [f.name, { key: f.key, text: f.text }])));
+    return Object.assign(capCards(parseCards(files.sort((a, b) => byteOrder(a.name, b.name)).map((f) => ({ name: f.name, text: f.text, path: `${dir}/${f.name}` })))), { missing: 0 });
+  }
   if (batchOnly || (live && !live())) return null;
   let names = [];
   try {
@@ -686,6 +850,28 @@ export async function loadDecisions(space, { cx, batchOnly = false, live, known 
   list.unread = unread; // t-045: a card's mark is resolved only by a read made now (main.js resolveMarks)
   list.missing = texts.filter((x, i) => x === null && unread.has(`${dir}/${picked[i]}`)).length; // t-131: not read now, no known copy: said, never silent
   return list;
+}
+
+// One card file read alone, with no process (the watch named it): its entry as parseCards makes it, null when the file
+// is gone, or a give-up (TIMED_OUT, BUSY, ...). A read that throws (over readTextFile's 1 MiB, say) gives TIMED_OUT.
+export async function readCard(space, path, cx) {
+  const on = space.machine ?? null;
+  let text;
+  try { text = await capped(cx, () => read(path, { on }), { key: `read:${on ?? ""}:${path}`, what: `the ${path.split("/").pop()} read` }); } catch { return TIMED_OUT; }
+  if (gaveUp(text)) return text;
+  return text === null ? null : parseCards([{ name: path.split("/").pop(), path, text }])[0];
+}
+
+// `list` (a capped card list) with `patches` (Map path -> entry, or null: gone) replacing, adding or removing cards by
+// path, sorted and capped again with the cards the list had left out (`left`), so the result is what a full load of
+// the same files gives.
+export function mergeCards(list, patches) {
+  const byPath = new Map([...list, ...(list.left ?? [])].map((c) => [c.path, c]));
+  for (const [path, entry] of patches) { if (entry) byPath.set(path, entry); else byPath.delete(path); }
+  const merged = capCards(parseCards([...byPath.values()].map((c) => ({ name: c.path.split("/").pop(), path: c.path, text: c.text, fallback: c.fallback }))));
+  if (list.missing !== undefined) merged.missing = list.missing;
+  if (list.unread) merged.unread = new Set([...list.unread].filter((p) => !patches.has(p)));
+  return merged;
 }
 
 // Compare-and-write on the space's machine: the file must be unchanged since it was read. Under an exclusive flock
