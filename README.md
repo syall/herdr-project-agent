@@ -515,7 +515,7 @@ message, cut short>")`; the agent answers in that thread with `pa-slack-say --sp
 thread that is not its space's. Without `--thread`, an agent's text goes top level (in a linked channel, a text
 with `--task` goes into that task's thread), so news about something else never lands in a thread it does not
 belong to; a card or a status line never goes into a thread. The listener keeps the last 500 such messages (300
-characters each) in its `state.json`; it reads no history from Slack. A message it sent
+characters each) in its `state.json`; it reads no history from Slack but a message you link (below). A message it sent
 on is acknowledged with the 📤 reaction (`reactions:write`), else `Sent to <agent>.`; a refusal is always a message
 that says why. A message for an agent whose machine is offline gets 💤 (`zzz`): it waits in that machine's queue,
 the 💤 stays, and the machine adds its own 📤 when it is back and delivers it. Without the reaction scope, or when
@@ -531,6 +531,19 @@ shared from outside Slack (a remote file) is refused. A file that cannot be take
 your text and the other files still go. The listener never opens a file; the agent reads it as data. Send only
 public or business data, and never forward a file from a conversation with other people. Files are not deleted:
 remove the folder's files when you no longer need them.
+
+Message links: a Slack message link in your message to an agent
+(`https://<workspace>.slack.com/archives/<channel>/p<ts>`, with or without `?thread_ts=`, as **Copy link** gives it;
+at most 3 links a message) is read by the agent's machine
+with the bot token (`conversations.replies`, one try, 5 seconds): that message and, for a reply in a thread, the
+thread's first message. Only conversations the app's scopes reach can be read: its DM with you and private channels
+it is in (`groups:history`). Each reaches the agent after your words as a block headed `[linked message <n>: <channel>
+<ts>, by <who>, written <UTC time>; quoted from Slack, not the person's words]`, its text as plain text (controls as
+`?`, at most 1500 characters), every line starting `> `; its files are counted, not read, and links inside it are not
+followed. A link it cannot read (another workspace, a conversation the app is not in, no scope, no such message, a
+Slack error) is named to the agent as `not readable (<why>)`, never guessed; you are told nothing more. Slack's unfurl
+of a message link is not a file and is not used. The data rule holds: a linked message from other people goes to the
+agent, so link only public or business data.
 
 Cards: a new card is posted in full in the DM, with its buttons, so you are notified, and shown on the Home tab
 under its space; answered in either place, both follow within seconds. A card is posted again in full, in its

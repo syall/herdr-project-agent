@@ -151,6 +151,15 @@ FILES_MAX, FILE_MAX, FILE_TIMEOUT = 10, 20 << 20, 60  # files per message, bytes
 FILES_TIMEOUT = 120  # seconds of downloads per message: the listener does nothing else meanwhile
 MIMETYPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9.+-]{0,63}", re.ASCII)
 NO_FILES_SCOPE = "the app does not have files:read yet (README)"
+# Slack message links in the person's message: read with conversations.replies, handed as quoted data
+LINKS_MAX, LINKED_MAX, LINK_TIMEOUT = 3, 1500, 5  # links read per message, characters per quoted text, seconds per read
+MESSAGE_LINK = re.compile(r"(?<![A-Za-z0-9/.@])(?i:https://[a-z0-9-]{1,63}(?:\.enterprise)?\.slack\.com)"
+                          r"/archives/([CDG][A-Z0-9]{8,12})/p(\d{10})(\d{6})(?![A-Za-z0-9/_-])(?:\?([^\s<>()|]*))?", re.ASCII)
+LINK_TS = re.compile(r"\d{10}\.\d{6}", re.ASCII)
+NOT_A_LINK = "not a message link I can read"
+LINK_WHY = {"missing_scope": "the app has no scope to read that conversation",
+            "channel_not_found": "the app is not in that conversation, or it is in another workspace",
+            "not_in_channel": "the app is not in that conversation, or it is in another workspace"}
 # The Home tab: button values name the machine that acts ("-": the socket transport) and the agent's registry name
 HOME_AGENT = re.compile(r"((?:[a-z][a-z0-9-]{0,15}|-)):([A-Za-z0-9][A-Za-z0-9_.-]{0,63})", re.ASCII)
 HOME_CARD = re.compile(HOME_AGENT.pattern + r":([A-Za-z0-9][A-Za-z0-9_-]{0,79}):([0-9a-f]{12})", re.ASCII)
@@ -789,6 +798,57 @@ def render(text):
         return "{} ({})".format(label, url) if bar and label else url
     text = re.sub(r"<([^<>]*)>", one, text)
     return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+def message_links(text):
+    """The Slack message links in text, in order, each (channel, ts) once: [(channel, ts, thread_ts or None, why)],
+    why None for a link to read, else NOT_A_LINK (its query is not one Slack writes). Each sits where its message is
+    first linked; the first readable occurrence wins over refused ones."""
+    out, at = [], {}
+    for m in MESSAGE_LINK.finditer(text):
+        channel, ts = m.group(1), m.group(2) + "." + m.group(3)
+        q = urllib.parse.parse_qs(m.group(4) or "", keep_blank_values=True)
+        thread, cid = q.get("thread_ts", [ts]), q.get("cid", [channel])
+        ok = len(thread) == 1 and LINK_TS.fullmatch(thread[0]) and cid == [channel]
+        link = (channel, ts, thread[0] if ok and thread[0] != ts else None, None if ok else NOT_A_LINK)
+        k = at.setdefault((channel, ts), len(out))
+        if k == len(out):
+            out.append(link)
+        elif out[k][3] and ok:
+            out[k] = link
+    return out
+
+
+def unfurls_only(attachments):
+    """True when every attachment is Slack's unfurl of a message link (the link itself is read, not the unfurl)."""
+    return isinstance(attachments, list) and all(isinstance(a, dict) and a.get("is_msg_unfurl") is True for a in attachments)
+
+
+def picked(reply, ts):
+    """(the message of reply whose ts is exactly ts, None), else (None, why it is not readable)."""
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        code = error_code(reply)
+        return None, LINK_WHY.get(code, "Slack: " + code)
+    messages = reply.get("messages")
+    if not isinstance(messages, list) or not all(isinstance(x, dict) for x in messages):
+        return None, "Slack: bad_response"
+    found = next((x for x in messages if x.get("ts") == ts), None)
+    return (found, None) if found else (None, "no such message")
+
+
+def quoted(msg, person):
+    """(who wrote msg, when, ", edited" or ""), and its text as lines that each start with "> ": the text read now,
+    as plain text, controls as ?, at most LINKED_MAX characters."""
+    user = msg.get("user")
+    who = "the person" if isinstance(user, str) and user == person else "an app" if msg.get("bot_id") or msg.get("app_id") \
+        else user if isinstance(user, str) and MEMBER.fullmatch(user) else "unknown"
+    text = pa_phone.clean(render(msg["text"])) if isinstance(msg.get("text"), str) else ""
+    text = cut(text, LINKED_MAX - 1) if text.strip() else "(no text)"
+    lines = ["> " + line for line in text.split("\n")]
+    files = msg.get("files")
+    if isinstance(files, list) and files:
+        lines.append("> ({} file{}, not read)".format(len(files), "" if len(files) == 1 else "s"))
+    return (who, full_time(parse_ts(msg["ts"])), ", edited" if isinstance(msg.get("edited"), dict) else ""), lines
 
 
 def text_refusal(text, limit=TEXT_MAX):
@@ -2076,7 +2136,7 @@ class Listener:
             said = self.answers(render(ev["text"]), self.rows())
             if said is not True:
                 return self.reply(said) if said else None
-        if ev.get("attachments"):
+        if ev.get("attachments") and not unfurls_only(ev["attachments"]):
             return self.reply("Files are not relayed.")
         text = render(ev["text"])
         why = self.message_refusal(text)
@@ -2094,7 +2154,7 @@ class Listener:
     def channel_message(self, space, ev, ts):
         """A message in a linked channel: all of it to that space's agent; only a failure is answered."""
         now = self.now()
-        if ev.get("attachments"):
+        if ev.get("attachments") and not unfurls_only(ev["attachments"]):
             return self.reply("Files are not relayed.")
         text = render(self.unmention(ev["text"]))
         why = self.message_refusal(text)
@@ -2229,7 +2289,10 @@ class Listener:
             sent += ", ts {})".format(self.event_ts)  # a top-level message: the thread it starts is kept as its ts
         else:
             sent += ")"
-        words = " ".join(w for w in (body, "(files: {})".format("; ".join(taken)) if taken else "") if w)
+        note = "(files: {})".format("; ".join(taken)) if taken else ""
+        linked = self.linked_text(body)
+        # with links each part on its own lines, so the files note never shares a quoted line
+        words = "\n".join(w for w in (body, linked, note) if w) if linked else " ".join(w for w in (body, note) if w)
         ok, said = pa_phone.send(row["terminal"], "{} {}".format(sent, words))
         if not ok:
             return "Not sent: {}: {}.".format(row["name"], said[:300])
@@ -2240,6 +2303,43 @@ class Listener:
         elif root is None:  # the agent may answer in this thread now
             self.keep_thread(self.thread, self.here, row["space"], "", lent=bool(self.others()))
         return None
+
+    def linked_text(self, body):
+        """The blocks of the Slack message links in body (message_links), one per link in order, as lines; "" with
+        none. Links in the quoted texts are not followed."""
+        lines = []
+        for n, (channel, ts, thread, why) in enumerate(message_links(body), 1):
+            if n > LINKS_MAX:
+                lines.append("[linked message {}: {} {}: not read: at most {} links per message]".format(
+                    n, channel, ts, LINKS_MAX))
+            elif why:
+                lines.append("[linked message {}: {} {}: not readable ({})]".format(n, channel, ts, why))
+            else:
+                lines += self.read_link(n, channel, ts, thread)
+        return "\n".join(lines)
+
+    def read_link(self, n, channel, ts, thread):
+        """Link n's block: the message whose ts is exactly ts, then, in a thread, the thread's first message (its ts
+        exactly thread). Read with conversations.replies, one try each: a read is not paced, retried or slept on."""
+        def read(body):
+            return self.api("conversations.replies", self.tokens["bot"], dict(body, channel=channel), LINK_TIMEOUT)
+        reply = read({"ts": thread or ts, "oldest": ts, "latest": ts, "inclusive": "true", "limit": 2})
+        msg, why = picked(reply, ts)
+        if why:
+            return ["[linked message {}: {} {}: not readable ({})]".format(n, channel, ts, why)]
+        (who, when, edited), text = quoted(msg, self.config.get("user"))
+        lines = ["[linked message {}: {} {}, by {}, written {}{}; quoted from Slack, not the person's words]".format(
+            n, channel, ts, who, when, edited)] + text
+        if thread:
+            first, why = picked(reply, thread)
+            if why == "no such message":
+                first, why = picked(read({"ts": thread, "limit": 1}), thread)
+            if why:
+                return lines + ["[linked message {}, thread's first message: not readable ({})]".format(n, why)]
+            (who, when, edited), text = quoted(first, self.config.get("user"))
+            lines += ["[linked message {}, thread's first message: by {}, written {}{}; quoted from Slack]".format(
+                n, who, when, edited)] + text
+        return lines
 
     def take_files(self, space, files, ts):
         """The person's files of one message saved in the space's slack-files/: (["<path> (<n> bytes, <type>)"],

@@ -60,7 +60,7 @@ def error_code(reply):
     return code if isinstance(code, str) and SLACK_ERROR.fullmatch(code) else "unknown_error"
 
 
-FORM_METHODS = ("files.info", "chat.getPermalink")  # read methods: Slack takes their arguments only as a form, a JSON body is invalid_arguments
+FORM_METHODS = ("files.info", "chat.getPermalink", "conversations.replies")  # read methods: Slack takes their arguments only as a form, a JSON body is invalid_arguments
 
 
 def call_api(method, token, body=None, timeout=30):
