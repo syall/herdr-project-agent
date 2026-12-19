@@ -122,8 +122,11 @@ def written(p):
 
 class StatusLines(T.Inbox):
     def row(self, lst=None, name="Proj"):
-        return next(x for x in texts((lst or self.lst).home_view()) if ("*{}* \u00b7 ".format(name)) in x
-                    and "box.example \u00b7" not in x)
+        """The space's row and, after a newline, its status line (as the row showed it before)."""
+        blocks = (lst or self.lst).home_view()
+        title = next(x for x in texts(blocks) if ("*{}* \u00b7 ".format(name)) in x and "box.example" not in x)
+        line = status_of(blocks, name)
+        return title + ("\n" + line if line else "")
 
     def test_r24_status_line_on_home_not_in_the_dm(self):
         before = len(self.api.bodies())
@@ -147,11 +150,26 @@ class StatusLines(T.Inbox):
         self.assertEqual(len(self.api.bodies()), before + 1)
         self.assertEqual(self.row().split("\n", 1)[1], when + " \u00b7 still working on it")
 
+    def test_a_long_status_shows_in_full_and_only_slacks_limit_cuts_it(self):
+        sl.say(SPACE, "y" * 2500, status=True)
+        self.lst.flush_outbox()
+        self.assertTrue(self.row().split("\n", 1)[1].endswith(" \u00b7 " + "y" * 2500), self.row()[-20:])
+        for text in ("&" * 2000, "z" * 3800):  # each & is 5 characters once escaped
+            sl.say(SPACE, text, status=True)
+            self.lst.flush_outbox()
+            block = [b for b in self.lst.home_view() if b["type"] == "context"
+                     and b["elements"][0]["text"].startswith("Status ")][0]
+            shown = block["elements"][0]["text"]
+            self.assertLessEqual(len(shown), sl.SECTION_MAX)
+            self.assertTrue(shown.endswith(("&amp;\u2026", "z\u2026")), shown[-12:])
+        r = json.loads(self.lst.roster()[0])
+        self.assertEqual(len(r["agents"][0]["line"]["text"]), sl.LINE_MAX + 1)  # the roster carries it whole
+
     def test_r24_hostile_status_lines(self):
-        sl.say(SPACE, "x" * 400, status=True)
+        sl.say(SPACE, "x" * 3800, status=True)
         self.lst.flush_outbox()
         line = self.row().split("\n", 1)[1]
-        self.assertTrue(line.endswith(" \u00b7 " + "x" * sl.LINE_MAX + "\u2026"), line)
+        self.assertTrue(line.endswith(" \u00b7 " + "x" * sl.LINE_MAX + "\u2026"), line[-10:])
         box = sl.path("outbox")
         for bad in ({"space": SPACE, "text": "a\x1bb", "status": True}, {"space": SPACE, "text": "", "status": True},
                     {"space": SPACE, "text": "a", "status": True, "task": "../x"},
@@ -442,7 +460,25 @@ def texts(blocks):
 
 
 def buttons(blocks):
-    return [(e["action_id"], e["value"]) for b in blocks if b["type"] == "actions" for e in b["elements"] if "value" in e]
+    return [(e["action_id"], e["value"]) for b in blocks for e in (b["elements"] if b["type"] == "actions" else
+                                                                  [b["accessory"]] if "accessory" in b else []) if "value" in e]
+
+
+def heads(blocks):
+    """Each machine's title row text, without its bold marks."""
+    return [b["text"]["text"].strip("*") for b in blocks if b.get("block_id", "").startswith("m")]
+
+
+def status_of(blocks, name):
+    """The status line under a space's row (named name), else None."""
+    k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and "*{}* \u00b7 ".format(name) in b["text"]["text"]
+             and not b.get("block_id", "").startswith("m"))
+    for b in blocks[k + 1:]:
+        if b["type"] == "context" and b["elements"][0]["text"].startswith("Status "):
+            return b["elements"][0]["text"][len("Status "):]
+        if "accessory" in b:  # the next row or machine
+            return None
+    return None
 
 
 class HomeBase(T.ClickBase):
@@ -453,6 +489,7 @@ class HomeBase(T.ClickBase):
     def setUp(self):
         super().setUp()
         self.pushes_before = len(self.push.calls)
+        self.lst.section()  # the links to the threads made so far, asked once, before a case counts calls
 
     def at(self, age=0):
         return self.clock.t - age
@@ -490,11 +527,11 @@ class HomeView(HomeBase):
     def test_d1_rows_with_their_cards_under_them_escaped_and_no_now(self):
         blocks = self.lst.home_view()
         t = texts(blocks)
-        self.assertEqual(t[0], "box.example \u00b7 \u270b 5 need you")  # five open cards, no one blocked
+        self.assertEqual(t[0], "*box.example \u00b7 \u270b 5 need you*")  # five open cards, no one blocked
         self.assertNotIn("Needs you", t)
         proj, other = self.row(t, "Proj"), self.row(t, "Other")
-        self.assertTrue(t[proj].endswith("*Proj* \u00b7 running"), t[proj])
-        self.assertTrue(t[other].endswith("*Other* \u00b7 running"), t[other])
+        self.assertTrue(t[proj].endswith("*Proj* \u00b7 idle"), t[proj])
+        self.assertTrue(t[other].endswith("*Other* \u00b7 idle"), t[other])
         under = t[proj + 1:other]
         self.assertTrue(all(x.startswith("Card ") for x in under), under)
         self.assertEqual(sorted(x.split(" ")[1] for x in under), ["d-1", "d-new", "d-p", "d-r", "d-wt"])
@@ -504,7 +541,7 @@ class HomeView(HomeBase):
         b = buttons(blocks)
         row = "-:" + SPACE
         self.assertEqual([x for x in b if x[1] in (row, row + ":channel")],
-                         [("home-msg", row + ":channel"), ("home-msg", row), ("home-refresh", row)])
+                         [("home-refresh", row), ("home-msg", row + ":channel"), ("home-msg", row)])
         self.assertIn(("home-refresh", "-:needs"), b)
         v = self.value()
         self.assertEqual([x for x in b if x[1] in (v, v + ":channel")],
@@ -524,22 +561,23 @@ class HomeView(HomeBase):
         self.lst.statuses_at = None
         blocks = self.lst.home_view()
         t = texts(blocks)
-        self.assertEqual(t[0], "box.example \u00b7 \u270b 7 need you")  # 2 blocked agents and 5 cards
-        self.assertTrue(t[self.row(t, "Proj")].endswith("*Proj* \u00b7 \u270b blocked"))
-        self.assertTrue(t[self.row(t, "Other")].endswith("*Other* \u00b7 \u270b blocked"))
+        self.assertEqual(t[0], "*box.example \u00b7 \u270b 7 need you*")  # 2 blocked agents and 5 cards
+        self.assertTrue(t[self.row(t, "Proj")].endswith("*Proj* \u00b7 \u270b blocked \u00b7 waiting on you"))
+        self.assertTrue(t[self.row(t, "Other")].endswith("*Other* \u00b7 \u270b blocked \u00b7 waiting on you"))
         b = buttons(blocks)
         self.assertIn(("home-msg", "-:" + SPACE), b)
         self.assertIn(("home-msg", "-:" + SPACE2), b)
 
-    def test_d1_stopped_and_done_rows_have_buttons_and_no_stale_line(self):
+    def test_d1_stopped_and_done_rows_have_buttons_and_their_latest_status(self):
         line = {"text": "old news", "at": NOW - 60, "task": None}
         self.lst.state["lines"] = {SPACE: dict(line), SPACE2: dict(line)}
         self.lst.statuses = {SPACE: "stopped", SPACE2: "done"}
         self.lst.statuses_at = self.clock.m
         blocks = self.lst.home_view()
         t = texts(blocks)
-        self.assertTrue(t[self.row(t, "Proj")].endswith("*Proj* \u00b7 stopped"), t)  # no line: not live
-        self.assertIn("old news", t[self.row(t, "Other")])  # done is live
+        self.assertTrue(t[self.row(t, "Proj")].endswith("*Proj* \u00b7 stopped"), t)
+        self.assertEqual(status_of(blocks, "Proj"), sl.full_time(NOW - 60) + " \u00b7 old news")  # the latest, live or not
+        self.assertEqual(status_of(blocks, "Other"), sl.full_time(NOW - 60) + " \u00b7 old news")
         b = buttons(blocks)
         for space in (SPACE, SPACE2):
             self.assertIn(("home-refresh", "-:" + space), b)
@@ -571,7 +609,7 @@ class HomeView(HomeBase):
         self.assertLessEqual(len(blocks), 100)
         t = texts(blocks)
         cards = len([x for x in t if x.startswith("Card ")])
-        rows = len([x for x in t if "\u00b7 running" in x])
+        rows = len([x for x in t if "\u00b7 idle" in x])
         self.assertGreater(cards, 0)
         self.assertEqual(t[-1], "{} more not shown: send `agents all` or `cards` in the DM".format(100 - cards - rows))
 
@@ -582,7 +620,7 @@ class HomeView(HomeBase):
                           "opts": None} for k in range(20)]}
         self.lst.section = lambda: sec
         t = texts(self.lst.home_view())
-        self.assertEqual(len([x for x in t if x.endswith("\u270b blocked")]), 10)
+        self.assertEqual(len([x for x in t if x.endswith("\u270b blocked \u00b7 waiting on you")]), 10)
         self.assertEqual(len([x for x in t if x.startswith("Card ")]), 20)
         self.assertTrue(t[-1].endswith("more not shown: send `agents all` or `cards` in the DM"), t[-1])
 
@@ -609,12 +647,12 @@ class HomeView(HomeBase):
         self.assertEqual(T.card_json("d-new")["answer"], "Beta")
         t = texts(self.lst.home_view())
         self.assertNotIn("d-new", " ".join(t))
-        self.assertEqual(t[0], "box.example \u00b7 \u270b 4 need you")
+        self.assertEqual(t[0], "*box.example \u00b7 \u270b 4 need you*")
 
     def test_r22_nothing_needs_you_no_count(self):
         sec = {"agents": [{"name": "Proj", "status": "running", "emoji": None, "space": SPACE}], "cards": []}
         self.lst.section = lambda: sec
-        self.assertEqual(texts(self.lst.home_view())[0], "box.example")
+        self.assertEqual(texts(self.lst.home_view())[0], "*box.example*")
 
 
 class HomeLinks(HomeBase):
@@ -627,7 +665,9 @@ class HomeLinks(HomeBase):
         self.lst.config["team"] = TEAM
 
     def urls(self, blocks):
-        return [e["url"] for b in blocks if b["type"] == "actions" for e in b["elements"] if "url" in e]
+        """The links that depend on the team and the deep-link form (Open thread is Slack's own permalink)."""
+        return [e["url"] for b in blocks if b["type"] == "actions" for e in b["elements"] if "url" in e
+                and e["action_id"] != "home-open-thread"]
 
     def publishes(self, before):
         return [c[2]["view"] for c in self.api.calls[before:] if c[0] == "views.publish"]
@@ -676,7 +716,6 @@ class HomeLinks(HomeBase):
         for team in [None, "", "E123ABC", "t123abc", "T12" + "&x=1", "T123\n", "T" + "A" * 21, "../T123", " T123", 123]:
             with self.subTest(team=team):
                 self.assertIsNone(sl.channel_link(T.CH, team))
-                self.assertIsNone(sl.home_link(team, APP))
                 self.lst.config["team"] = team
                 before = len(self.api.calls)
                 self.lst.home_due(force=True)
@@ -734,7 +773,6 @@ class AppId(HomeBase):
                 state = dict(sl.read_state(), app=bad)
                 sl.write_private(sl.path("state.json"), state)
                 self.assertNotIn("app", sl.read_state())
-                self.assertIsNone(sl.home_link(TEAM, bad))
         sl.write_private(sl.path("state.json"), dict(sl.read_state(), app=APP))
         self.assertEqual(sl.read_state()["app"], APP)
 
@@ -749,26 +787,18 @@ class AppId(HomeBase):
         self.lst.handle_envelope(opened_env(2, team="T0OTHER1", app=APP))
         self.assertNotIn("app", self.lst.state)
 
-    def test_d2_a_notice_opens_home_by_the_app_id(self):
+    def test_d2_new_cards_are_posted_in_full_in_the_dm(self):
         self.lst.state["app"] = APP
         self.lst.state["cards"] = {}
         before = len(self.api.calls)
         self.lst.scan_cards()
-        notices = [c[2] for c in self.api.calls[before:] if c[0] == "chat.postMessage"]
-        self.assertEqual(len(notices), 5)
-        for b in notices:
+        posts = [c[2] for c in self.api.calls[before:] if c[0] == "chat.postMessage" and c[2].get("blocks")]
+        self.assertEqual(len(posts), 5)
+        for b in posts:
             self.assertEqual(b["channel"], DM)
-            self.assertTrue(b["text"].startswith("New question from Proj: "), b["text"])
-            self.assertEqual(b["blocks"][1]["elements"][0]["url"],
-                             "slack://app?team={}&id={}&tab=home".format(TEAM, APP))
-
-    def test_d2_no_app_id_a_notice_without_a_button(self):
-        self.lst.state["cards"] = {}
-        before = len(self.api.calls)
-        self.lst.scan_cards()
-        notices = [c[2] for c in self.api.calls[before:] if c[0] == "chat.postMessage"]
-        self.assertTrue(notices)
-        self.assertTrue(all(len(b["blocks"]) == 1 for b in notices))
+            self.assertTrue(b["text"].startswith("Card d-"), b["text"])
+            self.assertFalse([e for x in b["blocks"] if x["type"] == "actions" for e in x["elements"] if "url" in e])
+        self.assertTrue(any(x.startswith("Card d-1") for x in texts(self.lst.home_view())))  # and still on Home
 
 
 class HomePublish(HomeBase):
@@ -847,7 +877,7 @@ class HomeButtons(HomeBase):
         self.assertNotIn("thread_ts", root)
         send = self.hc.sends()[-1]
         self.assertEqual(send[:3], ["send", "t9", "--"])
-        self.assertRegex(send[3], r"^\[Slack\] \(sent \d\d:\d\dZ\) hello <!channel> &lt; <@U1>$")
+        self.assertRegex(send[3], r"^\[Slack\] \(sent \d\d:\d\dZ, ts \d+\.\d{6}\) hello <!channel> &lt; <@U1>$")
         ts = [t for t, r in self.lst.state["threads"].items()
               if r["text"].startswith("hello <!channel>") and r["space"] == SPACE][0]
         before = len(self.hc.sends())
@@ -863,6 +893,20 @@ class HomeButtons(HomeBase):
         ts = [t for t, r in self.lst.state["threads"].items() if r["text"] == "hello" and r["space"] == SPACE][0]
         adds = [b for m, _t, b in self.api.calls if m == "reactions.add"]
         self.assertEqual(adds, [{"channel": DM, "timestamp": ts, "name": "outbox_tray"}])
+
+    def test_a_message_box_thread_is_started_by_the_agent(self):
+        self.lst.api = scoped(self.api, "chat:write,chat:write.customize")
+        self.lst.customize = None
+        token = self.opened_box("home-msg", "-:Proj")["private_metadata"]
+        self.submit(token, "hello", "pa-message")
+        root = [b for b in self.api.bodies() if b["text"] == "Proj: hello"][0]
+        self.assertEqual((root["username"], root["icon_emoji"]), ("Proj", self.lst.agent_look(SPACE, "Proj")))
+        self.lst.api = scoped(self.api, "chat:write")  # without the scope: as the app, as before
+        self.lst.customize = None
+        token = self.opened_box("home-msg", "-:Proj")["private_metadata"]
+        self.submit(token, "again", "pa-message")
+        root = [b for b in self.api.bodies() if b["text"] == "Proj: again"][0]
+        self.assertNotIn("username", root)
 
     def test_r9_socket_box_open_failure_is_told(self):
         self.api.errors[("views.open", None)] = "expired_trigger_id"
@@ -999,6 +1043,173 @@ class HomeButtons(HomeBase):
                 self.nothing_written()
 
 
+class HomeLayout(HomeBase):
+    """The person's Home layout: a 🔄 on the machine's title row and on each space's, a short count and no list at the
+    machine level, and inside a space its cards, then its latest status (with its time), then Message."""
+
+    def space_blocks(self, blocks, name="Proj"):
+        start = next(k for k, b in enumerate(blocks) if b["type"] == "section" and "*{}*".format(name) in b["text"]["text"]
+                     and b.get("accessory", {}).get("value", "").endswith(SPACE))
+        end = next(k for k in range(start + 1, len(blocks)) if blocks[k]["type"] == "actions"
+                   and any(e["action_id"] == "home-msg" and e["value"] == "-:" + SPACE for e in blocks[k]["elements"]))
+        return blocks[start:end + 1]
+
+    def test_machine_title_row_has_its_refresh_and_only_a_count(self):
+        blocks = self.lst.home_view()
+        head = blocks[0]
+        self.assertEqual(head["type"], "section")
+        self.assertEqual(head["text"]["text"], "*box.example \u00b7 \u270b 5 need you*")
+        acc = head["accessory"]
+        self.assertEqual((acc["action_id"], acc["value"], acc["text"]["text"]),
+                         ("home-refresh", "-:needs", "\U0001f504 Refresh machine"))
+        self.assertFalse([b for b in blocks if b["type"] == "actions" and [e.get("value") for e in b["elements"]] == ["-:needs"]])
+        self.assertNotIn("Needs you", " ".join(texts(blocks)))
+
+    def test_a_space_is_title_with_refresh_then_cards_then_status_then_message(self):
+        self.lst.state["lines"] = {SPACE: {"text": "working on t-1", "at": NOW - 60, "task": "t-1"}}
+        part = self.space_blocks(self.lst.home_view())
+        title = part[0]
+        self.assertEqual((title["accessory"]["action_id"], title["accessory"]["value"], title["accessory"]["text"]["text"]),
+                         ("home-refresh", "-:" + SPACE, "\U0001f504 Refresh space"))
+        self.assertTrue(title["text"]["text"].endswith("*Proj* \u00b7 idle"), title["text"]["text"])
+        kinds = [("card" if b["type"] == "section" and b["text"]["text"].startswith("Card ") else b["type"]) for b in part[1:]]
+        n = kinds.count("card")
+        self.assertEqual(n, 5)
+        self.assertEqual(kinds[-2:], ["context", "actions"])  # the status, then Message
+        self.assertTrue(all(k in ("card", "actions") for k in kinds[:-2]), kinds)
+        status = part[-2]["elements"][0]["text"]
+        self.assertEqual(status, "Status {} \u00b7 t-1 \u00b7 working on t-1".format(sl.full_time(NOW - 60)))
+        self.assertNotIn("home-refresh", [e["action_id"] for e in part[-1]["elements"]])
+
+    def test_a_home_card_is_two_blocks_options_other_then_message(self):
+        T.make_space(cards=[T.card("d-1", recommendation="Beta", context="long context here")])
+        self.lst.statuses_at = None
+        blocks = self.lst.home_view()
+        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith("Card d-1 "))
+        section, actions = blocks[k], blocks[k + 1]
+        self.assertEqual(section["text"]["text"].split("\n")[1:], ["Which one?", "Recommended: Beta"])
+        self.assertNotIn("long context", json.dumps(blocks))
+        self.assertEqual(actions["type"], "actions")
+        ids = [e["action_id"] for e in actions["elements"]]
+        self.assertEqual(ids, ["home-opt-0", "home-opt-1", "home-other", "home-msg", "home-msg"])  # Message in channel, in DM
+        self.assertEqual([e.get("style") for e in actions["elements"]], [None, "primary", None, None, None])
+        self.assertIn(k + 2, [j for j, b in enumerate(blocks) if b["type"] != "actions" or "home-opt-0" not in str(b)])
+        r = json.loads(self.lst.roster()[0])
+        self.assertEqual(r["cards"][0]["rec"], 1)
+        for bad in (2, -1, True, "1", None):
+            r["cards"][0]["rec"] = bad
+            got = sl.roster_of({"name": "mac", "value": json.dumps(dict(r, machine="mac")), "modified": NOW}, NOW)
+            self.assertNotIn("rec", got["cards"][0], bad)
+
+    def links(self, blocks):
+        return [(e["action_id"], e["text"]["text"], e["url"]) for b in blocks if b["type"] == "actions"
+                for e in b["elements"] if "url" in e]
+
+    def test_open_dm_and_open_channel_after_message(self):
+        self.lst.state["app"] = APP
+        self.lst.state["threads"] = {}
+        part = self.space_blocks(self.lst.home_view())
+        ids = [e["action_id"] for e in part[-1]["elements"]]
+        self.assertEqual(ids[:2], ["home-msg", "home-msg"])
+        self.assertEqual(self.links(part), [
+            ("home-open-dm", "Open DM", "slack://app?team={}&id={}&tab=messages".format(TEAM, APP)),
+            ("home-chan", "Open channel", "slack://channel?team={}&id={}".format(TEAM, T.CH))])
+        self.lst.home_native = False
+        self.assertEqual(self.links(self.space_blocks(self.lst.home_view()))[0][2],
+                         "https://slack.com/app_redirect?app={}&team={}".format(APP, TEAM))
+        del self.lst.state["app"]
+        self.assertNotIn("home-open-dm", [x[0] for x in self.links(self.lst.home_view())])
+
+    def test_open_thread_is_the_latest_threads_permalink_fetched_once(self):
+        self.lst.state["threads"], self.lst.permalinks = {}, {}
+        self.assertNotIn("home-open-thread", [x[0] for x in self.links(self.lst.home_view())])  # no thread yet
+        self.lst.keep_thread("1797500000.000100", DM, SPACE, "first")
+        self.lst.keep_thread("1797500000.000200", T.CH, SPACE, "second")
+        self.lst.keep_thread("1797500000.000300", DM, SPACE2, "another space")
+        before = len(self.api.calls)
+        for _ in range(3):
+            part = self.space_blocks(self.lst.home_view())
+        asked = [b for m, _t, b in self.api.calls[before:] if m == "chat.getPermalink"]
+        self.assertEqual([b for b in asked if b["channel"] == T.CH], [{"channel": T.CH, "message_ts": "1797500000.000200"}])
+        self.assertIn(("home-open-thread", "Open thread", "https://acme.slack.com/archives/{}/p1797500000000200".format(T.CH)),
+                      self.links(part))
+        self.lst.keep_thread("1797500000.000400", DM, SPACE, "newer")
+        self.api.errors[("chat.getPermalink", DM)] = "message_not_found"
+        before = len(self.api.calls)
+        for _ in range(3):
+            part = self.space_blocks(self.lst.home_view())
+        self.assertNotIn("home-open-thread", [x[0] for x in self.links(part)])  # no button when the call fails
+        self.assertEqual(len([1 for m, _t, b in self.api.calls[before:] if m == "chat.getPermalink"
+                              and b["channel"] == DM]), 1)  # and it is not asked again at once
+
+    def test_a_failed_permalink_is_asked_again_after_a_few_minutes(self):
+        self.lst.state["threads"], self.lst.permalinks = {}, {}
+        self.lst.keep_thread("1797500000.000100", DM, SPACE, "first")
+        self.api.errors[("chat.getPermalink", DM)] = "ratelimited"
+        before = len(self.api.calls)
+
+        def asked():
+            return len([1 for m, _t, b in self.api.calls[before:] if m == "chat.getPermalink"])
+        self.lst.home_view()
+        self.assertEqual(asked(), 1)
+        del self.api.errors[("chat.getPermalink", DM)]
+        self.clock.m += 299
+        self.assertNotIn("home-open-thread", [x[0] for x in self.links(self.lst.home_view())])
+        self.assertEqual(asked(), 1)
+        self.clock.m += 1
+        part = self.space_blocks(self.lst.home_view())
+        self.assertEqual(asked(), 2)
+        self.assertIn("home-open-thread", [x[0] for x in self.links(part)])
+        self.lst.home_view()
+        self.assertEqual(asked(), 2)  # a link is kept
+        self.assertEqual(sl.PERMALINK_RETRY, 300)
+
+    def test_a_permalink_must_be_slacks(self):
+        for bad in ("http://acme.slack.com/archives/C1/p1", "https://acme.slack.com.evil.example/archives/C1/p1",
+                    "https://evil.example/archives/C1/p1", "javascript:alert(1)", "https://acme.slack.com/archives/C1/p1 x",
+                    "https://acme.slack.com/archives/C1/p1" + "1" * 400, 3, None):
+            with self.subTest(bad=bad):
+                self.assertFalse(sl.permalink_ok(bad))
+        for good in ("https://acme.slack.com/archives/C0CHAN0001/p1797500000000200",
+                     "https://acme.enterprise.slack.com/archives/D0DM00001/p1797500000000200?thread_ts=1797500000.000100&cid=D0DM00001"):
+            self.assertTrue(sl.permalink_ok(good), good)
+
+    def test_the_live_state_and_a_stopped_agents_last_status(self):
+        self.hc.status = "working"
+        self.lst.statuses_at = None
+        self.assertTrue(self.space_blocks(self.lst.home_view())[0]["text"]["text"].endswith("*Proj* \u00b7 working"))
+        self.lst.state["lines"] = {SPACE: {"text": "done for today", "at": NOW - 600, "task": None}}
+        self.hc.status = "idle"
+        with mock.patch.object(pa, "launcher_alive", lambda *a, **k: False):
+            self.lst.statuses_at = None
+            part = self.space_blocks(self.lst.home_view())
+        self.assertTrue(part[0]["text"]["text"].endswith("*Proj* \u00b7 stopped"))
+        self.assertEqual(part[-2]["elements"][0]["text"], "Status {} \u00b7 done for today".format(sl.full_time(NOW - 600)))
+
+    def test_a_live_agent_is_never_shown_as_running(self):
+        for hc_status, word in (("idle", "idle"), ("done", "idle"), ("working", "working"),
+                                ("blocked", "\u270b blocked \u00b7 waiting on you")):
+            self.hc.status = hc_status
+            self.lst.statuses_at = None
+            view = self.lst.home_view()
+            self.assertTrue(self.space_blocks(view)[0]["text"]["text"].endswith("*Proj* \u00b7 " + word), hc_status)
+            self.assertNotIn("running", json.dumps(view), hc_status)
+
+    def test_every_forced_publish_reads_the_statuses_again(self):
+        self.lst.status_words()
+        self.hc.status = "working"
+        before = len(self.api.calls)
+        self.deliver(opened_env(7))
+        views = [c[2]["view"] for c in self.api.calls[before:] if c[0] == "views.publish"]
+        self.assertTrue(self.space_blocks(views[-1]["blocks"])[0]["text"]["text"].endswith("*Proj* \u00b7 working"))
+
+    def test_a_space_refresh_reads_its_status_again(self):
+        self.lst.status_words()
+        self.hc.status = "working"
+        self.press("home-refresh", "-:" + SPACE)
+        self.assertTrue(self.space_blocks(self.lst.home_view())[0]["text"]["text"].endswith("*Proj* \u00b7 working"))
+
+
 class HomeRefusals(HomeBase):
     def silent(self, env):
         before_api, before_hc = len(self.api.calls), len(self.hc.sends())
@@ -1088,15 +1299,44 @@ class HomeTwo(T.Two):
     def relay_box(self, env, token):
         return {"type": "relay_box", "token": token, "error": None, "envelope": env}
 
+    def test_the_other_machines_thread_link_rides_its_roster(self):
+        mac = self.m["mac"]
+        mac.keep_thread("1797500000.000500", DM, T.MAC_SPACE, "hello")
+        self.sync()
+        link = "https://acme.slack.com/archives/{}/p1797500000000500".format(DM)
+        self.assertEqual(json.loads(self.rosters["mac"][0])["agents"][0]["thread"], link)
+        blocks = self.m["desktop"].home_view()
+        self.assertIn(("home-open-thread", link), [(e["action_id"], e["url"]) for b in blocks if b["type"] == "actions"
+                                                   for e in b["elements"] if "url" in e])
+        r = json.loads(self.rosters["mac"][0])
+        r["agents"][0]["thread"] = "https://evil.example/archives/C1/p1"
+        self.rosters["mac"] = (json.dumps(r), self.clock.t)
+        self.sync("desktop")
+        self.assertNotIn("thread", self.m["desktop"].others()["mac"]["agents"][0])
+
+    def test_the_other_machines_live_state_rides_its_roster(self):
+        r = json.loads(self.rosters["mac"][0])
+        self.assertEqual(r["agents"][0]["state"], "idle")
+        r["agents"][0]["state"] = "working"
+        self.rosters["mac"] = (json.dumps(r), self.clock.t)
+        self.sync("desktop")
+        self.assertTrue(any(x.endswith("*MacAgent* \u00b7 working") for x in texts(self.m["desktop"].home_view())))
+        for bad in ("busy", 3, None, "<b>"):
+            r["agents"][0]["state"] = bad
+            self.rosters["mac"] = (json.dumps(r), self.clock.t)
+            self.sync("desktop")
+            self.assertTrue(any(x.endswith("*MacAgent* \u00b7 live") for x in texts(self.m["desktop"].home_view())), bad)
+            self.assertNotIn("running", json.dumps(self.m["desktop"].home_view()), bad)
+
     def test_d1_both_sections_sorted_with_labels(self):
         pa.write_json(sl.look_path(), {"machines": {"desktop": "Big box", "mac": "Mac"}})
         lst = self.m["desktop"]
         lst.look_at = None
         blocks = lst.home_view()
         t = texts(blocks)
-        heads = [b["text"]["text"].split(" \u00b7 ")[0] for b in blocks if b["type"] == "header"]
-        self.assertEqual(heads, ["Big box", "Mac"])
-        mac = next(k for k, x in enumerate(t) if x.startswith("Mac"))
+        names = [x.split(" \u00b7 ")[0] for x in heads(blocks)]
+        self.assertEqual(names, ["Big box", "Mac"])
+        mac = next(k for k, x in enumerate(t) if x.startswith("*Mac"))
         self.assertTrue(any(x.startswith("Card d-9 \u00b7 MacAgent") for x in t[mac:]), t)
         b = buttons(blocks)
         self.assertIn(("home-msg", "mac:" + T.MAC_SPACE), b)
@@ -1106,8 +1346,8 @@ class HomeTwo(T.Two):
     def test_r22_each_machine_counts_and_lists_its_own(self):
         lst = self.m["desktop"]
         t = texts(lst.home_view())
-        mac = next(k for k, x in enumerate(t) if x.startswith("mac"))
-        self.assertEqual(t[mac], "mac \u00b7 \u270b 1 need you")
+        mac = next(k for k, x in enumerate(t) if x.startswith("*mac"))
+        self.assertEqual(t[mac], "*mac \u00b7 \u270b 1 need you*")
         self.assertIn("Card d-9", " ".join(t[mac:]))
         self.assertNotIn("Card d-9", " ".join(t[:mac]))
         v = self.value("mac", T.MAC_SPACE, "d-9", T.MAC_SPACE)
@@ -1117,15 +1357,15 @@ class HomeTwo(T.Two):
         self.rosters["mac"] = (json.dumps(r), self.clock.t)
         self.sync("desktop")
         t = texts(lst.home_view())
-        mac = next(k for k, x in enumerate(t) if x.startswith("mac"))
-        self.assertEqual(t[mac], "mac \u00b7 \u270b 2 need you")
-        self.assertTrue(any(x.endswith("*MacAgent* \u00b7 \u270b blocked") for x in t[mac:]), t)
+        mac = next(k for k, x in enumerate(t) if x.startswith("*mac"))
+        self.assertEqual(t[mac], "*mac \u00b7 \u270b 2 need you*")
+        self.assertTrue(any(x.endswith("*MacAgent* \u00b7 \u270b blocked \u00b7 waiting on you") for x in t[mac:]), t)
         self.age("mac", 700)
         self.sync("desktop")
         blocks = lst.home_view()
         t = texts(blocks)
-        mac = next(k for k, x in enumerate(t) if "mac" in x and x.startswith("\U0001f4a4"))
-        self.assertTrue(t[mac].startswith("\U0001f4a4 mac"), t[mac])
+        mac = next(k for k, x in enumerate(t) if "mac" in x and x.startswith("*\U0001f4a4"))
+        self.assertTrue(t[mac].startswith("*\U0001f4a4 mac"), t[mac])
         self.assertTrue(any(x.endswith("*MacAgent* \u00b7 \U0001f4a4 blocked \u00b7 machine offline") for x in t[mac:]), t)
         self.assertIn("Card d-9", " ".join(t[mac:]))
         self.assertFalse([x for x in buttons(blocks) if x[0].startswith("home-opt") and x[1].startswith("mac:")])
@@ -1133,18 +1373,19 @@ class HomeTwo(T.Two):
     def test_r24_status_lines_in_the_roster(self):
         p = sl.say(SPACE, "started t-5", status=True, task="t-5")
         self.m["desktop"].flush_outbox()
-        text, _left = self.m["desktop"].roster()
+        text, _full, _left = self.m["desktop"].roster()
         a = json.loads(text)["agents"][0]
         self.assertEqual(a["line"], {"text": "started t-5", "at": written(p), "task": "t-5"})
         self.rosters["desktop"] = (text, self.clock.t)
         self.sync("mac")
         when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(written(p)))
-        rows = [x for x in texts(self.m["mac"].home_view()) if "*Proj* \u00b7 running" in x]
-        self.assertEqual(rows, ["{}*Proj* \u00b7 running\n{} \u00b7 t-5 \u00b7 started t-5".format(
-            a["emoji"] + " ", when)])
+        blocks = self.m["mac"].home_view()
+        rows = [x for x in texts(blocks) if "*Proj* \u00b7 idle" in x]
+        self.assertEqual(rows, ["{}*Proj* \u00b7 idle".format(a["emoji"] + " ")])
+        self.assertEqual(status_of(blocks, "Proj"), "{} \u00b7 t-5 \u00b7 started t-5".format(when))
         good = json.loads(self.rosters["mac"][0])
         for line in ("x", {"text": 3, "at": 1.0, "task": None}, {"text": "a\x1b", "at": 1.0, "task": None},
-                     {"text": "y" * 152, "at": 1.0, "task": None}, {"text": "a", "at": "1", "task": None},
+                     {"text": "y" * (sl.LINE_MAX + 2), "at": 1.0, "task": None}, {"text": "a", "at": "1", "task": None},
                      {"text": "a", "at": True, "task": None}, {"text": "a", "at": 1.0, "task": "../x"},
                      {"text": "", "at": 1.0, "task": None}):
             with self.subTest(line=line):
@@ -1153,11 +1394,11 @@ class HomeTwo(T.Two):
                 self.sync("desktop")
                 agents = self.m["desktop"].others()["mac"]["agents"]
                 self.assertEqual((agents[0]["name"], agents[0].get("line")), ("MacAgent", None))
-        sl.say(SPACE, "z" * 400, status=True)
+        sl.say(SPACE, "z" * 100, status=True)
         self.m["desktop"].flush_outbox()
         many = [(SPACE, "agent-{:02d}-{}".format(k, "x" * 50), "/d") for k in range(20)]
         self.m["desktop"].spaces = lambda: many
-        text, left = self.m["desktop"].roster()
+        text, _full, left = self.m["desktop"].roster()
         r = json.loads(text)
         self.assertLessEqual(len(text.encode()), 4096)
         self.assertEqual((left, len(r["agents"])), (0, 20))  # a line gives way before its agent
@@ -1209,15 +1450,15 @@ class HomeTwo(T.Two):
         self.assertIn("*MacAgent* \u00b7 unknown", t)
         self.assertNotIn("<!here>", t)
         self.assertNotIn("<@U1>", t)
-        big = dict(bad, cards=[], agents=[{"name": "a" * 60, "aliases": ["b" * 60] * 70, "channel": None}])
+        big = dict(bad, cards=[], agents=[{"name": "a" * 60, "aliases": ["b" * 60] * 300, "channel": None}])
         self.rosters["mac"] = (json.dumps(big), self.clock.t)
         self.sync("desktop")
-        self.assertEqual(self.m["desktop"].others(), {})  # over 4096 bytes: refused whole
+        self.assertEqual(self.m["desktop"].others(), {})  # over ROSTER_MAX bytes: refused whole
 
     def test_d6_roster_cards_after_agents_within_the_cap(self):
         T.make_space(SPACE, name="Proj", terminal="t9", cards=[
             T.card("d-{:02d}".format(k), question="q" * 140, created="2026-12-17T10:{:02d}:00Z".format(k)) for k in range(40)])
-        text, left = self.m["desktop"].roster()
+        text, _full, left = self.m["desktop"].roster()
         r = json.loads(text)
         self.assertLessEqual(len(text.encode()), 4096)
         self.assertEqual((left, r["home"], [a["name"] for a in r["agents"]]), (0, 1, ["Proj"]))
@@ -1355,7 +1596,7 @@ class Docs(unittest.TestCase):
         with open(os.path.join(T.REPO, "README.md"), encoding="utf-8") as f:
             section = " ".join(f.read().split("## Slack, live")[1].split("\n## ")[0].split())
         for text in ("home_tab_enabled: true", "app_home_opened", "chat:write.customize", "Home tab", "Message in DM",
-                     "Open Home", "show me <card-id>", "--task <id>", "slack-look.json", "new bot token"):
+                     "a new card is posted in full in the DM", "show me <card-id>", "--task <id>", "slack-look.json", "new bot token"):
             self.assertIn(text, section)
         for parts in (("runtime", "core", "orchestrator.md"), ("runtime", "core", "reference", "phone.md")):
             with open(os.path.join(T.REPO, *parts), encoding="utf-8") as f:

@@ -512,12 +512,15 @@ and your words go into that message's thread. A reply in a message's thread, in 
 goes to the agent that message is from (a card, its text, your own message to it; in the DM a command word is still a
 command, and a thread the listener does not know takes `<agent>: <text>`), marked `(reply in thread <ts> to: "<the
 message, cut short>")`; the agent answers in that thread with `pa-slack-say --space <id> --thread <ts>`, refused for a
-thread that is not its space's. Without `--thread`, an agent's text written within 15 minutes after the listener
-handed it your thread reply goes into that thread too, unless your newer message to it was top level (then it goes
-top level); a card or a status line never goes into a thread. The listener keeps the last 500 such messages (300
-characters each) and each space's last hand in its `state.json`; it reads no history from Slack. A message it sent
+thread that is not its space's. Without `--thread`, an agent's text goes top level (in a linked channel, a text
+with `--task` goes into that task's thread), so news about something else never lands in a thread it does not
+belong to; a card or a status line never goes into a thread. The listener keeps the last 500 such messages (300
+characters each) in its `state.json`; it reads no history from Slack. A message it sent
 on is acknowledged with the 📤 reaction (`reactions:write`), else `Sent to <agent>.`; a refusal is always a message
-that says why.
+that says why. A message for an agent whose machine is offline gets 💤 (`zzz`): it waits in that machine's queue,
+the 💤 stays, and the machine adds its own 📤 when it is back and delivers it. Without the reaction scope, or when
+Slack refuses it, the text notice below says so instead. A top-level message reaches the agent marked `(sent
+<time>, ts <ts>)`: the agent answers it in its own thread with `pa-slack-say --space <id> --thread <ts>`.
 
 Files: a file you send in the DM (with `<agent>: <text>`, or in a thread) or in a linked channel (`files:read`) is
 saved on the agent's machine in its space's `slack-files/` folder (mode 700; each file mode 600, named
@@ -529,9 +532,9 @@ your text and the other files still go. The listener never opens a file; the age
 public or business data, and never forward a file from a conversation with other people. Files are not deleted:
 remove the folder's files when you no longer need them.
 
-Cards: a new card is shown in full on the Home tab, under its space; the DM gets one line, `New question from
-<space>: <its question>`, with an **Open Home** button (once the app's id is known), so you are notified. A card is
-posted in full, in its space's channel or the DM, when you ask for it (`card`, `cards`, `show me`, or its
+Cards: a new card is posted in full in the DM, with its buttons, so you are notified, and shown on the Home tab
+under its space; answered in either place, both follow within seconds. A card is posted again in full, in its
+space's channel or the DM, when you ask for it (`card`, `cards`, `show me`, or its
 **Message** on Home): the question, the
 context (cut on a line end when long; the rest is in the panel), the options, the recommendation (a push card:
 the facts `pa-push-main check` reads now, in words, instead of the context), a button per option and
@@ -549,26 +552,45 @@ newer message.` and loses its buttons, and a click or an Other box from it is re
 post, the earlier message keeps its buttons and you are told. Every time is UTC.
 
 The app's **Home tab** has one section per machine (the order of `"order": [<machine>, …]` in
-`slack-look.json`, else this machine first, then by label), each built from that machine's own roster alone: its
-header (💤 when the machine is offline, with its last check-in; `✋ <n> need you` when its agents are blocked or it
-has open cards) and **Refresh**, then a row for every open space in that machine's registry, running or stopped,
-under the Herdr app's name of the space when its terminal has one (`<space> · <agent>`). A row says its agent's
-status (✋ blocked; 💤 blocked · machine offline), its latest status line while the agent is live, and has
-**Message in channel** and **Message in DM** where the space has a linked channel, else **Message**, then
-**Refresh** and **Open channel**. Message opens a box; your words are posted as `<agent>: <words>` (in the channel:
-top level, with a Reply button) and sent to the agent; a reply under that message goes to it too. An agent that is
-stopped or blocked gets it when it is next running and free (⏳ on your message till then; nothing starts an agent);
-an offline machine gets it when it is back (the DM says `Kept: <machine> is offline; delivered when it is back.`).
-Under each row its space's open cards, newest first, each with a button per option, Other… and the same Message
-buttons: Message posts the card in full there and your words as the first reply in its thread, sent to the agent as
-about that card (push cards and cards with more than 22 options: Message only). Refresh reads the statuses and
-rosters again and publishes at once (another machine's row: that machine writes its roster, seen within seconds);
-it never messages or wakes an agent. A Home button is acted on by the machine that holds the space, under the same
-checks as a card message's; an answer anywhere drops the card from Home within seconds. The primary machine (the
-first by name among those seen in the last 11 minutes; another takes over while it is offline and gives it back)
-publishes the tab, at once when you open it and whenever it changes; past 100 blocks or about 240 KB, blocked rows
-and cards are kept first and a line says how many are not shown. A roster holds at most 4 KB: a machine whose
-spaces do not all fit shows `<n> more on <machine> not shown`.
+`slack-look.json`, else this machine first, then by label), each built from that machine's own roster alone. Its
+title row names the machine (💤 when it is offline, with its last check-in; `✋ <n> need you` when its agents are
+blocked or it has open cards) and has a 🔄 **Refresh machine** button. Then a row for every open space in that
+machine's registry, under the Herdr app's name of the space when its terminal has one (`<space> · <agent>`), with a
+🔄 **Refresh space** button. A row says its agent's state, read from its terminal: idle, working, ✋ blocked · waiting
+on you (💤 blocked · machine offline), or stopped (`live` for an older machine's roster that does not say). Under
+it, in order: the space's open cards, newest first; its latest status line in full, with the time it was written
+(UTC); then **Message in channel** and **Message in DM** where the space has a linked channel, else **Message**, then
+**Open DM**, **Open channel** where it has one, and **Open thread**, the space's newest thread (Slack's own link to
+it, asked once per thread; no button when Slack does not give one). Each card is one block with its question and
+`Recommended: <option>`, and one row of buttons: each option (the recommended one highlighted), Other… and the same
+Message buttons; Message posts the card in full there and your words as the first reply in its thread, sent to the
+agent as about that card (push cards and cards with more than 22 options: Message only). Message opens a box; your
+words are posted as `<agent>: <words>`, under the agent's name and emoji with `chat:write.customize` (in the
+channel: top level, with a Reply button), and sent to the agent; a reply under that message goes to it too. An
+agent that is stopped or blocked gets it when it is next running and free (⏳ on your message till then; nothing
+starts an agent); an offline machine gets it when it is back (the DM says `Kept: <machine> is offline; delivered when
+it is back.`). Refresh reads the statuses and rosters again and publishes at once (another machine's row: that
+machine writes its roster, seen within seconds); it never messages or wakes an agent. Opening the tab reads the
+statuses again too. A Home button is acted on by the machine that holds the space, under the same checks as a card
+message's; an answer anywhere drops the card from Home within seconds. The primary machine (the first by name among
+those seen in the last 11 minutes; another takes over while it is offline and gives it back) publishes the tab, at
+once when you open it and whenever it changes; past 100 blocks or about 240 KB, blocked rows and cards are kept
+first and a line says how many are not shown. A roster holds at most 16 KB (4 KB on a stack that does not take more,
+where `status` says `roster: only the first 4096 bytes are shared`; an older queue program keeps the 4 KB and says
+nothing): a machine whose spaces do
+not all fit shows `<n> more on <machine> not shown`.
+
+Where the Herdr app runs, Home lists each machine's spaces as the app has them. The mod's keeper writes the app's
+spaces, per machine, to `~/.config/herdr-pa/gui-spaces.json` on its own computer (on a change, else hourly; a
+machine that is offline keeps its last list), and that computer's listener carries the list in its roster. A
+machine the list covers (this computer, and a remote Herdr machine whose spaces share an id with one of the
+listener's machines) shows only the spaces the app has there, under the app's names: a space closed in the app goes
+at once, with its cards, and a space with no Project Agent yet gets a row `<name> · no Project Agent` with
+**Message** and **Refresh** only. That Message is posted in the DM and waits (⏳) until a Project Agent runs in that
+space; it never starts one. A list is used for 7 days after the app last wrote it; a machine no list covers (a
+headless one) shows its registry's spaces as above. After installing, quit and reopen the Herdr app (or reload the
+mod) so the new keeper writes the list. A Herdr machine with no Project Agent anywhere is not matched, so its spaces
+are not listed until one runs there.
 
 `pa-space list` shows this machine's spaces (name, id, open or closed, agent running or stopped);
 `pa-space close <name or id>` keeps one off the Home tab and `pa-space open <name or id>` puts it back. Only the
@@ -643,7 +665,8 @@ machine. Your profile's README has the steps for its queue, its relay and its pr
 The profile names the program in `profile.json`: `"slackQueue": {"argv": ["<program on PATH, /absolute or ~/path>",
 "<arg>", ...]}`. `pa-slack-live` runs it as `argv + [<op>]` and nothing else in argv; it writes one JSON request on
 stdin (always with `"machine"`), reads one JSON object from stdout and drops stderr; the program runs in its own
-session and is killed with its group at the limit (40 s for `check`, `secret` and `receive`, 20 s for the others). A
+session and is killed with its group at the limit (40 s for `check`, `secret` and `receive`, 20 s for `delete`, 90 s
+for `roster-put`, 45 s for `roster-list`). A
 failure is one code: the object's `error` (a letter and then up to 63 letters, digits or `.`), else `missing`,
 `timeout`, `tooLong`, `badOutput` or `failed`; only the code reaches the DM, `status` and the log.
 
@@ -653,8 +676,13 @@ failure is one code: the object's `error` (a letter and then up to 63 letters, d
 | `secret` | — | `{"token": "xoxb-…", "created": <UTC epoch seconds> or null}` |
 | `receive` | `"wait": 20` | `{"messages": [{"id", "sender", "sent": <UTC epoch ms>, "body"}, …]}` (at most 10) |
 | `delete` | `"ids": [...]` (1 to 10, from `receive`) | `{}` |
-| `roster-put` | `"roster": <JSON text, at most 4096 bytes>` | `{}` |
-| `roster-list` | — | `{"rosters": [{"name", "value", "modified": <UTC epoch seconds>}, …]}` (at most 16) |
+| `roster-put` | `"roster": <at most 4096 bytes>`, `"full"?: <at most 16000 bytes>` | `{}` or `{"fullError": <code>}` |
+| `roster-list` | — | `{"rosters": [{"name", "value", "modified": <UTC epoch seconds>, "full"?}, …]}` (at most 16) |
+
+`roster` (`value` when listed) is the roster cut to 4096 bytes, what an older listener reads; `full` is the same
+roster up to 16000 bytes, sent only when it did not fit in 4096. `{"fullError": <code>}` when the roster was stored
+and the full text was not. A program that knows nothing of `full` ignores it and lists the values alone, which
+listeners then use.
 
 `tests/samples/queue-program.json` holds one request and response per operation; a profile's program is tested
 against the same file.
@@ -672,12 +700,15 @@ read its queue for 5 minutes it tells you in the DM, at most once per 6 hours, t
 README says.
 
 With two machines each listener writes a small roster (its machine name, host, agents, aliases, linked channels) with
-`roster-put` and reads the others' every 30 seconds. A roster only decides who keeps quiet and who tells you
+`roster-put` (when it changes, at most once a minute when only an agent's idle or working changed, and every 5
+minutes) and reads the others' every 30 seconds; another machine's list of the Herdr app's spaces in it is used for 7
+days. A roster only decides who keeps quiet and who tells you
 something; it never delivers a message, answers a card or pushes. An agent's messages, cards and clicks are handled by
 the machine that holds it; `help` and unknown words by the **primary**, the machine whose name sorts first among
 those seen in the last 11 minutes; `agents` and `cards` by each machine for its own part, headed with its name. A name
 on both machines is refused by the primary (`<name> is on desktop and mac: rename one or change an alias.`); for an
-agent on a machine not seen for 11 minutes the primary says so, at most once per 10 minutes. In a DM thread, commands
+agent on a machine not seen for 11 minutes the primary marks your message 💤, or, without the reaction, says so at
+most once per 10 minutes. In a DM thread, commands
 follow these rules too; other text goes to the machine that keeps the thread (it posted the thread's first message or
 delivered it), unless it starts with the name of an agent only the other machine holds, which then delivers it. A
 thread no machine keeps gets only those names delivered.

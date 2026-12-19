@@ -55,10 +55,10 @@ class Slack(T.Inbox):
     def cards(self):
         return [action()]
 
-    def test_the_notice_is_as_for_any_card(self):
+    def test_posted_in_full_in_the_dm_as_any_card(self):
         self.lst.scan_cards()
-        self.assertEqual(self.api.to(DM)[-1], "New question from Proj: Install the new tools on this machine?")
-        self.assertFalse([b for b in self.api.bodies() if b.get("thread_ts")])  # a notice has no copy thread
+        first = [b for b in self.api.bodies() if b.get("blocks") and not b.get("thread_ts")][0]
+        self.assertEqual((first["channel"], first["text"]), (DM, "Card d-act · Proj: Install the new tools on this machine?"))
 
     def test_posted_in_full_the_copy_is_a_code_block_and_its_own_message_in_the_thread(self):
         self.link()

@@ -353,9 +353,36 @@ export class Keeper {
     }).catch(() => {});
   }
 
+  // gui-spaces.json: {"v": 1, "machines": {"<machine name, "" for this computer>": {"at": <ms read>, "spaces":
+  // [{"id": <local id>, "name"}]}}}, the app's spaces for this computer's Slack listener (Home names and lists them).
+  // A machine's entry is replaced only while its layout is ready; a machine gone from the app is dropped. Written whole
+  // against the text read, when the spaces changed or an hour after the last write; nothing over 16 machines or 64
+  // spaces. A failed or lost write is tried again on the next tick.
+  listSpaces() {
+    if (this.listing) return;
+    const ms = machines(), now = Date.now(), cur = {};
+    for (const m of ms) if (m.layout === "ready") cur[m.name ?? ""] = [];
+    for (const s of spaces()) if ((s.machine ?? "") in cur) cur[s.machine ?? ""].push({ id: localId(s.id), name: String(s.name ?? "") });
+    const names = [...new Set(["", ...ms.map((m) => m.name ?? "")])];
+    const sig = JSON.stringify([cur, names]);
+    if (sig === this.listSig && now - this.listAt < 3600000) return;
+    const path = `${home()}/.config/herdr-pa/gui-spaces.json`;
+    this.listing = (async () => {
+      const text = await hostRead(path, {}, this.host);
+      let old = {};
+      try { const v = JSON.parse(text ?? ""); if (v?.v === 1 && v.machines && typeof v.machines === "object" && !Array.isArray(v.machines)) old = v.machines; } catch { /* none yet, or broken: a new list */ }
+      const out = {};
+      for (const key of names) if (key in cur) out[key] = { at: now, spaces: cur[key] }; else if (old[key]) out[key] = old[key];
+      const count = Object.values(out).reduce((n, e) => n + (Array.isArray(e?.spaces) ? e.spaces.length : 0), 0);
+      if (Object.keys(out).length <= 16 && count <= 64) await hostWrite(path, JSON.stringify({ v: 1, machines: out }) + "\n", text ?? null, this.host);
+      this.listSig = sig; this.listAt = now;
+    })().catch(() => { this.listSig = null; }).finally(() => { this.listing = null; });
+  }
+
   syncPA(cx) {
     const ms = machines();
     this.forgetClosed();
+    this.listSpaces();
     if (ms.some((m) => m.name === null && m.layout !== "ready")) return;
     const now = Date.now(), ts = terminals(), ps = panes(), sp = spaces();
     const before = JSON.stringify(tabs());

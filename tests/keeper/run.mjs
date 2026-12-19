@@ -170,6 +170,71 @@ cases["KF-3"] = async () => { // spaces that vanish because their machine went o
   check(forgets().length === 0, `no forget (got ${JSON.stringify(forgets())})`);
 };
 
+// gui-spaces.json: the app's spaces per machine, written here for this computer's Slack listener.
+const GUI = ":/home/u/.config/herdr-pa/gui-spaces.json";
+const guiList = () => JSON.parse(g.__files[GUI] ?? "null");
+const guiWrites = () => (g.__writes ?? []).filter((w) => w === GUI).length;
+const tick = async (k) => { k.syncPA(cx); await flush(); await k.listing; await flush(); };
+cases["KG-1"] = async () => { // each ready machine's spaces by local id and name, at the instant read
+  world({ machine: "m" });
+  g.__spaces.push({ id: "sp2", name: "two", machine: null, folder: "/two", active: false, tabs: [] });
+  const k = new Keeper("me");
+  await tick(k);
+  const v = guiList();
+  check(v?.v === 1, `v 1 (got ${g.__files[GUI]})`);
+  check(JSON.stringify(v.machines[""]) === JSON.stringify({ at: g.__now, spaces: [{ id: "sp2", name: "two" }] }), `this computer's (got ${JSON.stringify(v.machines[""])})`);
+  check(JSON.stringify(v.machines.m) === JSON.stringify({ at: g.__now, spaces: [{ id: S, name: "proj" }] }), `m's by local id (got ${JSON.stringify(v.machines.m)})`);
+};
+cases["KG-2"] = async () => { // a machine not ready keeps its last entry; a machine gone is dropped
+  world({ machine: "m" });
+  const k = new Keeper("me");
+  await tick(k);
+  const at = g.__now;
+  g.__now += 5000; g.__machines[1].layout = "unavailable"; g.__spaces = [];
+  await tick(k);
+  check(guiList().machines.m?.at === at && guiList().machines.m.spaces.length === 1, `m kept (got ${g.__files[GUI]})`);
+  g.__machines = g.__machines.slice(0, 1);
+  await tick(k);
+  check(!("m" in guiList().machines) && "" in guiList().machines, `m dropped, this computer kept (got ${g.__files[GUI]})`);
+};
+cases["KG-3"] = async () => { // unchanged spaces: no write within the hour, one after it
+  world();
+  const k = new Keeper("me");
+  await tick(k);
+  const n = guiWrites();
+  for (let i = 0; i < 5; i++) { g.__now += 60000; await tick(k); }
+  check(guiWrites() === n, `no write within the hour (got ${guiWrites() - n})`);
+  g.__now += 3600000; await tick(k);
+  check(guiWrites() === n + 1 && guiList().machines[""].at === g.__now, `written after the hour (got ${guiWrites() - n})`);
+  g.__spaces[0].name = "renamed"; await tick(k);
+  check(guiWrites() === n + 2 && guiList().machines[""].spaces[0].name === "renamed", "written when a name changes");
+};
+cases["KG-4"] = async () => { // over 64 spaces or 16 machines: nothing written or changed
+  world();
+  for (let i = 0; i < 64; i++) g.__spaces.push({ id: `sx${i}`, name: `s${i}`, machine: null, folder: "/x", active: false, tabs: [] });
+  g.__files[GUI] = "{\"v\": 1, \"machines\": {}}\n";
+  const k = new Keeper("me");
+  await tick(k);
+  check(g.__files[GUI] === "{\"v\": 1, \"machines\": {}}\n" && guiWrites() === 0, `65 spaces: unchanged (got ${guiWrites()} writes)`);
+  world();
+  for (let i = 0; i < 16; i++) g.__machines.push({ name: `m${i}`, layout: "ready" });
+  const k2 = new Keeper("me");
+  await tick(k2);
+  check(g.__files[GUI] === undefined, "17 machines: none written");
+};
+cases["KG-5"] = async () => { // a write that lost a race is tried again on the next tick
+  world();
+  g.__hangWrite = [GUI];
+  const k = new Keeper("me");
+  k.syncPA(cx); await flush();
+  g.__files[GUI] = "{\"v\": 1, \"machines\": {}}\n"; // changed under it
+  g.__hangWrite = [];
+  await k.listing; await flush();
+  check(g.__files[GUI] === "{\"v\": 1, \"machines\": {}}\n", "the stale write refused");
+  await tick(k);
+  check(guiList().machines[""]?.spaces?.[0]?.id === S, `written on the next tick (got ${g.__files[GUI]})`);
+};
+
 cases["K-sleep"] = async () => { // reads 5 min apart (the computer slept): never stale
   world();
   const k = new Keeper("me");

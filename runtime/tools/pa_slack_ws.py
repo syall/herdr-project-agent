@@ -60,12 +60,18 @@ def error_code(reply):
     return code if isinstance(code, str) and SLACK_ERROR.fullmatch(code) else "unknown_error"
 
 
+FORM_METHODS = ("files.info", "chat.getPermalink")  # read methods: Slack takes their arguments only as a form, a JSON body is invalid_arguments
+
+
 def call_api(method, token, body=None, timeout=30):
     """Slack's reply to POST <method> as a dict; {"ok": false, "error": ...} for HTTP errors, 429 (with
     retry_after), a redirect (never followed) and any failure to get a reply (error "network")."""
-    req = urllib.request.Request(API + method, data=json.dumps(body or {}).encode("utf-8"), method="POST",
-                                 headers={"Authorization": "Bearer " + token,
-                                          "Content-Type": "application/json; charset=utf-8"})
+    if method in FORM_METHODS:
+        data, kind = urllib.parse.urlencode(body or {}).encode("ascii"), "application/x-www-form-urlencoded"
+    else:
+        data, kind = json.dumps(body or {}).encode("utf-8"), "application/json; charset=utf-8"
+    req = urllib.request.Request(API + method, data=data, method="POST",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": kind})
     try:
         status, headers, raw = OPENER(req, timeout)
     except Exception:  # noqa: BLE001 - OSError, http.client's errors, anything: Slack did not answer

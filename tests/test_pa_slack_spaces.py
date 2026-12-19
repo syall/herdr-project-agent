@@ -259,24 +259,28 @@ class HomeMachines(T.Two):
         r["agents"][0].update(name=TLA, spaceName=TLA)
         self.put("mac", r)
         t = self.view()
-        self.assertTrue(any(x.endswith("*{}* \u00b7 running".format(TLA)) for x in t), t)
+        self.assertTrue(any(x.endswith("*{}* \u00b7 idle".format(TLA)) for x in t), t)
         self.assertIn(("home-msg", "mac:" + MAC_SPACE), H.buttons(self.m["desktop"].home_view()))
 
     def test_roster_cap_counts_what_is_left_and_under_it_every_agent_shows(self):
-        many = [(SPACE, "agent {:03d} {}".format(k, "x" * 50), "/d") for k in range(80)]
+        many = [(SPACE, "agent {:03d} {}".format(k, "x" * 50), "/d") for k in range(300)]
         self.m["desktop"].spaces = lambda: many
-        text, left = self.m["desktop"].roster()
+        head, text, left = self.m["desktop"].roster()
         r = json.loads(text)
         self.assertLessEqual(len(text.encode()), sl.ROSTER_MAX)
-        self.assertEqual((r["agentsLeft"], len(r["agents"]) + left), (left, 80))
+        self.assertEqual((r["agentsLeft"], len(r["agents"]) + left), (left, 300))
         self.assertGreater(left, 0)
-        self.rosters["desktop"] = (text, self.clock.t)
+        self.rosters["desktop"] = (head, self.clock.t, text)
+        self.sync("mac")
+        self.assertEqual(self.m["mac"].others()["desktop"]["agentsLeft"], left)
+        r["agents"] = r["agents"][:5]  # a Home with room for the note
+        self.rosters["desktop"] = (head, self.clock.t, json.dumps(r))
         self.sync("mac")
         t = self.view("mac")
         self.assertIn("{} more on desktop not shown".format(left), t)
         few = many[:5]
         self.m["desktop"].spaces = lambda: few
-        text, left = self.m["desktop"].roster()
+        text, _full, left = self.m["desktop"].roster()
         self.assertEqual((left, [a["name"] for a in json.loads(text)["agents"]]), (0, [n for _s, n, _d in few]))
 
     def test_an_older_listeners_roster_and_values_still_work(self):
@@ -287,7 +291,7 @@ class HomeMachines(T.Two):
         self.put("mac", old)
         blocks = self.m["desktop"].home_view()
         t = H.texts(blocks)
-        self.assertTrue(any(x.endswith("*MacAgent* \u00b7 running") for x in t))
+        self.assertTrue(any(x.endswith("*MacAgent* \u00b7 live") for x in t))  # no state: live, never running
         self.assertTrue(any(x.startswith("Card d-9") for x in t))
         self.assertIn(("home-opt-0", "mac:MacAgent:d-9:" + "0" * 12), H.buttons(blocks))  # by name, as it was
         self.assertFalse([x for x in H.buttons(blocks) if x[0] == "home-msg" and x[1].startswith("mac:")])
@@ -304,7 +308,7 @@ class HomeMachines(T.Two):
     def test_a_space_closed_in_the_app_on_another_machine_is_closed_on_its_own(self):
         pa.write_json(os.path.join(pa.ROOT, "gui-closed.json"),
                       {"v": 1, "closed": [{"id": SPACE, "at": NOW * 1000 - 1000}, {"id": "../x", "at": NOW * 1000}]})
-        text, _left = self.m["mac"].roster()
+        text, _full, _left = self.m["mac"].roster()
         os.unlink(os.path.join(pa.ROOT, "gui-closed.json"))
         self.assertEqual(json.loads(text)["closed"], [{"id": SPACE, "at": NOW * 1000 - 1000}])
         self.rosters["mac"] = (text, self.clock.t)
@@ -324,7 +328,7 @@ class HomeMachines(T.Two):
 
     def closed_by_mac(self, at):
         pa.write_json(os.path.join(pa.ROOT, "gui-closed.json"), {"v": 1, "closed": [{"id": SPACE, "at": at}]})
-        text, _left = self.m["mac"].roster()
+        text, _full, _left = self.m["mac"].roster()
         os.unlink(os.path.join(pa.ROOT, "gui-closed.json"))
         self.rosters["mac"] = (text, self.clock.t)
         self.sync("desktop")
@@ -359,7 +363,7 @@ class HomeMachines(T.Two):
 
     def test_the_roster_names_each_close_with_its_time(self):
         pa.write_json(os.path.join(pa.ROOT, "gui-closed.json"), {"v": 1, "closed": [{"id": SPACE, "at": NOW * 1000 - 1000}]})
-        text, _left = self.m["mac"].roster()
+        text, _full, _left = self.m["mac"].roster()
         os.unlink(os.path.join(pa.ROOT, "gui-closed.json"))
         self.assertEqual(json.loads(text)["closed"], [{"id": SPACE, "at": NOW * 1000 - 1000}])
         for bad in ([SPACE], [{"id": "../x", "at": 1}], [{"id": SPACE, "at": "x"}], [{"id": SPACE, "at": True}], "x"):
@@ -392,8 +396,8 @@ class HomeMachines(T.Two):
 
     def test_setup_a_no_herdr_app_anywhere_home_from_rosters_alone(self):
         t = self.view()
-        self.assertTrue(any(x.endswith("*MacAgent* \u00b7 running") for x in t))
-        self.assertTrue(any(x.endswith("*Proj* \u00b7 running") for x in t))
+        self.assertTrue(any(x.endswith("*MacAgent* \u00b7 idle") for x in t))
+        self.assertTrue(any(x.endswith("*Proj* \u00b7 idle") for x in t))
 
     def test_setup_c_two_herdr_apps_union_of_their_space_names(self):
         r = self.roster("mac")
@@ -412,13 +416,13 @@ class HomeMachines(T.Two):
         self.put("mac", r)
         t = self.view()
         self.assertTrue(any("*Mac space \u00b7 MacAgent*" in x for x in t), t)
-        self.assertTrue(any(x.endswith("*Proj* \u00b7 running") for x in t), t)
+        self.assertTrue(any(x.endswith("*Proj* \u00b7 idle") for x in t), t)
 
     def test_each_section_comes_from_its_own_machine_only(self):
         r = self.roster("mac")
         r["agents"][0]["status"] = "done"
         self.put("mac", r)  # the mac's own section is what its roster says, not what this machine's files say
-        self.assertTrue(any(x.endswith("*MacAgent* \u00b7 done") for x in self.view()))
+        self.assertTrue(any(x.endswith("*MacAgent* \u00b7 idle") for x in self.view()))
         self.assertEqual([s for s, _n, _d in self.m["desktop"].spaces()], [SPACE])
 
     def test_same_names_on_two_machines_are_keyed_by_space(self):
@@ -431,11 +435,11 @@ class HomeMachines(T.Two):
         self.assertNotIn("names more than one agent", " ".join(self.view()))
 
     def test_section_order_from_the_look_file_else_this_machine_first(self):
-        heads = [b["text"]["text"].split(" \u00b7 ")[0] for b in self.m["mac"].home_view() if b["type"] == "header"]
+        heads = [x.split(" \u00b7 ")[0] for x in H.heads(self.m["mac"].home_view())]
         self.assertEqual(heads, ["mac", "desktop"])
         pa.write_json(sl.look_path(), {"order": ["desktop", "mac"]})
         self.m["mac"].look_at = None
-        heads = [b["text"]["text"].split(" \u00b7 ")[0] for b in self.m["mac"].home_view() if b["type"] == "header"]
+        heads = [x.split(" \u00b7 ")[0] for x in H.heads(self.m["mac"].home_view())]
         self.assertEqual(heads, ["desktop", "mac"])
         os.unlink(sl.look_path())
 
@@ -707,6 +711,14 @@ class DoneWhenHome(H.HomeBase):
         self.assertEqual(self.submit(token, "hi", "pa-message")[-1], "Not sent: channel {} refused it (is_archived).".format(T.CH))
         self.assertEqual(self.api.bodies()[-1]["channel"], DM)
         self.assertEqual(len(self.hc.sends()), sends)
+
+
+class TsDocs(unittest.TestCase):
+    def test_the_agent_is_told_to_answer_in_the_messages_thread(self):
+        with open(os.path.join(T.REPO, "runtime", "core", "reference", "phone.md"), encoding="utf-8") as f:
+            text = " ".join(f.read().split())
+        self.assertIn("A `[Slack]` message marked `(sent <time>, ts <ts>)` is top level: answer it in its own thread with "
+                      "`pa-slack-say --space <id> --thread <ts>`", text)
 
 
 class ChannelDocs(unittest.TestCase):

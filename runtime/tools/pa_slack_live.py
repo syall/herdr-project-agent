@@ -36,8 +36,12 @@ object's "error" when it fits CODE, else missing, timeout, tooLong, badOutput or
   secret       -> {"token": <bot token>, "created": <UTC epoch seconds> | null}
   receive      {"wait": 20} -> {"messages": [{"id", "sender": <id> | null, "sent": <UTC epoch ms> | null, "body"}, ...]}
   delete       {"ids": [<id from receive>, ...]} (1 to 10) -> {}
-  roster-put   {"roster": <JSON text, at most 4096 bytes>} -> {}
-  roster-list  -> {"rosters": [{"name": <machine>, "value": <text>, "modified": <UTC epoch seconds>}, ...]} (0 to 16)
+  roster-put   {"roster": <JSON text, at most 4096 bytes>[, "full": <JSON text, at most 16000 bytes>]}
+               -> {} or {"fullError": <code>} (the roster was stored, the full text was not)
+  roster-list  -> {"rosters": [{"name": <machine>, "value": <text>, "modified": <UTC epoch seconds>[, "full": <text>]},
+               ...]} (0 to 16)
+A roster's full text is sent only when it differs from the roster (its head, cut to 4096 bytes); a program that knows
+nothing of "full" ignores it and lists the heads alone, which readers then use.
 Delivery is at least once: a message not deleted comes back after the queue's own hold, and is dropped by its ids.
 """
 import argparse
@@ -116,12 +120,14 @@ SENDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9+=,.@:_/-]{0,255}", re.ASCII)  # the 
 CODE = re.compile(r"[A-Za-z][A-Za-z0-9.]{0,63}", re.ASCII)  # a failure's code from the program
 QUEUE_ID = re.compile(r"[\x21-\x7e]{1,2048}")  # a message's id from receive
 QUEUE_LIMITS = {"check": (40, 1 << 20), "secret": (40, 1 << 20), "receive": (40, 16 << 20), "delete": (20, 1 << 20),
-                "roster-put": (20, 1 << 20), "roster-list": (20, 1 << 20)}  # op: (seconds, stdout bytes)
+                "roster-put": (90, 1 << 20), "roster-list": (45, 1 << 20)}  # op: (seconds, stdout bytes)
 BOX_TOKEN = re.compile(r"[0-9a-f]{32}", re.ASCII)
 ROSTER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)  # an agent name or alias in a roster
 ROSTER_CHANNEL = re.compile(r"[CG][A-Z0-9]{8,12}", re.ASCII)
-ROSTER_MAX = 4096  # bytes of one roster
+ROSTER_HEAD_MAX, ROSTER_MAX = 4096, 16000  # bytes of a roster's head (what an older listener reads) and full text
 ROSTER_WRITE_EVERY, ROSTER_READ_EVERY = 300, 30  # seconds (monotonic)
+ROSTER_STATE_EVERY = 60  # seconds (monotonic) between puts of a roster whose only change is its agents' idle/working
+PERMALINK_RETRY = 300  # seconds (monotonic) before a failed chat.getPermalink is asked again
 FRESH, ROSTER_KEPT = 660, 14 * 86400  # seconds since a roster's modified time: fresh; used at all
 ROSTERS_MAX = 16  # entries of one roster-list
 NOTICE_EVERY = 600  # seconds between not-seen notices per machine (monotonic)
@@ -138,7 +144,7 @@ CUSTOMIZE = "chat:write.customize"  # the scope that lets a post carry the agent
 REACT = "reactions:write"  # the scope that lets "Sent to <agent>." be a reaction on the person's message
 SENT_EMOJI = "outbox_tray"
 WAIT_EMOJI = "hourglass_flowing_sand"  # on a Message kept until its agent runs and is not blocked
-ANSWER_WINDOW = 900  # seconds after a hand in which the agent's texts with no thread go into the thread it answers
+OFFLINE_EMOJI = "zzz"  # on the person's message for an agent whose machine is offline: it waits in that machine's queue
 # Files the person sends (files:read): taken from files.info by id, downloaded only from Slack's file host
 FILE_ID = re.compile(r"F[A-Z0-9]{8,24}", re.ASCII)
 FILES_MAX, FILE_MAX, FILE_TIMEOUT = 10, 20 << 20, 60  # files per message, bytes per file, seconds per file
@@ -156,12 +162,14 @@ HOME_BYTES = 240000  # JSON of one Home view, under views.publish's 250 KB with 
 HOME_RETRY = 60  # seconds after a failed views.publish before the next (monotonic)
 STATUS_WORDS = ("running", "blocked", "done", "stopped", "unknown", "unreadable")
 LIVE_WORDS = ("running", "blocked", "done")  # a Project Agent whose terminal is live
+LIVE_STATES = ("idle", "working")  # what Home shows for a running agent, where the roster says
+NO_AGENT = "no-agent"  # Home's status of a space the Herdr app has with no registry entry (never in a roster)
 SPACE_ID = re.compile(r"sp[0-9a-f]{8,64}", re.ASCII)
 CHANNEL_NAME_MAX = 74  # Slack's 80, with room for the "-" and 4 hex digits of a retry
 WAITING_KEPT = 50  # messages kept for agents that are not running or are blocked
 NAME_MAX = 80  # characters of an agent or space name on Home and in a roster
 CARD_Q = 150  # characters of a card's question line on Home
-LINE_MAX = 150  # characters of an agent's status line on Home (and "…" when cut)
+LINE_MAX = SECTION_MAX - 100  # characters of an agent's status line (and "…" when cut): room for its time and task
 QUEUE_DOWN = ("Slack messages for {host} are waiting: this machine cannot read its queue ({code}). Sign in again on "
               "{host} as your queue's README says. Messages wait in the queue; ones older than 10 minutes when they "
               "arrive are not delivered, and you are asked to resend them.")
@@ -392,6 +400,45 @@ def read_closed(now):
     return [{"id": k, "at": v} for k, v in out.items()][-CLOSED_KEPT:]
 
 
+GUI_KEYS, GUI_SPACES, GUI_KEY_MAX = 16, 64, 64  # the Herdr app's machines and spaces in gui-spaces.json, at most
+GUI_PAST, GUI_AHEAD = 7 * 86400, 86400  # seconds an app's list is used for after, and before, its read time
+
+
+def gui_lists(machines):
+    """{key: [{id[, name]}]} from {key: [entries]} (gui-spaces.json's or a roster's gui): {} over GUI_KEYS keys or
+    GUI_SPACES entries in all; a key that is not 0 to GUI_KEY_MAX characters with no control character, or whose
+    value is not a list, dropped; an entry with no space id skipped, a name that is not name_ok dropped, a repeated id
+    kept first."""
+    if not isinstance(machines, dict) or len(machines) > GUI_KEYS:
+        return {}
+    lists = {k: v for k, v in machines.items() if isinstance(k, str) and len(k) <= GUI_KEY_MAX
+             and not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in k) and isinstance(v, list)}
+    if sum(len(v) for v in lists.values()) > GUI_SPACES:
+        return {}
+    out = {}
+    for key, entries in lists.items():
+        out[key], seen = [], set()
+        for e in entries:
+            sid = e.get("id") if isinstance(e, dict) else None
+            if isinstance(sid, str) and SPACE_ID.fullmatch(sid) and sid not in seen:
+                seen.add(sid)
+                out[key].append(dict({"id": sid}, **({"name": e["name"]} if name_ok(e.get("name")) else {})))
+    return out
+
+
+def read_gui(now):
+    """gui_lists of gui-spaces.json (the project-agent mod's, on the machine that runs the Herdr app; a regular file,
+    not a link): {} unless v is 1 and machines an object; a machine whose list was read (at, UTC epoch milliseconds,
+    the app's clock) more than GUI_PAST before now (UTC epoch seconds) or GUI_AHEAD after it is dropped."""
+    p = os.path.join(pa.ROOT, "gui-spaces.json")
+    raw = pa.read_json_safe(p) if not os.path.islink(p) and os.path.isfile(p) else None
+    machines = raw.get("machines") if isinstance(raw, dict) and type(raw.get("v")) is int and raw["v"] == 1 else None
+    if not isinstance(machines, dict) or len(machines) > GUI_KEYS:
+        return {}
+    return gui_lists({k: e["spaces"] for k, e in machines.items() if isinstance(e, dict) and is_number(e.get("at"))
+                      and (now - GUI_PAST) * 1000 <= e["at"] <= (now + GUI_AHEAD) * 1000 and "spaces" in e})
+
+
 def read_state():
     try:
         s = read_private(path("state.json"))
@@ -419,10 +466,6 @@ def read_state():
                 threads[ts]["lent"] = True
     lines = {k: line_of(v) for k, v in s["lines"].items() if isinstance(k, str) and pa.CARD_ID.match(k) and line_of(v)} \
         if isinstance(s.get("lines"), dict) else {}
-    answers = {k: {"thread": a.get("thread"), "at": a["at"]} for k, a in s["answers"].items()
-               if isinstance(k, str) and pa.CARD_ID.match(k) and isinstance(a, dict) and is_number(a.get("at"))
-               and a["at"] >= 0 and (a.get("thread") is None or parse_ts(a.get("thread")) is not None)} \
-        if isinstance(s.get("answers"), dict) else {}
     waiting = [w for w in s.get("waiting") if waiting_item(w)][-WAITING_KEPT:] if isinstance(s.get("waiting"), list) else []
     tasks = {}
     for k, t in s["tasks"].items() if isinstance(s.get("tasks"), dict) else ():
@@ -435,7 +478,7 @@ def read_state():
             and CHANNEL_ID.fullmatch(v) and v != dm} if isinstance(s.get("made"), dict) else {}
     state = {"dm": dm, "highWater": high, "seen": seen, "cards": cards,
              "threads": dict(list(threads.items())[-THREADS_KEPT:]), "home": s.get("home") is True, "lines": lines,
-             "answers": answers, "waiting": waiting, "tasks": tasks, "made": made}
+             "waiting": waiting, "tasks": tasks, "made": made}
     if is_app_id(s.get("app")):
         state["app"] = s["app"]
     return state
@@ -616,6 +659,17 @@ def receive_reply(got):
     return messages
 
 
+def stateless(*texts):
+    """Roster texts with each agent's state left out: what a put is due for at once."""
+    out = []
+    for text in texts:
+        r = json.loads(text)
+        for a in r["agents"]:
+            a.pop("state", None)
+        out.append(r)
+    return out
+
+
 def roster_list_reply(got):
     """roster-list's entries; badOutput unless a list of at most ROSTERS_MAX objects."""
     rosters = got.get("rosters")
@@ -627,14 +681,16 @@ def roster_list_reply(got):
 def roster_of(entry, now):
     """One roster-list entry as a roster {machine, host, modified, agents}, or None when any part is not as R17 says
     (now: this machine's clock, UTC epoch, against the store's modified time). Agent entries that do not fit are
-    left out."""
-    m, value, at = entry.get("name"), entry.get("value"), entry.get("modified")
-    if not isinstance(m, str) or not MACHINE.fullmatch(m) or not isinstance(value, str) or not is_number(at) \
-            or now - at >= ROSTER_KEPT or len(value.encode("utf-8", "replace")) > ROSTER_MAX:
+    left out. Its full text is read when it is a valid roster, else its value (the head)."""
+    m, at = entry.get("name"), entry.get("modified")
+    if not isinstance(m, str) or not MACHINE.fullmatch(m) or not is_number(at) or now - at >= ROSTER_KEPT:
         return None
-    r = parse_json(value)
-    if not isinstance(r, dict) or type(r.get("v")) is not int or r["v"] != 1 or r.get("machine") != m \
-            or not isinstance(r.get("host"), str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", r["host"], re.ASCII):
+    for text in (entry.get("full"), entry.get("value")):
+        r = parse_json(text) if isinstance(text, str) and len(text.encode("utf-8", "replace")) <= ROSTER_MAX else None
+        if isinstance(r, dict) and type(r.get("v")) is int and r["v"] == 1 and r.get("machine") == m \
+                and isinstance(r.get("host"), str) and re.fullmatch(r"[A-Za-z0-9.-]{1,253}", r["host"], re.ASCII):
+            break
+    else:
         return None
     agents = []
     for a in r.get("agents") if isinstance(r.get("agents"), list) else []:
@@ -649,6 +705,10 @@ def roster_of(entry, now):
                 agents[-1]["space"] = a["space"]
             if name_ok(a.get("spaceName")):
                 agents[-1]["spaceName"] = a["spaceName"]
+            if a.get("state") in LIVE_STATES:
+                agents[-1]["state"] = a["state"]
+            if permalink_ok(a.get("thread")):
+                agents[-1]["thread"] = a["thread"]
             if line_of(a.get("line")):
                 agents[-1]["line"] = line_of(a["line"])
     names, cards = {a["name"] for a in agents}, []
@@ -662,6 +722,8 @@ def roster_of(entry, now):
             cards.append({k: c.get(k) for k in ("agent", "id", "q", "created", "sha", "opts")})
             if opts and len(opts) > HOME_BUTTONS:  # an older listener's card: shown without option buttons
                 cards[-1]["opts"] = None
+            if cards[-1]["opts"] and type(c.get("rec")) is int and 0 <= c["rec"] < len(cards[-1]["opts"]):
+                cards[-1]["rec"] = c["rec"]
             if isinstance(c.get("space"), str) and SPACE_ID.fullmatch(c["space"]):
                 cards[-1]["space"] = c["space"]
     left, more, closed = r.get("cardsLeft"), r.get("agentsLeft"), r.get("closed")
@@ -670,7 +732,7 @@ def roster_of(entry, now):
             "agentsLeft": more if type(more) is int and 0 <= more <= 10 ** 6 else 0,
             "closed": [{"id": x["id"], "at": x["at"]} for x in closed if isinstance(x, dict) and isinstance(x.get("id"), str)
                        and SPACE_ID.fullmatch(x["id"]) and is_number(x.get("at"))][:CLOSED_KEPT]
-            if isinstance(closed, list) else []}
+            if isinstance(closed, list) else [], "gui": gui_lists(r.get("gui")) if now - at < GUI_PAST else {}}
 
 
 def card_target(c):
@@ -930,14 +992,13 @@ def dm_link(dm, team, native=True, app=None):
     return conversation_link(dm, team, native)
 
 
-def home_link(team, app, native=True):
-    """Slack's link that opens the app's Home tab, or None unless the team and app ids fit (the web redirect opens
-    the app, on its last tab)."""
-    if not (isinstance(team, str) and TEAM_ID.fullmatch(team) and is_app_id(app)):
-        return None
-    if native:
-        return "slack://app?" + urllib.parse.urlencode({"team": team, "id": app, "tab": "home"})
-    return "https://slack.com/app_redirect?" + urllib.parse.urlencode({"app": app, "team": team})
+PERMALINK = re.compile(r"https://[a-z0-9-]+(\.[a-z0-9-]+)*\.slack\.com/archives/[A-Z0-9]{2,24}/p[0-9]{6,20}"
+                       r"(\?[A-Za-z0-9_.=&%-]{0,100})?", re.ASCII)
+
+
+def permalink_ok(v):
+    """A message link as chat.getPermalink gives it: https on a slack.com host, at most 300 characters."""
+    return isinstance(v, str) and len(v) <= 300 and PERMALINK.fullmatch(v) is not None
 
 
 def channel_link(channel, team, native=True):
@@ -1203,7 +1264,7 @@ class Listener:
         self.machine = config.get("machine") if self.queue else None
         self.rosters, self.roster_clash = {}, None  # the other machines' rosters in use; this name written elsewhere
         self.rosters_at = self.roster_read_at = self.roster_write_at = self.roster_check_at = None  # monotonic
-        self.roster_sent = None  # the roster text last written
+        self.roster_sent = None  # the roster's (head, full) last written
         self.noticed = {}  # (machine, conversation) -> monotonic: the last not-seen notice
         self.foreign = {}  # Other-box token of the other machine's card -> monotonic, oldest first
         self.foreign_msg = {}  # Message-box token of another machine's agent -> that machine
@@ -1233,7 +1294,6 @@ class Listener:
         self.event_ts = None  # the ts of the person's message being answered
         self.files = None  # the files list of the person's message being answered, else None
         self.kept = False  # a thread was kept since state.json was last written
-        self.state.setdefault("answers", {})  # space -> {thread, at}: the space's last hand, the default thread of its next texts
         self.looks, self.look_at = {"agents": {}, "machines": {}, "order": []}, None  # the look file, read every LOOK_EVERY s
         self.customize = None  # whether the bot token has CUSTOMIZE; None until Slack's scopes header was read
         self.react = None  # whether it has REACT; None until then
@@ -1244,8 +1304,10 @@ class Listener:
         self.waiting_at = None  # monotonic: the last pass over the waiting messages
         self.statuses, self.statuses_at = {}, None  # space -> status word, read every ROSTER_READ_EVERY s (monotonic)
         self.space_names = {}  # space -> the Herdr app's name of it (its PA terminal's where label), read with them
+        self.states = {}  # space -> idle or working, of a running agent, read with them
         self.home_sent = self.home_failed_at = self.home_check_at = None  # the Home view last published; monotonic
         self.home_native = True  # Show in DM links are slack:// until Slack refuses a view that holds one
+        self.permalinks = {}  # thread ts -> (its chat.getPermalink link or None when Slack gave none, when asked)
         self.stop, self.events = threading.Event(), Events()
         self.intake = threading.Lock()  # the reader holds it from an ack until the envelope is queued or done
         self.status = {"pid": os.getpid(), "host": config.get("host"), "connectedSince": None, "lastEvent": None,
@@ -1253,7 +1315,7 @@ class Listener:
         if self.queue:
             self.status.update(transport="queue", machine=self.machine, primary=True, relaySeen=None, lastQueued=None,
                                queueError=None, senderRefused=0, rosters=[], rosterError=None, rosterClash=None,
-                               rosterLeftOut=None)
+                               rosterLeftOut=None, rosterFull=None)
 
     def ask(self, op, **fields):
         """The queue program's response to op for this machine; QueueFailed(code) when it fails."""
@@ -1323,9 +1385,6 @@ class Listener:
         return ts
 
     def save_state(self):
-        answers, now = self.state.setdefault("answers", {}), self.now()
-        for space in [s for s, a in answers.items() if now - a["at"] > ANSWER_WINDOW]:
-            del answers[space]
         write_private(path("state.json"), self.state)
         self.kept = False
 
@@ -1457,8 +1516,23 @@ class Listener:
             return self.primary() and "{} is on {}: rename one or change an alias.".format(target, names)
         if here or not there:
             return here or self.primary()
-        self.notice(there[0][1], there[0][0])
+        self.offline(there[0][1], there[0][0], self.here, self.event_ts)
         return False
+
+    def offline(self, name, m, conv, ts, channel=None):
+        """The person's message ts in conv, for name that only machine m holds: while m's roster is not fresh, the
+        primary adds OFFLINE_EMOJI to it (each message), or, when it cannot, posts notice()'s text."""
+        r = self.others().get(m)
+        if r is None or self.fresh(r) or not self.primary():
+            return
+        self.scopes()
+        if self.react and conv and parse_ts(ts) is not None:
+            reply = self.call("reactions.add", {"channel": conv, "timestamp": ts, "name": OFFLINE_EMOJI})
+            if reply.get("ok") or error_code(reply) == "already_reacted":
+                return
+            if error_code(reply) == "missing_scope":
+                self.react = False
+        self.notice(name, m, channel)
 
     def notice(self, name, m, channel=None):
         """The primary tells, once per NOTICE_EVERY for that machine and conversation, that m holds name and its
@@ -1480,6 +1554,8 @@ class Listener:
             self.statuses = {r["space"]: "running" if r["status"] in ("idle", "working") else
                              r["status"] if r["status"] in STATUS_WORDS else "unknown" for r in rows}
             self.space_names = {r["space"]: r.get("spaceName") for r in rows if r.get("spaceName")}
+            self.states = {r["space"]: "idle" if r["status"] == "done" else r["status"] for r in rows
+                           if r["status"] in LIVE_STATES + ("done",)}  # hc's done: a finished turn, so idle
         return self.statuses
 
     def section(self):
@@ -1488,13 +1564,20 @@ class Listener:
         Home shows the card without option buttons."""
         aliases, words = self.config.get("aliases") or {}, self.status_words()
         linked = linked_channels(self.config, self.state.get("dm"))[0]
-        agents, cards = [], []
+        agents, cards, latest = [], [], {}
+        for ts, t in list(self.state["threads"].items()):  # oldest first: the last one of a space is its newest
+            latest[t["space"]] = (ts, t["channel"])
         for space, name, d in self.spaces():
             agents.append({"name": name, "aliases": sorted(a for a, s in aliases.items() if s == space),
                            "channel": linked.get(space), "status": words.get(space, "unknown"),
                            "emoji": self.agent_look(space, name), "space": space})
             if self.space_names.get(space):
                 agents[-1]["spaceName"] = self.space_names[space]
+            if agents[-1]["status"] in ("running", "done") and self.states.get(space):
+                agents[-1]["state"] = self.states[space]
+            link = self.permalink(*latest[space]) if space in latest else None
+            if link:
+                agents[-1]["thread"] = link
             if (self.state.get("lines") or {}).get(space):
                 agents[-1]["line"] = self.state["lines"][space]
             for e in pa_phone.open_cards(d):
@@ -1507,39 +1590,93 @@ class Listener:
                               "created": created if is_number(created) else None, "sha": sha(e["text"])[:12],
                               "opts": None if e["why"] or pa.is_push(c) or not options or len(options) > HOME_BUTTONS
                               else [one_line(label)[:75] or "?" for label, _d in options]})
+                rec = [i for i, (label, _d) in enumerate(options) if label == c.get("recommendation")]
+                if cards[-1]["opts"] and rec:
+                    cards[-1]["rec"] = rec[0]
         cards.sort(key=lambda c: c["created"] or 0, reverse=True)
         return {"agents": agents, "cards": cards}
 
+    def permalink(self, ts, channel):
+        """The link to the message ts in channel, from chat.getPermalink once per ts (a failure: None, asked again
+        PERMALINK_RETRY s later)."""
+        link, at = self.permalinks.get(ts, (None, None))
+        if at is None or link is None and self.mono() - at >= PERMALINK_RETRY:
+            reply = self.api("chat.getPermalink", self.tokens["bot"], {"channel": channel, "message_ts": ts})  # a read: not paced as a post
+            link = reply["permalink"] if reply.get("ok") and permalink_ok(reply.get("permalink")) else None
+            self.permalinks.pop(ts, None)
+            self.permalinks[ts] = (link, self.mono())
+            for old in list(self.permalinks)[:-THREADS_KEPT]:
+                del self.permalinks[old]
+        return link
+
     def roster(self):
-        """This machine's roster as compact JSON text (at most ROSTER_MAX bytes, the queue program's roster-put limit)
-        and how many agents did not fit: its blocked agents, then the other live ones, then the rest, while they fit
-        (agentsLeft: how many did not, which Home names), then its cards newest first while they fit (cardsLeft), then
-        each agent's status line while it fits."""
-        sec = self.section()
+        """This machine's roster as (head, full, left): compact JSON texts of at most ROSTER_HEAD_MAX and ROSTER_MAX
+        bytes, filled the same way, and how many agents the full text left out."""
+        sec, closed, gui = self.section(), read_closed(self.now()), self.gui()
+        head, full = self.fill(sec, closed, gui, ROSTER_HEAD_MAX), self.fill(sec, closed, gui, ROSTER_MAX)
+        return head[0], full[0], full[1]
+
+    def gui(self):
+        """The Herdr app's spaces where it runs on this machine (read_gui)."""
+        return read_gui(self.now())
+
+    def gui_cover(self):
+        """{machine: {space id: the app's name or None}}: the spaces each machine's lists (this machine's
+        gui-spaces.json, each other roster's gui) say the Herdr app has there. A list's "" key covers the machine
+        that wrote it; another key, the one machine other than its writer whose spaces share an id with it (a key
+        sharing ids with none or with two covers nothing). Lists in machine name order: a name from the first that
+        gives one."""
+        mine = self.machine if self.queue else self.config.get("host") or "?"
+        others = self.others()
+        known = {mine: {s for s, _n, _d in self.spaces()}}
+        known.update({m: {a["space"] for a in r["agents"] if a.get("space")} for m, r in others.items()})
+        lists = sorted([(mine, self.gui())] + [(m, r.get("gui") or {}) for m, r in others.items()], key=lambda x: x[0])
+        cover = {}
+        for writer, gui in lists:
+            for key, entries in gui.items():
+                ids = {e["id"] for e in entries}
+                hits = [writer] if key == "" else [m for m, k in known.items() if m != writer and k & ids]
+                if len(hits) != 1:
+                    continue
+                c = cover.setdefault(hits[0], {})
+                for e in entries:
+                    if c.get(e["id"]) is None:
+                        c[e["id"]] = e.get("name")
+        return cover
+
+    def fill(self, sec, closed, gui, cap):
+        """The roster as compact JSON text of at most cap bytes and how many agents did not fit: its blocked agents,
+        then the other live ones, then the rest, while they fit (agentsLeft: how many did not, which Home names), then
+        its cards newest first while they fit (cardsLeft), then the app's spaces (gui) whole when they fit, then each
+        agent's status line and then its thread link while they fit."""
         r, left = {"v": 1, "machine": self.machine, "host": self.config["host"], "agents": [], "home": 1, "cards": [],
-                   "cardsLeft": 0, "agentsLeft": 0, "closed": read_closed(self.now())}, 0
+                   "cardsLeft": 0, "agentsLeft": 0, "closed": closed}, 0
 
         def over():  # 8 bytes kept for the counts written after the loops
-            return len(json.dumps(r, sort_keys=True, separators=(",", ":")).encode("utf-8")) > ROSTER_MAX - 8
-        lines = []
+            return len(json.dumps(r, sort_keys=True, separators=(",", ":")).encode("utf-8")) > cap - 8
+        extras = []  # (entry, key, value) added after the cards, while they fit
         for a in sorted(sec["agents"], key=lambda a: (a["status"] != "blocked", a["status"] not in LIVE_WORDS)):
-            r["agents"].append({k: v for k, v in a.items() if k != "line"})
+            r["agents"].append({k: v for k, v in a.items() if k not in ("line", "thread")})
             if over():
                 r["agents"].pop()
                 left += 1
                 r["agentsLeft"] += 1
-            elif a.get("line"):
-                lines.append((r["agents"][-1], a["line"]))
+            else:
+                extras += [(r["agents"][-1], k, a[k]) for k in ("line", "thread") if a.get(k)]
         names = {a["name"] for a in r["agents"]}
         for c in sec["cards"]:
             r["cards"].append(c)
             if c["agent"] not in names or over():
                 r["cards"].pop()
                 r["cardsLeft"] += 1
-        for entry, line in lines:
-            entry["line"] = line
+        if gui:
+            r["gui"] = gui
             if over():
-                del entry["line"]
+                del r["gui"]
+        for entry, key, value in sorted(extras, key=lambda e: e[1] != "line"):
+            entry[key] = value
+            if over():
+                del entry[key]
         return json.dumps(r, sort_keys=True, separators=(",", ":")), left
 
     def roster_due(self):
@@ -1550,15 +1687,19 @@ class Listener:
         if not self.queue or self.roster_check_at is not None and now - self.roster_check_at < SCAN_EVERY:
             return
         self.roster_check_at = now
-        text, left = self.roster()
+        head, full, left = self.roster()
         self.status["rosterLeftOut"] = left or None
         age = None if self.roster_write_at is None else now - self.roster_write_at
-        if age is None or age >= ROSTER_WRITE_EVERY or text != self.roster_sent and age >= (
-                ROSTER_READ_EVERY if self.status["rosterError"] else 0):
+        if age is None or age >= ROSTER_WRITE_EVERY or (head, full) != self.roster_sent and age >= (
+                ROSTER_READ_EVERY if self.status["rosterError"] else ROSTER_STATE_EVERY
+                if self.roster_sent and stateless(head, full) == stateless(*self.roster_sent) else 0):
             self.roster_write_at = now
             try:
-                self.ask("roster-put", roster=text)
-                self.roster_sent, self.status["rosterError"] = text, None
+                got = self.ask("roster-put", roster=head, **({"full": full} if full != head else {}))
+                code = got.get("fullError")
+                self.roster_sent, self.status["rosterError"] = (head, full), None
+                self.status["rosterFull"] = None if code is None else \
+                    code if isinstance(code, str) and CODE.fullmatch(code) else "failed"
             except QueueFailed as e:
                 self.status["rosterError"] = e.code
         if self.roster_read_at is None or now - self.roster_read_at >= ROSTER_READ_EVERY:
@@ -1614,7 +1755,9 @@ class Listener:
         buttons wherever the roster has home: 1 (an offline machine's too), keyed by space id; a card's option,
         Other… and Message buttons only where the machine is fresh and its roster has home: 1; each card shown once;
         every text escaped or plain_text; at most HOME_BLOCKS blocks and HOME_BYTES of JSON, blocked rows and cards
-        kept first, then the other rows; no time but written ones (no now)."""
+        kept first, then the other rows; no time but written ones (no now). A machine the Herdr app's lists cover
+        (gui_cover) shows only the app's spaces, under the app's names, with a row, Message and Refresh for each
+        space it has there with no registry entry; its other rows and their cards are left out."""
         mine = self.machine if self.queue else self.config.get("host") or "?"
         sec = self.section()
         parts = [(mine, sec["agents"], sec["cards"], 0, None, True, True, True, 0)]
@@ -1625,6 +1768,17 @@ class Listener:
                 note = "update this machine for buttons"
             parts.append((m, r["agents"], r["cards"], r["cardsLeft"], note, fresh, fresh and r["home"], r["home"],
                           r.get("agentsLeft", 0)))
+        cover = self.gui_cover()
+        for k, p in enumerate(parts):
+            ids = cover.get(p[0])
+            if ids is not None:  # the Herdr app's spaces there: only those, by its names, and the ones with no agent
+                agents = [dict(a, **({"spaceName": ids[a["space"]]} if ids.get(a.get("space")) else {}))
+                          for a in p[1] if a.get("space") in ids or not a.get("space")]
+                names, have = {a["name"] for a in agents}, {a.get("space") for a in p[1]}
+                cards = [c for c in p[2] if (c["space"] in ids if c.get("space") else c["agent"] in names)]
+                agents += [{"name": ids[s] or s, "aliases": [], "channel": None, "status": NO_AGENT, "emoji": None,
+                            "space": s} for s in ids if s not in have]
+                parts[k] = (p[0], agents, cards) + p[3:]
         order = self.look().get("order") or []
         parts.sort(key=lambda p: (order.index(p[0]) if p[0] in order else len(order), p[0] != mine,
                                   self.machine_label(p[0]), p[0]))
@@ -1651,12 +1805,14 @@ class Listener:
 
         def card_unit(token, c, live, channel):
             text = escape("Card {} \u00b7 {} \u00b7 {}".format(c["id"], c["agent"], full_time(c["created"])))
+            rec = escape("\nRecommended: " + cut(c["opts"][c["rec"]], 75)) if "rec" in c else ""
             unit = [{"type": "section", "block_id": block_id(), "text": {"type": "mrkdwn", "text": text + "\n" + (
-                md_to_mrkdwn(pa_phone.clean(c["q"]))[:SECTION_MAX - len(text) - 1] or " ")}}]
+                md_to_mrkdwn(pa_phone.clean(c["q"]))[:SECTION_MAX - len(text) - len(rec) - 1] or " ") + rec}}]
             who = card_target(c)
             if live and who:
                 value = "{}:{}:{}:{}".format(token, who, c["id"], c["sha"])
-                buttons = [button("home-opt-{}".format(i), cut(one_line(label), 72), value)
+                buttons = [dict(button("home-opt-{}".format(i), cut(one_line(label), 72), value),
+                                **({"style": "primary"} if c.get("rec") == i else {}))
                            for i, label in enumerate(c["opts"] or [])]
                 if c["opts"]:
                     buttons.append(button("home-other", "Other\u2026", value))
@@ -1671,43 +1827,60 @@ class Listener:
             return "{}*{}* \u00b7 {}".format(a["emoji"] + " " if a.get("emoji") else "", escape(name),
                                              " \u00b7 ".join(escape(w) for w in words))
 
-        def line_text(a):
+        def status_block(a):
             line = a.get("line")
-            return "\n" + escape(" \u00b7 ".join([full_time(line["at"])] + ([line["task"]] if line["task"] else []) +
-                                                 [line["text"]])) if line else ""
+            if not line:
+                return []
+            text = " \u00b7 ".join(["Status " + full_time(line["at"])] + ([line["task"]] if line["task"] else []) + [line["text"]])
+            shown = escape(text)
+            if len(shown) > SECTION_MAX:  # Slack's limit counts the escaped text: the longest prefix that fits, and …
+                n, room = 0, SECTION_MAX - 1
+                while n < len(text) and len(escape(text[n])) <= room:
+                    room -= len(escape(text[n]))
+                    n += 1
+                shown = escape(text[:n]) + "\u2026"
+            return [{"type": "context", "elements": [{"type": "mrkdwn", "text": shown}]}]
+
+        def titled(text, value, what, bid=None):
+            b = {"type": "section", "block_id": bid or block_id(), "text": {"type": "mrkdwn", "text": text}}
+            if value:
+                b["accessory"] = button("home-refresh", "\U0001f504 Refresh " + what, value)
+            return b
         # units: (kept first: 0 a blocked row or a card, 1 another row, 2 a count; index in fixed; blocks; drawn
-        # position in its section; what: agent, card or note)
-        fixed, units = [], []
+        # position in its section; what: agent, card, tail (a row's status and Message, shown only with its row) or note)
+        fixed, units, tails = [], [], {}
         for m, agent_list, card_list, left, note, fresh, live, rows, more in parts:
             token = m if self.queue else "-"
             need = sum(a.get("status") == "blocked" for a in agent_list) + len(card_list) + left
-            head = [{"type": "header", "text": {"type": "plain_text", "text": cut(
-                ("\U0001f4a4 " if not fresh else "") + self.machine_label(m) +
-                (" \u00b7 \u270b {} need you".format(need) if need else ""), 140)}}]
+            head = [titled("*{}*".format(escape(cut(("\U0001f4a4 " if not fresh else "") + self.machine_label(m) + (
+                " \u00b7 \u270b {} need you".format(need) if need else ""), 140))), rows and "{}:needs".format(token),
+                "machine", "m{}".format(len(fixed)))]
             if note:
                 head.append({"type": "context", "elements": [{"type": "mrkdwn", "text": escape(note)}]})
-            if rows:
-                head.append({"type": "actions", "block_id": block_id(), "elements": [
-                    button("home-refresh", "Refresh", "{}:needs".format(token))]})
             fixed.append(head)
             i, placed = len(fixed) - 1, set()
             for j, a in enumerate(agent_list):
                 status = a.get("status") or "unknown"
-                word = status if status != "blocked" else "\u270b blocked" if fresh else \
-                    "\U0001f4a4 blocked \u00b7 machine offline"
-                unit = [{"type": "section", "block_id": block_id(), "text": {"type": "mrkdwn", "text": agent_text(
-                    a, word) + (line_text(a) if status in LIVE_WORDS else "")}}]
-                elements = []
-                if rows and isinstance(a.get("space"), str) and SPACE_ID.fullmatch(a["space"]):
-                    value = "{}:{}".format(token, a["space"])
-                    elements += message_buttons(value, a.get("channel"))
-                    elements.append(button("home-refresh", "Refresh", value))
-                url = channel_link(a.get("channel"), team, self.home_native)
-                if url:
-                    elements.append(button("home-chan", "Open channel", url=url))
-                if elements:
-                    unit.append({"type": "actions", "block_id": block_id(), "elements": elements})
-                units.append((0 if status == "blocked" else 1, i, unit, (j, 0), "agent"))
+                # the roster's "running" and "done" stay for older readers; Home names the live state instead
+                word = a.get("state") if status in ("running", "done") and a.get("state") in LIVE_STATES else \
+                    "live" if status in ("running", "done") else "no Project Agent" if status == NO_AGENT else \
+                    status if status != "blocked" else \
+                    "\u270b blocked \u00b7 waiting on you" if fresh else "\U0001f4a4 blocked \u00b7 machine offline"
+                value = "{}:{}".format(token, a["space"]) if rows and isinstance(a.get("space"), str) \
+                    and SPACE_ID.fullmatch(a["space"]) else None
+                unit = [titled(agent_text(a, word), value, "space")]
+                elements = message_buttons(value, a.get("channel")) if value else []
+                for aid, text, url in (("home-open-dm", "Open DM", dm_link(None, team, self.home_native, self.state.get("app"))),
+                                       ("home-chan", "Open channel", channel_link(a.get("channel"), team, self.home_native)),
+                                       ("home-open-thread", "Open thread", a.get("thread"))) if status != NO_AGENT else ():
+                    if url:
+                        elements.append(button(aid, text, url=url))
+                tail = status_block(a) + ([{"type": "actions", "block_id": block_id(), "elements": elements}] if elements else [])
+                rank = 0 if status == "blocked" else 1
+                units.append((rank, i, unit, (j, 0), "agent"))
+                if tail:
+                    units.append((rank, i, tail, (j, 10 ** 6), "tail"))
+                    tails[id(units[-1])] = id(units[-2])
                 mine_cards = [c for c in card_list if id(c) not in placed and (
                     c.get("space") == a.get("space") if c.get("space") else c["agent"] == a["name"])]
                 for k, c in enumerate(sorted(mine_cards, key=lambda c: c["created"] or 0, reverse=True)):
@@ -1736,6 +1909,7 @@ class Listener:
         while kept and size > HOME_BYTES:
             size -= sum(len(json.dumps(b)) + 2 for b in kept.pop()[2])
         ids = {id(u) for u in kept}
+        kept = [u for u in kept if u[4] != "tail" or tails[id(u)] in ids]
         cut_agents = len([u for u in order if u[4] == "agent" and id(u) not in ids])
         cut_cards = len([u for u in order if u[4] == "card" and id(u) not in ids])
         blocks = []
@@ -1753,6 +1927,8 @@ class Listener:
         SCAN_EVERY s when it differs from the last published, once the tab was opened at least once; a failure waits
         HOME_RETRY s."""
         now = self.mono()
+        if force:
+            self.statuses_at = None
         if not force and (not self.state.get("home") or self.home_check_at is not None and now - self.home_check_at < SCAN_EVERY):
             return
         self.home_check_at = now
@@ -1854,7 +2030,7 @@ class Listener:
         if not here:
             theirs = self.roster_channels().get(channel) if ev.get("channel_type") != "im" else None
             if theirs and channel not in (self.config.get("channels") or {}).values():
-                self.notice(theirs[1], theirs[0], channel)
+                self.offline(theirs[1], theirs[0], channel, ev.get("ts"), channel)
             return self.drop("sender")
         ts, high = parse_ts(ev.get("ts")), self.state["highWater"].get(channel, 0.0)
         # One message can come twice (message and app_mention, different event ids): handed once.
@@ -2046,18 +2222,19 @@ class Listener:
                 return "Files are not relayed: {}.".format(why)
             if not taken and not body:
                 return "Not sent: {}.".format("; ".join(problems) or "no text and no file")
-        root, reply_to = self.thread_root(), ""
+        root, sent = self.thread_root(), "[Slack] (sent {}".format(shown_time(ts, now))
         if self.thread:
-            reply_to = " (reply in thread {}{})".format(self.thread, ' to: "{}"'.format(root["text"]) if root and root["text"] else "")
+            sent += ") (reply in thread {}{})".format(self.thread, ' to: "{}"'.format(root["text"]) if root and root["text"] else "")
+        elif parse_ts(self.event_ts) is not None:
+            sent += ", ts {})".format(self.event_ts)  # a top-level message: the thread it starts is kept as its ts
+        else:
+            sent += ")"
         words = " ".join(w for w in (body, "(files: {})".format("; ".join(taken)) if taken else "") if w)
-        at = self.now()  # before the send: the agent may answer before it returns
-        ok, said = pa_phone.send(row["terminal"], "[Slack] (sent {}){} {}".format(shown_time(ts, now), reply_to, words))
+        ok, said = pa_phone.send(row["terminal"], "{} {}".format(sent, words))
         if not ok:
             return "Not sent: {}: {}.".format(row["name"], said[:300])
         if problems:
             self.reply("Not relayed: {}.".format("; ".join(problems)))
-        self.state.setdefault("answers", {})[row["space"]] = {"thread": self.thread, "at": at}
-        self.kept = True
         if not self.thread:
             self.keep_thread(self.event_ts, self.here, row["space"], body)
         elif root is None:  # the agent may answer in this thread now
@@ -2502,9 +2679,9 @@ class Listener:
         self.scan_cards()
 
     def scan_cards(self):
-        """Posts a one-line notice in the DM for each open card that has no message yet (the card itself is shown in
-        full on Home), re-renders a full card's message whose card file changed, and closes the message (a notice
-        too) of a card that is no longer open."""
+        """Posts each open card that has no message yet in full in the DM (Home shows it too), re-renders a card's
+        message whose card file changed (never a notice an older listener posted), and closes the message of a card
+        that is no longer open."""
         dm, changed, live = self.state.get("dm"), False, set()
         for space, name, d in self.spaces():
             for entry in pa_phone.open_cards(d):
@@ -2515,7 +2692,7 @@ class Listener:
                 with self.lock:
                     tracked = self.state["cards"].get(key)
                 if tracked is None:
-                    changed = bool(dm) and self.post_notice(key, space, name, entry) or changed
+                    changed = bool(dm) and self.post_card(key, space, name, entry, dm) or changed
                 elif tracked.get("notice") and sha(entry["text"]) != tracked["sha"]:
                     with self.lock:
                         tracked["sha"] = sha(entry["text"])  # a notice names only the question: never re-rendered
@@ -2542,27 +2719,6 @@ class Listener:
         if changed:
             self.save_state()
 
-    def post_notice(self, key, space, name, entry):
-        """A new card's notice in the DM, `New question from <space>: <its question's first line>`, with an Open Home
-        button (a link) when the app id is known. Refused for good: kept as gone, so it is not tried again (the card
-        is on Home). True when the state changed."""
-        dm = self.state["dm"]
-        where = self.space_names.get(space) or name  # as last read for Home: a scan makes no hc calls
-        title = cut(one_line(str(entry["card"].get("question") or "").split("\n")[0]), 150) or entry["id"]
-        text = "New question from {}: {}".format(where, title)
-        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": escape(text)}}]
-        url = home_link(self.config.get("team"), self.state.get("app"), self.home_native)
-        if url:
-            blocks.append({"type": "actions", "block_id": "notice", "elements": [
-                {"type": "button", "action_id": "open-home", "text": {"type": "plain_text", "text": "Open Home"}, "url": url}]})
-        ts = self.card_post(space, name, text, dm, blocks)
-        if ts is None and self.last_code in TRANSIENT:
-            return False
-        with self.lock:
-            self.state["cards"][key] = {"channel": dm, "ts": ts or "", "sha": sha(entry["text"]), "seen": None,
-                                        "gone": not ts, "notice": True}
-        return True
-
     def post_card(self, key, space, name, entry, channel, note=None):
         """Posts the card's message to channel (the DM); when it is refused for good, the person is told once and the
         card is not posted again (gone). note: said in the DM after the post. True when the state changed."""
@@ -2586,8 +2742,8 @@ class Listener:
         return True
 
     def card_post(self, space, name, text, channel, blocks):
-        """A card message posted top level (a card is a thread's root, never in one); with CUSTOMIZE, under the
-        agent's name and emoji, posted again without them on missing_scope. Its ts, or None."""
+        """A message that starts a thread for an agent (a card, a Home Message), posted top level; with CUSTOMIZE,
+        under the agent's name and emoji, posted again without them on missing_scope. Its ts, or None."""
         self.scopes()
         for customize in ((True, False) if self.customize else (False,)):
             ts = self.post(text, channel=channel, blocks=blocks, thread=False,
@@ -2984,10 +3140,19 @@ class Listener:
 
     def home_box(self, got):
         """(box, context) for a Home Message or Other click on this machine, or (None, why) when its agent is not
-        exactly one registry name here."""
+        exactly one registry name here. A Message to a space the Herdr app has here with no registry entry: a box to
+        the DM only (gui), under the app's name."""
         _h, kind, name, cid, sha12 = got[:5]
         found = [(s, n) for s, n, _d in self.spaces() if s == name] if SPACE_ID.fullmatch(name) else \
             [(s, n) for s, n, _d in self.spaces() if n == name]
+        mine = self.machine if self.queue else self.config.get("host") or "?"
+        app = self.gui_cover().get(mine, {}) if kind == "msg" and not found and SPACE_ID.fullmatch(name) else {}
+        if name in app:
+            shown = app[name] or name
+            if got[7] and (got[7].get("to") != "dm" or got[7].get("card") or got[7].get("thread")):
+                return None, "Not done: {} has no Project Agent; click Message.".format(shown)
+            return {"kind": "message", "space": name, "name": shown, "issued": self.mono(), "to": "dm", "gui": True}, \
+                "To " + shown
         if len(found) != 1:
             return None, "Not done: {}.".format("{} names more than one agent".format(name) if found else
                                                  "no agent is named {}".format(name))
@@ -3167,6 +3332,8 @@ class Listener:
             return self.reply("Not sent: your message: {}; click Message again.".format(why))
         body = text.strip()
         row = next((r for r in self.rows() if r["space"] == box["space"]), None)
+        if row is None and box.get("gui"):
+            return self.app_message(box, body, now)
         if row is None:
             return self.reply("Not sent: no agent is named {}.".format(box["name"]))
         name, thread, blocks, words = row["name"], False, None, body
@@ -3190,7 +3357,8 @@ class Listener:
             blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": escape(root_text)}}] + self.reply_block(row["space"])
         else:
             channel = dm
-        ts = self.post(root_text, channel=channel, thread=thread, blocks=blocks)
+        ts = self.post(root_text, channel=channel, thread=thread, blocks=blocks) if thread else \
+            self.card_post(row["space"], name, root_text, channel, blocks)
         if ts is None:
             if channel != dm:
                 return self.reply("Not sent: channel {} refused it ({}).".format(channel, self.last_code), dm)
@@ -3201,6 +3369,35 @@ class Listener:
         self.deliver(row, {"space": row["space"], "name": name, "words": words, "sent": now,
                            "channel": channel, "root": ts, "thread": thread or None})
 
+    def app_message(self, box, body, now):
+        """A Home Message to a space the Herdr app has with no Project Agent: `<name>: <body>` top level in the DM
+        under that name, kept for the space and kept waiting until an agent runs there."""
+        dm, root_text = self.state["dm"], "{}: {}".format(box["name"], body)
+        ts = self.card_post(box["space"], box["name"], root_text, dm, None)
+        if ts is None:
+            return self.reply("Not sent: {}.".format(self.last_code))
+        self.keep_thread(ts, dm, box["space"], root_text)
+        self.here, self.thread, self.event_ts = dm, None, ts
+        self.keep_waiting({"space": box["space"], "name": box["name"], "words": body, "sent": now, "channel": dm,
+                           "root": ts, "thread": None},
+                          "Waiting: {} has no Project Agent yet; it gets this when one runs.".format(box["name"]))
+
+    def keep_waiting(self, item, waiting):
+        """item in state.json's waiting list (the newest WAITING_KEPT; one dropped is told in the DM), marked with
+        WAIT_EMOJI on its message, else the text waiting in its thread."""
+        if item in self.state["waiting"]:
+            return
+        waiting_list = self.state["waiting"] + [item]
+        self.state["waiting"], dropped = waiting_list[-WAITING_KEPT:], waiting_list[:-WAITING_KEPT]
+        self.kept = True
+        for old in dropped:
+            self.mark(old, "reactions.remove")
+            self.post("Not kept: your message to {} \"{}\" ({} wait at most); send it again.".format(
+                old["name"], cut(one_line(old["words"]), 80), WAITING_KEPT),
+                channel=self.state.get("dm"), thread=False)
+        if not self.mark(item, "reactions.add"):
+            self.post(waiting, channel=item["channel"], thread=item["thread"] or item["root"])
+
     def deliver(self, row, item):
         """Hands a Message (item, as waiting_item) to row's agent in its conversation and thread, and acknowledges it
         on its message; while the agent is not running or is blocked the item is kept in state.json's waiting list
@@ -3209,27 +3406,14 @@ class Listener:
         kept."""
         where = item["thread"] or item["root"]
         if not running(row) or not row.get("terminal") or row["status"] == "blocked":
-            if item not in self.state["waiting"]:
-                waiting = self.state["waiting"] + [item]
-                self.state["waiting"], dropped = waiting[-WAITING_KEPT:], waiting[:-WAITING_KEPT]
-                self.kept = True
-                for old in dropped:
-                    self.mark(old, "reactions.remove")
-                    self.post("Not kept: your message to {} \"{}\" ({} wait at most); send it again.".format(
-                        old["name"], cut(one_line(old["words"]), 80), WAITING_KEPT),
-                        channel=self.state.get("dm"), thread=False)
-                if not self.mark(item, "reactions.add"):
-                    self.post("Waiting: {} {}; it gets this {}.".format(
-                        row["name"], "is waiting on a prompt" if row["status"] == "blocked" else "is " + row["status"],
-                        "once it is free" if row["status"] == "blocked" else "when it is next running"),
-                        channel=item["channel"], thread=where)
+            self.keep_waiting(item, "Waiting: {} {}; it gets this {}.".format(
+                row["name"], "is waiting on a prompt" if row["status"] == "blocked" else "is " + row["status"],
+                "once it is free" if row["status"] == "blocked" else "when it is next running"))
             return False
         why = self.hand(row, item["words"], item["sent"], self.now())
         if why:
             self.post(why, channel=item["channel"], thread=where)
             return True
-        if item["channel"] != self.state.get("dm") and not item["thread"]:
-            self.state["answers"][row["space"]]["thread"] = item["root"]  # its texts go into the new thread
         self.thread = where
         self.ack(row["name"], item["words"])
         return True
@@ -3369,8 +3553,6 @@ class Listener:
                     and (not given or self.thread_channel(item["space"], thread))):
                 self.discard(box, n, bad=True)
                 continue
-            if not given:
-                thread = self.answer_thread(item["space"], n)
             rows = rows if rows is not None else self.rows()
             posted = self.say_item(item["space"], item["text"], item.get("copy") is True, rows, thread, task)
             if posted is False:
@@ -3379,19 +3561,6 @@ class Listener:
                 break  # kept: posted again once Slack answers
             self.discard(box, n)
         self.save_kept()
-
-    def answer_thread(self, space, name):
-        """The thread of the space's last hand when the outbox file name says it was written from that hand's
-        instant to ANSWER_WINDOW after it (UTC epoch nanoseconds, compared whole) and the thread is still the space's;
-        else None."""
-        a = self.state.get("answers", {}).get(space)
-        ns = name.split("-", 1)[0]
-        if not a or not a["thread"] or not (ns.isdigit() and ns.isascii() and len(ns) <= 19):
-            return None
-        at = round(a["at"] * 1e9)
-        if not at <= int(ns) <= at + ANSWER_WINDOW * 10 ** 9:
-            return None
-        return a["thread"] if self.thread_channel(space, a["thread"]) else None
 
     def thread_channel(self, space, thread):
         """The conversation of a kept thread of the space (its channel or the DM, as they are now), else None."""
@@ -3728,8 +3897,8 @@ link <agent>  the app makes that agent's private channel, invites you and links 
 link <agent> <channel-id>  link a private channel you made (invite the app to it first)
 unlink <agent>  its messages come to this DM again
 the app's Home tab shows every open space and, under it, its cards, with buttons
-A new card is one line here, with Open Home; card, cards, show me and a card's Message on Home post it in full, with
-a button per option and Other…; one click answers it. Only its newest message has live buttons. A reply in a
+A new card is posted here in full, with a button per option and Other…; card, cards, show me and a card's Message
+on Home post it again; one click answers it. Only its newest message has live buttons. A reply in a
 message's thread goes to the agent the message is from, with it quoted, and the agent answers in that thread (a
 command word there is still a command). A linked channel talks to its agent: the app reads there only what
 @mentions it, unless it has groups:history (README); a message's Reply button opens a box that answers in its thread."""
@@ -4136,6 +4305,8 @@ def queue_status(s, now):
         lines.append("{} also writes roster {}".format(text(s["rosterClash"]), text(s.get("machine"))))
     if is_number(s.get("rosterLeftOut")):
         lines.append("roster: {} agents left out (over {} bytes)".format(int(s["rosterLeftOut"]), ROSTER_MAX))
+    if isinstance(s.get("rosterFull"), str):
+        lines.append("roster: only the first {} bytes are shared ({})".format(ROSTER_HEAD_MAX, text(s["rosterFull"])))
     return lines
 
 
