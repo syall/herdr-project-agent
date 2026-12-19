@@ -34,6 +34,16 @@ say "keep tNN" for each one to keep first, and set `"keep": true` on its entry. 
 asked about again. While it is open, a worktree that joins or leaves the set withdraws it, and the check
 opens one card for all of them again. No card counts the files git ignores.
 
+Kept job scratch (a done or parked task's `~/pa-scratch/<space>/<task-id>-<job>`) and each package-less holder
+(a holder of a package the task recorded, with no package left) go on the same Delete/Keep card, one item each,
+alone `d-wt-scratch-<n>` or `d-wt-shell-<n>`; the person's answer deletes it, by `pa-worktree remove --card
+<card-id>`, which checks everything again first. An empty job folder is removed by the check itself. A holder
+whose only blocker is a branch that reads as unmerged is on the card under Deleting loses something, and goes
+only while that branch is still at the commit the card shows; Delete the ones where nothing is lost never takes
+it. While the person's holders and standing permissions are on, `pa-worktree remove --standing` removes the
+clean ones; it never deletes scratch. `pa-worktree unmerged` lists the done tasks' branches that block a
+removal; once their change requests are looked up, `pa-worktree reviewed` records each one.
+
 Worktrees no task records: `pa-worktree check --open-cards` lists them on one card, `d-wt-unrecorded-<n>`,
 with the task each seems to belong to. It is answered by recording or by leaving them alone, never by
 deleting: for each one the person records, add a `worktrees` entry to that task with the job they gave or

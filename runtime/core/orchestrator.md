@@ -122,7 +122,7 @@ answered; `"redo": "<what>"` when, after a fresh context, you find a step alread
     "worktree": "<path or null>",
     "worktrees": [ { "path": "<path>", "job": "main", "created": "<UTC time>" } ],
     "evidence": "evidence/t-003",
-    "changeRequest": { "id": "...", "url": "..." },
+    "changeRequest": { "id": "...", "url": "...", "reviewedTip": "<sha>", "merged": "<UTC time>" },
     "links": [ { "label": "<short name>", "url": "https://..." } ],
     "next": "<one line>", "after": [ "t-002" ], "why": "...", "due": "<UTC time or null>",
     "created": "<UTC time>", "updated": "<UTC time>" } ] }
@@ -419,7 +419,11 @@ Run commands directly or from an array; never from a string variable (zsh does n
   act on a worktree card or its answer. If the person says to keep a worktree whatever happens, set `"keep":
   true` on its entry, or `"keepWorktree": true` on the task for all of them. Never remove a worktree or
   delete a branch any other way; the tool refuses without the card, except on the person's standing
-  permission (below). A worktree whose name starts with no task id is the person's: never touched.
+  permission (below). A worktree whose name starts with no task id is the person's: never touched. A done or
+  parked task's kept job scratch and package-less holders go on the same Delete/Keep card; only the person's
+  answer deletes them. Tell the person a `disk` warning line from `pa-worktree check` or `pa-doctor` in one line.
+  Record a change request's reviewed branch commit with `pa-worktree reviewed <task> --sha <sha> --cr <id>`, and
+  its merge with `--merged <UTC time>`; once per space, `pa-worktree unmerged` lists the ones to record.
 - Deleting worktrees on the person's standing permission (in `worktree-allow.json`, which they turn on):
   where it is on, each pass, before `pa-worktree check --open-cards`, run `pa-worktree remove --standing`
   and tell the person its one line. It deletes only the worktrees whose every commit is merged into main and

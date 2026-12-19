@@ -1128,8 +1128,23 @@ class T168WorktreeTools(GuardTest):  # t-168 V12.4: workers never delete worktre
                 self.assertIn("pa-worktree-allow is the person's command: they turn on their standing permission to delete "
                               "clean worktrees.", text)
 
+    def test_pa_worktree_reviewed_in_any_form(self):  # it writes reviewed tips to the ledger: the Project Agent's
+        sha = "a" * 40
+        for line in ("pa-worktree reviewed t-9 --sha {} --cr CR-1 --merged now".format(sha),
+                     "pa-worktree --space sp1 reviewed t-9 --sha {} --cr CR-1".format(sha),
+                     "~/.local/bin/pa-worktree reviewed t-9 --sha {} --cr CR-1 --space sp1".format(sha),
+                     "env X=1 pa-worktree reviewed t-9 --sha {} --cr CR-1".format(sha),
+                     "sh -c 'pa-worktree reviewed t-9 --sha {} --cr CR-1'".format(sha),
+                     "y=$(pa-worktree reviewed t-9 --sha {} --cr CR-1)".format(sha)):
+            with self.subTest(line=line):
+                self.assertIn("pa-worktree reviewed is the Project Agent's", str(self.check(line)))
+        for line in ("pa-worktree remove t-003", "pa-worktree remove --standing r-x"):
+            with self.subTest(line=line):
+                self.assertIn("deletes a branch or a worktree", str(self.check(line)))
+
     def test_nearby_lines_still_run(self):
-        for line in ("pa-worktree check", "pa-worktree check --open-cards --space sp1", "echo pa-worktree remove"):
+        for line in ("pa-worktree check", "pa-worktree check --open-cards --space sp1", "echo pa-worktree remove",
+                     "pa-worktree unmerged --space sp1", "echo pa-worktree reviewed", "grep -n 'pa-worktree reviewed' x.md"):
             with self.subTest(line=line):
                 self.assertIsNone(self.check(line))
 

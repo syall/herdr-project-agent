@@ -1255,6 +1255,38 @@ def evaluate_gate(directory, task, phase, rules=None, runner=None, records=None,
     return result
 
 
+def evaluate_no_code(directory, task):
+    """pa-gate <task> --no-code: the verdict for a task whose fix needs no code. intent.md, FINDINGS.md and VERIFY.md
+    there and not empty, VERIFY.md's last non-empty line `Verdict: pass`, a verifier or check worker that is no build
+    or design worker of the task, and no worktree recorded at all (live or removed). Reads only."""
+    evidence = os.path.join(directory, "evidence", task.get("id"))
+    checks = []
+    for name in ("intent.md", "FINDINGS.md", "VERIFY.md"):
+        path = os.path.join(evidence, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            checks.append({"check": name, "ok": False, "why": "missing"})
+        elif not pa.read_text(path).strip():
+            checks.append({"check": name, "ok": False, "why": "empty"})
+        else:
+            checks.append({"check": name, "ok": True})
+    lines = [l.strip() for l in pa.read_text(os.path.join(evidence, "VERIFY.md")).splitlines() if l.strip()] \
+        if os.path.isfile(os.path.join(evidence, "VERIFY.md")) else []
+    last = lines[-1] if lines else ""
+    checks.append({"check": "VERIFY.md ends in Verdict: pass", "ok": last == "Verdict: pass",
+                   **({} if last == "Verdict: pass" else {"why": "its last line is {!r}".format(cut(last, 80))})})
+    workers = [w for w in task.get("workers") or [] if isinstance(w, dict) and isinstance(w.get("address"), str) and w["address"].strip()]
+    role = lambda w: str(w.get("role") or "").lower()
+    authors = {w["address"] for w in workers if role(w) in ("build", "design")}
+    checkers = {w["address"] for w in workers if role(w) in CHECKER_ROLES} - authors
+    checks.append({"check": "a verifier or check worker who is not an author", "ok": bool(checkers),
+                   **({} if checkers else {"why": "the ledger lists no verifier or check worker separate from the build and design workers"})})
+    trees = recorded_paths_of(task)
+    checks.append({"check": "no worktree recorded", "ok": not trees,
+                   **({"why": "the task records {}".format(cut(clean(", ".join(trees)), 200))} if trees else {})})
+    return {"task": task.get("id"), "phase": "no-code", "tier": str(task.get("tier") or "normal").lower(),
+            "passed": all(c["ok"] for c in checks), "at": pa.now(), "checks": checks, "commits": [], "content": []}
+
+
 # ---- t-052: what a check saw, as content ------------------------------------------------------------
 
 CONTENT_CHECK = "the checks saw this content"
@@ -2485,6 +2517,16 @@ def cmd_gate(args):
     task = next((t for t in pa.all_tasks(directory, ledger.get("tasks", [])) if t.get("id") == args.task), None)
     if not task:
         raise pa.Problem("no task {} in {} or {}".format(args.task, os.path.join(directory, "ledger.json"), pa.LEDGER_ARCHIVE))
+    if getattr(args, "no_code", False):
+        if args.phase or getattr(args, "job", None):
+            raise pa.Problem("--no-code takes no --phase or --job")
+        result = evaluate_no_code(directory, task)
+        if os.path.isdir(os.path.join(directory, "evidence", task["id"])):
+            pa.write_json(os.path.join(directory, "evidence", task["id"], "GATE.json"), result)
+        for c in result["checks"]:
+            print("{}  {}{}".format("ok  " if c["ok"] else "FAIL", c["check"], "  ({})".format(c["why"]) if not c["ok"] else ""))
+        print("pa-gate {} (no-code): {}".format(args.task, "PASSED" if result["passed"] else "FAILED. The task does not move."))
+        sys.exit(0 if result["passed"] else 1)
     phase = (args.phase or "review").lower()
     if phase not in PHASES:
         raise pa.Problem("unknown phase {!r}; one of {}".format(phase, ", ".join(PHASES)))
@@ -3315,7 +3357,19 @@ def holder_of(path, profile):
         return None
     if os.path.basename(os.path.dirname(h)) != "worktrees" or not os.path.isfile(os.path.join(h, profile["worktree"]["marker"])):
         return None
+    written = os.path.normpath(os.path.abspath(os.path.expanduser(path)))
+    if written_holder(written, parts) and holder_parent(written, parts, profile) != h:
+        return None  # the path as written names another holder, or one reached through a link
     return h, p
+
+
+def written_holder(path, parts):
+    """The folder as many levels above the path as written (`..` taken lexically, no link resolved) as the repos glob
+    has parts, when the folder above it is named worktrees; else None."""
+    w = os.path.normpath(os.path.abspath(os.path.expanduser(path)))
+    for _ in parts:
+        w = os.path.dirname(w)
+    return w if os.path.basename(os.path.dirname(w)) == "worktrees" else None
 
 
 def not_over(desc):
@@ -3562,7 +3616,8 @@ def item_view(cid, card, i):
             "branch": item.get("branch"), "job": item.get("job"), "main": item.get("main"), "rule": item.get("rule"),
             "tasks": item.get("tasks"), "snapshot": item.get("snapshot") or {}, "status": status,
             "answer": answer if status == "answered" else None, "note": card.get("note"), "answered": card.get("answered"),
-            "answeredBy": card.get("answeredBy"), "created": card.get("created"), "worktreeRemoved": item.get("removed")}
+            "answeredBy": card.get("answeredBy"), "created": card.get("created"), "worktreeRemoved": item.get("removed"),
+            "kind": item.get("kind")}
     if card.get("other") is True and status == "answered":
         view["other"] = True
     return view
@@ -3669,6 +3724,8 @@ def worktree_item(directory, cand, profile, on_card):
 def worktree_line(item, title=""):
     """One worktree on a batch card, as an item: task, title, job, branch, its commits in words, what deleting costs;
     the person's earlier words on it as items under it."""
+    if item.get("kind") in EXTRA_KINDS:
+        return cut(clean(item.get("line")), BATCH_LINE * 2)
     c = item.get("counts") or {}
     n = c.get("commits", 0)
     named = "" if item.get("main") and item.get("job") == "main" else ", job " + cut(clean(item.get("job")), 40)
@@ -3702,6 +3759,8 @@ def worktrees_card_text(items, total, titles=None):
             lines += ["", "… and {} more wait for the next card, once this one is answered.".format(more)]
         lines += ["", "Deleting removes each folder; a branch goes only when all its commits are merged and pushed. "
                       "Files git ignores are not counted.", "", "Details: WORKTREE*.md in each task's evidence folder."]
+        if extra_footer(shown):
+            lines += ["", extra_footer(shown)]
         return "\n".join(lines)
     shown = list(items[:BATCH_MAX])
     while len(shown) > 2 and len(text(shown)) > BATCH_CONTEXT_MAX:
@@ -3735,13 +3794,15 @@ def open_worktrees_card(directory, candidates, profile, old=None, listing=None):
     cid = next_batch_id(directory, listing)
     if listing is not None:
         listing.add(cid)
-    built = [worktree_item(directory, c, profile, cid) for c in ordered[:BATCH_MAX]]
+    built = [(c["item"], None) if c.get("item") else worktree_item(directory, c, profile, cid) for c in ordered[:BATCH_MAX]]
     holds = worktree_holds(directory, listing)
     for (item, _text), c in zip(built, ordered):
         item["held"] = item_held(holds, c["row"])  # every hold's words, under the worktree they hold (round 6)
     shown, context = worktrees_card_text([b[0] for b in built], len(ordered),
                                          {c["owner"][0]: c["row"]["titles"].get(c["owner"][0], "") for c in ordered})
     for (item, text_), c in zip(built[:len(shown)], ordered):
+        if text_ is None:
+            continue
         try:
             pa.write_text(os.path.join(directory, "evidence", item["task"], item["md"]), text_)
         except OSError:
@@ -3816,6 +3877,8 @@ def finish_candidates(directory, candidates, leaving, profile, open_cards, listi
             print("{}: card {} is open".format(task, c["single"][0]))
         elif not open_cards:
             print(c["line"] + "; --open-cards asks the person")
+        elif c.get("item"):
+            open_extra_card(directory, c, listing)
         else:
             open_worktree_card(directory, c["row"], c["row"]["facts"], profile, c["owner"], c["rule"], c["gone"], c.get("desc"),
                                cid=c.get("again"))
@@ -4232,12 +4295,24 @@ def cmd_worktree(args):
             else:
                 # Every task is done or parked and nothing runs inside: a candidate, however its workers ended.
                 candidates.append(dict(cand, rule="a", line="{}: candidate, every task done or parked ({})".format(task, gone)))
+        extra, gone_extra = extra_candidates(directory, agent, profile, space, args.open_cards, listing)
+        candidates += extra
+        leaving.update(gone_extra)
         finish_candidates(directory, candidates, leaving, profile, args.open_cards, listing)
         withdraw_stale(directory, rows, entries, args.open_cards, listing)
+        try:
+            for line in disk_warning():
+                print(line)
+        except Exception as e:  # noqa: BLE001 - the disk check never stops the worktree check
+            print("disk: not read ({})".format(clean(e)[:200]))
         if not rows:
             print("No task in the ledger has a worktree.")
         check_unrecorded(directory, agent, profile, rows, args.open_cards)
         return
+    if args.action == "reviewed":
+        return cmd_reviewed(directory, profile, args)
+    if args.action == "unmerged":
+        return cmd_unmerged(directory, agent, profile)
     # remove: only what an answered card allows, re-checked now.
     if getattr(args, "card", None):
         return remove_card(directory, agent, profile, args.card)
@@ -4330,8 +4405,8 @@ def remove_one(directory, row, card, path, owner, profile):
     tidy = remove_container(row["given"])
     if tidy:
         print(tidy)
-    mark_removed_everywhere(directory, row, "removed the worktree {} (card {}){}".format(
-        row["path"], card["id"], "; " + done if holder else ""))
+    mark_removed_everywhere(directory, row, "removed the worktree {} (card {}){}{}".format(
+        row["path"], card["id"], "; " + done if holder else "", "".join("; " + l.splitlines()[0].rstrip(".") for l in more if l)))
     return True
 
 
@@ -4405,6 +4480,8 @@ def remove_card(directory, agent, profile, cid):
     pa-worktree remove <task> makes, read now and again right before each one. One that fails a check is skipped and
     listed (and asked again when it changed); the others are removed. 0 when nothing was skipped or failed this run."""
     with worktree_lock(directory):
+        if is_extra_id(cid):
+            return remove_extra_single(directory, agent, profile, cid)
         path, card = answered_batch(directory, cid)
         scope = answer_scope(card)
         if scope == "keep":
@@ -4437,6 +4514,16 @@ def remove_card(directory, agent, profile, cid):
                 update_item(directory, view, skipped=why, **({"withdrawn": why} if withdraw else {}))
                 skipped.append("{} ({})".format(label, why))
                 print("{}: skipped: {}".format(label, why))
+            if item.get("kind") in EXTRA_KINDS:
+                try:
+                    print(remove_extra(directory, agent, profile, view, item))
+                except pa.Problem as e:
+                    skip(str(e), True)
+                    continue
+                update_item(directory, view, removed=pa.now(), skipped=None)
+                removed += 1
+                names.append(label)
+                continue
             spent = card_spent(view, entries.get(item.get("task")))
             if spent:
                 skip("the ledger records it removed after the card ({}); a worktree there now gets its own card".format(spent), True)
@@ -4806,9 +4893,14 @@ def worktree_view(data, e):
     return {"permission": push.permission_of(e.get("standing"), e["space"], "worktree", why), "holders": holders_of(entry)}
 
 
-def merged_and_pushed(path, profile, rev="HEAD"):
+def merged_and_pushed(path, profile, rev="HEAD", tips=()):
     """True when HEAD (or rev) is reachable from a remote-tracking ref of a main branch (local refs, no fetch, Q8): every
-    commit is merged into main and on the remote. A squash merge or a picked commit is not."""
+    commit is merged into main and on the remote. A squash merge or a picked commit is not, unless rev is one of tips
+    (reviewed_tips: the exact commit a merged change request's review saw)."""
+    if tips:
+        code, sha, _ = git(path, "rev-parse", "--verify", "-q", rev + "^{commit}")
+        if not code and sha in tips:
+            return True
     names = {"main", "master", "trunk"}
     for b in (profile or {}).get("mainBranches") or []:
         names.add(str(b).split("/", 1)[-1] if str(b).startswith("origin/") else str(b))
@@ -4825,7 +4917,7 @@ def merged_and_pushed(path, profile, rev="HEAD"):
     return False
 
 
-def status_branches_why(text, repos, name, profile):
+def status_branches_why(text, repos, name, profile, tips=(), note=""):
     """t-192 round 3 (R6.2a): why the branches a profile worktree's removal deletes are not all merged into main and
     pushed, or None. text: its status script's "branch", one '<Pkg>:<branch>' item per repository joined by ', ' (Pkg
     the repository folder's name, 'HEAD' when it is detached), as the profile's status scripts print it; repos: the
@@ -4859,8 +4951,8 @@ def status_branches_why(text, repos, name, profile):
                 if said:
                     return "branch {} its status script names is not in {}".format(clean(branch), clean(n))
                 continue
-            if not merged_and_pushed(repo, profile, "refs/heads/" + branch):
-                return "branch {} is not merged into main and pushed in {}".format(clean(branch), clean(n))
+            if not merged_and_pushed(repo, profile, "refs/heads/" + branch, tips):
+                return "branch {} is not merged into main and pushed in {}{}".format(clean(branch), clean(n), note)
     return None
 
 def standing_clean(directory, row, owner, profile, entries, listing=None, holds=None):
@@ -5113,6 +5205,9 @@ def remove_standing(directory, space, agent, profile, env=None, ancs=None, cwd=N
             line += "; {} not clean, left for cards: {}".format(len(left), ", ".join(left))
         if notes:  # t-192 R6, R7: what became of each removed worktree's holder and branch
             line += "; " + "; ".join(n.rstrip(".") for n in notes)
+        shells = [] if failed else standing_shells(directory, agent, profile, space, paths)
+        if shells:
+            line += "; " + "; ".join(shells)
         old = [] if failed else old_branches(directory, agent, profile, rows)  # t-192 Q5
         if old:
             line += "; deleted {} merged and pushed branch{} of worktrees removed before: {}{}".format(
@@ -5120,7 +5215,7 @@ def remove_standing(directory, space, agent, profile, env=None, ancs=None, cwd=N
                 " and {} more".format(len(old) - 10) if len(old) > 10 else "")
         if failed:
             line += "; then {}: the permission is stopped, and resuming it is the person's".format(failed)
-        if removed:
+        if removed or shells:
             append_journal(directory, {"by": "agent", "trigger": "standing", "standing": "worktree", "why": cut(line, 1000),
                                        "removed": paths})
         print(line)
@@ -5242,9 +5337,10 @@ def holder_status(h, profile):
     return facts if isinstance(facts, dict) else None
 
 
-def holder_why(directory, profile, h, p, status):
+def holder_why(directory, profile, h, p, status, tasks=()):
     """Why the holder h must stay when its package p is removed (R6.2 b-e and a, all read now), or None when it may go
-    with it. status: holder_status(h) (None: the script failed). Fails closed."""
+    with it. status: holder_status(h) (None: the script failed). tasks: whose reviewed tips count (holder_tips). Fails
+    closed."""
     import fnmatch
     custom, parts = profile["worktree"], holder_glob(profile)
     if os.path.basename(h).startswith("-"):
@@ -5264,12 +5360,12 @@ def holder_why(directory, profile, h, p, status):
     for folder in folders:
         try:
             ledger = pa.read_json(os.path.join(folder, "ledger.json"), {}) or {}
-            tasks = ledger.get("tasks") if isinstance(ledger, dict) else None
-            if not isinstance(tasks, list):
+            listed_tasks = ledger.get("tasks") if isinstance(ledger, dict) else None
+            if not isinstance(listed_tasks, list):
                 raise ValueError("no task list")
         except (OSError, ValueError):
             return "cannot read the ledger of space {}".format(clean(os.path.basename(folder)))
-        for task in tasks:
+        for task in listed_tasks:
             for t in pa.task_worktrees(task) if isinstance(task, dict) else []:
                 if inside(t["path"], h) and os.path.realpath(t["path"]) != p:
                     return "task {} records {} in it".format(clean(task.get("id")), clean(t["path"]))
@@ -5280,9 +5376,13 @@ def holder_why(directory, profile, h, p, status):
         dirty, ahead = int(status.get("uncommitted", 0)), int(status.get("unpushed", 0))
     except (TypeError, ValueError):
         return "the profile's status script gave counts it cannot read"
-    if dirty or ahead:
+    if dirty:
         return "its status script counts {} uncommitted and {} unpushed".format(dirty, ahead)
     listed = {os.path.realpath(r) for r in status.get("repos") or [] if isinstance(r, str) and os.path.isabs(r)}
+    tips, note = holder_tips(directory, profile, tasks)
+    # unpushed commits count as merged only when every listed repository's HEAD is a reviewed tip
+    if ahead and not (tips and listed and all(git(r, "rev-parse", "--verify", "-q", "HEAD")[1] in tips for r in listed)):
+        return "its status script counts {} uncommitted and {} unpushed{}".format(dirty, ahead, note)
     # d and a: its top level holds only the marker, the packages' folders and the profile's own names; every entry on
     # the way to the packages is a package folder; every package is a git repository the status script lists, inside
     # it, clean, merged and pushed
@@ -5329,15 +5429,15 @@ def holder_why(directory, profile, h, p, status):
             return "cannot read {} (git status failed)".format(clean(name))
         if files:
             return "{} uncommitted or untracked file(s) in {}".format(len(files), clean(name))
-        if not merged_and_pushed(repo, profile):
-            return "not every commit is merged into main and pushed in {}".format(clean(name))
+        if not merged_and_pushed(repo, profile, "HEAD", tips):
+            return "not every commit is merged into main and pushed in {}{}".format(clean(name), note)
     # the branches the remove script deletes with it: each the status script names, and the one named after H
-    return status_branches_why(status.get("branch"), repos, os.path.basename(h), profile)
+    return status_branches_why(status.get("branch"), repos, os.path.basename(h), profile, tips, note)
 
 
 def holder_note(row, profile, space):
     """t-192 R6.4: for a package of a holder, what a card and WORKTREE.md say of the holder (a leading blank), else ''."""
-    hold = None if (row.get("facts") or {}).get("remove") else holder_of(row["path"], profile)
+    hold = None if (row.get("facts") or {}).get("remove") else holder_of(row.get("given") or row["path"], profile)
     if not hold:
         return ""
     status = holder_status(hold[0], profile)
@@ -5355,7 +5455,7 @@ def remove_with_holder(directory, row, profile, facts):
     holders permission is on in this space (holders_on, read now), the holder with it when holder_why finds nothing to
     keep: the profile's remove script on the holder, never --force. (done, lines, holder or None): lines say what became
     of the holder. Raises pa.Problem as remove_worktree does."""
-    hold = None if facts.get("remove") else holder_of(row["path"], profile)
+    hold = None if facts.get("remove") else holder_of(row.get("given") or row["path"], profile)
     if not hold:
         return git_route(directory, row, profile, facts, [])
     h, p = hold
@@ -5367,7 +5467,7 @@ def remove_with_holder(directory, row, profile, facts):
     if not holders_on(space):
         why = "holders are off in space {} (pa-worktree-allow holders on --space {})".format(space, space)
     else:
-        why = holder_why(directory, profile, h, p, status)
+        why = holder_why(directory, profile, h, p, status, row.get("tasks") or ())
     lines = []
     if why is None:
         script = custom["remove"] if os.path.isabs(custom["remove"]) else os.path.join(profile.get("_folder") or "", custom["remove"])
@@ -5396,7 +5496,7 @@ def git_route(directory, row, profile, facts, lines):
     kept = " Branch {} is kept.".format(facts.get("branch"))
     if done.endswith(kept):
         done = done[:-len(kept)]
-    return done, lines + [branch_after(directory, facts, profile)], None
+    return done, lines + [branch_after(directory, facts, profile, reviewed_tips(directory, row.get("tasks") or ()))], None
 
 
 def old_branches(directory, agent, profile, rows):
@@ -5451,7 +5551,8 @@ def old_branches(directory, agent, profile, rows):
             if code or now != sha:
                 continue
             seen.add((repo, b))
-            if branch_after(directory, {"repo": repo, "branch": b, "ref": "refs/heads/" + b, "head": sha}, profile).startswith("Deleted"):
+            if branch_after(directory, {"repo": repo, "branch": b, "ref": "refs/heads/" + b, "head": sha}, profile,
+                            reviewed_tips(directory, [v.get("task")])).startswith("Deleted"):
                 deleted.append(b)
     return deleted
 
@@ -5467,7 +5568,7 @@ def main_names(repo, profile):
     return names
 
 
-def branch_after(directory, facts, profile):
+def branch_after(directory, facts, profile, tips=()):
     """t-192 R7: after the git route removed a worktree, its branch B (facts["branch"], at facts["head"] when the facts
     were read) is deleted from the repository (facts["repo"]) when, read now: B is a branch name git accepts, not a main
     branch name; refs/heads/B still points at that commit; it is merged into a main branch and pushed; no other worktree
@@ -5491,7 +5592,7 @@ def branch_after(directory, facts, profile):
             return "Branch {} is kept: it is not there any more".format(shown)
         if not isinstance(sha, str) or now != sha:
             return "Branch {} is kept: it moved since it was read ({} now)".format(shown, now[:7])
-        if not merged_and_pushed(repo, profile, sha):
+        if not merged_and_pushed(repo, profile, sha, tips):
             return "Branch {} is kept: not every commit is merged into main and pushed".format(shown)
         code, out, _ = git(repo, "worktree", "list", "--porcelain")
         if code:
@@ -5560,6 +5661,933 @@ def remove_container(given):
         return "Removed the empty folder {}.".format(parent)
     except OSError as e:
         return "could not remove the empty folder {}: {}".format(os.path.dirname(os.path.abspath(str(given))), clean(e))
+
+
+# ---- a reviewed and merged change request's tip counts as merged --------------------------------------------------
+# A squash or rebase merge leaves the branch's commits off the main branch under their own ids. The tip the last
+# review saw, recorded on the change request once it merged, stands for them: only that exact commit, so one commit
+# made after the review is not merged.
+
+FULL_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+UTC_TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+
+def change_requests(task):
+    """The change request entries of a ledger task: its `changeRequest` and each one in `changeRequests`."""
+    more = task.get("changeRequests") if isinstance(task.get("changeRequests"), list) else []
+    return [e for e in [task.get("changeRequest")] + more if isinstance(e, dict)]
+
+
+def reviewed_tips(directory, tasks):
+    """The reviewedTip of every change request of these tasks (ledger and archive) recorded as merged."""
+    ids = {t.get("id") if isinstance(t, dict) else t for t in tasks}  # task ids, or ledger entries
+    tips = set()
+    for task in pa.all_tasks(directory):
+        if isinstance(task, dict) and task.get("id") in ids:
+            for req in change_requests(task):
+                tip, merged = req.get("reviewedTip"), req.get("merged")
+                if isinstance(tip, str) and FULL_SHA.fullmatch(tip) and isinstance(merged, str) and UTC_TIME.fullmatch(merged):
+                    tips.add(tip)
+    return tips
+
+
+def ancestry_rule(directory, profile):
+    """The profile's holderRule when it is active in this space and its text asks for all of a branch's commits in the
+    main branch: holders are then checked by ancestry alone (a rule outranks the core). Else None."""
+    rid = ((profile or {}).get("worktree") or {}).get("holderRule")
+    rules = pa.read_json_safe(os.path.join(directory, "rules.json"))
+    rules = rules.get("rules") if isinstance(rules, dict) else None
+    for r in rules if isinstance(rules, list) and isinstance(rid, str) and rid else []:
+        if isinstance(r, dict) and r.get("id") == rid and r.get("status") == "active" and \
+                re.search(r"all its commits in", str(r.get("text") or ""), re.I):
+            return rid
+    return None
+
+
+def holder_tips(directory, profile, tasks):
+    """(the tips a holder check counts, a note for its reason line): the tasks' reviewed tips, or none under the rule."""
+    tips = reviewed_tips(directory, tasks)
+    rid = ancestry_rule(directory, profile) if tips else None
+    if rid:
+        return set(), ("; rule {} asks for all its commits in the main branch, so a reviewed and merged change request "
+                       "does not count".format(clean(rid)))
+    return tips, ""
+
+
+def task_repos(task, profile):
+    """Realpaths of the git repositories a task's commits may be in: its recorded folders that are there, and the
+    main checkouts of the workspace of each holder it recorded a package in."""
+    recorded = recorded_paths_of(task)
+    paths, found = [os.path.realpath(os.path.expanduser(p)) for p in recorded], []
+    parts = holder_glob(profile)
+    for p in recorded:
+        h = holder_parent(p, parts, profile)
+        if h:
+            paths += main_repos(h, parts)
+    for p in paths:
+        if os.path.isdir(p):
+            code, top, _ = git(p, "rev-parse", "--path-format=absolute", "--show-toplevel")
+            if not code and top and os.path.realpath(top) not in found:
+                found.append(os.path.realpath(top))
+    return found
+
+
+def cmd_reviewed(directory, profile, args):
+    """pa-worktree reviewed <task> --sha S --cr ID [--merged T|now]: records on the ledger task's change request entry
+    the commit its last review saw (reviewedTip) and, once known, when it merged."""
+    sha, rid, merged = args.sha or "", args.cr or "", args.merged
+    if not FULL_SHA.fullmatch(sha):
+        raise pa.Problem("--sha must be a full commit id (40 or 64 lower-case hex characters); nothing was recorded")
+    if not rid.strip() or len(rid) > 200 or any(ord(c) < 32 for c in rid) or rid.startswith("-"):
+        raise pa.Problem("--cr must name the change request (its id); nothing was recorded")
+    if merged == "now":
+        merged = pa.now()
+    if merged is not None and not (UTC_TIME.fullmatch(merged) and stamp_time(merged)):
+        raise pa.Problem("--merged must be a UTC time like 2026-12-10T08:00:00Z, or now; nothing was recorded")
+    task = ledger_tasks(directory).get(args.task)
+    if task is None:
+        archived = any(isinstance(t, dict) and t.get("id") == args.task for t in pa.all_tasks(directory))
+        raise pa.Problem("no task {} in ledger.json{}; nothing was recorded".format(
+            clean(args.task), " (it is archived: only pa-ledger archive and pa-task write the archive)" if archived else ""))
+    repos = task_repos(task, profile)
+    if not any(git(r, "cat-file", "-e", sha + "^{commit}")[0] == 0 for r in repos):
+        raise pa.Problem("{} is not a commit in any repository of {} ({}); nothing was recorded".format(
+            sha, args.task, ", ".join(repos) or "none found"))
+    with ledger_lock(directory):
+        ledger = read_ledger(directory)
+        t = next(x for x in ledger["tasks"] if isinstance(x, dict) and x.get("id") == args.task)
+        entry = next((e for e in change_requests(t) if e.get("id") == rid), None)
+        if entry is None:
+            entry = {"id": rid}
+            if not isinstance(t.get("changeRequest"), dict):
+                t["changeRequest"] = entry
+            else:
+                t["changeRequests"] = (t.get("changeRequests") if isinstance(t.get("changeRequests"), list) else []) + [entry]
+        if entry.get("reviewedTip") != sha:
+            entry.pop("merged", None)  # a merge recorded for another tip says nothing of this one
+        entry["reviewedTip"] = sha
+        if merged:
+            entry["merged"] = merged
+        t["updated"] = pa.now()
+        pa.write_json(os.path.join(directory, "ledger.json"), ledger)
+    line = "{}: change request {} reviewed at {}{}".format(args.task, clean(rid), sha, ", merged " + merged if merged else "")
+    append_journal(directory, {"by": "agent" if by_an_agent() else "person", "trigger": "worktree", "task": args.task, "why": line})
+    print(line)
+    return 0
+
+
+def cmd_unmerged(directory, agent, profile):
+    """pa-worktree unmerged, read only: each done or parked task's branch that keeps a worktree or a package-less holder
+    because it is not merged by ancestry, the change request recorded for it, and the line that records its reviewed
+    tip once the Project Agent has looked it up."""
+    tasks = {t.get("id"): t for t in pa.all_tasks(directory) if isinstance(t, dict)}
+    live = ledger_tasks(directory)
+    found = []
+    for h, task, tids in shell_candidates(directory, agent, profile) if profile else []:
+        name = os.path.basename(h)
+        for repo in main_repos(h, holder_glob(profile)):
+            code, sha, _ = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + name)
+            if not code and sha and not merged_and_pushed(repo, profile, "refs/heads/" + name, reviewed_tips(directory, tids)):
+                found.append((task, repo, name, sha))
+    for row in worktree_state(directory, agent, profile).values():
+        if not row["tasks"] or any(row["states"].get(t) not in ("done", "parked") for t in row["tasks"]):
+            continue
+        code, top, _ = git(row["path"], "rev-parse", "--path-format=absolute", "--show-toplevel")
+        code2, sha, _ = git(row["path"], "rev-parse", "--verify", "-q", "HEAD")
+        if code or code2 or os.path.realpath(top) != row["path"]:
+            continue
+        if not merged_and_pushed(row["path"], profile, "HEAD", reviewed_tips(directory, row["tasks"])):
+            _c, branch, _ = git(row["path"], "rev-parse", "--abbrev-ref", "HEAD")
+            found.append((row["tasks"][0], row["path"], branch, sha))
+    for task, repo, branch, sha in sorted(found, key=lambda f: (task_key(f[0]), f[1])):
+        _c, ahead, _ = git(repo, "rev-list", "--count", sha, "--not", "--remotes")
+        reqs = change_requests(tasks.get(task) or {})
+        said = "; ".join("{}{}{}".format(clean(e.get("id") or e.get("url") or "?"),
+                                         ", reviewedTip " + clean(e["reviewedTip"]) if e.get("reviewedTip") else "",
+                                         ", merged " + clean(e["merged"]) if e.get("merged") else "") for e in reqs)
+        rid = clean(reqs[0]["id"]) if reqs and isinstance(reqs[0].get("id"), str) and reqs[0]["id"] else "<id>"
+        print("{}: {} branch {} at {} is not merged by ancestry ({} commits only here); change request: {}{}".format(
+            task, repo, clean(branch), sha, ahead or "?", said or "none recorded",
+            "" if task in live else " (archived: pa-worktree reviewed records ledger tasks only)"))
+        print("  once its last reviewed revision is {} and it merged: pa-worktree reviewed {} --sha {} --cr {} --merged "
+              "<UTC time>".format(sha[:12], task, sha, rid))
+    if not found:
+        print("No done or parked task's branch keeps a worktree or a package-less holder.")
+    return 0
+
+
+# ---- disk use: a warning each pass, and a report (pa-doctor --disk) -----------------------------------------------
+
+DISK_FILE = "disk.json"
+DISK_PERCENT = 80.0  # a filesystem used more than this is warned about
+DF_LIMIT = 10  # seconds one df may take
+DISK_GROWTH = 10 * 1024 ** 3  # bytes above the lowest use since the last growth warning that are warned about
+WALK_LIMIT = 60  # seconds a size walk may take, in all
+TEMP_MIN = 100 * 1024 ** 2  # a temp folder item this big or bigger is listed by the report
+GIB = 1024.0 ** 3
+
+
+def df_use(path):
+    """(mount point, used, size, available bytes) of the filesystem holding path, as `df -kP` shows them. On a Mac
+    statvfs reads an APFS volume's whole container; df gives the volume's own use and mount point. Raises OSError."""
+    try:
+        r = subprocess.run(["df", "-kP", path], capture_output=True, text=True, timeout=DF_LIMIT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise OSError("df failed: {}".format(e))
+    lines = r.stdout.splitlines()
+    m = re.fullmatch(r"\S.*?\s+(\d+)\s+(\d+)\s+(\d+)\s+\d+%\s+(/.*?)\s*", lines[1]) if not r.returncode and len(lines) == 2 else None
+    if not m:
+        raise OSError("df gave no line for {}".format(path))
+    return m.group(4), int(m.group(2)) * 1024, int(m.group(1)) * 1024, int(m.group(3)) * 1024
+
+
+def fs_use(path):
+    """(used, size bytes, percent used) of the filesystem holding path (df_use); the percent as df's Capacity: used
+    of used and available (an APFS volume shares its container's free space)."""
+    _mount, used, size, avail = df_use(path)
+    return used, size, 100.0 * used / (used + avail) if used + avail else 0.0
+
+
+def space_folders():
+    """[(space id, state folder, agent)] of each folder under pa.ROOT/spaces with an agent.json object."""
+    root = os.path.join(pa.ROOT, "spaces")
+    out = []
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        agent = pa.read_json_safe(os.path.join(root, name, "agent.json"))
+        if isinstance(agent, dict):
+            out.append((name, os.path.join(root, name), agent))
+    return out
+
+
+def watched():
+    """{mount point: a path on it}: the distinct filesystems (st_dev) of the home folder, the job folders, the PA home
+    and each space's project folder. On a Mac the home folder's volume stands for the sealed `/`."""
+    paths = [pa.HOME, pa.JOBS, pa.ROOT] + [a["project"] for _s, _f, a in space_folders() if isinstance(a.get("project"), str)]
+    out, devs = {}, set()
+    for p in paths:
+        try:
+            p = os.path.realpath(os.path.expanduser(p))
+            while not os.path.exists(p):
+                p = os.path.dirname(p)
+            dev = os.stat(p).st_dev
+            if dev not in devs:
+                devs.add(dev)
+                out[df_use(p)[0]] = p
+        except OSError:
+            continue
+    return out
+
+
+def walk_size(paths, deadline, since=None):
+    """(bytes on disk, unreadable folders, partial) of the files under paths, each counted once; a symlink is never
+    followed. since (epoch): only files changed at or after it. Stops at deadline (time.monotonic): partial."""
+    total, skipped, seen = 0, 0, set()
+    stack = list(paths)
+    while stack:
+        if time.monotonic() > deadline:
+            return total, skipped, True
+        path = stack.pop()
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or (st.st_dev, st.st_ino) in seen:
+            continue
+        seen.add((st.st_dev, st.st_ino))
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                stack.extend(e.path for e in os.scandir(path))
+            except OSError:
+                skipped += 1
+        elif since is None or st.st_mtime >= since:
+            total += getattr(st, "st_blocks", 0) * 512 or st.st_size
+    return total, skipped, False
+
+
+def space_paths(space, folder, agent):
+    """The folders of one space that a growth and the report count: its state folder, its job folders, each live
+    recorded worktree, or the holder of a recorded package."""
+    try:
+        profile = pa.load_profile(agent.get("profile")) if agent.get("profile") else None
+    except pa.Problem:
+        profile = None
+    paths = [folder, os.path.join(pa.JOBS, space)]
+    for task in pa.all_tasks(folder):
+        for t in pa.task_worktrees(task) if isinstance(task, dict) else []:
+            hold = holder_of(t["path"], profile) if profile else None
+            paths.append(hold[0] if hold else t["path"])
+    return list(dict.fromkeys(paths))
+
+
+def size_text(n):
+    return "{:.1f}G".format(n / GIB)
+
+
+def growth_owner(since):
+    """Which space's folders hold the most bytes in files changed since `since` (a UTC time), as the growth line says."""
+    when = stamp_time(since)
+    when = when[0].timestamp() if when else 0
+    deadline = time.monotonic() + WALK_LIMIT
+    sums, skipped, partial = {}, 0, False
+    for space, folder, agent in space_folders():
+        if partial:
+            break
+        size, sk, partial = walk_size(space_paths(space, folder, agent), deadline, when)
+        skipped += sk
+        sums[clean(agent.get("name") or space)] = size
+    top = max(sums.values()) if sums else 0
+    if not top:
+        text = "no space's folders hold it"
+    else:
+        text = "most in space {} ({} in files changed since then)".format(
+            " and ".join(sorted(n for n, v in sums.items() if v == top)), size_text(top))
+    if partial:
+        text += ", partial"
+    if skipped:
+        text += ", {} folder{} not readable".format(skipped, "" if skipped == 1 else "s")
+    return text
+
+
+def disk_warning():
+    """The disk warning lines for this machine; its baseline (<pa.ROOT>/disk.json: per filesystem the lowest use seen
+    since its last growth warning and when it was read, UTC) brought up to date. A warning for more than DISK_PERCENT
+    used, and for DISK_GROWTH or more above the low point (which then starts again from now). A missing or unreadable
+    baseline gives no growth warning and is written again."""
+    path = os.path.join(pa.ROOT, DISK_FILE)
+    data = pa.read_json_safe(path)
+    fs = data.get("fs") if isinstance(data, dict) and isinstance(data.get("fs"), dict) else {}
+    now, lines, grew = pa.now(), [], []
+    for mount, p in sorted(watched().items()):
+        try:
+            used, size, pct = fs_use(p)
+        except OSError:
+            continue
+        if pct > DISK_PERCENT:
+            lines.append("disk {}: {:.1f}% used ({} of {}); pa-doctor --disk lists what is where".format(
+                mount, pct, size_text(used), size_text(size)))
+        base = fs.get(mount) if isinstance(fs.get(mount), dict) else {}
+        low = base.get("low")
+        if not isinstance(low, int) or isinstance(low, bool) or not stamp_time(base.get("at")) or used < low:
+            fs[mount] = {"low": used, "at": now}
+        elif used - low >= DISK_GROWTH:
+            grew.append((mount, used - low, base["at"]))
+            fs[mount] = {"low": used, "at": now}
+    for mount, by, since in grew:
+        lines.append("disk {}: grew {} since {}; {}".format(mount, size_text(by), since, growth_owner(since)))
+    try:
+        pa.write_json(path, {"version": 1, "fs": fs})
+    except OSError:
+        pass
+    return lines
+
+
+def temp_folders():
+    out = []
+    for p in (tempfile.gettempdir(), "/tmp"):
+        real = os.path.realpath(p)
+        if os.path.isdir(real) and real not in out:
+            out.append(real)
+    return out
+
+
+def disk_report():
+    """pa-doctor --disk: what is where on this machine. Reads only (disk.json included). Exit 0."""
+    deadline = time.monotonic() + WALK_LIMIT
+    partial = []
+
+    def sized(path):
+        size, skipped, part = walk_size([path], deadline)
+        if part:
+            partial.append(path)
+        return "{}{}{}".format(size_text(size), " (partial)" if part else "", ", {} unreadable".format(skipped) if skipped else "")
+    print("Disk use on this machine (reads only)")
+    for mount, p in sorted(watched().items()):
+        try:
+            used, size, pct = fs_use(p)
+            print("  {}: {:.1f}% used ({} of {})".format(mount, pct, size_text(used), size_text(size)))
+        except OSError as e:
+            print("  {}: cannot read ({})".format(mount, clean(e)[:100]))
+    for space, folder, agent in space_folders():
+        print("space {} ({})".format(clean(agent.get("name") or space), space))
+        print("  state folder {}: {}".format(folder, sized(folder)))
+        print("  evidence {}: {}".format(os.path.join(folder, "evidence"), sized(os.path.join(folder, "evidence"))))
+        jobs = os.path.join(pa.JOBS, space)
+        for name in sorted(os.listdir(jobs)) if os.path.isdir(jobs) else []:
+            print("  job folder {}: {}".format(os.path.join(jobs, name), sized(os.path.join(jobs, name))))
+        for p in space_paths(space, folder, agent)[2:]:
+            print("  worktree {}: {}".format(p, sized(p)))
+        try:
+            profile = pa.load_profile(agent.get("profile")) if agent.get("profile") else None
+            shells = shell_candidates(folder, agent, profile, states=None) if profile else []
+        except (pa.Problem, OSError):
+            shells = []
+        for h, task, _tids in shells:
+            print("  package-less holder {} ({}): {}".format(h, task, sized(h)))
+    for folder in temp_folders():
+        groups = {}
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            names = []
+        for name in names:
+            size, _sk, part = walk_size([os.path.join(folder, name)], deadline)
+            if part:
+                partial.append(name)
+            if size >= TEMP_MIN:
+                m = re.search(r"(?<![A-Za-z0-9])t-\d+(?![0-9])", name)
+                groups.setdefault(m.group() if m else "no task id", []).append("{} {}{}".format(
+                    clean(name), size_text(size), " (partial)" if part else ""))
+        print("temp {}:".format(folder))
+        for key in sorted(groups, key=lambda k: (k == "no task id", task_key(k))):
+            print("  {}: {}".format(key, ", ".join(groups[key])))
+        if not groups:
+            print("  nothing of {} or more".format(size_text(TEMP_MIN)))
+    if partial:
+        print("partial (the {} s walk ended first): {}".format(WALK_LIMIT, ", ".join(clean(p) for p in partial[:10])))
+    return 0
+
+
+# ---- job scratch and package-less holders on the Delete/Keep card ------------------------------------------------
+# A done or parked task's job folders (pa.JOBS/<space>/<task>-<job>) and the holders of its packages that hold no
+# package any more are items on the worktree cards: kind "scratch" or "holder"; alone, single cards d-wt-scratch-<n>
+# and d-wt-shell-<n>. Only the person's Delete answer deletes them, after every check read again.
+
+EXTRA_KINDS = ("scratch", "holder")
+EXTRA_PREFIX = {"scratch": "d-wt-scratch-", "holder": "d-wt-shell-"}
+
+
+def is_extra_id(cid):
+    return isinstance(cid, str) and any(cid.startswith(p) and cid[len(p):].isdigit() for p in EXTRA_PREFIX.values())
+
+
+def scratch_task(name, ids):
+    """The task whose job folder `name` is (<task id>-<job word>, JOB_WORD), or None."""
+    if not isinstance(name, str):
+        return None
+    hits = [t for t in ids if isinstance(t, str) and pa.task_id_ok(t) and name.startswith(t + "-")
+            and JOB_WORD.fullmatch(name[len(t) + 1:])]
+    return max(hits, key=len) if hits else None
+
+
+def terminals_in(path):
+    """The live terminals working inside path; one placeholder when the terminal list cannot be read."""
+    live = pa.live_terminals()
+    if live is None:
+        return ["(the terminal list cannot be read)"]
+    return sorted(a for a, info in live.items()
+                  if inside(info.get("cwd"), path) or inside((info.get("foreground") or {}).get("cwd"), path))
+
+
+def scratch_folders(directory):
+    """[(realpath, task, state)] of the real folders directly in pa.JOBS/<space> named as a job of a task here."""
+    root = os.path.join(pa.JOBS, os.path.basename(directory))
+    if os.path.islink(root):
+        return []
+    tasks = {t.get("id"): t for t in pa.all_tasks(directory) if isinstance(t, dict)}
+    out = []
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        path = os.path.join(root, name)
+        try:
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
+                continue
+        except OSError:
+            continue
+        task = scratch_task(name, list(tasks))
+        if task:
+            out.append((os.path.realpath(path), task, tasks[task].get("state")))
+    return out
+
+
+def scratch_why(directory, path, task):
+    """Why the job folder at path must stay (all read now), or None when a Delete answer may delete it."""
+    given = os.path.expanduser(str(path or ""))
+    try:
+        st = os.lstat(given)
+    except OSError:
+        return "it is gone"
+    if stat.S_ISLNK(st.st_mode):
+        return "it is a symlink"
+    if not stat.S_ISDIR(st.st_mode):
+        return "it is not a folder"
+    space = os.path.join(pa.JOBS, os.path.basename(directory))
+    if os.path.islink(space) or os.path.islink(os.path.dirname(os.path.normpath(given))):
+        return "the folder it is in is a symlink"
+    real, root = os.path.realpath(given), os.path.realpath(space)
+    if os.path.dirname(real) != root:
+        return "it is not directly in {}".format(root)
+    if scratch_task(os.path.basename(real), [task]) != task:
+        return "its name is not a job folder of {}".format(clean(task))
+    state = next((t.get("state") for t in pa.all_tasks(directory) if isinstance(t, dict) and t.get("id") == task), None)
+    if state not in ("done", "parked"):
+        return "task {} is {} now".format(clean(task), state_word(state))
+    here = terminals_in(real)
+    if here:
+        return "a terminal is working in it: " + ", ".join(clean(a) for a in here)
+    return None
+
+
+def holder_parent(path, parts, profile):
+    """The realpath of the holder a recorded package path is in, whether or not the package is still there, or None.
+    Read from the path as written (absolute, no `..`) and never through a link: neither the holder nor the worktrees
+    folder above it may be a symlink, so a link's target, which no task recorded, is never taken for the holder. Its
+    marker a regular file."""
+    if not parts or not isinstance(path, str) or not path.strip():
+        return None
+    p = os.path.expanduser(path)
+    if not os.path.isabs(p) or ".." in p.split(os.sep):
+        return None
+    p = os.path.normpath(p)
+    h = written_holder(p, parts)
+    if not h or not all(fnmatch.fnmatchcase(r, g) for r, g in zip(os.path.relpath(p, h).split(os.sep), parts)):
+        return None
+    try:
+        if stat.S_ISLNK(os.lstat(h).st_mode) or stat.S_ISLNK(os.lstat(os.path.dirname(h)).st_mode):
+            return None
+        return os.path.realpath(h) if stat.S_ISREG(os.lstat(os.path.join(h, profile["worktree"]["marker"])).st_mode) else None
+    except OSError:
+        return None
+
+
+def is_shell(h, parts):
+    """True when nothing in h matches the repos glob's first part, or each match is an empty real folder."""
+    try:
+        for entry in os.listdir(h):
+            if fnmatch.fnmatchcase(entry, parts[0]):
+                path = os.path.join(h, entry)
+                if len(parts) == 1 or os.path.islink(path) or not os.path.isdir(path) or os.listdir(path):
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def main_repos(h, parts):
+    """Realpaths of the git repositories on the repos glob under the workspace that holds h (its parent's parent)."""
+    found = [os.path.dirname(os.path.dirname(h))]
+    for part in parts:
+        nxt = []
+        for folder in found:
+            try:
+                nxt += [os.path.join(folder, n) for n in sorted(os.listdir(folder)) if fnmatch.fnmatchcase(n, part)]
+            except OSError:
+                pass
+        found = nxt
+    out = []
+    for p in found:
+        if os.path.isdir(p) and not os.path.islink(p):
+            code, top, _ = git(p, "rev-parse", "--path-format=absolute", "--show-toplevel")
+            if not code and os.path.realpath(top) == os.path.realpath(p):
+                out.append(os.path.realpath(p))
+    return out
+
+
+def recorded_paths_of(task):
+    """Every path a task records for a worktree, live or removed, as written."""
+    out = [task.get("worktree")] + list(task.get("extraWorktrees") if isinstance(task.get("extraWorktrees"), list) else [])
+    if isinstance(task.get("worktrees"), list):
+        out += [e.get("path") for e in task["worktrees"] if isinstance(e, dict)]
+    return [p for p in out if isinstance(p, str) and p.strip()]
+
+
+def shell_candidates(directory, agent, profile, states=("done", "parked")):
+    """[(holder, owner task, [tasks])]: the holders of packages this space's tasks recorded (ledger and archive, live
+    and removed) that hold no package now and in which no task of a space of this project records a live path. The
+    owner is the first task in ledger order that recorded a package in it. states: each of those tasks is in one
+    (None: any)."""
+    parts = holder_glob(profile)
+    if not parts:
+        return []
+    owners, state_of = {}, {}
+    for task in pa.all_tasks(directory):
+        if not isinstance(task, dict) or not pa.task_id_ok(task.get("id")):
+            continue
+        state_of.setdefault(task["id"], task.get("state"))
+        for p in recorded_paths_of(task):
+            h = holder_parent(p, parts, profile)
+            if h and task["id"] not in owners.setdefault(h, []):
+                owners[h].append(task["id"])
+    if not owners:
+        return []
+    folders, _unreadable = project_folders(directory, agent)
+    live = []
+    for folder in folders:
+        for task in pa.all_tasks(folder):
+            live += [t["path"] for t in pa.task_worktrees(task)] if isinstance(task, dict) else []
+    out = []
+    for h, tids in owners.items():
+        if any(inside(p, h) for p in live) or not is_shell(h, parts):
+            continue
+        if states and any(state_of.get(t) not in states for t in tids):
+            continue
+        out.append((h, tids[0], tids))
+    return sorted(out, key=lambda x: (task_key(x[1]), x[0]))
+
+
+def shell_why(directory, profile, h, status, tasks):
+    """(why the shell h must stay, or None; {repo: {sha, ahead}} of the branches named after it that read as unmerged).
+    unmerged is not empty only when those branches are the one blocker. holder_why's checks, all read now and failing
+    closed, with no package, and the branch named after h checked in each main checkout of its workspace: checked out
+    in no worktree, and merged and pushed (or at a reviewed tip of the tasks, holder_tips)."""
+    custom, parts = profile["worktree"], holder_glob(profile)
+    name = os.path.basename(h)
+    if name.startswith("-"):
+        return "its name starts with '-' (it would read as an option)", {}
+    here = terminals_in(h)
+    if here:
+        return "a terminal is working in it: " + ", ".join(clean(a) for a in here), {}
+    agent = pa.read_json_safe(os.path.join(directory, "agent.json")) or {}
+    folders, unreadable = project_folders(directory, agent if isinstance(agent, dict) else {})
+    if unreadable:
+        return "cannot read {} of space {}".format(unreadable[0][2], clean(unreadable[0][0])), {}
+    for folder in folders:
+        for task in pa.all_tasks(folder):
+            for t in pa.task_worktrees(task) if isinstance(task, dict) else []:
+                if inside(t["path"], h):
+                    return "task {} records {} in it".format(clean(task.get("id")), clean(t["path"])), {}
+    if status is None:
+        return "the profile's status script failed", {}
+    try:
+        dirty, ahead = int(status.get("uncommitted", 0)), int(status.get("unpushed", 0))
+    except (TypeError, ValueError):
+        return "the profile's status script gave counts it cannot read", {}
+    if dirty or ahead:
+        return "its status script counts {} uncommitted and {} unpushed".format(dirty, ahead), {}
+    if status.get("repos"):
+        return "its status script lists repositories in it", {}
+    own = [n for n in custom.get("own") or [] if isinstance(n, str)]
+    try:
+        for entry in sorted(os.listdir(h)):
+            path = os.path.join(h, entry)
+            if entry == custom["marker"] or entry in own:
+                continue
+            if os.path.islink(path):
+                return "{} links out of it".format(clean(entry)), {}
+            if fnmatch.fnmatchcase(entry, parts[0]) and os.path.isdir(path) and not os.listdir(path):
+                continue
+            return "{} is in it (not the profile's own)".format(clean(entry)), {}
+    except OSError as e:
+        return "cannot list it ({})".format(clean(e)[:200]), {}
+    tips, note = holder_tips(directory, profile, tasks)
+    unmerged = {}
+    for repo in main_repos(h, parts):
+        code, sha, _ = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + name)
+        if code or not sha:
+            continue
+        code, out, _ = git(repo, "worktree", "list", "--porcelain")
+        if code:
+            return "cannot list the worktrees of {}".format(repo), {}
+        if "branch refs/heads/" + name in out.splitlines():
+            return "its branch {} is checked out in a worktree of {}".format(clean(name), repo), {}
+        if not merged_and_pushed(repo, profile, "refs/heads/" + name, tips):
+            _c, n, _ = git(repo, "rev-list", "--count", "refs/heads/" + name, "--not", "--remotes")
+            unmerged[repo] = {"sha": sha, "ahead": int(n) if n.isdigit() else None}
+    if unmerged:
+        n = sum(u["ahead"] or 0 for u in unmerged.values())
+        return ("its branch {} looks unmerged ({} commits only here); the main branch may hold it as a squash "
+                "merge{}".format(clean(name), n, note), unmerged)
+    return None, {}
+
+
+def holder_kind(status):
+    return clean(status.get("kind")) if status and isinstance(status.get("kind"), str) and status["kind"].strip() else "holder"
+
+
+def shell_item(profile, h, task, state, status, why, unmerged, deadline):
+    custom, parts = profile["worktree"], holder_glob(profile)
+    own = [n for n in custom.get("own") or [] if isinstance(n, str)]
+    try:
+        names = [n for n in sorted(os.listdir(h)) if n not in own and n != custom["marker"] and not fnmatch.fnmatchcase(n, parts[0])]
+    except OSError:
+        names = []
+    size, _sk, part = walk_size([h], deadline)
+    name = os.path.basename(h)
+    branches = []
+    for repo in main_repos(h, parts):
+        code, sha, _ = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + name)
+        if code or not sha:
+            said = "absent"
+        elif repo in unmerged:
+            said = "{} commits only here".format("?" if unmerged[repo]["ahead"] is None else unmerged[repo]["ahead"])
+        else:
+            said = "merged and pushed"
+        branches.append("branch {}: {} ({})".format(clean(name), said, clean(os.path.basename(repo))))
+    line = "- {} package-less {} {} ({}{}): {}{}; task {}".format(
+        clean(task), holder_kind(status), h, size_text(size), ", partial" if part else "",
+        "other names: " + ", ".join(clean(n) for n in names) + "; " if names else "",
+        "; ".join(branches) or "no main checkout found", state_word(state))
+    if unmerged:
+        line += "; " + why
+    return {"kind": "holder", "path": h, "branch": None, "task": task, "job": "shell", "main": False, "rule": "a",
+            "tasks": [task], "lossless": not unmerged, "md": None, "removed": None, "skipped": None, "withdrawn": None,
+            "cost": None, "line": line, "snapshot": {"branches": {r: u["sha"] for r, u in unmerged.items()}},
+            "holderKind": holder_kind(status)}
+
+
+def scratch_item(path, task, state, deadline):
+    size, _sk, part = walk_size([path], deadline)
+    line = "- {} job scratch {} ({}{}): scratch (no git): deleting loses all of it; task {}".format(
+        clean(task), path, size_text(size), ", partial" if part else "", state_word(state))
+    return {"kind": "scratch", "path": path, "branch": None, "task": task, "job": os.path.basename(path)[len(task) + 1:],
+            "main": False, "rule": "a", "tasks": [task], "lossless": False, "md": None, "removed": None, "skipped": None,
+            "withdrawn": None, "cost": None, "line": line, "snapshot": {}}
+
+
+def extra_views(directory, listing):
+    """{realpath: [(id, view)]} of every scratch and holder item: single cards, and batch items (item_view)."""
+    out = {}
+    for cid in sorted(listing):
+        if is_extra_id(cid):
+            card = pa.read_json_safe(pa.card_file(directory, cid))
+            if isinstance(card, dict) and card.get("kind") in EXTRA_KINDS and isinstance(card.get("worktree"), str):
+                out.setdefault(card_tree(card), []).append((cid, card))
+    for cid, card in worktrees_cards(directory, listing).items():
+        for i, item in enumerate(card["items"]):
+            if isinstance(item, dict) and item.get("kind") in EXTRA_KINDS and isinstance(item.get("path"), str):
+                out.setdefault(os.path.realpath(item["path"]), []).append((cid, item_view(cid, card, i)))
+    return out
+
+
+def view_deletes(directory, view):
+    """Whether an answered view's answer deletes: a single card's Delete, a batch card's Delete scopes."""
+    if view.get("batch"):
+        card = pa.read_json_safe(pa.card_file(directory, view["batch"])) or {}
+        return answer_scope(card) in ("all", "lossless") and not pa.is_other(card)
+    return str(view.get("answer") or "").strip().lower().startswith("delete") and not pa.is_other(view)
+
+
+def extra_card(views):
+    """(id, view) of the card that counts for a path: not removed; open first, then the newest answered, then the
+    newest withdrawn. (None, None) when there is none."""
+    mine = [(cid, v) for cid, v in views if not v.get("worktreeRemoved")]
+    rank = {"open": 2, "answered": 1}
+    mine.sort(key=lambda x: (rank.get(x[1].get("status"), 0), str(x[1].get("answered") or x[1].get("created") or "")), reverse=True)
+    return mine[0] if mine else (None, None)
+
+
+def extra_candidates(directory, agent, profile, space, open_cards, listing):
+    """(candidates, leaving) for pa-worktree check: the scratch and shell items to put on cards, as finish_candidates
+    takes them, and why an item on an open card left the set. Empty job folders go by rmdir (open_cards only). A clean
+    shell is left to remove --standing while the person's holders and standing permissions are both on."""
+    leaving, emptied, items = {}, 0, []
+    views = extra_views(directory, listing)
+    tasks = {t.get("id"): t for t in pa.all_tasks(directory) if isinstance(t, dict)}
+    titles = {k: t.get("title") or "" for k, t in tasks.items()}
+    deadline = time.monotonic() + WALK_LIMIT
+    for path, task, state in scratch_folders(directory):
+        if state not in ("done", "parked"):
+            leaving[path] = "task {} is {}".format(task, state_word(state))
+            continue
+        try:
+            empty = not os.listdir(path)
+        except OSError:
+            continue
+        if empty:
+            if open_cards and not terminals_in(path):
+                try:
+                    os.rmdir(path)
+                    emptied += 1
+                except OSError:
+                    pass
+            continue
+        items.append((path, task, lambda path=path, task=task, state=state: scratch_item(path, task, state, deadline)))
+    try:
+        standing = holders_on(space) and bool(standing_delete_on(space))
+    except pa.Problem:
+        standing = False
+    for h, task, tids in shell_candidates(directory, agent, profile) if profile else []:
+        status = holder_status(h, profile)
+        why, unmerged = shell_why(directory, profile, h, status, tids)
+        if why and not unmerged:
+            leaving[h] = why
+            print("{}: the package-less {} {} stays: {}".format(task, holder_kind(status), h, why))
+            continue
+        if not why and standing:
+            leaving[h] = "left to pa-worktree remove --standing"
+            continue
+        state = (tasks.get(task) or {}).get("state")
+        items.append((h, task, lambda h=h, task=task, state=state, status=status, why=why, unmerged=unmerged:
+                      shell_item(profile, h, task, state, status, why, unmerged, deadline)))
+    if emptied:
+        print("removed {} empty job folder{}".format(emptied, "" if emptied == 1 else "s"))
+    cands, asked = [], set()
+    for path, task, make in items:
+        cid, view = extra_card(views.get(path, []))
+        if view and view.get("status") == "answered":
+            asked.add(path)
+            if pa.is_other(view):
+                print("{}: card {} answered Other: nothing is removed".format(task, cid))
+            elif view_deletes(directory, view):
+                print("{}: card {} answered {!r}: run `pa-worktree remove --card {}`".format(task, cid, view.get("answer"), cid))
+            else:
+                print("{}: card {} answered {!r}: kept, not asked again".format(task, cid, view.get("answer")))
+            continue
+        item = make()
+        cand = {"row": {"path": path, "facts": {}, "titles": titles}, "owner": (task, item["job"], False), "gone": "",
+                "again": None, "single": None, "view": None, "item": item, "line": "{}: candidate, {}".format(task, item["line"][2:])}
+        if view and view.get("status") == "open":
+            if view.get("batch"):
+                cand["view"] = view
+            else:
+                cand["single"] = (cid, pa.card_file(directory, cid), view)
+        asked.add(path)
+        cands.append(cand)
+    for path, vs in views.items():  # an open single card whose folder is no longer asked about
+        for cid, v in vs:
+            if not v.get("batch") and v.get("status") == "open" and path not in asked:
+                why = leaving.get(path) or "it is no longer a candidate"
+                if open_cards:
+                    withdraw_card(directory, pa.card_file(directory, cid), v, v.get("task"), why)
+                else:
+                    print("{}: card {} is open, but {}; --open-cards withdraws it".format(v.get("task"), cid, why))
+    return cands, leaving
+
+
+def extra_footer(items):
+    lines = []
+    if any(i.get("kind") == "scratch" for i in items):
+        lines.append("Job scratch has no git: deleting it removes every file in it; links in it go as links.")
+    if any(i.get("kind") == "holder" for i in items):
+        lines.append("A package-less holder goes by the profile's remove script, never forced; it also deletes the branch "
+                     "named after it where it is. On Delete its branch is read again: one that moved since this card stays.")
+    return " ".join(lines)
+
+
+def open_extra_card(directory, cand, listing=None):
+    """Writes the single Delete/Keep card of one scratch or holder item."""
+    item = cand["item"]
+    task, kind = item["task"], item["kind"]
+    prefix = EXTRA_PREFIX[kind]
+    used = [int(c[len(prefix):]) for c in (card_listing(directory) if listing is None else listing)
+            if is_extra_id(c) and c.startswith(prefix)]
+    cid = prefix + str(1 + max(used or [0]))
+    if listing is not None:
+        listing.add(cid)
+    what = "job scratch" if kind == "scratch" else "package-less " + item.get("holderKind", "holder")
+    context = "\n".join([("Nothing is lost if you delete it:" if item["lossless"] else "Deleting loses something:"),
+                         item["line"], "", extra_footer([item])])
+    pa.write_card(directory, pa.card_file(directory, cid), {
+        "id": cid, "kind": kind, "task": task, "worktree": item["path"], "branch": None, "job": item["job"], "main": False,
+        "question": "Delete the {} {} of {} \"{}\"?".format(what, item["path"], clean(task),
+                                                           cut(clean(cand["row"]["titles"].get(task, "")), 60)),
+        "context": context, "evidence": [],
+        "options": [{"label": "Delete", "detail": "The folder goes{}.".format("" if item["lossless"] else "; with it, everything listed above")},
+                    {"label": "Keep", "detail": "Leave it. It will not be asked about again."}],
+        "recommendation": "Delete" if item["lossless"] else "Keep", "status": "open", "answer": None, "note": None,
+        "snapshot": item["snapshot"], "item": item, "created": pa.now(), "answered": None})
+    print("{}: opened card {} (recommends {})".format(task, cid, "Delete" if item["lossless"] else "Keep"))
+    print(pa.reference_line("worktrees.md"))
+
+
+def run_holder_remove(profile, h):
+    """The profile's remove script on h, never --force: (exit code, output)."""
+    script = profile["worktree"]["remove"]
+    script = script if os.path.isabs(script) else os.path.join(profile.get("_folder") or "", script)
+    try:
+        r = subprocess.run([script, h], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                           timeout=HOLDER_REMOVE_LIMIT)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+
+
+def remove_extra(directory, agent, profile, view, item):
+    """Deletes one scratch or holder item on its answered Delete, after every check read again now: returns the line it
+    journaled, or raises pa.Problem (nothing deleted)."""
+    task, kind, cid = item.get("task"), item.get("kind"), view.get("batch") or view.get("id")
+    given = os.path.expanduser(str(view.get("worktree") or item.get("path") or ""))
+    if kind == "scratch":
+        why = scratch_why(directory, given, task)
+        if why:
+            raise pa.Problem("the job scratch {} stays: {}".format(given, why))
+        real = os.path.realpath(given)
+        size, _sk, _p = walk_size([real], time.monotonic() + WALK_LIMIT)
+        shutil.rmtree(real)  # removes links inside as links, never what they point at
+        line = "removed the job scratch {} ({}) of {} (card {})".format(real, size_text(size), clean(task), cid)
+    elif kind == "holder":
+        h = os.path.realpath(given)
+        if os.path.normpath(given) != h:
+            raise pa.Problem("the holder {} stays: its path is not the folder itself".format(given))
+        found = {c[0]: c for c in shell_candidates(directory, agent, profile)} if profile else {}
+        if h not in found or found[h][1] != task:
+            raise pa.Problem("the holder {} stays: it is no longer a package-less holder of {} whose tasks are all done or "
+                             "parked".format(h, clean(task)))
+        status = holder_status(h, profile)
+        why, unmerged = shell_why(directory, profile, h, status, found[h][2])
+        if why and not unmerged:
+            raise pa.Problem("the holder {} stays: {}".format(h, why))
+        asked = (view.get("snapshot") or {}).get("branches") or {}
+        for repo, u in sorted(unmerged.items()):
+            if asked.get(repo) != u["sha"]:
+                raise pa.Problem("the holder {} stays: its branch {} in {} moved since the card ({} now)".format(
+                    h, clean(os.path.basename(h)), repo, u["sha"][:12]))
+        code, out = run_holder_remove(profile, h)
+        if code or os.path.lexists(h):
+            raise RemoveFailed("the holder {} stays: {}".format(
+                h, "its remove script failed:\n" + tail(out, 15) if code else "the folder is still there after its remove script"))
+        line = "removed the package-less {} {} of {} (card {})".format(holder_kind(status), h, clean(task), cid)
+        if unmerged:
+            line += "; its branch {} was taken on the person's answer ({})".format(clean(os.path.basename(h)), ", ".join(
+                "{} at {}".format(os.path.basename(r), u["sha"][:12]) for r, u in sorted(unmerged.items())))
+    else:
+        raise pa.Problem("not a scratch or holder item; nothing was removed")
+    append_journal(directory, {"by": "agent" if by_an_agent() else "person", "trigger": "worktree", "task": task, "why": line})
+    return line
+
+
+def remove_extra_single(directory, agent, profile, cid):
+    """pa-worktree remove --card d-wt-scratch-<n> | d-wt-shell-<n>: its folder on the answered Delete, checked now."""
+    path = pa.card_file(directory, cid)
+    card = pa.read_json_safe(path)
+    if not isinstance(card, dict) or card.get("kind") not in EXTRA_KINDS or not isinstance(card.get("item"), dict):
+        raise pa.Problem("no card {}; nothing was removed".format(cid))
+    if card.get("worktreeRemoved"):
+        print("card {}: already removed ({})".format(cid, clean(card["worktreeRemoved"])))
+        return 0
+    if card.get("status") != "answered":
+        raise pa.Problem("card {} is {}; nothing was removed".format(cid, card.get("status")))
+    if "in conversation" in str(card.get("answeredBy") or "") or pa.is_other(card):
+        raise pa.Problem("card {} is answered Delete or Keep in the panel only; nothing was removed".format(cid))
+    if not str(card.get("answer") or "").strip().lower().startswith("delete"):
+        print("card {} answered {!r}: nothing is removed; it is not asked about again".format(cid, card.get("answer")))
+        return 0
+    try:
+        line = remove_extra(directory, agent, profile, card, card["item"])
+    except pa.Problem as e:
+        withdraw_answered(directory, path, card, card.get("task"), str(e))
+        raise pa.Problem("{}; the card is withdrawn and the next pa-worktree check --open-cards asks again".format(e))
+    card["worktreeRemoved"] = pa.now()
+    pa.write_card(directory, path, card)
+    print(line)
+    return 0
+
+
+def standing_shells(directory, agent, profile, space, removed=()):
+    """remove --standing while the person's holders permission is on: each clean shell (shell_why finds nothing: no
+    branch, or a merged one) that no answer keeps, by the profile's remove script. A holder whose package this run
+    removed, and which stayed then, waits for the next run. The lines said of them."""
+    if not profile or not holders_on(space):
+        return []
+    lines, views = [], extra_views(directory, card_listing(directory))
+    for h, task, tids in shell_candidates(directory, agent, profile):
+        if any(inside(p, h) for p in removed):
+            continue
+        cid, view = extra_card(views.get(h, []))
+        if view and view.get("status") == "answered" and not view_deletes(directory, view):
+            continue
+        status = holder_status(h, profile)
+        why, _unmerged = shell_why(directory, profile, h, status, tids)
+        if why:
+            lines.append("the package-less {} {} stays: {}".format(holder_kind(status), h, cut(clean(why), 200)))
+            continue
+        code, _out = run_holder_remove(profile, h)
+        if code or os.path.lexists(h):
+            lines.append("the package-less {} {} stays: its remove script did not remove it".format(holder_kind(status), h))
+            continue
+        if view and view.get("status") == "open" and not view.get("batch"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                withdraw_card(directory, pa.card_file(directory, cid), view, task, "removed on the person's standing permission")
+        lines.append("removed the package-less {} {} of {}".format(holder_kind(status), h, clean(task)))
+    return lines
 
 
 def by_an_agent():
@@ -6828,7 +7856,7 @@ def trust_evidence(folder, state_dir, task_ids):
     return False
 
 
-JOB_FOLDERS = "pa-scratch"
+JOB_FOLDERS = pa.JOB_FOLDERS
 
 
 def trust_job_folder(folder, home, space, task_ids, pa_home):
@@ -7183,6 +8211,9 @@ def main():
     if kind == "pa-gate":
         parser.add_argument("task")
         parser.add_argument("--phase", help="the phase the task wants to leave (default: review)")
+        parser.add_argument("--no-code", action="store_true", help="a task whose fix needs no code: intent.md, FINDINGS.md, "
+                                                                   "VERIFY.md ending in Verdict: pass by a checker who is no "
+                                                                   "author, and no worktree recorded")
         parser.add_argument("--job", help="a recorded job of the task (t-192): its worktree, VERIFY-<job>.md, REVIEW-<job>.md, "
                                           "GATE-<job>.json; default or main: the task's (VERIFY.md, REVIEW.md, GATE.json)")
         parser.add_argument("--space")
@@ -7195,8 +8226,11 @@ def main():
         parser.add_argument("--fix", action="store_true", help="a bug-fix task: lock test files")
         return cmd_hooks(parser.parse_args())
     if kind == "pa-worktree":
-        parser.add_argument("action", choices=("check", "remove"))
+        parser.add_argument("action", choices=("check", "remove", "reviewed", "unmerged"))
         parser.add_argument("task", nargs="?")
+        parser.add_argument("--sha", help="reviewed: the full id of the commit the change request's last review saw")
+        parser.add_argument("--cr", help="reviewed: the change request's id")
+        parser.add_argument("--merged", help="reviewed: when it merged (UTC, 2026-12-10T08:00:00Z) or now")
         parser.add_argument("--open-cards", action="store_true", help="open a decision card for each candidate")
         parser.add_argument("--job", help="remove: the job whose worktree to remove (default: the task's main worktree)")
         parser.add_argument("--card", help="remove: every worktree on this answered batch card d-wt-batch-<n> (t-168)")
@@ -7208,6 +8242,10 @@ def main():
             raise pa.Problem("pa-worktree remove needs a task id, --card <id> or --standing")
         if (args.card or args.standing) and (args.action != "remove" or args.job):
             raise pa.Problem("--card and --standing are for pa-worktree remove, with nothing else")
+        if args.action == "reviewed" and not (args.task and args.sha and args.cr):
+            raise pa.Problem("pa-worktree reviewed needs a task id, --sha <full commit id> and --cr <id>")
+        if args.action != "reviewed" and (args.sha or args.cr or args.merged):
+            raise pa.Problem("--sha, --cr and --merged are for pa-worktree reviewed")
         code = cmd_worktree(args)
         if code:
             sys.exit(code)

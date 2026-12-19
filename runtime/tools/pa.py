@@ -13,6 +13,7 @@ One file, selected by the name it is invoked as (symlinks in ~/.local/bin):
   pa-pass --pause | --resume                     pause or resume scheduled passes for the space
   pa-cleanup [--kill] [--dry-run] [--space ID]   remove finished workers whose evidence is recorded
   pa-doctor [--space ID]                         check a space's state files; exit 1 if any is broken
+  pa-doctor --disk                               what is where on this machine's disks (reads only)
   pa-task list|done|reopen|park|next|pause|unpause|delete|restore|purge|archive|unarchive   the person's own changes to tasks
   pa-decide <card> --answer LABEL|Other --quote TEXT   record a decision the person made in conversation
   pa-decide <card> --withdraw --why TEXT         close a card the conversation made moot (or answered Other)
@@ -61,6 +62,9 @@ HOME = os.path.expanduser("~")
 ROOT = os.environ.get("HERDR_PA_HOME") or os.path.join(HOME, ".config", "herdr-pa")
 APP = os.environ.get("HERDR_APP_HOME") or os.path.join(HOME, ".config", "herdr-app")
 CLAUDE_HOME = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+JOB_FOLDERS = "pa-scratch"
+JOBS = os.path.join(HOME, JOB_FOLDERS)  # job folders: JOBS/<space>/<task>-<job>
+_HOOKS = []
 ID = re.compile(r"^[A-Za-z0-9_-]+\Z")  # \Z: `$` would match before a final newline
 
 
@@ -6066,6 +6070,18 @@ def statusline_cache_note():
     return "status line cache: used, {} file(s) in {}".format(len([n for n in os.listdir(folder) if n.endswith(".pyc")]), folder)
 
 
+def hooks_module():
+    """pa_hooks.py from this file's folder, loaded once, with this module as its `pa`."""
+    if not _HOOKS:
+        import importlib.util
+        sys.modules.setdefault("pa", sys.modules[__name__])
+        spec = importlib.util.spec_from_file_location("pa_hooks", os.path.join(os.path.dirname(os.path.realpath(__file__)), "pa_hooks.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _HOOKS.append(module)
+    return _HOOKS[0]
+
+
 def cmd_doctor(args):
     """Checks one space's state files. For the orchestrator after a restart or a compaction, and for people."""
     directory, agent = space_for_command(args.space)
@@ -6195,6 +6211,10 @@ def cmd_doctor(args):
         detail += "; or launcher.json could not be written (see session.log)"
     notes.append("code: {} ({})".format(word, detail))
     notes.extend(swap_notes(read_json_safe(os.path.join(directory, "launcher.json"))))  # t-195 R3.3
+    try:
+        notes.extend(hooks_module().disk_warning())
+    except Exception as e:  # noqa: BLE001 - the disk check never stops the state check
+        notes.append("disk: not read ({})".format(str(e)[:200]))
     print("{} ({})".format(agent.get("name"), directory))
     for n in notes:
         print("  " + n)
@@ -7159,7 +7179,10 @@ def main():
     if kind == "pa-doctor":
         parser.add_argument("--space")
         parser.add_argument("--card", help="one card's readability hints (a warning only)")
+        parser.add_argument("--disk", action="store_true", help="what is where on this machine's disks (reads only)")
         args = parser.parse_args()
+        if args.disk:
+            sys.exit(hooks_module().disk_report())
         return cmd_card_check(args) if args.card is not None else cmd_doctor(args)
     if kind == "pa-task":
         parser.description = ("list: tasks with their evidence size, and the trash. done / park / reopen <id>: change a task's state. "

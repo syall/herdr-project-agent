@@ -15,6 +15,13 @@ folder and the address to report to.
 - Work only in the folder you were started in (a git worktree for code tasks).
 - Write your evidence into `evidence/<task-id>/` in the orchestrator's state folder,
   and nowhere else in that folder. Never edit the ledger, the journal, decisions or rules.
+- Scratch (clones, build output, downloads) goes in `<job folder>/scratch` (job folder
+  `~/pa-scratch/<space>/<task-id>-<job>`), never in the evidence folder, the home folder or a
+  bare `/tmp`; runs outside `pa-run` get `TMPDIR=<job folder>/scratch/tmp` (made first). Once
+  your files are saved and committed, `rm -rf -- "<job folder>/scratch"`, unless the handoff
+  keeps it ("scratch kept: <path>, <size>" in the report). `df -k` its filesystem (and the
+  worktree's) at the start and before the report, both under `Disk:` in your main evidence
+  file; end the `hc send` line `; disk <before> -> <after>` (GB used, one decimal).
 - The guard (a fence, not a wall) refuses what the Safety rules below keep for the person: a
   push, a change request published or merged, a branch or worktree deleted, work discarded,
   secrets read, the Slack listener (`pa-slack-live`, `pa-slack-say`, its `slack-live/` folder),

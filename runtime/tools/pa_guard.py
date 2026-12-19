@@ -2,7 +2,7 @@
 
 check_command(line, publish) refuses a Bash line only when a simple command in it (also inside $(...), `...`, <(...),
 >(...), sh -c or eval, to depth 4) pushes (D1), publishes or merges a change request (D2), deletes a branch or a worktree
-(D3, pa-worktree remove too), runs the person's push tools or pa-worktree-allow (D4), pa-restart, pa-context, the
+(D3, pa-worktree remove too), runs pa-worktree reviewed, runs the person's push tools or pa-worktree-allow (D4), pa-restart, pa-context, the
 person's price fetch (D7, t-070 J2), a pa-places write (D8, t-133), pa-phone but its --link, or the Slack
 listener and its outbox (pa-slack-live, pa-slack-say), or runs pa-decide; spec t-025. Of D1 and D2, the push
 `git push [-u|--set-upstream] <remote> <branch>` and gh pr create, new and ready are asked of publish(kind, *args), which
@@ -31,6 +31,7 @@ DENY_PR = refusal(" publishes or merges a change request. That is the person's d
                   "report that the work is ready, and the Project Agent asks them on a decision card.")
 DENY_DELETE = refusal(" deletes a branch or a worktree. Deleting is the person's decision (worker.md, Safety): leave it, "
                       "and name it in your report if it should go.")
+DENY_REVIEWED = refusal(". pa-worktree reviewed is the Project Agent's: a worker never records a reviewed or merged commit on the ledger. Say in your report which change request merged at which commit.", False)
 DENY_TOOLS = refusal(". pa-push-main and pa-push-allow are the person's commands: a main branch is pushed only when the person answers "
                      "a push card or turns on their standing permission. Say in your report that the work is ready to release.", False)
 DENY_ALLOW = refusal(". pa-worktree-allow is the person's command: they turn on their standing permission to delete clean worktrees.", False)
@@ -418,6 +419,7 @@ def row_of(words, d7=True, publish=None):
     elif any(word(j) == "branch" and deleting > j or word(j) == "worktree" and after(j) == "remove"
              or word(j) == "update-ref" and removing > j for j in subs) or names[first:first + 1] == ["pa-worktree"] and "remove" in words[first + 1:]:
         row = DENY_DELETE
+    elif names[first:first + 1] == ["pa-worktree"] and "reviewed" in words[first + 1:]: row = DENY_REVIEWED  # it writes the ledger
     elif first < n and (names[first] in ("pa-push-main", "pa-push-allow", "pa_push.py", "pa-worktree-allow")
                         or PYTHON.match(names[first]) and "pa_push.py" in names[first + 1:]):  # t-168: pa-worktree-allow too
         row = DENY_ALLOW if names[first] == "pa-worktree-allow" else DENY_TOOLS

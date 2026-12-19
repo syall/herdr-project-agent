@@ -37,6 +37,11 @@ content on the base and the tip for every file it touches, and the same commits)
 and names the files that differ. With several jobs, `pa-gate <task-id> --job <job>` pins that job's
 worktree and reads `VERIFY-<job>.md` and `REVIEW-<job>.md`.
 
+When an investigation finds that the fix needs no code (a setting that is the person's, say), a `check` worker
+verifies that the fix took effect (`VERIFY.md`), and the task closes as done on `pa-gate <task-id> --no-code`
+with `FINDINGS.md` and `VERIFY.md` as its record: `intent.md`, both files, a last line `Verdict: pass` by a
+checker who is no author, and no worktree recorded. A task that later needs code goes through the normal phases.
+
 ## Practices
 
 - Skills advise, hooks enforce: a policy that must always hold gets a hook.

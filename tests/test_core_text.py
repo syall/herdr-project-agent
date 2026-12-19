@@ -1195,7 +1195,11 @@ WORKTREES_BULLET = (
     "card or its answer. If the person says to keep a worktree whatever happens, set `\"keep\": true` on its entry, or "
     "`\"keepWorktree\": true` on the task for all of them. Never remove a worktree or delete a branch any other way; the "
     "tool refuses without the card, except on the person's standing permission (below). A worktree whose name starts "
-    "with no task id is the person's: never touched.")
+    "with no task id is the person's: never touched. A done or parked task's kept job scratch and package-less holders "
+    "go on the same Delete/Keep card; only the person's answer deletes them. Tell the person a `disk` warning line from "
+    "`pa-worktree check` or `pa-doctor` in one line. Record a change request's reviewed branch commit with `pa-worktree "
+    "reviewed <task> --sha <sha> --cr <id>`, and its merge with `--merged <UTC time>`; once per space, `pa-worktree "
+    "unmerged` lists the ones to record.")
 T168_BATCH = ("A batch card lists each worktree on one line (task, job, branch, its commits and how many are merged and "
               "pushed, anything uncommitted, what deleting loses) under Nothing is lost or Deleting loses something, and "
               "offers Delete the ones where nothing is lost (when some lose something), Delete all and Keep all; it is "
@@ -1960,7 +1964,7 @@ REFERENCE = {"push.md": "a repository on the person's push allowlist",
              "writing.md": "a card or a message to the person",
              "publish.md": "the card that asks to publish a change request"}
 # Line caps on the always-loaded core files (DECISIONS D2 for worker.md).
-CORE_CAPS = {"orchestrator.md": 489, "worker.md": 153, "sdlc.md": 50}  # worker.md 153: automated review comments
+CORE_CAPS = {"orchestrator.md": 493, "worker.md": 160, "sdlc.md": 55}  # t-250: job scratch, disk, no-code gate
 STOP_PHRASES = ("confidence is below high", "Start nothing else until asked", "open a card with \"New task\"",
                 "open a decision card or park", "open a decision card saying what was lost", "ask the person to move it",
                 "never more than the person can review", "Add workers only while review keeps up")
@@ -2229,6 +2233,43 @@ class PublishOnTheWord(unittest.TestCase):  # workers publish on the person's Pu
                       "report those answered without a fix.", worker)
         sdlc = flat(read("runtime", "core", "sdlc.md"))
         self.assertIn("checks green, automated review comments addressed, then the person approves publishing", sdlc)
+
+
+class T250DiskHygiene(unittest.TestCase):  # t-250 R1-R4, R5.5, R6.5, R9.2, U1, U3
+    def test_r1_r3_worker_scratch_and_disk(self):
+        text = flat(section(read("runtime", "core", "worker.md"), "## Rules of the job"))
+        for words in ["`<job folder>/scratch`", "`~/pa-scratch/<space>/<task-id>-<job>`", "never in the evidence folder",
+                      "`TMPDIR=<job folder>/scratch/tmp`", '`rm -rf -- "<job folder>/scratch"`',
+                      "scratch kept: <path>, <size>", "`df -k`", "`Disk:`", "`; disk <before> -> <after>`"]:
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+
+    def test_r4_short(self):
+        lines = [l for l in read("runtime", "core", "worker.md").splitlines() if "scratch" in l or "df -k" in l or "disk <" in l]
+        self.assertLessEqual(len(lines), 7)
+        self.assertLessEqual(len(read("runtime", "core", "worker.md").splitlines()), 153 + 7)
+
+    def test_r5_5_r6_5_orchestrator(self):
+        text = flat(read("runtime", "core", "orchestrator.md"))
+        for words in ["kept job scratch and package-less holders go on the same Delete/Keep card",
+                      "Tell the person a `disk` warning line from `pa-worktree check` or `pa-doctor` in one line",
+                      "`pa-worktree reviewed <task> --sha <sha> --cr <id>`", "`--merged <UTC time>`",
+                      "`pa-worktree unmerged`"]:
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+        self.assertIn('"reviewedTip": "<sha>", "merged": "<UTC time>"', read("runtime", "core", "orchestrator.md"))
+
+    def test_r5_5_reference(self):
+        text = flat(read("runtime", "core", "reference", "worktrees.md"))
+        for words in ["Kept job scratch", "package-less holder", "the person's answer deletes it", "pa-worktree unmerged"]:
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+
+    def test_r9_2_sdlc(self):
+        text = flat(read("runtime", "core", "sdlc.md"))
+        self.assertIn("`pa-gate <task-id> --no-code`", text)
+        self.assertIn("needs no code", text)
+        self.assertIn("goes through the normal phases", text)
 
 
 if __name__ == "__main__":

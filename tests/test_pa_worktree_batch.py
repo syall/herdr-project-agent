@@ -1779,6 +1779,7 @@ class T192HolderRemove(HolderBase):
                 self.assertEqual(code, 0, out + err)
                 self.stays(h, pkg, out, "t7{}".format(i))
                 del self.terms["t7{}".format(i)]
+                shutil.rmtree(h)  # else the next run removes it as a package-less holder
 
     def test_h6_5_a_file_the_person_left_at_the_top(self):
         h, (pkg,) = self.one("t-070")
@@ -1860,6 +1861,7 @@ class T192HolderRemove(HolderBase):
                 self.assertEqual(code, 0, out + err)
                 self.stays(h, pkg, out, "branch {} is not merged into main and pushed in Pkg".format(name))
                 self.assertNotEqual(sh(self.proj, "git", "for-each-ref", "refs/heads/" + name), "", "its commit is kept")
+                shutil.rmtree(h)  # else the next run removes it as a package-less holder
 
     def test_r3_mf1_the_worktree_branch_merged_and_pushed_lets_it_go(self):
         h, pkg, _name = self.own_branch_holder("t-125", merged_branch=True)
@@ -1892,6 +1894,7 @@ class T192HolderRemove(HolderBase):
                     code, out, err = self.standing()
                 self.assertEqual(code, 0, out + err)
                 self.stays(h, pkg, out)
+                shutil.rmtree(h)  # else the next run removes it as a package-less holder
 
     def test_r3_mf1_a_package_the_branch_text_does_not_name_keeps_the_holder(self):
         h, (p1, p2) = self.holder("t-160-x", ("Pkg", "Two"))
