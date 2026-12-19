@@ -3173,8 +3173,35 @@ def setup_refusal(env=None, ancs=READ):
     return None
 
 
-def cmd_setup(ask=input, secret=getpass.getpass, api=call_api, out=print, fqdn=socket.getfqdn):
+def host_names(hostname=socket.gethostname, fqdn=socket.getfqdn):
+    """This machine's names, trimmed, lower-case, without a final dot and never empty, the ones that do not change
+    with the network first: a Mac's LocalHostName (its gethostname() follows DHCP when no HostName is set), the
+    host name, then the fqdn (the reverse DNS of the current address)."""
+    return [n for n in (host_name(local_host_name()), host_name(hostname()), host_name(fqdn())) if n]
+
+
+def local_host_name():
+    """A Mac's LocalHostName, set in Sharing; "" elsewhere or when it is not set."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        r = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout if r.returncode == 0 else ""
+
+
+def host_name(name):
+    return name.strip().lower().rstrip(".")
+
+
+def cmd_setup(ask=input, secret=getpass.getpass, api=call_api, out=print, hostname=socket.gethostname,
+              fqdn=socket.getfqdn):
     ensure_folder()
+    names = host_names(hostname, fqdn)
+    if not names:
+        out("Refused: this machine has no host name. Nothing was saved.")
+        return 1
     if os.path.lexists(path("tokens.json")):
         if ask("Tokens are saved already. Replace them? y/N ").strip().lower() not in ("y", "yes"):
             out("Nothing changed.")
@@ -3213,7 +3240,7 @@ def cmd_setup(ask=input, secret=getpass.getpass, api=call_api, out=print, fqdn=s
     moved = switch_workspace(old, team)
     write_tokens(app, bot)
     write_private(path("config.json"), {"user": user, "team": team, "enterprise": enterprise,
-                                        "host": fqdn().strip().lower(), "app": app_name,
+                                        "host": names[0], "app": app_name,
                                         "aliases": old.get("aliases") or {},
                                         "channels": {} if moved else old.get("channels") or {}})
     out("ok")
@@ -3237,7 +3264,8 @@ def ask_value(ask, prompt, check, expected):
     return value
 
 
-def cmd_setup_queue(ask=input, queue=None, api=call_api, out=print, fqdn=socket.getfqdn):
+def cmd_setup_queue(ask=input, queue=None, api=call_api, out=print, hostname=socket.gethostname,
+                    fqdn=socket.getfqdn):
     """setup --queue: this machine's name and the member id, checked before anything is called or written; then
     the queue program's check, the bot token (auth.test) and the rosters, and config.json written. queue: the
     program's stand-in, (op, request) -> response; None: the one the profile names."""
@@ -3250,13 +3278,17 @@ def cmd_setup_queue(ask=input, queue=None, api=call_api, out=print, fqdn=socket.
     except Refused as e:
         out("Refused: {}. Nothing was saved.".format(e))
         return 1
+    names = host_names(hostname, fqdn)
+    if not names:
+        out("Refused: this machine has no host name. Nothing was saved.")
+        return 1
     if queue is None:
         argv = queue_program()
         if argv is None:
             out("Refused: the profile names no queue program. Nothing was saved.")
             return 1
         queue = program_runner(argv)
-    host, step = fqdn().strip().lower(), "the queue program's check"
+    host, step = names[0], "the queue program's check"
     try:
         there, sender = check_reply(queue("check", {"machine": machine}))
         if there != machine:
@@ -3284,7 +3316,7 @@ def cmd_setup_queue(ask=input, queue=None, api=call_api, out=print, fqdn=socket.
     now = time.time()
     for e in entries:
         r = roster_of(e, now)
-        if r and r["machine"] == machine and r["host"] != host:
+        if r and r["machine"] == machine and host_name(r["host"]) not in names:
             out("Refused: {} is used by {}; pick another name. Nothing was saved.".format(machine, r["host"]))
             return 1
     try:
@@ -3384,9 +3416,9 @@ def queue_status(s, now):
     return lines
 
 
-def cmd_run(fqdn=socket.getfqdn, queue=None, sleep=time.sleep):
+def cmd_run(hostname=socket.gethostname, fqdn=socket.getfqdn, queue=None, sleep=time.sleep):
     config = read_config()
-    if fqdn().strip().lower() != config["host"]:
+    if host_name(config["host"]) not in host_names(hostname, fqdn):
         raise Refused("this machine is not {} (the host setup saved): one listener per app".format(config["host"]))
     ensure_folder()
     lock = open(path("listener.lock"), "a")

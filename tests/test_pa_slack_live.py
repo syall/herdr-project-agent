@@ -89,6 +89,10 @@ class Base(unittest.TestCase):
     def setUp(self):
         if sl is None:
             self.fail("runtime/tools/pa_slack_live.py does not exist yet")
+        self.real_local_host_name = getattr(sl, "local_host_name", None)
+        p = mock.patch.object(sl, "local_host_name", lambda: "", create=True)
+        p.start()
+        self.addCleanup(p.stop)
         shutil.rmtree(os.path.join(pa.ROOT, "slack-live"), ignore_errors=True)
         pa.write_json(os.path.join(pa.ROOT, "registry.json"), {"version": 1, "agents": []})
 
@@ -288,7 +292,7 @@ class Setup(Base):
         secs = list(secrets_)
         api = api or (lambda method, token, body=None: {"ok": True, "team_id": TEAM, "enterprise_id": ENT, "user": "herdr-me"})
         code = sl.cmd_setup(ask=lambda q: asks.pop(0), secret=lambda q: secs.pop(0), api=api, out=out.append,
-                            fqdn=lambda: "Box.Example")
+                            hostname=lambda: "Box.Example", fqdn=lambda: "Box.Example")
         return code, out
 
     def test_h1_member_ids(self):
@@ -427,8 +431,94 @@ class Setup(Base):
     def test_r6_run_only_on_the_saved_host(self):
         self.run_setup([OWNER], [APP_TOKEN, BOT_TOKEN])
         with self.assertRaises(sl.Refused) as e:
-            sl.cmd_run(fqdn=lambda: "other.example")
+            sl.cmd_run(hostname=lambda: "other.example", fqdn=lambda: "other.example")
         self.assertIn("box.example", str(e.exception))
+
+    def run_as(self, saved, hostname, fqdn):
+        """cmd_run with config.json's host set to saved, the lock held: 'ok' when the host check passed (the run then
+        stops at the lock), else the refusal's text."""
+        c = sl.read_config()
+        sl.write_private(sl.path("config.json"), dict(c, host=saved))
+        import fcntl
+        with open(sl.path("listener.lock"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                sl.cmd_run(hostname=lambda: hostname, fqdn=lambda: fqdn)
+            except sl.Refused as e:
+                return "ok" if "another" in str(e) else str(e)
+        return "ran"
+
+    def test_r6_host_name_or_fqdn(self):
+        self.run_setup([OWNER], [APP_TOKEN, BOT_TOKEN])
+        for saved, hostname, fqdn in (("842f57899d6d", "842f57899d6d", "edge-1.example.net"),
+                                      ("dev-1.example.com", "dev-1", "dev-1.example.com"),
+                                      ("box", "BOX", "x.example"), ("box", " box ", "x.example"),
+                                      ("box.example", "other", "Box.Example."), ("box.example.", "box.example", ""),
+                                      ("box", "box.", "")):
+            with self.subTest(saved=saved, hostname=hostname, fqdn=fqdn):
+                self.assertEqual(self.run_as(saved, hostname, fqdn), "ok")
+        for saved, hostname, fqdn in (("box.example", "other", "other.example"), ("box.example", "box", "x.example"),
+                                      ("box.example", "ox.example", ""), ("box", "box.example", "box.example"),
+                                      ("box example", "boxexample", ""), (" ", "", ""), (" ", " ", " "),
+                                      (".", "", ".")):
+            with self.subTest(saved=saved, hostname=hostname, fqdn=fqdn):
+                why = self.run_as(saved, hostname, fqdn)
+                self.assertIn("this machine is not", why)
+                self.assertIn("one listener per app", why)
+
+    def test_r4_setup_saves_the_host_name(self):
+        out, asks, secs = [], [OWNER], [APP_TOKEN, BOT_TOKEN]
+        api = lambda method, token, body=None: {"ok": True, "team_id": TEAM, "enterprise_id": ENT, "user": "herdr-me"}
+        code = sl.cmd_setup(ask=lambda q: asks.pop(0), secret=lambda q: secs.pop(0), api=api, out=out.append,
+                            hostname=lambda: " Box. ", fqdn=lambda: "edge.example.net")
+        self.assertEqual((code, sl.read_config()["host"]), (0, "box"))
+        shutil.rmtree(sl.folder())
+        out, asks, secs = [], [OWNER], [APP_TOKEN, BOT_TOKEN]
+        code = sl.cmd_setup(ask=lambda q: asks.pop(0), secret=lambda q: secs.pop(0), api=api, out=out.append,
+                            hostname=lambda: " ", fqdn=lambda: ".")
+        self.assertEqual((code, out), (1, ["Refused: this machine has no host name. Nothing was saved."]))
+        self.assertFalse(os.path.exists(sl.path("config.json")))
+        self.assertFalse(os.path.exists(sl.path("tokens.json")))
+
+    def test_r4_a_mac_saves_its_local_host_name(self):
+        """A Mac's LocalHostName does not follow DHCP or reverse DNS, its gethostname() can: setup saves the former,
+        and run accepts any of the three names."""
+        api = lambda method, token, body=None: {"ok": True, "team_id": TEAM, "enterprise_id": ENT, "user": "herdr-me"}
+        asks, secs = [OWNER], [APP_TOKEN, BOT_TOKEN]
+        with mock.patch.object(sl, "local_host_name", lambda: " My-Mac \n"):
+            code = sl.cmd_setup(ask=lambda q: asks.pop(0), secret=lambda q: secs.pop(0), api=api, out=[].append,
+                                hostname=lambda: "dhcp-7.example.net", fqdn=lambda: "dhcp-7.example.net")
+            self.assertEqual((code, sl.read_config()["host"]), (0, "my-mac"))
+            for saved, hostname, fqdn in (("my-mac", "dhcp-9.other.net", "dhcp-9.other.net"),
+                                          ("842f57899d6d", "842f57899d6d", "edge-1.example.net"),
+                                          ("dev-1.example.com", "dev-1", "dev-1.example.com")):
+                with self.subTest(saved=saved):
+                    self.assertEqual(self.run_as(saved, hostname, fqdn), "ok")
+            for saved in ("my", "mac", "my-mac.local", "my mac", "other"):
+                with self.subTest(saved=saved):
+                    self.assertIn("this machine is not", self.run_as(saved, "dhcp-9.other.net", "dhcp-9.other.net"))
+
+    def test_r4_local_host_name_is_scutils_on_a_mac_only(self):
+        local, calls = self.real_local_host_name, []
+        self.assertIsNotNone(local, "pa_slack_live has no local_host_name")
+
+        def run(argv, **kw):
+            calls.append(argv)
+            return reply
+        reply = subprocess.CompletedProcess([], 0, stdout="My-Mac\n", stderr="")
+        with mock.patch.object(sl.subprocess, "run", run):
+            with mock.patch.object(sl.sys, "platform", "linux"):
+                self.assertEqual(local(), "")
+            self.assertEqual(calls, [])
+            with mock.patch.object(sl.sys, "platform", "darwin"):
+                self.assertEqual(local(), "My-Mac\n")
+                self.assertEqual(calls, [["scutil", "--get", "LocalHostName"]])
+                reply = subprocess.CompletedProcess([], 1, stdout="LocalHostName: not set\n", stderr="")
+                self.assertEqual(local(), "")
+        for exc in (OSError("no scutil"), subprocess.TimeoutExpired("scutil", 5)):
+            with self.subTest(exc=exc), mock.patch.object(sl.sys, "platform", "darwin"), \
+                    mock.patch.object(sl.subprocess, "run", mock.Mock(side_effect=exc)):
+                self.assertEqual(local(), "")
 
     def test_r6_start_argv(self):
         self.run_setup([OWNER], [APP_TOKEN, BOT_TOKEN])
@@ -448,7 +538,7 @@ class Setup(Base):
         with open(sl.path("listener.lock"), "a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             with self.assertRaises(sl.Refused) as e:
-                sl.cmd_run(fqdn=lambda: "box.example")
+                sl.cmd_run(hostname=lambda: "box.example", fqdn=lambda: "box.example")
             self.assertIn("another", str(e.exception))
 
     def test_r6_status_never_takes_the_lock(self):
@@ -4292,7 +4382,8 @@ class QueueProgram(Base):
         before = tree(sl.folder())
         with mock.patch.dict(os.environ, {"HERDR_PA_PROFILE": "tq3"}):
             write_profile("tq3")
-            code = sl.cmd_setup_queue(ask=lambda q: asks.pop(0), out=out.append, fqdn=lambda: "box.example",
+            code = sl.cmd_setup_queue(ask=lambda q: asks.pop(0), out=out.append, hostname=lambda: "box.example",
+                                      fqdn=lambda: "box.example",
                                       api=lambda *a: self.fail("Slack called"))
         self.assertEqual((code, out), (1, ["Refused: the profile names no queue program. Nothing was saved."]))
         self.assertEqual(tree(sl.folder()), before)
@@ -4466,7 +4557,7 @@ class SetupQueue(Base):
         out, asks = [], list(answers)
         with mock.patch.object(sl.time, "time", lambda: NOW):
             code = sl.cmd_setup_queue(ask=lambda q: asks.pop(0), queue=self.prog, api=self.api, out=out.append,
-                                      fqdn=lambda: "Box.Example")
+                                      hostname=lambda: "Box.Example", fqdn=lambda: "Box.Example")
         return code, out
 
     def refused(self, index, values):
@@ -4553,6 +4644,35 @@ class SetupQueue(Base):
         self.prog.rosters["desktop"] = (json.dumps(dict(roster, host="box.example")), NOW - 3600)
         self.assertEqual(self.run_setup(GOOD)[0], 0)
 
+    def run_setup_as(self, hostname, fqdn):
+        out, asks = [], list(GOOD)
+        with mock.patch.object(sl.time, "time", lambda: NOW):
+            code = sl.cmd_setup_queue(ask=lambda q: asks.pop(0), queue=self.prog, api=self.api, out=out.append,
+                                      hostname=lambda: hostname, fqdn=lambda: fqdn)
+        return code, out
+
+    def test_r4_r5_setup_saves_the_host_name_and_knows_its_fqdn(self):
+        self.assertEqual(self.run_setup_as("Dev-1", "edge.example.net")[0], 0)
+        self.assertEqual(sl.read_config()["host"], "dev-1")
+        roster = {"v": 1, "machine": "desktop", "host": "dev-1.example.com", "agents": []}
+        self.prog.rosters["desktop"] = (json.dumps(roster), NOW - 3600)
+        self.assertEqual(self.run_setup_as("dev-1", "dev-1.example.com."), (0, ["ok"]))
+        for host in ("dev-1.example.com.", "DEV-1.Example.COM", "Dev-1."):
+            with self.subTest(roster_host=host):
+                self.prog.rosters["desktop"] = (json.dumps(dict(roster, host=host)), NOW - 3600)
+                self.assertEqual(self.run_setup_as("dev-1", "dev-1.example.com"), (0, ["ok"]))
+        for host in ("dev-1.example", "ev-1.example.com", "dev-1.example.com.x", "dev"):
+            with self.subTest(roster_host=host):
+                self.prog.rosters["desktop"] = (json.dumps(dict(roster, host=host)), NOW - 3600)
+                self.assertEqual(self.run_setup_as("dev-1", "dev-1.example.com")[0], 1)
+        self.prog.rosters["desktop"] = (json.dumps(roster), NOW - 3600)
+        before = tree(sl.folder())
+        self.assertEqual(self.run_setup_as("dev-2", "dev-2.example.com"),
+                         (1, ["Refused: desktop is used by dev-1.example.com; pick another name. Nothing was saved."]))
+        self.assertEqual(self.run_setup_as(" ", ""),
+                         (1, ["Refused: this machine has no host name. Nothing was saved."]))
+        self.assertEqual(tree(sl.folder()), before)
+
     def test_failing_steps_say_the_code_only(self):
         for op, word in (("check", "the queue program's check"), ("secret", "the bot token"), ("roster-list", "the rosters")):
             self.prog.fail = {op: "AccessDenied"}
@@ -4603,7 +4723,8 @@ class SetupQueue(Base):
 
     def test_sh6_socket_setup_moves_too_and_a_link_is_refused(self):
         out, asks, secs = [], ["y", OWNER], [APP_TOKEN, BOT_TOKEN]
-        code = sl.cmd_setup(ask=lambda q: asks.pop(0), secret=lambda q: secs.pop(0), out=out.append, fqdn=lambda: "box.example",
+        code = sl.cmd_setup(ask=lambda q: asks.pop(0), secret=lambda q: secs.pop(0), out=out.append,
+                            hostname=lambda: "box.example", fqdn=lambda: "box.example",
                             api=lambda m, t, b=None: {"ok": True, "team_id": "T0NEWTEAM", "user": "x"})
         self.assertEqual(code, 0, out)
         self.assertEqual(len([n for n in os.listdir(sl.folder()) if n.startswith("prev-")]), 1)
