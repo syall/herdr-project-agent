@@ -441,10 +441,10 @@ class Docs(unittest.TestCase):
 
     def test_r12_readme(self):
         s = self.read("README.md").split("## Slack, live")[1].split(" ## ")[0]
-        self.assertIn("reactions:write, reactions:read, files:read]", s)
+        self.assertIn("reactions:write, reactions:read, files:read, commands]", s)
         self.assertIn("bot_events: [message.im, message.groups, app_mention, app_home_opened, reaction_added, "
                       "reaction_removed]", s)
-        self.assertIn("Nine bot scopes", s)
+        self.assertIn("Ten bot scopes", s)
         self.assertNotIn("Eight bot scopes", s)
         self.assertIn("`reactions:read` (with the `reaction_added` and `reaction_removed` events): your emoji on an "
                       "agent's message reaches that agent as a `[Slack reaction]` line; it reads reactions only, never "

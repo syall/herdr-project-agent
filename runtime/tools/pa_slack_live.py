@@ -102,8 +102,10 @@ SECTION_MAX = 3000  # characters of a Block Kit section's text
 RELAY_AGE, CARD_AGE = 600, 120  # seconds: older messages are not relayed, older card commands and clicks not acted on
 SEEN_KEPT = 1000
 SCAN_EVERY = 5  # seconds between reads of every space's decisions/ (monotonic)
-BOX_LIFE = 600  # seconds an Other box's token is good (monotonic)
+BOX_LIFE = 600  # seconds an Other box's token is good (monotonic), and a New thread form's fill time (UTC epoch)
 BOX_TIMEOUT = 2.5  # seconds for views.open: Slack's trigger_id lives about 3 s
+FILL_TIME = re.compile(r"[0-9]{1,12}", re.ASCII)  # the New thread form's fill time (UTC epoch seconds)
+CLOCK_SKEW = 60  # seconds a fill time written by another machine may be ahead of this one's clock
 MAX_BUTTONS = 24  # option buttons on one card message: an actions block holds 25 elements, one is Other
 OUTBOX_CAP = 30  # files waiting per space
 CODE_EVERY = 30  # seconds between reads of the code set (monotonic)
@@ -2144,11 +2146,20 @@ class Listener:
         log("dropped", why)
 
     def handle_item(self, item):
-        """A queued envelope, or the reader thread's ("tell", conversation, text)."""
+        """A queued envelope, or the reader thread's ("tell", conversation, text) or ("fill", New thread form token)."""
         self.here = self.thread = self.files = None
+        if isinstance(item, tuple) and item[0] == "fill":
+            return self.fill_new(item[1])
         if isinstance(item, tuple):
             return self.reply(item[2], item[1])
         return self.handle_envelope(item)
+
+    def fill_new(self, token):
+        """The New thread form's placeholder replaced by the picker, found by its external_id."""
+        view = pa_slack_ws.new_view(token, self.pick_options(), int(self.now()))
+        reply = self.call("views.update", {"external_id": token, "view": view})
+        if not reply.get("ok"):
+            self.reply("Could not fill the New thread form ({}); close it and send `new`.".format(error_code(reply)))
 
     def handle_envelope(self, env):
         kind = env.get("type") if isinstance(env, dict) else None
@@ -2715,9 +2726,21 @@ class Listener:
         self.reply("Linked {} to {}.".format(row["name"], channel))
 
     def cmd_new(self):
-        """new: a DM message with a menu of the running agents (this machine's, and those of each fresh roster that
-        names its code); each option's value is that agent's Start thread value, acted on by the machine it names. A
-        name shown more than once also shows its machine and space id."""
+        """new: a DM message with a menu of the running agents (pick_options)."""
+        options = self.pick_options()
+        if not options:
+            return self.reply("No agent is running.")
+        text = "Start a thread with\u2026"
+        self.post(text, blocks=[
+            {"type": "section", "text": {"type": "mrkdwn", "text": text}},
+            {"type": "actions", "block_id": "new", "elements": [{"type": "static_select", "action_id": "new-pick",
+                                                              "placeholder": {"type": "plain_text", "text": "Agent"},
+                                                              "options": options}]}])
+
+    def pick_options(self):
+        """The static_select options of the running agents (this machine's, and those of each fresh roster that names
+        its code), at most PICK_MAX; each option's value is that agent's Start thread value, acted on by the machine
+        it names. A name shown more than once also shows its machine and space id."""
         picks = [(r["name"], self.machine, "{}:{}".format(self.token(), r["space"])) for r in self.rows()
                  if running(r) and r["terminal"]]
         for m, r in sorted(self.others().items()):
@@ -2725,18 +2748,10 @@ class Listener:
                 picks += [(a["name"], m, "{}:{}".format(m, a["space"])) for a in r["agents"]
                           if a.get("status") in ("running", "blocked", "done") and isinstance(a.get("space"), str)
                           and SPACE_ID.fullmatch(a["space"])]
-        if not picks:
-            return self.reply("No agent is running.")
         twice = {n for n, _m, _v in picks if sum(n == x for x, _o, _w in picks) > 1}
-        options = [{"text": {"type": "plain_text", "text": cut(one_line(" \u00b7 ".join(
+        return [{"text": {"type": "plain_text", "text": cut(one_line(" \u00b7 ".join(
             [n] + ([self.machine_label(m)] if m else []) + [v.partition(":")[2]] if n in twice else [n])), 72)},
-                    "value": v} for n, m, v in picks[:PICK_MAX]]
-        text = "Start a thread with\u2026"
-        self.post(text, blocks=[
-            {"type": "section", "text": {"type": "mrkdwn", "text": text}},
-            {"type": "actions", "block_id": "new", "elements": [{"type": "static_select", "action_id": "new-pick",
-                                                              "placeholder": {"type": "plain_text", "text": "Agent"},
-                                                              "options": options}]}])
+                 "value": v} for n, m, v in picks[:PICK_MAX]]
 
     def cmd_unlink(self, args):
         if len(args) != 1:
@@ -3271,6 +3286,16 @@ class Listener:
             if isinstance(eid, str):
                 self.envelopes = (self.envelopes + [eid])[-SEEN_KEPT:]
         p = env.get("payload")
+        if isinstance(p, dict) and p.get("type") == "shortcut":
+            if self.queue:
+                self.drop("box not from relay")  # the relay opens the New thread form and sends a relay_box
+                return False
+            got = self.click_check(p)
+            if got[0] != "new":
+                self.drop(got[1])
+                return False
+            self.open_new(got[1])
+            return False
         if not isinstance(p, dict) or p.get("type") != "block_actions":
             return True
         got = self.click_check(p)
@@ -3296,13 +3321,15 @@ class Listener:
         token, inner = env.get("token"), env.get("envelope")
         p = inner.get("payload") if isinstance(inner, dict) and inner.get("type") == "interactive" else None
         if not isinstance(token, str) or not BOX_TOKEN.fullmatch(token) or not isinstance(p, dict) \
-                or p.get("type") != "block_actions":
+                or p.get("type") not in ("block_actions", "shortcut"):
             return self.drop("relay box")
         with self.lock:
             if "box:" + token in self.envelopes:
                 return None
             self.envelopes = (self.envelopes + ["box:" + token])[-SEEN_KEPT:]
         got, now = self.click_check(p, self.queued_at), self.mono()
+        if p["type"] == "shortcut":
+            return self.relay_new(token, env.get("error"), got)
         if got[0] == "home" and got[1] in ("msg", "other"):
             box, why = self.home_box(got)
             if box is None:
@@ -3336,14 +3363,41 @@ class Listener:
         else:
             self.drop("relay box")
 
+    def relay_new(self, token, error, got):
+        """The relay opened the New thread placeholder (token: its external_id): the primary fills it, or tells the
+        relay's error. Not filled when the relay queued it more than CARD_AGE ago: that form is long closed."""
+        if got[0] != "new":
+            return self.drop("relay box")
+        if is_number(self.queued_at) and self.now() - self.queued_at > CARD_AGE:
+            return self.drop("old shortcut")
+        if not self.primary():
+            return None
+        if error is None:
+            return self.events.put(("fill", token))
+        code = error if isinstance(error, str) and SLACK_ERROR.fullmatch(error) else "unknown_error"
+        self.events.put(("tell", None, "Could not open the New thread form ({}); try again.".format(code)))
+
+    def open_new(self, trigger):
+        """views.open of the New thread placeholder on the socket transport (the reader thread, after the ack); the
+        worker fills it."""
+        token = secrets.token_hex(16)
+        reply = self.api("views.open", self.tokens["bot"], {"trigger_id": trigger, "view": pa_slack_ws.new_view(token)},
+                         timeout=BOX_TIMEOUT) if isinstance(trigger, str) and trigger else \
+            {"ok": False, "error": "invalid_trigger_id"}
+        if reply.get("ok"):
+            return self.events.put(("fill", token))
+        log("views.open-failed", error_code(reply))
+        self.events.put(("tell", None, "Could not open the New thread form ({}); try again.".format(error_code(reply))))
+
     def click_check(self, p, sent=None):
         """What an interactive payload is, after every check: ("drop", why), ("tell", conversation, text), ("opt",
-        key, conversation, index, sha12), ("other", key, conversation, ts, sha12, trigger_id) or ("submit", box,
-        view). The card is found only from the message the click was on, never from the button's value."""
+        key, conversation, index, sha12), ("other", key, conversation, ts, sha12, trigger_id), ("submit", box,
+        view), ("new", trigger_id) for the New thread shortcut, or new_submit's for its form. The card is found only
+        from the message the click was on, never from the button's value."""
         if not isinstance(p, dict):
             return ("drop", "payload")
         kind = p.get("type")
-        if kind not in ("block_actions", "view_submission"):
+        if kind not in ("block_actions", "view_submission", "shortcut"):
             return ("drop", "interactive " + str(kind)[:40])
         user = p.get("user") if isinstance(p.get("user"), dict) else {}
         team = p.get("team")
@@ -3354,9 +3408,13 @@ class Listener:
             return ("drop", "workspace")
         if user.get("id") != self.config["user"]:
             return ("drop", "sender")
+        if kind == "shortcut":
+            return ("new", p.get("trigger_id")) if p.get("callback_id") == "pa-new" else ("drop", "shortcut")
         if kind == "view_submission":
             view = p.get("view") if isinstance(p.get("view"), dict) else {}
             callback = view.get("callback_id")
+            if callback == "pa-new":
+                return self.new_submit(view)
             if callback not in ("pa-other", "pa-message"):
                 return ("drop", "view")
             token = view.get("private_metadata")
@@ -3497,6 +3555,42 @@ class Listener:
         return self.click_age(a, None, dm) or ("home", "pick", v.group(2), None, None, None, p.get("trigger_id"),
                                                {"ts": container["message_ts"]})
 
+    def new_submit(self, view):
+        """The New thread form's submission, after click_check's member checks: ("home", "start", space, None, None,
+        None, None, None) only for a modal whose one picked value is a Start thread value naming this machine, filled
+        (private_metadata, UTC epoch seconds) at most BOX_LIFE ago and at most CLOCK_SKEW ahead; an expired form is
+        told by the machine it names, another machine's that is offline by the primary; a form (view id) already
+        started here is dropped, so one form delivered under two envelope ids starts one thread; else dropped."""
+        if view.get("type") != "modal":
+            return ("drop", "view")
+        state = view.get("state") if isinstance(view.get("state"), dict) else {}
+        values = state.get("values") if isinstance(state.get("values"), dict) else {}
+        block = values.get("agent") if isinstance(values.get("agent"), dict) else {}
+        field = block.get("a") if isinstance(block.get("a"), dict) else {}
+        picked = field.get("selected_option") if isinstance(field.get("selected_option"), dict) else {}
+        value = picked.get("value") if isinstance(picked.get("value"), str) else ""
+        v = HOME_AGENT.fullmatch(value)
+        if v is None or not SPACE_ID.fullmatch(v.group(2)):
+            return ("drop", "action")
+        if v.group(1) != self.token():
+            away = self.others().get(v.group(1))
+            if away is not None and not self.fresh(away) and self.primary():
+                return ("tell", None, "Not started: {} is offline.".format(self.machine_label(v.group(1))))
+            return ("drop", "not mine")
+        meta = view.get("private_metadata")
+        if not isinstance(meta, str) or not FILL_TIME.fullmatch(meta):
+            return ("drop", "metadata")
+        if not -CLOCK_SKEW <= self.now() - int(meta) <= BOX_LIFE:
+            return ("tell", None, "Not started: the New thread form expired; open it again.")
+        vid = view.get("id")
+        if not isinstance(vid, str) or not vid:
+            return ("drop", "view id")
+        with self.lock:
+            if "view:" + vid in self.envelopes:
+                return ("drop", "same form")
+            self.envelopes = (self.envelopes + ["view:" + vid])[-SEEN_KEPT:]
+        return ("home", "start", v.group(2), None, None, None, None, None)
+
     def reply_check(self, p, a, value, sent):
         """A channel message's Reply (home-msg outside a view): ("home", "msg", space, None, None, None, trigger_id,
         {"channel", "thread"}) only on a message in a channel this machine links, whose value names this machine and
@@ -3596,6 +3690,8 @@ class Listener:
             return self.reply(got[2], got[1])
         if got[0] == "other":
             return self.drop("other click")  # its box is opened by the reader thread
+        if got[0] == "new":
+            return self.drop("shortcut")  # its form is opened by the reader thread or the relay
         home = got[0] == "home" or got[0] == "submit" and (got[1].get("kind") == "message" or got[1].get("home"))
         if home and not self.state.get("dm"):
             return self.drop("no dm")
@@ -4290,6 +4386,7 @@ link <agent> <channel-id>  link a private channel you made (invite the app to it
 link <agent> #channel  the same, the channel picked from Slack's # list
 unlink <agent>  its messages come to this DM again
 new  a menu of the running agents: pick one to start a new thread with it
+New thread (the + / ⚡ menu in Slack's message box): the same picker in a small form
 the app's Home tab shows every open space and, under it, its cards, with buttons
 A new card is posted here in full, with a button per option and Other…; card, cards, show me and a card's
 Post card on Home post it again; one click answers it. Only its newest message has live buttons. A reply in a

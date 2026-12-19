@@ -438,8 +438,10 @@ Set it up once (you click; nothing here is done by an agent):
    features:
      app_home: {home_tab_enabled: true, messages_tab_enabled: true, messages_tab_read_only_enabled: false}
      bot_user: {display_name: "herdr-me", always_online: false}
+     shortcuts:
+       - {name: New thread, type: global, callback_id: pa-new, description: Start a thread with an agent}
    oauth_config: {scopes: {bot: [im:history, groups:history, groups:write, app_mentions:read, chat:write,
-                                 chat:write.customize, reactions:write, reactions:read, files:read]}}
+                                 chat:write.customize, reactions:write, reactions:read, files:read, commands]}}
    settings:
      event_subscriptions: {bot_events: [message.im, message.groups, app_mention, app_home_opened,
                                       reaction_added, reaction_removed]}
@@ -448,10 +450,11 @@ Set it up once (you click; nothing here is done by an agent):
      socket_mode_enabled: true
      token_rotation_enabled: false
    ```
-   Nine bot scopes only (`im:history`, `chat:write`; `groups:write`, so `link <agent>` can make a space's private
-   channel and invite you; `app_mentions:read`, so an @mention of the app in a linked channel reaches the agent; then
-   five optional ones, `groups:history` among them): it never opens a DM, lists, joins, archives or looks up a
-   channel, or looks a user up.
+   Ten bot scopes only (`im:history`, `chat:write`; `groups:write`, so `link <agent>` can make a space's private
+   channel and invite you; `app_mentions:read`, so an @mention of the app in a linked channel reaches the agent;
+   `commands`, for the one global shortcut **New thread** (no slash command); then five optional ones,
+   `groups:history` among them): it never opens a DM, lists, joins, archives or looks up a channel, or looks a user
+   up.
    Interactivity comes over the same Socket Mode connection, so there is no Request URL. The Home tab and its
    `app_home_opened` event need no scope of their own. The optional scopes, each with its fallback (the listener
    reads which scopes the token has from Slack's replies):
@@ -504,7 +507,10 @@ In the DM, one command per message: `<agent>: <text>` (sent with `hc send`, pref
 `link <agent> [<channel-id> | #channel]`, `unlink <agent>`, `new`. An agent is its registry name or a saved alias.
 `agents` names a space's linked channel as Slack's link to it (`<#C…>`, shown as `#name`). `new` (the word alone)
 posts a **Start a thread with…** menu of the running agents, every machine's; picking one does what that agent's
-Start thread on Home does, and the menu then says whom you picked (one use). `card` posts that card again in the DM
+Start thread on Home does, and the menu then says whom you picked (one use).
+New thread (the + / ⚡ menu in Slack's message box): the same picker in a small form; **Start** there does what the
+agent's Start thread does (a form left open more than 10 minutes is refused: open it again). `card` posts that card
+again in the DM
 as a message with its buttons; `cards` posts the newest open cards that way, 25 at most per machine, and then one line
 naming the rest (and any card file it cannot read). `show me <card-id>` posts that card from whichever space has it
 (the id matched exactly against the file names), with its buttons when it is open, else how it ended; an id no

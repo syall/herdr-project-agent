@@ -3852,7 +3852,7 @@ class Docs(unittest.TestCase):
         with open(os.path.join(REPO, "README.md"), encoding="utf-8") as f:
             section = f.read().split("## Slack, live")[1].split("\n## ")[0]
         for text in ("oauth_config: {scopes: {bot: [im:history, groups:history, groups:write, app_mentions:read, chat:write,"
-                     "\n                                 chat:write.customize, reactions:write, reactions:read, files:read]}}",
+                     "\n                                 chat:write.customize, reactions:write, reactions:read, files:read, commands]}}",
                      "event_subscriptions: {bot_events: [message.im, message.groups, app_mention, app_home_opened,"
                      "\n                                      reaction_added, reaction_removed]}",
                      "interactivity: {is_enabled: true}", "app_home: {home_tab_enabled: true,",

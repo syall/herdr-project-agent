@@ -355,9 +355,30 @@ BOXES = {"other": ("pa-other", "Your answer", "Answer", "In your own words", OTH
                      "app).")}
 
 
+NEW_WAIT = "Finding your agents\u2026 If this stays, close it and send `new` in the DM."
+
+
+def new_view(token, options=None, filled=None):
+    """The New thread form, found again by its external_id (token): the placeholder (options None), the agent picker
+    (options: static_select options, filled: the fill's UTC epoch seconds as private_metadata), or, with no options,
+    a line saying none is running. Only the picker has a submit button."""
+    view = {"type": "modal", "callback_id": "pa-new", "external_id": token,
+            "title": {"type": "plain_text", "text": "New thread"}, "close": {"type": "plain_text", "text": "Cancel"}}
+    if not options:
+        text = NEW_WAIT if options is None else "No agent is running."
+        return dict(view, blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": text}}])
+    return dict(view, private_metadata=str(filled), submit={"type": "plain_text", "text": "Start"}, blocks=[
+        {"type": "input", "block_id": "agent", "label": {"type": "plain_text", "text": "Agent"},
+         "element": {"type": "static_select", "action_id": "a", "options": options,
+                     "placeholder": {"type": "plain_text", "text": "Agent"}}}])
+
+
 def box_view(context, token, kind="other"):
     """The Other box or the Message box: a modal whose private_metadata is the token, with context (escaped here)
-    above the field; no context block when context is empty (Slack refuses an empty element)."""
+    above the field; no context block when context is empty (Slack refuses an empty element). Kind new: the New
+    thread placeholder (context unused)."""
+    if kind == "new":
+        return new_view(token)
     callback, title, submit, label, most, hint = BOXES[kind]
     blocks = [{"type": "context", "elements": [{"type": "mrkdwn", "text": escape(context)}]}] if context else []
     blocks.append({"type": "input", "block_id": "words", "label": {"type": "plain_text", "text": label},

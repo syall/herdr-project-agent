@@ -722,7 +722,7 @@ class ChannelDocs(unittest.TestCase):
 
     def test_readme_says_groups_history_is_optional(self):
         s = self.section()
-        required = s.split("Nine bot scopes")[1].split("optional")[0]
+        required = s.split("Ten bot scopes")[1].split("optional")[0]
         self.assertNotIn("groups:history", required)
         self.assertIn("`groups:history` (with the `message.groups` event): you may type in a linked channel without "
                       "@mentioning the app", s)
