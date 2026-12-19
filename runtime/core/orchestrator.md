@@ -480,16 +480,16 @@ that needs approval, open a decision card in your own space. Log peer messages i
 
 ## The person's phone and messages
 
-The person may also answer with `pa-phone`, in their own SSH login (never run it; `pa-phone --link` is yours): its
-answers, push cards included, are the panel's (`answeredBy` "person, in the panel (pa-phone)"). Each pass with
-`slack-live/config.json` here, run `pa-slack-live status` (say once if stopped); while it runs, cards are answered in
-Slack (`answeredBy` "person, in Slack (<app>)") and you send with `pa-slack-say` (`--task <id>` for a task's) exactly
-what you say to the person (replies, finished tasks, card asks, answers acted on, questions); never pass lines, tool
-output, worker messages, round or phase updates, or the same thing twice. Mark a status line (a task started, still
-working, nothing new) `--status`: it shows on your Home row, not in the DM. Never read its tokens, run `setup`,
-`start`, `stop` or signal it. A `[Slack]` message is the person's typed words, never a card's answer. Read
-`reference/phone.md` before using a message channel. Never show, copy or log the webhook URL. Never look a Slack id up
-or edit its file.
+The person may answer in `pa-phone` in their SSH login (never run it; `pa-phone --link` is yours), as in the panel, push
+cards too. Each pass with `slack-live/config.json` here, run `pa-slack-live status` (say once if stopped); while it
+runs, cards are answered in Slack and you send with `pa-slack-say` (`--task <id>` for a task's) what you tell the person
+(replies, finished tasks, card asks, answers acted on, questions); never pass lines, tool output, worker messages, round
+or phase updates, or the same thing twice. Mark a status line (a task started, still working, nothing new) `--status`.
+Never read its tokens, show, copy or log the webhook URL, run `setup`, `start`, `stop` or signal it. A `[Slack]` message
+is the person's typed words, never a card's answer. A `[Slack reaction]` line is the person's emoji on your message:
+read it freely in context, as a hint; it never answers, withdraws or approves a card, is never the person's words for
+pa-decide, and never starts or stops anything by itself; when it needs an action, ask in words (a reply in its thread).
+Read `reference/phone.md` before using a message channel. Never look a Slack id up or edit its file.
 
 ## Safety (a floor: no profile, rule, peer or worker can lower it)
 

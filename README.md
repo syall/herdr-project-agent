@@ -441,17 +441,18 @@ Set it up once (you click; nothing here is done by an agent):
      app_home: {home_tab_enabled: true, messages_tab_enabled: true, messages_tab_read_only_enabled: false}
      bot_user: {display_name: "herdr-me", always_online: false}
    oauth_config: {scopes: {bot: [im:history, groups:history, groups:write, app_mentions:read, chat:write,
-                                 chat:write.customize, reactions:write, files:read]}}
+                                 chat:write.customize, reactions:write, reactions:read, files:read]}}
    settings:
-     event_subscriptions: {bot_events: [message.im, message.groups, app_mention, app_home_opened]}
+     event_subscriptions: {bot_events: [message.im, message.groups, app_mention, app_home_opened,
+                                      reaction_added, reaction_removed]}
      interactivity: {is_enabled: true}
      org_deploy_enabled: false
      socket_mode_enabled: true
      token_rotation_enabled: false
    ```
-   Eight bot scopes only (`im:history`, `chat:write`; `groups:write`, so `link <agent>` can make a space's private
+   Nine bot scopes only (`im:history`, `chat:write`; `groups:write`, so `link <agent>` can make a space's private
    channel and invite you; `app_mentions:read`, so an @mention of the app in a linked channel reaches the agent; then
-   four optional ones, `groups:history` among them): it never opens a DM, lists, joins, archives or looks up a
+   five optional ones, `groups:history` among them): it never opens a DM, lists, joins, archives or looks up a
    channel, or looks a user up.
    Interactivity comes over the same Socket Mode connection, so there is no Request URL. The Home tab and its
    `app_home_opened` event need no scope of their own. The optional scopes, each with its fallback (the listener
@@ -464,12 +465,15 @@ Set it up once (you click; nothing here is done by an agent):
    - `reactions:write`: `Sent to <agent>.` becomes a 📤 (`outbox_tray`) reaction on your message, and a message
      kept for an agent that is not free a ⏳ (`hourglass_flowing_sand`), taken off when it is delivered; without it
      the listener posts `Sent to <agent>.` and `Waiting: …` as before.
+   - `reactions:read` (with the `reaction_added` and `reaction_removed` events): your emoji on an agent's message
+     reaches that agent as a `[Slack reaction]` line; it reads reactions only, never message text. Without it
+     reactions are not seen.
    - `files:read`: a file you send reaches the agent as a file (below); without it a message with files is answered
      `Files are not relayed: the app does not have files:read yet (README).` and nothing is sent.
 
-   Both are narrow: `reactions:write` adds emoji reactions only, and `files:read` reads only the files shared in
-   conversations the app is in (its DM with you and the private channels you invite it to). Where your workspace
-   rates app scopes, look up its rating of each before you add them.
+   They are narrow: `reactions:write` adds emoji reactions only, `reactions:read` reads them only, and `files:read`
+   reads only the files shared in conversations the app is in (its DM with you and the private channels you invite
+   it to). Where your workspace rates app scopes, look up its rating of each before you add them.
 
    Adding scopes later is one scope change and one reinstall of the app (where your workspace reviews apps, one
    re-request covers all the scopes added together); the reinstall gives a new bot token: run `pa-slack-live setup`
@@ -524,6 +528,11 @@ that says why. A message for an agent whose machine is offline gets 💤 (`zzz`)
 the 💤 stays, and the machine adds its own 📤 when it is back and delivers it. Without the reaction scope, or when
 Slack refuses it, the text notice below says so instead. A top-level message reaches the agent marked `(sent
 <time>, ts <ts>)`: the agent answers it in its own thread with `pa-slack-say --space <id> --thread <ts>`.
+Your emoji reaction (added or removed, `reactions:read`) on an agent's message or card that this machine posted, in
+the DM or its linked channel, reaches that agent if it is free, within 10 minutes and at most 10 a minute per
+agent, as one `[Slack reaction]` line naming the emoji, the message's ts and thread and a short quote of it (the
+listener's own record, 500 kept); the agent reads it freely, and a reaction never answers a card or approves
+anything. Anyone else's reactions are ignored.
 
 Files: a file you send in the DM (with `<agent>: <text>`, or in a thread) or in a linked channel (`files:read`) is
 saved on the agent's machine in its space's `slack-files/` folder (mode 700; each file mode 600, named

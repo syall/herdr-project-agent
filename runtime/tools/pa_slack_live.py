@@ -146,6 +146,22 @@ REACT = "reactions:write"  # the scope that lets "Sent to <agent>." be a reactio
 SENT_EMOJI = "outbox_tray"
 WAIT_EMOJI = "hourglass_flowing_sand"  # on a Message kept until its agent runs and is not blocked
 OFFLINE_EMOJI = "zzz"  # on the person's message for an agent whose machine is offline: it waits in that machine's queue
+POSTS_KEPT, QUOTE_SHORT = 500, 150  # agent messages a reaction can be on, and the characters of each kept
+REACTIONS_PER_MINUTE = 10  # reactions handed per space in any 60 s (monotonic)
+REACTION = re.compile(r"[a-z0-9_+'-]{1,64}(::skin-tone-[2-6])?", re.ASCII)  # a reaction's name, as Slack sends it
+# Standard Slack short names and their characters, so the agent sees the emoji; a name not here goes as :<name>:.
+EMOJI_CHARS = {
+    "+1": "\U0001f44d", "thumbsup": "\U0001f44d", "-1": "\U0001f44e", "thumbsdown": "\U0001f44e",
+    "white_check_mark": "\u2705", "heavy_check_mark": "\u2714\ufe0f", "x": "\u274c", "eyes": "\U0001f440",
+    "pray": "\U0001f64f", "tada": "\U0001f389", "rocket": "\U0001f680", "fire": "\U0001f525", "heart": "\u2764\ufe0f",
+    "100": "\U0001f4af", "ok_hand": "\U0001f44c", "raised_hands": "\U0001f64c", "clap": "\U0001f44f",
+    "thinking_face": "\U0001f914", "question": "\u2753", "exclamation": "\u2757", "warning": "\u26a0\ufe0f",
+    "no_entry": "\u26d4", "stop_sign": "\U0001f6d1", "hourglass_flowing_sand": "\u23f3", "zzz": "\U0001f4a4",
+    "smile": "\U0001f604", "joy": "\U0001f602", "sob": "\U0001f62d", "confused": "\U0001f615", "facepalm": "\U0001f926",
+    "shrug": "\U0001f937", "star": "\u2b50", "bulb": "\U0001f4a1", "memo": "\U0001f4dd", "wave": "\U0001f44b",
+    "muscle": "\U0001f4aa", "sparkles": "\u2728", "bug": "\U0001f41b", "hammer_and_wrench": "\U0001f6e0\ufe0f",
+    "point_up": "\u261d\ufe0f", "repeat": "\U0001f501", "arrow_right": "\u27a1\ufe0f",
+}
 # Files the person sends (files:read): taken from files.info by id, downloaded only from Slack's file host
 FILE_ID = re.compile(r"F[A-Z0-9]{8,24}", re.ASCII)
 FILES_MAX, FILE_MAX, FILE_TIMEOUT = 10, 20 << 20, 60  # files per message, bytes per file, seconds per file
@@ -496,12 +512,18 @@ def read_state():
                     and parse_ts(ts) is not None}
             if kept:
                 tasks[k] = dict(list(kept.items())[-TASKS_KEPT:])
+    posts = {}
+    for ts, r in s["posts"].items() if isinstance(s.get("posts"), dict) else ():
+        if parse_ts(ts) is not None and isinstance(r, dict) \
+                and all(isinstance(r.get(k), str) for k in ("channel", "space", "thread", "text")) and parse_ts(r["thread"]):
+            posts[ts] = {k: r[k] for k in ("channel", "space", "thread", "text")}
     made = {k: v for k, v in s["made"].items() if isinstance(k, str) and SPACE_ID.fullmatch(k) and isinstance(v, str)
             and CHANNEL_ID.fullmatch(v) and v != dm} if isinstance(s.get("made"), dict) else {}
     menus = [t for t in s["menus"] if parse_ts(t) is not None][-THREADS_KEPT:] if isinstance(s.get("menus"), list) else []
     state = {"dm": dm, "highWater": high, "seen": seen, "cards": cards,
              "threads": dict(list(threads.items())[-THREADS_KEPT:]), "home": s.get("home") is True, "lines": lines,
-             "waiting": waiting, "tasks": tasks, "made": made, "menus": menus}
+             "waiting": waiting, "tasks": tasks, "made": made, "menus": menus,
+             "posts": dict(list(posts.items())[-POSTS_KEPT:])}
     if is_app_id(s.get("app")):
         state["app"] = s["app"]
     return state
@@ -1381,6 +1403,8 @@ class Listener:
         self.state.setdefault("cards", {})
         self.state.setdefault("threads", {})  # ts -> {channel, space, text}: messages a thread reply can answer
         self.state.setdefault("menus", [])  # ts of the new command's menus a pick started a thread from (one use each)
+        self.state.setdefault("posts", {})  # ts -> {channel, space, thread, text}: agent messages a reaction can be on
+        self.reacted = {}  # space -> monotonic times of the reactions handed in the last 60 s
         self.seen = set(self.state["seen"])
         self.shown = {}  # (space, card) -> (the card file's text the person was shown, the push check's seen)
         self.post_lock, self.last_post, self.last_code = threading.Lock(), None, None
@@ -1542,6 +1566,15 @@ class Listener:
             threads[ts]["lent"] = True
         for old in list(threads)[:-THREADS_KEPT]:
             del threads[old]
+        self.kept = True
+
+    def keep_post(self, ts, channel, space, thread, text):
+        """An agent's message the person may react to; written to state.json at the end of the pass (save_kept)."""
+        posts = self.state["posts"]
+        posts.pop(ts, None)
+        posts[ts] = {"channel": channel, "space": space, "thread": thread, "text": cut(one_line(text), QUOTE_SHORT)}
+        for old in list(posts)[:-POSTS_KEPT]:
+            del posts[old]
         self.kept = True
 
     def thread_root(self, owned=False):
@@ -2114,6 +2147,8 @@ class Listener:
             return self.drop("event id")
         if isinstance(ev, dict) and ev.get("type") == "app_home_opened":
             return self.home_opened(event_id, ev, p.get("api_app_id"))
+        if isinstance(ev, dict) and ev.get("type") in ("reaction_added", "reaction_removed"):
+            return self.reaction(event_id, ev)
         if isinstance(ev, dict) and ev.get("type") == "app_mention":  # a mention counts only in a channel linked here
             ev = dict(ev, type="message", channel_type="group")
         if not isinstance(ev, dict) or ev.get("type") != "message":
@@ -2395,6 +2430,55 @@ class Listener:
             lines += ["[linked message {}, thread's first message: by {}, written {}{}; quoted from Slack]".format(
                 n, who, when, edited)] + text
         return lines
+
+    def reaction(self, event_id, ev):
+        """The person's emoji on an agent's message, to that agent as one [Slack reaction] line. It calls only remember
+        and pa_phone.send: a reaction is never a card's answer, a reply or a post."""
+        self.remember(event_id, None)
+        item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+        ts, channel, name = item.get("ts"), item.get("channel"), ev.get("reaction")
+        if any(k in ev for k in ("bot_id", "bot_profile", "app_id", "hidden")) or ev.get("user") != self.config["user"]:
+            return self.drop("reaction sender")
+        if item.get("type") != "message" or parse_ts(ts) is None or not isinstance(channel, str):
+            return self.drop("reaction item")
+        at, now = parse_ts(ev.get("event_ts")), self.now()
+        if at is None or now - at > RELAY_AGE or at - now > 60:
+            return self.drop("reaction old")
+        if not isinstance(name, str) or not REACTION.fullmatch(name):
+            return self.drop("reaction name")
+        rec, cid = self.agent_message(channel, ts)
+        if rec is None or rec["channel"] != channel or channel not in (self.state.get("dm"), self.linked().get(rec["space"])):
+            return self.drop("reaction not an agent message")
+        row = next((r for r in self.rows() if r["space"] == rec["space"]), None)
+        if row is None or not running(row) or not row["terminal"] or row["status"] == "blocked":
+            return self.drop("reaction " + (row["status"] if row else "no agent"))
+        mono = self.mono()
+        times = [t for t in self.reacted.get(rec["space"], []) if mono - t < 60]
+        if len(times) >= REACTIONS_PER_MINUTE:
+            return self.drop("reaction burst")
+        self.reacted[rec["space"]] = times + [mono]
+        char, added = EMOJI_CHARS.get(name.split("::")[0]), ev["type"] == "reaction_added"
+        line = "[Slack reaction] (at {}) the person {} :{}:{} {} {} ts {} (thread {}){} \u2014 a reaction, not words: " \
+               "never a card's answer.".format(
+                   shown_time(at, now), "added" if added else "removed", name, " " + char if char else "",
+                   "to" if added else "from", "card {}'s message".format(cid) if cid else "your message", ts,
+                   rec["thread"], ': "{}"'.format(rec["text"]) if rec["text"] else "")
+        ok, _said = pa_phone.send(row["terminal"], line)
+        if not ok:
+            self.drop("reaction not sent")
+
+    def agent_message(self, channel, ts):
+        """(the kept agent message at ts, its card id when it is a card's live message), or (None, None)."""
+        rec = self.state["posts"].get(ts)
+        if rec is not None:
+            return rec, None
+        with self.lock:
+            key = next((k for k, e in self.state["cards"].items() if e["channel"] == channel and e["ts"] == ts), None)
+        if key is None:
+            return None, None
+        space, _, cid = key.partition("/")
+        text = (self.state["threads"].get(ts) or {}).get("text", "")
+        return {"channel": channel, "space": space, "thread": ts, "text": cut(text, QUOTE_SHORT)}, cid
 
     def take_files(self, space, files, ts):
         """The person's files of one message saved in the space's slack-files/: (["<path> (<n> bytes, <type>)"],
@@ -3874,6 +3958,9 @@ class Listener:
             else:
                 ts = self.agent_post(space, name, text, channel, thread, task)
             root = head if copy else ts
+            if ts is not None:
+                for t in (head, ts) if copy else (ts,):
+                    self.keep_post(t, channel, space, thread or (head if copy and task else t), text)
             if ts is not None and not thread:
                 self.keep_thread(root, channel, space, text)
                 if task:
@@ -3891,10 +3978,13 @@ class Listener:
         if not dm:
             return False
         if copy:
-            ts = self.card_post(space, name, COPY_HEAD + note, dm, None, thread=thread or False) and \
-                self.card_post(space, name, text, dm, None, thread=thread or False, copy=True)
+            head = self.card_post(space, name, COPY_HEAD + note, dm, None, thread=thread or False)
+            ts = self.card_post(space, name, text, dm, None, thread=thread or False, copy=True) if head else head
         else:
-            ts = self.agent_post(space, name, text, dm, thread, task, note)
+            head, ts = None, self.agent_post(space, name, text, dm, thread, task, note)
+        if ts:
+            for t in (head, ts) if copy else (ts,):
+                self.keep_post(t, dm, space, thread or t, text)
         if ts and not thread:
             self.keep_thread(ts, dm, space, text)
         return ts
