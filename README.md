@@ -348,7 +348,7 @@ push it yourself with one click in the panel.
   `pa-push-allow standing on --space S [--path P]` in your own terminal, which writes `"standing":
   {"since": "<now, UTC>"}` on the allowlist entries; `standing off` removes it. Only that file grants
   it: nothing in the space's state folder (rules, settings, the ledger) grants or widens it; what is
-  read there (stop lines, holds, cards, the queue) can only stop it. The worker guard refuses a
+  read there (stop lines, holds, the queue) can only stop or hold it. The worker guard refuses a
   worker's command line that names your commands or `push-allow.json`, `worktree-allow.json` and their
   backups anywhere in its text (also through `hc exec`, `hc keys`, tmux, ssh or any other runner),
   unless each of its commands only reads (cat, grep, jq, git log, ...), nothing is redirected
@@ -359,14 +359,12 @@ push it yourself with one click in the panel.
   with `pa-push-main run --standing --repo <main checkout> --space <id>` (refused without
   `--space`), with every check above except that no card is shown; high tier entries still get a
   card. An entry that you held back on a queue card (**Not
-  now**, or past the "Merge up to" you chose) is held from the permission too, until a later card
+  now**, Other, or past the "Merge up to" you chose) is held from the permission too, until a later card
   approves it. A stacked entry must first be found independent of
   the one it is stacked on: `pa-queue brief` asks that with the entry's other checks, in the same
-  review file as its shared-file review when it has one, and that one file must answer both. A hold, an Other answer or a note on a card
-  in its area (a queue or push card, a card the tools cannot classify, or a card of a task while it
-  is in the merge queue or merged and not yet pushed), a failed check or gate, a commit after the checked commit, or a
-  refused push stops it and the
-  cards come back; you resume it with Turn on in the panel or `pa-push-allow standing on` (a new `since`).
+  review file as its shared-file review when it has one, and that one file must answer both. A hold, a
+  failed check or gate, a commit after the checked commit, or a refused push stops it and the cards come
+  back; an Other answer or a note on any card never stops it. You resume it with Turn on in the panel or `pa-push-allow standing on` (a new `since`).
 - **From the old rule binding:** an entry bound to a rule (`"standing": {"rule": ..., "textSha": ...}`) is still a
   valid entry but grants nothing. Run `pa-push-allow migrate` and `pa-worktree-allow migrate` once in your own
   terminal on each machine: each binding whose rule still passes the checks it had becomes on (since now), every other
@@ -777,11 +775,10 @@ permission: Turn on in the panel or `pa-worktree-allow standing on --space S` in
 `pa-worktree-allow show` lists the permissions; `standing off` stops it. Only `worktree-allow.json`
 (in the Project Agent's home; only your command writes it) grants it. `pa-worktree-allow holders
 on|off --space S` (in your terminal only) lets a removal also delete the holder (a profile's worktree) that holds
-a package when it removes its last one, on a card or on the permission. A hold, an Other answer or
-a note on a worktree card or on a card the tools cannot classify, or a failed removal stops it; you
-resume it with Turn on in the panel or `pa-worktree-allow standing on`. An Other answer or note on
-another card (a design or build card, say) does not stop it; your words there are read by the
-Project Agent as always.
+a package when it removes its last one, on a card or on the permission. A hold or a failed removal
+stops it; you resume it with Turn on in the panel or `pa-worktree-allow standing on`. An Other answer or
+a note on any card never stops it; a worktree's own card answered Keep, Other or with a note keeps that
+worktree. The Project Agent reads your words on a card as always.
 Merged and pushed are read from local refs, with no fetch: a squash-merged branch is not clean here
 and goes to a card.
 

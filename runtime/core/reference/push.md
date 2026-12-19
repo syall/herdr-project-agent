@@ -21,5 +21,5 @@ pushed: act on their words (a push still needs Push on a push card); refused, fo
 card needs a new one) or leave it to the person.
 
 Under the standing permission: a failure the queue's refresh sees first only takes that entry (and those
-built on it) out of the queue. An entry the person declined on a queue card (`Not now`, or listed after X
-on `Merge up to X`) waits for a new queue card; one rebased straight onto main is no longer stacked.
+built on it) out of the queue. An entry the person declined on a queue card (`Not now`, Other, or listed
+after X on `Merge up to X`) waits for a new queue card; one rebased straight onto main is no longer stacked.

@@ -266,7 +266,7 @@ def permission_of(b, space, area, off=None):
     """What show and the panel say of one standing value: {"state": on | off | stopped | old | not valid, ...}, since
     and at as stored (UTC, Z), with the same checks the in-force read makes. off: why the file or entry that holds it
     grants nothing (entry_off, pa_hooks.worktree_entry_of), or None. stopped comes from the written stop lines only; a
-    fresh cause (a hold, a card) is found and written by the next standing run."""
+    hold seen now is written by the next standing run."""
     if b is None:
         return {"state": "off"}
     if off:
@@ -841,7 +841,7 @@ def since_of(rule):
     return max(times) if times else None
 
 
-def legacy_why(space, binding, applies, area):
+def legacy_why(space, binding, applies):
     """None when the rule an old binding names passes the checks the tools made before (active, the person's, its
     text unchanged, appliesTo one of applies, not stopped), read now from that space's rules.json; else why not."""
     if not space_ok(space):
@@ -869,7 +869,7 @@ def legacy_why(space, binding, applies, area):
     for l in reversed(lines):
         if l.get("standing") == "stopped" and l.get("rule") == rid and after_since(since, l.get("at")):
             return "stopped at {}: {}".format(shown_time(l.get("at")), pa_hooks.cut(pa_hooks.clean(str(l.get("why"))), 200))
-    fresh = fresh_stop(directory, since, area)
+    fresh = fresh_stop(directory)
     return "stopped now: " + fresh[0] if fresh else None
 
 
@@ -886,7 +886,7 @@ def allow_migrate(data):
             print("{}: {} (unchanged)".format(where, "on since " + b["since"] if b else "off"))
             continue
         changed += 1
-        why = legacy_why(e["space"], b, ("all", "release"), "merge-push")
+        why = legacy_why(e["space"], b, ("all", "release"))
         if why:
             e.pop("standing")
             print("{}: off: rule {}: {}; turn it on with pa-push-allow standing on --space {} when you mean it".format(
@@ -2579,7 +2579,7 @@ def hold_state(text):
     return "unknown" if doubt else state
 
 
-AREAS = ("merge-push", "worktree")  # t-197 R1: the caller's area; any other value counts every card (fail closed)
+AREAS = ("merge-push", "worktree")  # the permissions a stop line can name
 RESUME = {"merge-push": "pa-push-allow standing on", "worktree": "pa-worktree-allow standing on"}
 
 
@@ -2606,172 +2606,24 @@ def stop_line(directory, since, area):
 
 def standing_stops(directory, since, area):
     """What stops the standing permission of area now, as (why, fresh) or None. since: the entry's since (epoch);
-    only what is at or after it counts. fresh is False for a stop already written (it stays until the person turns
-    the permission on again, which stamps a new since). Area is the caller's ("merge-push" for pa-queue
-    merge and pa-push-main run, "worktree" for pa-worktree remove); only the cards of that area or that cannot be read
-    count; a value that is not one of AREAS counts every card. No default: a caller must say it."""
+    only a stop line at or after it counts. fresh is False for a stop already written (it stays until the person turns
+    the permission on again, which stamps a new since). Area is the caller's ("merge-push" for pa-queue merge and
+    pa-push-main run, "worktree" for pa-worktree remove); it picks the stop lines. No default: a caller must say it.
+    No card stops a permission: the person's words on a card hold only what that card is about."""
     l = stop_line(directory, since, area)
     if l:
         return ("stopped at {}: {}; the person resumes it with Turn on in the panel or {} --space {}".format(
             shown_time(l.get("at")), pa_hooks.cut(pa_hooks.clean(str(l.get("why"))), 200), RESUME.get(area, "standing on"),
             os.path.basename(directory)), False)
-    return fresh_stop(directory, since, area)
+    return fresh_stop(directory)
 
 
-def fresh_stop(directory, since, area):
-    """A cause seen now that stops the permission (a hold, a card's Other answer or note at or after since, of its area),
-    as (why, True), or None."""
+def fresh_stop(directory):
+    """A hold seen now (on, or a journal that cannot be told), which stops both permissions, as (why, True), or None."""
     hold = journal_hold(directory)
     if hold != "off":
         return ("a hold is {} (the journal read as pa-places reads it)".format(hold), True)
-    pipe = []  # read once, when a plain card first needs it (R4)
-
-    def pipeline_now():
-        if not pipe:
-            pipe.append(pipeline(directory, since))
-        return pipe[0]
-    for sub in ("decisions", pa.ARCHIVE):
-        folder = os.path.join(directory, sub)
-        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-            if not name.endswith(".json"):
-                continue
-            card = pa.read_json_safe(os.path.join(folder, name))
-            if not isinstance(card, dict):
-                continue
-            cid = pa_hooks.cut(pa_hooks.clean(name[:-5]), 80)
-            at = card.get("previousAnswered") or card.get("answered")
-            if previous_words(card) and after_since(since, at):
-                place = counts(card, area, pipeline_now, at)
-                if place:
-                    words = "a note the person wrote" if str(card.get("previousNote") or "").strip() else \
-                        "an Other answer the person gave"
-                    return ("card {} ({}) carries {} ({}), withdrawn or asked again before it was acted on".format(
-                        cid, place, words, shown_time(at)), True)
-            if card.get("status") != "answered" or not after_since(since, card.get("answered")):
-                continue
-            other = pa.is_other(card)
-            note = str(card.get("note") or "").strip() and str(card.get("answeredBy") or "").startswith(("person, in the panel", "person, in Slack"))
-            if not (other or note):
-                continue
-            place = counts(card, area, pipeline_now, card.get("answered"))
-            if not place:
-                continue
-            if other:
-                return ("card {} ({}) was answered Other at {}".format(cid, place, shown_time(card.get("answered"))), True)
-            return ("card {} ({}) has a note written in the panel ({})".format(cid, place, shown_time(card.get("answered"))), True)
     return None
-
-
-KIND_AREAS = {"push": "merge-push", "queue": "merge-push", "worktrees": "worktree", "unrecorded-worktrees": "worktree",
-              "leftovers": "none"}
-# Narrower than pa.RULE_ID, whose \w takes capitals, other scripts' letters and words like "x" or "--standing".
-RULE_CARD_ID = re.compile(r"r-[a-z0-9]+(?:-[a-z0-9]+)*")
-
-
-def card_area(card):
-    """t-197 R2: a card's area from the fields cards carry today, first match wins: merge-push | worktree | none |
-    plain | unknown (fail closed: counts for both permissions). A rule proposal card (rule: a rule id) is read like a
-    plain card, so with no task it counts for neither; a rule that is not a rule id is unknown. A
-    worktree card's candidate letter (rule: "a") never makes it one: the worktree field is read first."""
-    if "kind" in card:
-        kind = card["kind"]
-        return KIND_AREAS.get(kind, "unknown") if isinstance(kind, str) else "unknown"
-    if "push" in card:
-        return "merge-push" if isinstance(card["push"], dict) else "unknown"
-    if "queue" in card:
-        return "unknown"
-    if "worktree" in card:
-        tree = card["worktree"]
-        return "worktree" if isinstance(tree, str) and tree.strip() else "unknown"
-    if "items" in card:
-        return "unknown"
-    if "rule" in card:
-        rule = card["rule"]
-        if not (isinstance(rule, str) and RULE_CARD_ID.fullmatch(rule)):
-            return "unknown"
-    task = card.get("task")
-    if task is None or (isinstance(task, str) and pa.ID.fullmatch(task)):  # fullmatch: $ alone lets "t-29\n" through
-        return "plain"
-    return "unknown"
-
-
-def pipeline(directory, since):
-    """t-197 R4: the merge pipeline from queue.json, read once: {task: [(what, time)]} with what "queued" (an entry's
-    added) or "merged" (a merged record's at, dropped when it is a readable time before since); {} when there is no
-    queue.json; "unreadable" when it is there but cannot be read as pa-queue writes it (every plain card counts)."""
-    path = os.path.join(directory, "queue.json")
-    if not os.path.lexists(path):
-        return {}
-    data = pa.read_json_safe(path)
-    repos = data.get("repos") if isinstance(data, dict) else None
-    if isinstance(repos, dict):
-        repos = list(repos.values())
-    if not isinstance(repos, list):
-        return "unreadable"
-    out = {}
-    for rec in repos:
-        if not isinstance(rec, dict):
-            return "unreadable"
-        for key, what, stamp in (("entries", "queued", "added"), ("merged", "merged", "at")):
-            items = rec.get(key)
-            if items is None:
-                continue
-            if not isinstance(items, list):
-                return "unreadable"
-            for item in items:
-                if not isinstance(item, dict):
-                    return "unreadable"
-                task, t = item.get("task"), item.get(stamp)
-                if not isinstance(task, str):
-                    continue
-                if what == "merged" and since is not None and isinstance(t, str) and pa.parse_time(t) is not None \
-                        and pa.parse_time(t) < since:
-                    continue
-                out.setdefault(task, []).append((what, t))
-    return out
-
-
-def counts(card, area, pipeline_now, at):
-    """Whether a card's words count for the permission checked in area, at the card's answer time at:
-    the words of its place (as the stop says it), or None. pipeline_now() reads queue.json (once per check)."""
-    mine = card_area(card)
-    if area not in AREAS:
-        return "any card counts: the area {} is not one the tools know".format(pa_hooks.cut(repr(area), 40))
-    if mine == "unknown":
-        field = next((k for k in ("kind", "push", "queue", "worktree", "items", "rule", "task") if k in card), "task")
-        shown = pa_hooks.cut(pa_hooks.clean(repr(card.get(field))), 40)
-        return "its kind could not be read: {}".format(shown) if field == "kind" else \
-            "its kind could not be read: {} {}".format(field, shown)
-    if mine == area:
-        return "a merge and push card" if area == "merge-push" else "a worktree card"
-    if mine != "plain" or area != "merge-push":
-        return None  # none, the other area; a plain card for the worktree permission
-    task = card.get("task")
-    if task is None:
-        return None
-    pipe = pipeline_now()
-    shown = pa_hooks.cut(pa_hooks.clean(task), 80)
-    if pipe == "unreadable":
-        return "task {}; the merge queue could not be read".format(shown)
-    answer = pa.parse_time(at) if isinstance(at, str) else None
-    for what, t in pipe.get(task) or []:
-        moment = pa.parse_time(t) if isinstance(t, str) else None
-        if answer is None or moment is None or answer >= moment:
-            shown_t = t if moment is not None else "time unreadable"
-            if what == "queued":
-                return "task {}, in the merge queue since {}".format(shown, shown_t)
-            return "task {}, merged at {}".format(shown, shown_t)
-    return None
-
-
-def previous_words(card):
-    """t-197 R5 (was worktree_note, t-168 round 3): a card withdrawn, or asked again and not answered yet, that carries
-    the person's words from its last answer, a note or Other: pa-worktree remove withdraws a card for its note without
-    reading it, and pa-decide --withdraw keeps an Other's words on any card, so it stops its rule as the answered words
-    did (R13), whoever answered (fail closed). Which rule it stops is counts' (R3)."""
-    if card.get("status") not in ("withdrawn", "open"):
-        return False
-    return bool(str(card.get("previousNote") or "").strip()) or str(card.get("previousAnswer") or "").strip().lower() == "other"
 
 
 def write_stop(directory, area, why, task=None):

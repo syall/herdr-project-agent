@@ -2648,24 +2648,26 @@ def standing_wait(ctx, rec, e, task):
 
 
 def declined_by(ctx, rec, e):
-    """t-163 R1 (d-291 Q4): why a queue card the person answered holds e back from the rule, or None. A card of this
-    repository (decisions/ or the archive), answered and not Other (that is a stop already), that lists this entry's
-    instance (task, job, instance id) and did not approve it: Not now, or past the prefix it approved (Merge up to X,
-    or the prefix apply_cards recorded). A later card that approves the instance gives a card approval (merged as the
-    card's, before this is read); a new instance is not held by an old card."""
+    """Why a queue card the person answered holds e back from the standing permission, or None. A card of this
+    repository (decisions/ or the archive), answered, that lists this entry's instance (task, job, instance id) and did
+    not approve it: Other (it approves nothing), Not now, or past the prefix it approved (Merge up to X, or the prefix
+    apply_cards recorded). A later card that approves the instance gives a card approval (merged as the card's, before
+    this is read); a new instance is not held by an old card."""
     inst = e.get("instance")
     if not inst:
         return None
     key = (e["task"], e.get("job") or None)
     for cid, card in queue_cards(ctx.directory, rec["common"]) + archived_queue_cards(ctx.directory, rec["common"]):
-        if card.get("status") != "answered" or pa.is_other(card):
+        if card.get("status") != "answered":
             continue
         q = card["queue"]
         listed = [x for x in q.get("entries") or [] if isinstance(x, dict)]
         if not any((x.get("task"), x.get("job") or None) == key and x.get("instance") == inst for x in listed):
             continue
         applied = q.get("applied") if isinstance(q.get("applied"), dict) else None
-        if applied is not None:
+        if pa.is_other(card):
+            ok = set()
+        elif applied is not None:
             ok = {(a.get("task"), a.get("job") or None) for a in applied.get("approved") or [] if isinstance(a, dict)}
         else:
             option = next((o for o in card.get("options") or [] if isinstance(o, dict) and o.get("label") == card.get("answer")), None)

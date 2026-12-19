@@ -348,19 +348,19 @@ class P4Stops(Files):
                 self.line(**fields)
                 self.assertEqual((self.stopped("merge-push"), self.stopped("worktree")), (mp_stops, wt_stops))
 
-    def test_p4_a_rule_card_counts_for_neither(self):
+    def test_p4_a_rule_card_stops_neither(self):
         answered = pa.iso_time(self.SINCE + 60)
         dump({"id": "d-1", "status": "answered", "answered": answered, "question": "Q?", "options": [], "answer": "Other",
               "other": True, "note": "wait", "rule": RULE}, os.path.join(self.dir, "decisions", "d-1.json"))
         self.assertFalse(self.stopped("merge-push"))
         self.assertFalse(self.stopped("worktree"))
 
-    def test_p4_a_card_with_a_rule_that_is_not_an_id_counts_for_both(self):
+    def test_p4_a_card_with_a_rule_that_is_not_an_id_stops_neither(self):  # t-262 R1
         answered = pa.iso_time(self.SINCE + 60)
         dump({"id": "d-1", "status": "answered", "answered": answered, "question": "Q?", "options": [], "answer": "Other",
               "other": True, "note": "wait", "rule": RULE.upper()}, os.path.join(self.dir, "decisions", "d-1.json"))
-        self.assertTrue(self.stopped("merge-push"))
-        self.assertTrue(self.stopped("worktree"))
+        self.assertFalse(self.stopped("merge-push"))
+        self.assertFalse(self.stopped("worktree"))
 
     def test_p4_the_stop_names_the_resume(self):
         self.line(permission="worktree", at=T0)
@@ -613,6 +613,19 @@ class P5Migrate(Cmds):
         self.assertEqual(code, 0, err)
         self.assertIn("nothing to migrate", out)
         self.assertEqual(snapshot(self.push_path()), before)
+
+    def test_h15_an_other_card_does_not_keep_migrate_off_a_hold_does(self):  # t-262 R1, R2
+        self.rules([mp.person_rule()])
+        binding = {"rule": RULE, "textSha": pa_push.text_sha(mp.RULE_TEXT)}
+        for cid, fields in (("d-1", {"kind": "queue"}), ("d-2", {"task": "t-A"}), ("d-3", {"kind": "Push"}),
+                            ("d-4", {"rule": RULE.upper()})):
+            dump(dict({"id": cid, "status": "answered", "answered": pa.now(), "question": "Q?", "options": [],
+                       "answer": "Other", "other": True, "note": "wait"}, **fields),
+                 os.path.join(self.dir, "decisions", cid + ".json"))
+        self.assertIsNone(pa_push.legacy_why(SPACE, binding, ("all", "release")))
+        pa_hooks.append_journal(self.dir, {"by": "person", "hold": "on"})
+        self.assertEqual(pa_push.legacy_why(SPACE, binding, ("all", "release")),
+                         "stopped now: a hold is on (the journal read as pa-places reads it)")
 
     def test_p5_push_migrate_off(self):
         stop_after = "2026-01-01T00:00:00Z"

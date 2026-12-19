@@ -138,6 +138,82 @@ class R1Declined(Limits):
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
 
 
+# ---- t-262 R3: a queue card answered Other holds the entries it lists, as Not now does -----------------------
+
+class OtherHolds(Limits):
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.dir, pa.ARCHIVE), exist_ok=True)
+
+    def other(self, cid="d-queue-1", only=None, archive=False):
+        """Answer queue card cid Other in the panel; only: keep just the listed entries of these tasks on it."""
+        path = os.path.join(self.dir, "decisions", cid + ".json")
+        c = pa.read_json(path)
+        c.update(status="answered", answer="Other", other=True, note="wait with this one", answered=pa.now(),
+                 answeredBy="person, in the panel")
+        if only is not None:
+            c["queue"]["entries"] = [x for x in c["queue"]["entries"] if x.get("task") in only]
+        dump(c, path)
+        if archive:
+            os.rename(path, os.path.join(self.dir, pa.ARCHIVE, cid + ".json"))
+
+    def test_h3_other_holds_the_listed_front_entry(self):
+        self.joined("t-A", "fa.txt")
+        self.passed("t-A")
+        self.one_card()
+        self.other()
+        remote = self.remote()
+        code, out, err = self.smerge()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.merged(), [], out + err)
+        self.assertIn("waits at t-A: the person answered d-queue-1 'Other' for it; open a new queue card", out)
+        self.assertEqual(self.stops(), [])
+        self.assertEqual(self.remote(), remote)
+        self.assertIsNone(self.approval("t-A"))
+        # a later card that approves the same instance merges it as that card's
+        self.one_card()
+        self.card_answer("Merge all in order", cid="d-queue-2")
+        code, out, err = self.smerge()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([(m["task"], m.get("card"), m.get("standing")) for m in self.qrepo()["merged"]],
+                         [("t-A", "d-queue-2", None)], out + err)
+
+    def test_h3_entries_the_card_does_not_list_still_merge(self):
+        self.two()
+        self.one_card()
+        self.other(only=("t-B",))
+        code, out, err = self.smerge()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.assertIn("waits at t-B: the person answered d-queue-1 'Other' for it", out)
+        self.assertEqual(self.stops(), [])
+
+    def test_h4_an_archived_card_answered_other_holds(self):
+        self.joined("t-A", "fa.txt")
+        self.passed("t-A")
+        self.one_card()
+        self.other(archive=True)
+        code, out, err = self.smerge()
+        self.assertEqual(self.merged(), [], out + err)
+        self.assertIn("answered d-queue-1 'Other'", out)
+        self.assertEqual(self.stops(), [])
+
+    def test_h3_a_rejoined_instance_is_not_held(self):
+        self.joined("t-A", "fa.txt")
+        self.passed("t-A")
+        self.one_card()
+        self.other()
+        self.refresh("--no-merge")
+        code, out, err = self.queue("out", "t-A", "--repo", self.proj, "--why", "again")
+        self.assertEqual(code, 0, out + err)
+        self.add("t-A")
+        self.passed("t-A")
+        code, out, err = self.smerge()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.assertEqual(self.stops(), [])
+
+
 # ---- R2: merge --standing applies the answered cards first --------------------------------------------------
 
 class R2ApplyFirst(Limits):
@@ -251,22 +327,12 @@ class R5Times(Limits):
     def stop_of(self):
         return pa_push.standing_stops(self.dir, self.since, "merge-push")
 
-    def test_r5_an_other_card_with_no_readable_time_counts(self):
-        for answered in (mock.DEFAULT, None, "", "yesterday", "2026-11-19T12:00:00+00:00"):
+    def test_r5_an_other_card_stops_nothing_whatever_its_time(self):  # t-262 R1, H10
+        for answered in (mock.DEFAULT, None, "", "yesterday", "2026-11-19T12:00:00+00:00", LATER, T1,
+                         "2026-11-19T09:59:59Z"):
             with self.subTest(answered=answered):
                 self.other_card(answered)
-                stop = self.stop_of()
-                self.assertIsNotNone(stop, answered)
-                self.assertIn("Other", stop[0])
-                self.assertIn("time unreadable", stop[0])
-
-    def test_r5_an_other_card_answered_in_the_future_counts(self):
-        self.other_card(LATER)
-        self.assertIsNotNone(self.stop_of())
-
-    def test_r5_an_other_card_before_since_does_not_count(self):
-        self.other_card("2026-11-19T09:59:59Z")
-        self.assertIsNone(self.stop_of())
+                self.assertIsNone(self.stop_of(), answered)
 
     def test_r5_a_stop_line_in_the_same_second_as_since_counts(self):
         self.rejournal({"at": T1, "by": "agent", "trigger": "standing", "standing": "stopped", "permission": ON, "why": "x"})
@@ -291,25 +357,20 @@ class R5Times(Limits):
                 self.assertIsNotNone(stop, at)
                 self.assertIn("time unreadable", stop[0])
 
-    def test_r5_an_other_card_in_the_same_second_as_since_counts(self):
-        self.other_card(T1)
-        self.assertIsNotNone(self.stop_of())
-
-    def test_r5_a_worktree_note_with_no_readable_time_counts(self):  # t-168's previousAnswered too
+    def test_r5_a_worktree_note_stops_nothing(self):  # t-262 R1, H9
         dump({"id": "d-9", "kind": "worktrees", "status": "withdrawn", "previousNote": "keep t-003", "question": "Q?",
               "options": []}, os.path.join(self.dir, "decisions", "d-9.json"))
-        stop = pa_push.standing_stops(self.dir, self.since, "worktree")  # t-197: a worktree card counts in its own area
-        self.assertIsNotNone(stop)
-        self.assertIn("time unreadable", stop[0])
+        self.assertIsNone(pa_push.standing_stops(self.dir, self.since, "worktree"))
+        self.assertIsNone(pa_push.standing_stops(self.dir, self.since, "merge-push"))
 
-    def test_r5_merge_standing_refuses_on_a_timeless_other_card(self):
+    def test_r5_merge_standing_merges_past_a_timeless_other_card(self):  # t-262 R1
         self.joined("t-A", "fa.txt")
         self.passed("t-A")
         self.other_card(mock.DEFAULT)
         code, out, err = self.smerge()
-        self.assertEqual(code, 1, out + err)
-        self.assertIn("Other", err)
-        self.assertEqual(self.merged(), [])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.assertEqual(self.stops(), [])
 
 
 # ---- R6: since is the entry's; only the person's standing on resumes ------------------------------------------
@@ -752,9 +813,9 @@ class R13Approved(Limits):
 # ---- t-197 V1: each merge-push caller passes its area ----------------------------------------------------------
 
 class T197CallerArea(Limits):
-    """t-197 R1, V1: pa-queue merge --standing and pa-push-main run --standing check the cards of the merge-push area:
-    a worktree card answered Other does not stop them; a queue card answered Other does. (pa-worktree remove
-    --standing: tests/test_pa_worktree_batch.py T197CallerArea.)"""
+    """t-262 R1, H1, H2, H5: no card answered Other or with a note stops pa-queue merge --standing or pa-push-main run
+    --standing, whatever its kind; nothing writes a stop line for it. (pa-worktree remove --standing:
+    tests/test_pa_worktree_batch.py T197CallerArea.)"""
 
     def setUp(self):
         super().setUp()
@@ -764,10 +825,9 @@ class T197CallerArea(Limits):
     def other(self, cid, **fields):
         card = dict({"id": cid, "status": "answered", "answer": "Other", "other": True, "note": "wait",
                      "answered": pa.now(), "question": "Q?", "options": []}, **fields)
-        dump(card, os.path.join(self.dir, "decisions", cid + ".json"))
+        dump({k: v for k, v in card.items() if v is not None}, os.path.join(self.dir, "decisions", cid + ".json"))
 
-    def test_v1_a_worktree_card_does_not_stop_the_merge_or_the_push(self):
-        self.other("d-wt-t-Z", worktree=os.path.join(self.tmp, "worktrees", "t-Z", "proj"), task="t-Z")
+    def merges_and_pushes(self):
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
@@ -775,32 +835,42 @@ class T197CallerArea(Limits):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.stops(), [])
 
-    def test_v1_a_plain_card_of_a_task_not_queued_does_not_stop_them(self):  # V3 through the callers
+    def test_v1_a_worktree_card_does_not_stop_the_merge_or_the_push(self):
+        self.other("d-wt-t-Z", worktree=os.path.join(self.tmp, "worktrees", "t-Z", "proj"), task="t-Z")
+        self.merges_and_pushes()
+
+    def test_v1_a_plain_card_of_a_task_not_queued_does_not_stop_them(self):
         self.other("d-8", task="t-Z")
+        self.merges_and_pushes()
+
+    def test_h2_a_queue_card_that_does_not_list_the_entry_does_not_stop_the_merge(self):
+        self.other("d-queue-9", kind="queue", queue={"common": self.qrepo().get("common"), "entries": []})
+        self.merges_and_pushes()
+
+    def test_h1_plain_cards_of_a_task_in_the_queue_answered_after_it_joined(self):  # the reported case's shape
+        self.other("d-349", task="t-A")
+        self.other("d-350", task="t-A", answer="Yes", other=None, note="but slowly", answeredBy="person, in the panel")
+        self.other("d-351", task="t-A", answer="Yes", other=None, note="later", answeredBy="person, in Slack")
+        self.merges_and_pushes()
+
+    def test_h1_a_plain_card_of_a_merged_task_does_not_stop_the_push(self):
         code, out, err = self.smerge()
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.other("d-349", task="t-A", note="It looks like no permissions had changed because they already had it.")
+        remote = self.remote()
+        code, out = self.spush()
+        self.assertEqual(code, 0, out)
+        self.assertNotEqual(self.remote(), remote)
+        self.assertEqual(self.stops(), [])
+
+    def test_h5_a_queue_or_push_card_answered_other_does_not_stop_the_push(self):
+        code, out, err = self.smerge()
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.other("d-queue-9", kind="queue")
+        self.other("d-push-9", kind="push", push={"task": "t-Z"})
         code, out = self.spush()
         self.assertEqual(code, 0, out)
         self.assertEqual(self.stops(), [])
-
-    def test_v1_a_queue_card_stops_the_merge(self):
-        self.other("d-queue-9", kind="queue")
-        code, out, err = self.smerge()
-        self.assertEqual(code, 1, out + err)
-        self.assertIn("card d-queue-9 (a merge and push card) was answered Other", err)
-        self.assertEqual(self.merged(), [])
-        self.assertEqual(len(self.stops()), 1)
-
-    def test_v1_a_queue_card_stops_the_push(self):
-        code, out, err = self.smerge()
-        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
-        remote = self.remote()
-        self.other("d-queue-9", kind="queue")
-        code, out = self.spush()
-        self.assertEqual((code, out["refusal"]["check"]), (1, "C0"), out)
-        self.assertIn("card d-queue-9 (a merge and push card) was answered Other", out["refusal"]["message"])
-        self.assertEqual(self.remote(), remote)
-        self.assertEqual(len(self.stops()), 1)
 
 
 # ---- R14: text ------------------------------------------------------------------------------------------------

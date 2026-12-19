@@ -1,6 +1,6 @@
-"""t-197: a standing permission's stop counts only the cards of its own area (spec R1-R7, V2-V5, hostile cases H1-H22;
-the person's answers on d-304: Q1 A plain cards never count for the worktree rule, Q2 A plain cards count for the
-merge-and-push rule only while their task is in the merge pipeline).
+"""No card stops a standing permission (spec R1, R2, R5; hostile cases H1, H8-H14): whatever a card in decisions/ or
+decisions-archive/ carries (an Other answer, a note, words carried on a withdrawn or asked-again card), of any kind,
+readable or not, pa_push.standing_stops reads only the hold and the stop lines, for both permissions and any area.
 
 Run: python3 -m unittest -v tests/test_pa_standing_scope.py
 pa_push.standing_stops on a scratch state folder only (decisions/, decisions-archive/, journal.jsonl, queue.json);
@@ -122,457 +122,171 @@ class Scope(unittest.TestCase):
             (self.assertCounts if counts else self.assertNot)(rid, area, msg)
 
 
-# ---- R2 / R3: a card's area from its own fields -------------------------------------------------------------------
 
-class Areas(Scope):
-    def test_the_three_areas_of_today(self):
-        for fields, wt, mp in (({"kind": "push", "push": {"task": "t-1"}}, False, True),
-                               ({"kind": "queue", "queue": {}}, False, True),
-                               ({"kind": "worktrees", "items": []}, True, False),
-                               ({"kind": "unrecorded-worktrees", "items": []}, True, False),
-                               ({"worktree": "/w/t-1/proj", "task": "t-1"}, True, False),
-                               ({"push": {"task": "t-1"}}, False, True)):
-            with self.subTest(fields=fields):
-                self.reset()
-                self.card(**fields)
-                (self.assertCounts if wt else self.assertNot)(WT, "worktree")
-                (self.assertCounts if mp else self.assertNot)(MP, "merge-push")
-
-    def test_h1_a_kind_in_another_spelling_counts_for_both(self):
-        for kind in ("Push", "PUSH", " push", "push\n", "queue "):
-            with self.subTest(kind=kind):
-                self.reset()
-                self.card(kind=kind)
-                self.both(True, kind)
-                self.assertIn("its kind could not be read", self.stop(WT, "worktree")[0])
-
-    def test_h2_a_kind_that_is_not_a_word_counts_for_both(self):
-        for kind in (None, ["push"], 1, {}, ""):
-            with self.subTest(kind=kind):
-                self.reset()
-                c = self.card()
-                c["kind"] = kind  # present, even when null
-                dump(c, os.path.join(self.dir, "decisions", "d-1.json"))
-                self.both(True, kind)
-
-    def test_h3_a_near_kind_counts_for_both(self):
-        for kind in ("worktree", "unrecorded"):
-            with self.subTest(kind=kind):
-                self.reset()
-                self.card(kind=kind)
-                self.both(True, kind)
-
-    def test_h4_a_leftovers_card_counts_for_neither(self):
-        self.card(kind="leftovers", items=[])
-        self.both(False)
-
-    def test_h5_a_push_that_is_not_a_record_counts_for_both(self):
-        for push in ("x", [], True):
-            with self.subTest(push=push):
-                self.reset()
-                self.card(push=push)
-                self.both(True, push)
-
-    def test_h6_a_worktree_that_is_not_a_path_counts_for_both(self):
-        for tree in ("", "  ", [], 123):
-            with self.subTest(tree=tree):
-                self.reset()
-                self.card(worktree=tree)
-                self.both(True, tree)
-
-    def test_queue_or_items_with_no_kind_counts_for_both(self):
-        for fields in ({"queue": {}}, {"items": []}):
-            with self.subTest(fields=fields):
-                self.reset()
-                self.card(**fields)
-                self.both(True, fields)
-
-    def test_h7_a_worktree_cards_letter_never_reads_as_a_rule(self):
-        self.card(cid="d-wt-t-3", worktree="/w/t-3/proj", task="t-3", rule=MP)
-        self.assertCounts(WT, "worktree")
-        self.assertNot(MP, "merge-push")
-
-    def test_h8_a_rule_proposal_card_counts_for_neither(self):
-        for r in (MP, WT, "r-automated-review-before-publish", "r-pa-installs-2"):
-            for how in ("other", "note"):
-                with self.subTest(rule=r, how=how):
-                    self.reset()
-                    for null in (True, False):
-                        self.reset()
-                        c = self.card(how=how, rule=r,
-                                      options=[{"label": "Approve", "detail": "on"}, {"label": "Decline", "detail": "off"}])
-                        if null:
-                            self.null_task(c)
-                        self.both(False, (r, null))
-
-    def test_h8_an_approve_decline_proposal_answered_in_conversation_counts_for_neither(self):
-        c = self.card(rule="r-automated-review-before-publish", note="This should be part of the core rules.",
-                      options=[{"label": "Approve", "detail": "a"}, {"label": "Decline", "detail": "b"}],
-                      recommendation="Approve", answeredBy="person, in conversation", evidence=[])
-        self.null_task(c)
-        self.queue(entries=[{"task": "t-29", "added": QUEUED}])
-        self.both(False)
-
-    def null_task(self, c):
-        """Write the card again with "task": null, as real cards with no task carry it (card() drops None keys)."""
-        c["task"] = None
-        dump(c, os.path.join(self.dir, "decisions", c["id"] + ".json"))
-
-    def test_h9_a_rule_field_that_is_not_an_id_counts_for_both(self):
-        for r in (" r-x", "r-x/../r-y", "../r-x", "", "-r", "--standing", "x", ["r-x"], "R-Standing-Worktree-Delete",
-                  "r-", "r--x", "r-x-", "r-X", "r-x_y", "r-x.y", "r-\uff58", "r-x y", "r-" + "x" * 100 + "/", 1, None, {}):
-            with self.subTest(rule=r):
-                self.reset()
-                c = self.card()
-                c["rule"] = r  # present, even when null
-                dump(c, os.path.join(self.dir, "decisions", "d-1.json"))
-                self.both(True, r)
-                self.assertIn("its kind could not be read: rule", self.stop(WT, "worktree")[0])
-
-    def test_a_rule_card_of_a_task_is_read_by_its_task(self):
-        self.card(cid="d-r1", rule="r-sweep-place", task="t-29")
-        self.both(False, "not in the merge queue")
-        self.queue(entries=[{"task": "t-29", "added": QUEUED}])
-        self.assertCounts(MP, "merge-push")
-        self.assertIn("task t-29, in the merge queue since", self.stop(MP, "merge-push")[0])
-        self.assertNot(WT, "worktree")
-        self.queue(entries=[{"task": "t-29", "added": AFTER}])
-        self.both(False, "queued after the answer")
-
-    def test_a_rule_card_with_a_task_that_is_not_an_id_counts_for_both(self):
-        for task in ("t-29\n", "", " t-29", ["t-29"], 29):
-            with self.subTest(task=task):
-                self.reset()
-                self.card(rule="r-x", task=task)
-                self.both(True, task)
-
-    def test_a_rule_card_with_another_cards_field_keeps_that_fields_area(self):
-        for fields, wt, mp in (({"kind": "queue"}, False, True), ({"push": {"task": "t-1"}}, False, True),
-                               ({"queue": {}}, True, True), ({"items": []}, True, True),
-                               ({"worktree": "/w/t-1/proj", "task": "t-1"}, True, False), ({"kind": "Push"}, True, True),
-                               ({"push": "x"}, True, True), ({"worktree": ""}, True, True)):
-            with self.subTest(fields=fields):
-                self.reset()
-                self.card(rule="r-x", **fields)
-                (self.assertCounts if wt else self.assertNot)(WT, "worktree")
-                (self.assertCounts if mp else self.assertNot)(MP, "merge-push")
-
-    def test_h9_a_rule_with_a_line_end_counts_for_both(self):  # t-197 round 2: Python's $ matches before a final \n
-        for r in ("r-x\n", WT + "\n", MP + "\n", "R-Other\n", "r-x\r\n", "r-x\r", "r-x\n\n", "\nr-x", "\n",
-                  "r-x\u2028", "r-x\x85", "r-x\x0b", "r-x\x0c", "r-x\t"):
-            with self.subTest(rule=r):
-                self.reset()
-                self.card(rule=r)
-                self.both(True, r)
-
-    def test_h10_any_rules_card_counts_for_neither(self):
-        self.card(rule="r-other")
-        self.both(False)
+AREAS = ("merge-push", "worktree")
+ODD_AREAS = ("Worktree", None, "merge_push", "", "worktree ", "all", "x")
+HOWS = ("other", "note", "slack", "conversation")
 
 
-# ---- R4: plain cards (Q1 A, Q2 A) -------------------------------------------------------------------------------
+def shapes():
+    """(label, fields) of every card shape the tools have read: each area, kind spellings, unreadable kinds, rule
+    cards, plain cards, cards withdrawn or asked again with earlier words."""
+    out = [("push", {"kind": "push", "push": {"task": "t-1"}}), ("queue", {"kind": "queue", "queue": {}}),
+           ("worktrees", {"kind": "worktrees", "items": []}), ("unrecorded", {"kind": "unrecorded-worktrees", "items": []}),
+           ("leftovers", {"kind": "leftovers", "items": []}), ("single worktree", {"worktree": "/w/t-1/proj", "task": "t-1"}),
+           ("push no kind", {"push": {"task": "t-1"}}), ("queue no kind", {"queue": {}}), ("items no kind", {"items": []}),
+           ("plain", {"task": "t-29"}), ("plain no task", {}), ("rule card", {"rule": "r-pa-installs-2"}),
+           ("rule card of a task", {"rule": "r-sweep-place", "task": "t-29"})]
+    plain = list(out)
+    for kind in ("Push", "PUSH", " push", "push\n", "queue ", "worktree", "unrecorded", None, ["push"], 1, 5, {}, ""):
+        out.append(("kind {!r}".format(kind), {"kind": kind}))
+    for push in ("x", [], True):
+        out.append(("push {!r}".format(push), {"push": push}))
+    for tree in ("", "  ", [], 123):
+        out.append(("worktree {!r}".format(tree), {"worktree": tree}))
+    for rule in ("R-X", " r-x", "r-x/../r-y", "", "--standing", "x", ["r-x"], "r-x\n", "r-\uff58", 1, None):
+        out.append(("rule {!r}".format(rule), {"rule": rule}))
+    for task in ("t-29\n", "", " t-29", "T-29", "t-29/../t-30", "/abs/t-29", "-t", ["t-29"], 29):
+        out.append(("task {!r}".format(task), {"task": task}))
+    for label, fields in plain:
+        out.append((label + ", withdrawn after Other", dict(fields, status="withdrawn", answer=None, other=None, note=None,
+                                                            previousAnswer="Other", previousAnswered=ANS)))
+        out.append((label + ", asked again with a note", dict(fields, status="open", answer=None, other=None, note=None,
+                                                              answered=None, previousNote="keep it",
+                                                              previousAnswered=ANS)))
+    return out
 
-class Plain(Scope):
-    def test_v3_the_reported_case_a_plain_card_with_no_queue_entry(self):
-        self.card(cid="d-059", task="t-016")
-        self.both(False)
-        self.queue(entries=[{"task": "t-099", "added": QUEUED}])
-        self.both(False)
 
-    def test_v3_a_plain_card_with_no_task(self):
-        self.card(cid="d-x")
-        self.both(False)
-        self.card(cid="d-y", how="note", task=None)
-        self.both(False)
+def words(how):
+    """An answer in the person's own words: Other, Other in conversation, or a note written in the panel or Slack."""
+    if how == "other":
+        return {"answer": "Other", "other": True, "note": "wait"}
+    if how == "conversation":
+        return {"answer": "Other", "other": True, "note": "wait", "answeredBy": "person, in conversation"}
+    by = "person, in the panel" if how == "note" else "person, in Slack"
+    return {"answer": "Yes", "note": "but slowly", "answeredBy": by}
 
-    def test_v4_a_queue_entry_added_before_the_answer_counts(self):
-        self.queue(entries=[{"task": "t-29", "added": QUEUED}])
-        self.card(cid="d-200", how="note", task="t-29")
-        stop = self.stop(MP, "merge-push")
-        self.assertIsNotNone(stop)
-        self.assertIn("card d-200 (task t-29, in the merge queue since 2026-11-21T00:10:00Z) has a note written in the panel ("
-                      + ANS + ")", stop[0])
-        self.assertNot(WT, "worktree")  # Q1 A
 
-    def test_v4_h16_an_entry_added_after_the_answer_does_not_count(self):
-        self.queue(entries=[{"task": "t-29", "added": AFTER}])
-        self.card(task="t-29")
-        self.both(False)
+class NoCardStops(Scope):
+    def none_for_every_area(self, msg):
+        for area in AREAS + ODD_AREAS:
+            self.assertIsNone(pa_push.standing_stops(self.dir, since(), area), (msg, area))
 
-    def test_v4_the_same_second_counts(self):
-        self.queue(entries=[{"task": "t-29", "added": ANS}])
-        self.card(task="t-29")
-        self.assertCounts(MP, "merge-push")
+    def write_card(self, fields, how, archive, cid="d-1"):
+        for sub in ("decisions", pa.ARCHIVE):
+            shutil.rmtree(os.path.join(self.dir, sub))
+            os.makedirs(os.path.join(self.dir, sub))
+        c = {"id": cid, "status": "answered", "answered": ANS, "question": "Q?", "options": []}
+        c.update(words(how))
+        c.update(fields)
+        keep = {k for k in ("kind", "rule") if k in fields}  # present, even when null
+        c = {k: v for k, v in c.items() if v is not None or k in keep}
+        dump(c, os.path.join(self.dir, pa.ARCHIVE if archive else "decisions", cid + ".json"))
 
-    def test_v4_merged_before_the_answer_and_after_since_counts(self):
-        self.queue(merged=[{"task": "t-29", "at": QUEUED}])
-        self.card(task="t-29")
-        stop = self.stop(MP, "merge-push")
-        self.assertIsNotNone(stop)
-        self.assertIn("merged at " + QUEUED, stop[0])
-        self.assertNot(WT, "worktree")
+    def test_r1_no_card_of_any_shape_stops_either_permission(self):
+        self.queue(entries=[{"task": "t-29", "added": QUEUED}, {"task": "t-1", "added": QUEUED}],
+                   merged=[{"task": "t-29", "at": QUEUED}])
+        for label, fields in shapes():
+            for how in HOWS:
+                for archive in (False, True):
+                    with self.subTest(card=label, how=how, archive=archive):
+                        self.write_card(fields, how, archive)
+                        self.none_for_every_area(label)
 
-    def test_v4_merged_after_the_answer_does_not_count(self):
-        self.queue(merged=[{"task": "t-29", "at": AFTER}])
-        self.card(task="t-29")
-        self.both(False)
+    def test_h1_the_reported_case_a_plain_card_of_a_merged_task(self):
+        self.queue(merged=[{"task": "t-253", "at": "2026-11-21T00:30:00Z"}])
+        for how in HOWS:
+            with self.subTest(how=how):
+                self.write_card({"task": "t-253", "answered": "2026-11-21T00:40:00Z"}, how, False, cid="d-349")
+                self.none_for_every_area(how)
 
-    def test_v4_merged_before_since_does_not_count(self):
-        self.queue(merged=[{"task": "t-29", "at": BEFORE_SINCE}])
-        self.card(task="t-29")
-        self.both(False)
-
-    def test_v4_an_entry_in_any_repository_and_a_list_of_repositories(self):
-        self.queue(raw={"version": 1, "repos": {"/a": {"entries": []}, "/b": {"entries": [{"task": "t-29", "added": QUEUED}]}}})
-        self.card(task="t-29")
-        self.assertCounts(MP, "merge-push")
-        self.queue(raw={"version": 1, "repos": [{"entries": [{"task": "t-29", "added": QUEUED}]}]})
-        self.assertCounts(MP, "merge-push")
-
-    def test_h11_task_spellings(self):
-        self.queue(entries=[{"task": "t-29", "added": QUEUED}])
-        self.card(task=" t-29")
-        self.both(True, "' t-29' is not an id: unknown")
-        self.reset()
-        self.queue(entries=[{"task": "t-29", "added": QUEUED}])
-        self.card(task="T-29")
-        self.both(False, "'T-29' is an id, not equal")
-
-    def test_h12_a_task_that_is_not_an_id_counts_for_both(self):
-        for task in ("t-29/../t-30", "/abs/t-29", ["t-29"], 1):
-            with self.subTest(task=task):
+    def test_h10_answer_times_are_not_read(self):
+        for at in (None, "", "soon", "2026-11-21T01:02:03+00:00", "2099-01-01T00:00:00Z", SINCE, BEFORE_SINCE):
+            with self.subTest(answered=at):
                 self.reset()
                 self.queue(entries=[{"task": "t-29", "added": QUEUED}])
-                self.card(task=task)
-                self.both(True, task)
-        self.reset()
-        self.card(task="-t")
-        self.both(False, "'-t' is an id that matches no entry")
+                for cid, fields in (("d-1", {"kind": "queue"}), ("d-2", {"kind": "worktrees"}), ("d-3", {"task": "t-29"}),
+                                    ("d-4", {"kind": "Push"})):
+                    self.card(cid=cid, answered=at, **fields)
+                self.none_for_every_area(at)
 
-    def test_h12_a_task_with_a_line_end_counts_for_both(self):  # t-197 round 2: "t-29\n" passed pa.ID.match
-        for task in ("t-29\n", "t-29\r\n", "t-29\r", "t-29\n\n", "\nt-29", "\n", "", "t-29\u2028", "t-29\x85",
-                     "t-29\x0b", "t-29\t"):
-            with self.subTest(task=task):
-                self.reset()
-                self.queue(entries=[{"task": "t-29", "added": QUEUED}])
-                self.card(task=task)
-                self.both(True, task)
+    def test_h12_files_that_are_not_cards(self):
+        os.makedirs(os.path.join(self.dir, "decisions", "d-1.json"))
+        dump("[1, 2]", os.path.join(self.dir, "decisions", "d-2.json"))
+        dump("not json", os.path.join(self.dir, "decisions", "d-3.json"))
+        other = os.path.join(TMP, "other-space-card.json")
+        dump({"id": "d-9", "kind": "queue", "status": "answered", "answer": "Other", "other": True, "answered": ANS}, other)
+        os.symlink(other, os.path.join(self.dir, "decisions", "d-9.json"))
+        os.symlink(os.path.join(TMP, "no-such-card.json"), os.path.join(self.dir, "decisions", "d-10.json"))
+        self.none_for_every_area("not cards")
 
-    def test_h13_a_symlinked_queue_is_read_as_today(self):
-        real = os.path.join(TMP, "elsewhere-queue.json")
-        dump({"version": 1, "repos": {"/r": {"entries": [{"task": "t-29", "added": QUEUED}]}}}, real)
-        os.symlink(real, os.path.join(self.dir, "queue.json"))
-        self.card(task="t-29")
-        self.assertCounts(MP, "merge-push")
-        self.assertNot(WT, "worktree")
-
-    def test_h14_an_unreadable_queue_counts_every_plain_card_for_merge_push(self):
-        for raw in ("{not json", "[]", json.dumps({"repos": "x"}), json.dumps({"repos": {"/r": {"entries": ["t-29"]}}}),
-                    json.dumps({"repos": {"/r": "x"}}), json.dumps({"repos": {"/r": {"entries": "x"}}}),
-                    json.dumps({"repos": {"/r": {"merged": [1]}}})):
+    def test_an_unreadable_queue_is_not_read(self):
+        for raw in ("{not json", "[]", json.dumps({"repos": "x"})):
             with self.subTest(raw=raw):
                 self.reset()
                 self.queue(raw=raw)
                 self.card(task="t-77")
-                stop = self.stop(MP, "merge-push")
-                self.assertIsNotNone(stop, raw)
-                self.assertIn("could not be read", stop[0])
-                self.assertNot(WT, "worktree")
-        self.reset()
-        os.symlink(os.path.join(TMP, "no-such-queue.json"), os.path.join(self.dir, "queue.json"))  # dangling: unreadable
-        self.card(task="t-77")
-        self.assertCounts(MP, "merge-push")
+                self.none_for_every_area(raw)
 
-    def test_h15_an_unreadable_queue_time_counts(self):
-        for added in (None, "yesterday", "2026-11-20T10:00:00+00:00"):
-            with self.subTest(added=added):
-                self.reset()
-                e = {"task": "t-29"}
-                if added is not None:
-                    e["added"] = added
-                self.queue(entries=[e])
-                self.card(task="t-29")
-                self.assertCounts(MP, "merge-push", added)
-                self.assertNot(WT, "worktree")
-        for at in (None, "soon"):
-            with self.subTest(at=at):
-                self.reset()
-                m = {"task": "t-29"}
-                if at is not None:
-                    m["at"] = at
-                self.queue(merged=[m])
-                self.card(task="t-29")
-                self.assertCounts(MP, "merge-push", at)
-
-    def test_an_unreadable_answer_time_counts_with_an_entry(self):
-        self.queue(entries=[{"task": "t-29", "added": QUEUED}])
-        self.card(task="t-29", answered="soon")
-        self.assertCounts(MP, "merge-push")
+    def test_r5_the_card_stop_code_is_gone(self):
+        for name in ("previous_words", "counts", "card_area", "pipeline", "KIND_AREAS", "RULE_CARD_ID"):
+            self.assertFalse(hasattr(pa_push, name), name)
+        self.assertEqual(pa_push.AREAS, AREAS)
 
 
-# ---- R5: asked-again cards, R3 for the answer's place -------------------------------------------------------------
-
-class AskedAgain(Scope):
-    def test_h17_other_in_conversation_on_a_queue_card(self):
-        self.card(cid="d-queue-31", kind="queue", answeredBy="person, in conversation")
-        stop = self.stop(MP, "merge-push")
-        self.assertIsNotNone(stop)
-        self.assertIn("card d-queue-31 (a merge and push card) was answered Other at " + ANS, stop[0])
-        self.assertNot(WT, "worktree")
-
-    def test_h18_an_orchestrators_note_on_a_push_card(self):
-        self.card(kind="push", push={}, how="note", answeredBy="orchestrator: withdrawn")
-        self.both(False)
-        self.reset()
-        self.card(kind="push", push={}, status="withdrawn", answer=None, note="Withdrawn", previousNote="hold it",
-                  previousAnswered=ANS, answeredBy="orchestrator: withdrawn")
-        self.assertCounts(MP, "merge-push")
-        self.assertNot(WT, "worktree")
-        self.reset()
-        self.card(kind="push", push={}, status="withdrawn", answer=None, other=None, note=None, previousAnswer="Other",
-                  previousAnswered=ANS)
-        self.assertCounts(MP, "merge-push")
-
-    def test_h19_a_queue_card_withdrawn_after_other(self):
-        self.card(kind="queue", status="withdrawn", answer=None, other=None, note=None, previousAnswer="other",
-                  previousAnswered=ANS)
-        stop = self.stop(MP, "merge-push")
-        self.assertIsNotNone(stop)
-        self.assertNot(WT, "worktree")
-        self.reset()
-        self.card(kind="queue", status="open", answer=None, other=None, note=None, answered=None, previousAnswer=" OTHER ",
-                  previousAnswered=ANS)
-        self.assertCounts(MP, "merge-push")
-
-    def test_a_worktree_card_asked_again_with_its_note(self):  # t-168 round 3, unchanged for its own area
-        self.card(cid="d-wt-batch-1", kind="worktrees", items=[], status="open", answer=None, other=None, note=None,
-                  answered=None, previousNote="keep t-003", previousAnswered=ANS)
-        self.assertCounts(WT, "worktree")
-        self.assertNot(MP, "merge-push")
-
-    def test_asked_again_before_since_does_not_count(self):
-        self.card(kind="queue", status="withdrawn", answer=None, other=None, note=None, previousAnswer="Other",
-                  previousAnswered=BEFORE_SINCE, answered=AFTER)
-        self.assertNot(MP, "merge-push")
-
-    def test_a_withdrawn_card_with_another_previous_answer_does_not_count(self):
-        self.card(kind="queue", status="withdrawn", answer=None, other=None, note=None, previousAnswer="Merge all",
-                  previousAnswered=ANS)
-        self.assertNot(MP, "merge-push")
-
-    def test_a_plain_card_asked_again_follows_r4(self):
-        self.card(task="t-29", status="withdrawn", answer=None, other=None, note=None, previousNote="wait",
-                  previousAnswered=ANS)
-        self.both(False)
-        self.queue(entries=[{"task": "t-29", "added": QUEUED}])
-        self.assertCounts(MP, "merge-push")
-        self.assertNot(WT, "worktree")
-
-
-# ---- R1, R6: the area argument; unchanged stops ---------------------------------------------------------------
+# ---- R2: the hold and the stop lines, unchanged ---------------------------------------------------------------
 
 class Argument(Scope):
     def test_h21_a_missing_area_is_a_type_error(self):
         with self.assertRaises(TypeError):
             pa_push.standing_stops(self.dir, since())
 
-    def test_h21_any_other_area_counts_every_card(self):
-        for area in ("Worktree", None, "merge_push", "", "worktree ", "all"):
-            with self.subTest(area=area):
-                self.reset()
-                self.card(kind="leftovers")
-                self.assertCounts(WT, area)
-                self.reset()
-                self.card(task="t-016")
-                self.assertCounts(MP, area)
-
-    def test_h22_one_rule_for_both_actions(self):
-        self.card(cid="d-wt-t-3", worktree="/w/t-3/proj", task="t-3")
-        self.assertIsNotNone(pa_push.standing_stops(self.dir, since(), "worktree"))
-        self.assertIsNone(pa_push.standing_stops(self.dir, since(), "merge-push"))
-        self.reset()
-        self.card(cid="d-queue-1", kind="queue")
-        self.assertIsNone(pa_push.standing_stops(self.dir, since(), "worktree"))
-        self.assertIsNotNone(pa_push.standing_stops(self.dir, since(), "merge-push"))
-
-    def test_h20_files_that_are_not_cards(self):
-        os.makedirs(os.path.join(self.dir, "decisions", "d-1.json"))
-        dump("[1, 2]", os.path.join(self.dir, "decisions", "d-2.json"))
-        dump("not json", os.path.join(self.dir, "decisions", "d-3.json"))
-        self.both(False)
-        other = os.path.join(TMP, "other-space-card.json")
-        dump({"id": "d-9", "kind": "queue", "status": "answered", "answer": "Other", "other": True, "answered": ANS}, other)
-        os.symlink(other, os.path.join(self.dir, "decisions", "d-9.json"))
-        self.assertCounts(MP, "merge-push")
-        self.assertNot(WT, "worktree")
-
-    def test_an_archived_card_counts_as_today(self):
-        self.card(kind="queue", archive=True)
-        self.assertCounts(MP, "merge-push")
-
-    def test_before_since_does_not_count(self):
-        self.card(kind="queue", answered=BEFORE_SINCE)
-        self.assertNot(MP, "merge-push")
+    def journal(self, *lines):
+        dump("".join((l if isinstance(l, str) else json.dumps(l)) + "\n" for l in lines),
+             os.path.join(self.dir, "journal.jsonl"))
 
     def test_v5_hold_and_stop_line_unchanged_in_both_areas(self):
-        dump(json.dumps({"by": "person", "hold": "on"}) + "\n", os.path.join(self.dir, "journal.jsonl"))
-        for rid, area in BOTH + ((WT, "Worktree"),):
-            stop = self.stop(rid, area)
+        self.journal({"by": "person", "hold": "on"})
+        for area in AREAS + ODD_AREAS:
+            stop = self.stop(None, area)
             self.assertIsNotNone(stop)
             self.assertTrue(stop[1])
             self.assertIn("a hold is on", stop[0])
-        dump(json.dumps({"at": AFTER, "by": "agent", "trigger": "standing", "standing": "stopped", "permission": "worktree",
-                         "why": "x"}) + "\n", os.path.join(self.dir, "journal.jsonl"))
+        self.journal({"at": AFTER, "by": "agent", "trigger": "standing", "standing": "stopped", "permission": "worktree",
+                      "why": "x"})
         stop = self.stop(WT, "worktree")
         self.assertFalse(stop[1])
         self.assertIn("stopped at " + AFTER, stop[0])
         self.assertNot(MP, "merge-push")  # the other permission's stop line
         self.card(kind="queue")
-        stop = self.stop(MP, "merge-push")
-        self.assertTrue(stop[1])
+        self.assertNot(MP, "merge-push")  # a card adds no stop
         self.reset()
-        dump(json.dumps({"at": AFTER, "by": "agent", "trigger": "standing", "standing": "stopped", "rule": WT, "why": "x"})
-             + "\n", os.path.join(self.dir, "journal.jsonl"))
+        self.journal({"at": AFTER, "by": "agent", "trigger": "standing", "standing": "stopped", "rule": WT, "why": "x"})
         self.both(True)  # a stop line of the old form (a rule, no permission) counts for both
 
+    def test_h11_a_stop_line_with_no_permission_counts_for_any_area(self):
+        self.journal({"at": AFTER, "by": "agent", "trigger": "standing", "standing": "stopped", "why": "x"})
+        for area in AREAS + ODD_AREAS:
+            self.assertIsNotNone(self.stop(None, area), area)
 
-# ---- R7: the words of a stop ---------------------------------------------------------------------------------------
+    def test_h13_a_torn_hold_or_a_broken_line_after_it_still_stops(self):
+        for lines in (('{"by": "person", "hold": "o',), ({"by": "person", "hold": "off"}, "not json")):
+            with self.subTest(lines=lines):
+                self.journal(*lines)
+                for area in AREAS:
+                    stop = self.stop(None, area)
+                    self.assertTrue(stop and stop[1], area)
+                    self.assertIn("a hold is unknown", stop[0])
 
-class Words(Scope):
-    def test_r7_each_area_named(self):
-        for fields, area, rid, words in (({"kind": "push", "push": {}}, "merge-push", MP, "(a merge and push card)"),
-                                         ({"kind": "queue"}, "merge-push", MP, "(a merge and push card)"),
-                                         ({"worktree": "/w"}, "worktree", WT, "(a worktree card)"),
-                                         ({"kind": "worktrees"}, "worktree", WT, "(a worktree card)"),
-                                         ({"rule": "R-Bad"}, "worktree", WT, "(its kind could not be read: rule 'R-Bad')"),
-                                         ({"kind": "Push"}, "worktree", WT, "(its kind could not be read: 'Push')")):
-            with self.subTest(fields=fields):
-                self.reset()
-                self.card(cid="d-x", **fields)
-                stop = self.stop(rid, area)
-                self.assertTrue(stop[0].startswith("card d-x " + words + " was answered Other at " + ANS), stop[0])
-
-    def test_r7_ids_are_cleaned_and_cut(self):
-        cid = "d-\x1b[31m" + "x" * 200
-        self.card(cid=cid, kind="queue")
-        why = self.stop(MP, "merge-push")[0]
-        self.assertNotIn("\x1b", why)
-        self.assertLessEqual(len(why.split(" (")[0]), len("card ") + 80)
-        self.assertLessEqual(len(why), 300)
-
-    def test_r7_an_unreadable_kind_is_shown_cut_and_clean(self):
-        self.card(kind="Push\n" + "y" * 300)
-        why = self.stop(WT, "worktree")[0]
-        self.assertNotIn("\n", why)
-        self.assertLessEqual(len(why), 300)
-
-    def test_r7_a_long_task_is_cut(self):
-        task = "t-" + "9" * 200
-        self.queue(entries=[{"task": task, "added": QUEUED}])
-        self.card(task=task)
-        why = self.stop(MP, "merge-push")[0]
-        self.assertLessEqual(len(why), 300)
-        self.assertNotIn(task, why)
+    def test_h14_a_stop_line_written_for_a_card_still_stands(self):
+        self.journal({"at": AFTER, "by": "agent", "trigger": "standing", "standing": "stopped", "permission": "merge-push",
+                      "why": "card d-349 (task t-253, merged at 2026-12-19T17:14:25Z) was answered Other at "
+                             "2026-12-19T17:22:25Z"})
+        stop = self.stop(MP, "merge-push")
+        self.assertFalse(stop[1])
+        self.assertIn("card d-349", stop[0])
+        self.assertIn("Turn on in the panel", stop[0])
+        self.assertNot(WT, "worktree")
 
 
 if __name__ == "__main__":

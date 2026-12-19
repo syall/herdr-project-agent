@@ -257,12 +257,11 @@ its checks (for a stacked entry, an independence review that found it independen
 <id>`, then what the space's rules say after a push (install). High tier entries still get a card. An entry
 merges on the permission; its one-line report lists the Recorded limits (Rounds). Tell the person each
 merge, push and install in one line. A standing permission (this one, or the worktree one in Workers) stops
-on a hold; an Other answer or a note on a card in its area (a queue or push card, or a card of a task in the
-merge queue or merged and not yet pushed; a worktree card) or on a card the tools cannot classify; a failed
-check, gate or removal; a commit after the checked commit; or a refused push. The tools refuse with the
-cause: fall back to cards and say so. An Other answer said in chat about merging or pushing stops it too.
-Resuming is the person's (Turn on in the panel, `pa-push-allow standing on` or `pa-worktree-allow standing
-on`); never resume it or run the allowlist commands.
+on a hold, a failed check, gate or removal, a commit after the checked commit, or a refused push: the tools
+refuse with the cause; fall back to cards and say so. Only the person turns it off or on (Turn on in the
+panel, `pa-push-allow standing on` or `pa-worktree-allow standing on`): an Other answer or a note on any
+card, or words in chat, never stop it; if they ask you to stop it, run no standing command and tell them to
+turn it off. Never resume it or run the allowlist commands.
 
 ## Rules
 

@@ -4916,7 +4916,7 @@ def worktree_allow_migrate(data):
             continue
         changed += 1
         migrated.add(e["space"])
-        why = push.legacy_why(e["space"], b, ("all",), "worktree")
+        why = push.legacy_why(e["space"], b, ("all",))
         if why:
             e.pop("standing")
             print("space {}: off: rule {}: {}; turn it on with pa-worktree-allow standing on --space {} when you mean it".format(

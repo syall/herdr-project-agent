@@ -1060,22 +1060,29 @@ class A13Stops(Standing):
         self.assertEqual(len(self.stops_around_broken_lines()), 1)
         self.assertEqual(self.merged(), [])
 
-    def test_a13_2_an_other_answer_on_a_queue_card(self):  # t-197: on a card of the rule's area
+    def merges(self):
+        code, out, err = self.smerge()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.assertEqual(self.stops(), [])
+
+    def test_a13_2_an_other_answer_on_a_queue_card_does_not_stop_it(self):  # t-262 R1
         dump({"id": "d-8", "task": "t-Z", "kind": "queue", "status": "answered", "answer": "Other", "other": True, "note": "wait",
               "answered": pa.now(), "question": "Q?", "options": []}, os.path.join(self.dir, "decisions-archive", "d-8.json"))
-        self.refused("Other")
+        self.merges()
 
-    def test_a13_3_a_note_written_in_the_panel(self):
+    def test_a13_3_a_note_written_in_the_panel_does_not_stop_it(self):  # t-262 R1
         dump({"id": "d-8", "task": "t-Z", "kind": "queue", "status": "answered", "answer": "Yes", "note": "but slowly", "answeredBy": "person, in the panel",
               "answered": pa.now(), "question": "Q?", "options": []}, os.path.join(self.dir, "decisions", "d-8.json"))
-        self.refused("note")
+        self.merges()
 
-    def test_a13_4_cards_before_since_do_not_stop(self):
-        dump({"id": "d-8", "task": "t-Z", "kind": "queue", "status": "answered", "answer": "Other", "other": True, "note": "wait",
-              "answered": EARLY, "question": "Q?", "options": []}, os.path.join(self.dir, "decisions", "d-8.json"))
+    def test_a13_4_no_card_stops_it_before_or_after_since(self):  # t-262 R1
+        for cid, at in (("d-8", EARLY), ("d-9", pa.now())):
+            dump({"id": cid, "task": "t-A", "kind": "queue", "status": "answered", "answer": "Other", "other": True,
+                  "note": "wait", "answered": at, "question": "Q?", "options": []},
+                 os.path.join(self.dir, "decisions", cid + ".json"))
         self.turn("on", at="2000-06-01T00:00:00Z")
-        code, out, err = self.smerge()
-        self.assertEqual(self.standing_merged(), ["t-A"], out + err)
+        self.merges()
 
     def test_a13_5_resume_when_the_person_turns_it_on_again(self):
         pa_hooks.append_journal(self.dir, {"by": "agent", "trigger": "standing", "standing": "stopped", "permission": ON, "why": "x"})

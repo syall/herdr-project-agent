@@ -852,23 +852,24 @@ class RuleInForce(Standing):
         self.assertEqual(len(self.stops()), 1, "an existing stop writes no second line")
         self.assertEqual((self.stops()[0]["permission"], self.stops()[0].get("rule")), ("worktree", None))
 
-    def test_v13_11_an_other_answer_or_a_panel_note_stops_it(self):
+    def test_v13_11_an_other_answer_or_a_panel_note_does_not_stop_it(self):  # t-262 R1, H6
         dump({"id": "d-x", "worktree": "/elsewhere/t-9/proj", "status": "answered", "answer": "Other", "other": True, "note": "no",
-              "answered": pa.now(), "answeredBy": PANEL}, self.path("d-x"))  # t-197: a card of the permission's area
-        self.refused(self.standing(), "card d-x (a worktree card) was answered Other", stop=True)
-        os.unlink(self.path("d-x"))
-        self.journal_reset()
+              "answered": pa.now(), "answeredBy": PANEL}, self.path("d-x"))
         dump({"id": "d-y", "kind": "worktrees", "items": [], "status": "answered", "answer": "A", "note": "but wait",
               "answered": pa.now(), "answeredBy": PANEL}, self.path("d-y"))
-        self.refused(self.standing(), "card d-y (a worktree card) has a note written in the panel", stop=True)
+        code, out, err = self.standing()
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.isdir(self.trees["t-003"]), out)
+        self.assertEqual(self.stops(), [])
 
     def journal_reset(self):
         write(os.path.join(self.dir, "journal.jsonl"), "")
 
 
-class NoteStops(Standing):
-    """R13, R15, R7 (round 3 MF1): a panel note on a worktree card stops the rule, answered or then withdrawn or asked
-    again, so remove --card's withdrawal never lets the next standing run delete what the note said to keep."""
+class NoteHolds(Standing):
+    """R13, R15, R7; t-262 R1, R4, H7: a panel note on a worktree card holds each worktree it covers, answered or then
+    withdrawn or asked again, so remove --card's withdrawal never lets the next standing run delete what the note said
+    to keep; it never stops the permission (no stop line)."""
 
     def two_on_a_batch(self, scope, note):
         self.clean("t-003")
@@ -880,20 +881,20 @@ class NoteStops(Standing):
         self.two_on_a_batch("keep", "keep t-004")
         self.assertEqual(self.remove_card()[0], 2)
         self.assertEqual(self.dec("d-wt-batch-1")["status"], "withdrawn")
-        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) carries a note", stop=True)
-        self.check()  # asked again on a new card, carrying the note: the rule stays stopped
-        self.refused(self.standing(), "the permission stops here: stopped at", stop=True)
+        self.kept()
+        self.check()  # asked again on a new card, carrying the note: the note still holds the worktrees
+        self.kept()
 
     def test_v13_11c_delete_all_with_a_note_then_remove_card_then_standing(self):  # probe B
         self.two_on_a_batch("all", "but keep t-004")
         self.assertEqual(self.remove_card()[0], 2)
-        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) carries a note", stop=True)
+        self.kept()
 
     def test_v13_11d_standing_before_remove_card(self):  # probe C: both orders end with nothing removed
         self.two_on_a_batch("keep", "keep t-004")
-        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) has a note written in the panel", stop=True)
+        self.kept()
         self.assertEqual(self.remove_card()[0], 2)
-        self.refused(self.standing(), "the permission stops here: stopped at", stop=True)
+        self.kept()
 
     def test_v13_11e_keep_all_without_a_note(self):  # probe D (control): kept, and the rule does not stop
         self.two_on_a_batch("keep", None)
@@ -911,11 +912,11 @@ class NoteStops(Standing):
         pa.keep_previous(card, card["answer"])
         card.update(status="withdrawn", answer=None, answered=pa.now(), answeredBy="pa-worktree remove: withdrawn", note="Withdrawn")
         dump(card, self.path(cid))
-        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) carries a note", stop=True)
+        self.kept()
         write(os.path.join(self.dir, "journal.jsonl"), "")
         card.update(status="open", answer=None, note=None, answered=None, answeredBy=None)  # asked again, the note carried
         dump(card, self.path(cid))
-        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) carries a note", stop=True)
+        self.kept()
 
     def test_v13_11g_a_note_before_the_rule_changed_does_not_stop_it(self):
         self.clean("t-003")
@@ -943,12 +944,13 @@ class NoteStops(Standing):
         self.assertTrue(all(os.path.isdir(p) for p in self.trees.values()), out)
         for f in fragments:
             self.assertIn(f, out)
+        self.assertEqual(self.stops(), [], "a card never stops the permission")
         return out
 
     def test_v13_11h_keep_all_with_a_note_then_resume(self):  # review r3 probe A, after a resume
         self.two_on_a_batch("keep", "keep t-004")
         self.assertEqual(self.remove_card()[0], 2)
-        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) carries a note", stop=True)
+        self.kept()
         self.resume()
         self.kept("Removed 0 worktrees", "its card d-wt-batch-1 carries the person's note")
         self.check()  # asked again on d-wt-batch-2, the note carried; still open
@@ -958,7 +960,7 @@ class NoteStops(Standing):
     def test_v13_11i_delete_all_with_a_note_then_resume(self):  # review r3 probe B, after a resume
         self.two_on_a_batch("all", "but keep t-004")
         self.assertEqual(self.remove_card()[0], 2)
-        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) carries a note", stop=True)
+        self.kept()
         self.resume()
         self.kept("Removed 0 worktrees", "its card d-wt-batch-1 carries the person's note")
         self.check()
@@ -966,7 +968,7 @@ class NoteStops(Standing):
 
     def test_v13_11j_answered_with_a_note_then_resume(self):  # a batch card and a single card, not yet acted on
         self.two_on_a_batch("all", "but keep t-004")
-        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) has a note written in the panel", stop=True)
+        self.kept()
         self.resume()
         self.kept("Removed 0 worktrees", "its card d-wt-batch-1 carries the person's note")
 
@@ -974,7 +976,7 @@ class NoteStops(Standing):
         self.clean("t-003")
         self.check()
         self.answer("d-wt-t-003", "Delete", note="wait, keep it")
-        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) has a note written in the panel", stop=True)
+        self.kept()
         self.resume()
         self.kept("Removed 0 worktrees", "its card d-wt-t-003 carries the person's note")
 
@@ -986,7 +988,7 @@ class NoteStops(Standing):
         pa.keep_previous(card, card["answer"])
         card.update(status="withdrawn", answer=None, answered=pa.now(), answeredBy="pa-worktree remove: withdrawn", note="Withdrawn")
         dump(card, self.path(cid))
-        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) carries a note", stop=True)
+        self.kept()
         self.resume()
         self.kept("Removed 0 worktrees", "its card d-wt-t-003 carries the person's note")
         card.update(status="open", answer=None, note=None, answered=None, answeredBy=None)  # asked again, the note carried
@@ -1022,7 +1024,7 @@ class NoteStops(Standing):
     def test_v13_11o_batch_note_then_alone_on_a_single_card(self):  # review r4 P1: batch -> single
         self.two_on_a_batch("keep", "keep t-004")
         self.assertEqual(self.remove_card()[0], 2)
-        self.refused(self.standing(), "card d-wt-batch-1 (a worktree card) carries a note", stop=True)
+        self.kept()
         self.term("t98", "busy", cwd=self.trees["t-003"])  # t-003 stops being a candidate
         self.check()
         self.resume()
@@ -1045,7 +1047,7 @@ class NoteStops(Standing):
         pa.keep_previous(card, card["answer"])
         card.update(status="withdrawn", answer=None, answered=pa.now(), answeredBy="pa-worktree remove: withdrawn", note="Withdrawn")
         dump(card, self.path(cid))
-        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) carries a note", stop=True)
+        self.kept()
         self.clean("t-004")
         self.check()
         self.resume()
@@ -1061,7 +1063,7 @@ class NoteStops(Standing):
         pa.keep_previous(card, card["answer"])
         card.update(status="open", answer=None, note=None, answered=None, answeredBy=None)  # asked again, the note carried
         dump(card, self.path(cid))
-        self.refused(self.standing(), "card d-wt-t-003 (a worktree card) carries a note", stop=True)
+        self.kept()
         self.clean("t-004")
         self.check()  # the open single card is moved to d-wt-batch-1
         self.assertEqual(self.dec(cid)["status"], "withdrawn")
@@ -1198,9 +1200,8 @@ class Caller(Standing):
 
 
 class T197CallerArea(Standing):
-    """t-197 R1, V1: pa-worktree remove --standing checks the cards of the worktree area: a queue card or a plain card
-    answered Other does not stop it; a worktree card answered Other does (the merge-push callers:
-    tests/test_pa_standing_limits.py T197CallerArea)."""
+    """t-262 R1, R4: no card answered Other stops pa-worktree remove --standing; a worktree's own card holds that
+    worktree only (the merge-push callers: tests/test_pa_standing_limits.py T197CallerArea)."""
 
     def setUp(self):
         super().setUp()
@@ -1224,9 +1225,23 @@ class T197CallerArea(Standing):
         self.assertFalse(os.path.isdir(self.trees["t-003"]))
         self.assertEqual(self.stops(), [])
 
-    def test_v1_a_worktree_card_stops_the_removal(self):
+    def test_v1_a_worktree_card_does_not_stop_the_removal(self):  # t-262 R1, H6: not a candidate
         self.other("d-wt-t-009", worktree="/elsewhere/t-009/proj", task="t-009")
-        self.refused(self.standing(), "card d-wt-t-009 (a worktree card) was answered Other", stop=True)
+        code, out, err = self.standing()
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.isdir(self.trees["t-003"]))
+        self.assertEqual(self.stops(), [])
+
+    def test_h6_a_candidates_own_card_answered_other_keeps_only_it(self):  # t-262 R4
+        self.check()
+        self.answer("d-wt-t-003", "Other", note="not this one")
+        self.clean("t-004")
+        code, out, err = self.standing()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(os.path.isdir(self.trees["t-003"]), out)
+        self.assertFalse(os.path.isdir(self.trees["t-004"]), out)
+        self.assertIn("d-wt-t-003", out)
+        self.assertEqual(self.stops(), [])
 
 
 class Clean(Standing):

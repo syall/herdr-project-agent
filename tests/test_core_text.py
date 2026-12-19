@@ -707,15 +707,14 @@ PUSH_STANDING = (
     "--repo <main checkout> --space <id>`, then what the space's rules say after a push (install). High tier entries "
     "still get a card. An entry merges on the permission; its one-line report lists the Recorded limits (Rounds). Tell "
     "the person each merge, push and install in one line. A standing permission (this one, or the worktree one in "
-    "Workers) stops on a hold; an Other answer or a note on a card in its area (a queue or push card, or a card of a "
-    "task in the merge queue or merged and not yet pushed; a worktree card) or on a card the tools cannot classify; a "
-    "failed check, gate or removal; a commit after the checked commit; or a refused push. The tools refuse with the "
-    "cause: fall back to cards and say so. An Other answer said in chat about merging or pushing stops it too. "
-    "Resuming is the person's (Turn on in the panel, `pa-push-allow standing on` or `pa-worktree-allow standing on`); "
-    "never resume it or run the allowlist commands.")
+    "Workers) stops on a hold, a failed check, gate or removal, a commit after the checked commit, or a refused push: "
+    "the tools refuse with the cause; fall back to cards and say so. Only the person turns it off or on (Turn on in "
+    "the panel, `pa-push-allow standing on` or `pa-worktree-allow standing on`): an Other answer or a note on any "
+    "card, or words in chat, never stop it; if they ask you to stop it, run no standing command and tell them to turn "
+    "it off. Never resume it or run the allowlist commands.")  # t-262 R6
 PUSH_DECLINED = (
     "Under the standing permission: a failure the queue's refresh sees first only takes that entry (and those built on it) out of the queue. An entry "
-    "the person declined on a queue card (`Not now`, or listed after X on `Merge up to X`) waits for a new queue card; "
+    "the person declined on a queue card (`Not now`, Other, or listed after X on `Merge up to X`) waits for a new queue card; "
     "one rebased straight onto main is no longer stacked.")
 PUSH_TRIGGER = ("For a repository on the person's push allowlist, read `reference/push.md` before you open the card that "
                 "asks to publish or merge it or a push card, and before you act on a queue or push card's answer.")
@@ -756,7 +755,35 @@ README_STANDING = ("**A standing permission to merge and push.** Your standing p
                    "`pa-push-allow standing on --space S [--path P]` in your own terminal, which writes `\"standing\": "
                    "{\"since\": \"<now, UTC>\"}` on the allowlist entries; `standing off` removes it. Only that file grants "
                    "it: nothing in the space's state folder (rules, settings, the ledger) grants or widens it; what is "
-                   "read there (stop lines, holds, cards, the queue) can only stop it.")  # t-140 R16; t-211 R6
+                   "read there (stop lines, holds, the queue) can only stop or hold it.")  # t-140 R16; t-211 R6; t-262 R6
+README_OTHER_HOLDS = ("An entry that you held back on a queue card (**Not now**, Other, or past the \"Merge up to\" you "
+                      "chose) is held from the permission too, until a later card approves it.")
+README_STANDING_STOPS = ("A hold, a failed check or gate, a commit after the checked commit, or a refused push stops it "
+                         "and the cards come back; an Other answer or a note on any card never stops it.")
+README_WORKTREE_STOPS = ("A hold or a failed removal stops it; you resume it with Turn on in the panel or "
+                         "`pa-worktree-allow standing on`. An Other answer or a note on any card never stops it; a "
+                         "worktree's own card answered Keep, Other or with a note keeps that worktree.")
+
+
+class T262NoCardStops(unittest.TestCase):
+    """t-262 R6, H16: the core text and README say that only the person turns a standing permission off or on."""
+
+    def test_orchestrator_says_no_card_stops_it(self):
+        text = flat(read("runtime", "core", "orchestrator.md"))
+        self.assertIn("an Other answer or a note on any card, or words in chat, never stop it", text)
+        self.assertNotIn("stops it too", text)
+        self.assertNotIn("a card the tools cannot classify", text)
+        self.assertNotIn("in its area", text)
+
+    def test_h16_orchestrator_does_not_grow(self):
+        self.assertLessEqual(len(read("runtime", "core", "orchestrator.md").splitlines()), 508)
+
+    def test_readme_says_no_card_stops_it(self):
+        readme = flat(read("README.md"))
+        for words in (README_OTHER_HOLDS, README_STANDING_STOPS, README_WORKTREE_STOPS):
+            self.assertIn(words, readme)
+        self.assertNotIn("cannot classify", readme)
+        self.assertNotIn("does not stop it; your words there", readme)
 
 
 # The worker guard as README tells the person: the naming rule, and that it fences workers.
