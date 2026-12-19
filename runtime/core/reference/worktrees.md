@@ -34,15 +34,26 @@ say "keep tNN" for each one to keep first, and set `"keep": true` on its entry. 
 asked about again. While it is open, a worktree that joins or leaves the set withdraws it, and the check
 opens one card for all of them again. No card counts the files git ignores.
 
+Every Delete/Keep card recommends one option by content, and its first line says it: `Recommended: Delete.
+Nothing would be lost: <why>.` or `Recommended: Keep. Deleting would lose <what>.` (on a batch card, the option
+it recommends; each item's line ends with what it would lose). A git worktree loses its uncommitted and
+untracked files, and on a detached HEAD the commits on no branch, tag or remote; its branch stays unless merged
+and pushed. A worktree whose removal deletes its branches, and a package-less holder, also lose each branch's
+commits that are neither merged, pushed, at a merged change request's recorded reviewed tip, nor on main by
+content: a branch whose changes are already on a local or remote main branch (a squash or rebase merge, read
+with `git merge-tree`, no fetch) loses nothing. Job scratch has no git: it loses every file in it. When it cannot
+tell (no main branch, a grafts or shallow file, git too old), the card says so and recommends Keep.
+
 Kept job scratch (a done or parked task's `~/pa-scratch/<space>/<task-id>-<job>`) and each package-less holder
 (a holder of a package the task recorded, with no package left) go on the same Delete/Keep card, one item each,
 alone `d-wt-scratch-<n>` or `d-wt-shell-<n>`; the person's answer deletes it, by `pa-worktree remove --card
 <card-id>`, which checks everything again first. An empty job folder is removed by the check itself. A holder
-whose only blocker is a branch that reads as unmerged is on the card under Deleting loses something, and goes
-only while that branch is still at the commit the card shows; Delete the ones where nothing is lost never takes
-it. While the person's holders and standing permissions are on, `pa-worktree remove --standing` removes the
-clean ones; it never deletes scratch. `pa-worktree unmerged` lists the done tasks' branches that block a
-removal; once their change requests are looked up, `pa-worktree reviewed` records each one.
+whose only blocker is a branch that reads as unmerged is on the card, and goes only while that branch is still
+at the commit the card shows; Delete the ones where nothing is lost takes it only when that branch loses nothing
+(its content on main, on a remote, or a merged change request's reviewed tip). While the person's holders and
+standing permissions are on, `pa-worktree remove --standing` removes the clean ones; it never deletes scratch.
+`pa-worktree unmerged` lists the done tasks' branches that block a removal; once their change requests are
+looked up, `pa-worktree reviewed` records each one.
 
 Worktrees no task records: `pa-worktree check --open-cards` lists them on one card, `d-wt-unrecorded-<n>`,
 with the task each seems to belong to. It is answered by recording or by leaving them alone, never by

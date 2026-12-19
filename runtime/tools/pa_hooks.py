@@ -2594,8 +2594,12 @@ def worktree_facts(path, profile=None):
         # "repos" (optional): the git repositories inside it, so its card can describe each one.
         repos = [os.path.realpath(r) for r in facts.get("repos") or [] if isinstance(r, str) and os.path.isabs(r)
                  and os.path.isdir(r) and inside(r, path)]
-        return {"main": False, "branch": facts.get("branch", ""), "uncommitted": int(facts.get("uncommitted", 0)),
-                "unpushed": int(facts.get("unpushed", 0)), "removesBranches": bool(facts.get("removesBranches")),
+        try:
+            uncommitted, unpushed = int(facts.get("uncommitted", 0)), int(facts.get("unpushed", 0))
+        except (TypeError, ValueError):
+            return {"unreadable": "the profile's worktree status script gave counts it cannot read"}
+        return {"main": False, "branch": facts.get("branch", ""), "uncommitted": uncommitted,
+                "unpushed": unpushed, "removesBranches": bool(facts.get("removesBranches")),
                 "kind": facts.get("kind", "worktree"), "remove": script("remove"), "repos": repos}
     code, top, _ = git(path, "rev-parse", "--path-format=absolute", "--show-toplevel")
     code2, common, _ = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -2702,7 +2706,6 @@ CONTEXT_MAX = 2000  # characters of the card's context, a hard cap
 MD_COMMITS, MD_FILES = 200, 500  # what WORKTREE.md lists per repository
 DESCRIBE_REPOS = 20  # repositories described at all (each costs about 8 git calls)
 NO_REPOS = "this kind of worktree lists no repositories; counts only"
-SQUASH = "(a squash merge shows as not merged)"
 DESCRIBE_DEADLINE = 60  # seconds for describing a whole worktree; repositories past it are named, not described
 CONTROL = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
 
@@ -2787,9 +2790,10 @@ def cut_path(path, limit=PATH):
     return path if len(path) <= limit else "…" + path[-(limit - 1):]
 
 
-def describe_repo(path, profile=None, name=None, deadline=None):
+def describe_repo(path, profile=None, name=None, deadline=None, branches_go=False):
     """One git repository: its branch, the main branch it came from, the commits on the branch (merged
-    into the main branch? pushed?), the files they change, and what is uncommitted (spec 4.3)."""
+    into the main branch? pushed?), the files they change, and what is uncommitted (spec 4.3). branches_go: deleting
+    the worktree deletes the branch too."""
     repo = {"name": name or os.path.basename(path.rstrip(os.sep)), "path": path, "branch": None, "base": None, "fork": None,
             "commits": [], "commitsTotal": 0, "merged": 0, "pushed": 0, "files": [], "filesTotal": 0, "added": 0, "removed": 0,
             "uncommitted": [], "uncommittedTotal": 0, "error": None, "head": None, "fetched": None}
@@ -2807,6 +2811,12 @@ def describe_repo(path, profile=None, name=None, deadline=None):
         return repo
     repo["branch"] = clean(branch)
     repo["head"] = g("rev-parse", "HEAD")[1] or None
+    code, own, _ = g("symbolic-ref", "-q", "HEAD")  # the full ref: --abbrev-ref says heads/main beside a tag main
+    if repo["branch"] == "HEAD":
+        own = "HEAD"
+    elif code or not own.startswith("refs/heads/"):
+        own = None
+        fail("cannot read the full name of the branch " + repo["branch"])
     # Merged and pushed come from local refs: say when they were last fetched.
     code, common, _ = g("rev-parse", "--path-format=absolute", "--git-common-dir")
     fetch_head = os.path.join(common, "FETCH_HEAD") if not code and common else None
@@ -2820,7 +2830,8 @@ def describe_repo(path, profile=None, name=None, deadline=None):
     names += ["main", "master", "trunk"]
     for b in (profile or {}).get("mainBranches") or []:
         names += [b, "origin/" + b]
-    bases = [n for n in dict.fromkeys(names) if n != branch and g("rev-parse", "--verify", "--quiet", n + "^{commit}")[0] == 0]
+    bases = [n for n in dict.fromkeys(names) if n != branch and "refs/heads/" + n != own
+             and g("rev-parse", "--verify", "--quiet", n + "^{commit}")[0] == 0]
     repo["base"] = bases[0] if bases else None
     # Where the branch began: its creation in the reflog (still right after a fast-forward merge), else the merge-base.
     fork = None
@@ -2882,8 +2893,23 @@ def describe_repo(path, profile=None, name=None, deadline=None):
                 repo["files"].append({"path": clean(name_), "added": added, "removed": removed})
     elif not repo["error"]:
         fail("no main branch found")
+    detached = branch == "HEAD"
+    # Only a detached HEAD, or a branch deleted with the folder, can lose commits: only they are compared with main.
+    if repo["head"] and (detached or branches_go):
+        lossy = (detached or not fork or len(repo["commits"]) < repo["commitsTotal"]
+                 or any(c["merged"] is not True and not c["pushed"] for c in repo["commits"]))
+        if detached or repo["commitsTotal"] or lossy:
+            repo["steering"] = steering_why(path, lambda _p, *a: g(*a))
+        if detached:  # a detached HEAD keeps no branch: its commits on no ref go with the folder
+            code, n, _ = g(*(CONTENT_GIT + ("rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes")))
+            repo["orphans"] = int(n) if not code and n.isdigit() else None
+        if lossy:
+            known, said = (None, repo["steering"]) if repo["steering"] else main_content(
+                path, "HEAD", profile, lambda *a: g(*(CONTENT_GIT + a)), own)
+            repo["onMain"] = {"ref": said} if known else {"no": True} if known is False else {"unknown": clean(said)}
     files = status_files(path)
     if files is None:
+        repo["statusFailed"] = True
         fail("git status failed")
     else:
         repo["uncommittedTotal"] = len(files)
@@ -2912,7 +2938,7 @@ def describe_worktree(row, facts, profile):
             desc["notDescribedWhy"].setdefault(why, []).append(clean(os.path.basename(path)))
             continue
         try:
-            desc["repos"].append(describe_repo(path, profile, names[i], deadline))
+            desc["repos"].append(describe_repo(path, profile, names[i], deadline, bool(facts.get("removesBranches"))))
         except Exception as e:  # noqa: BLE001 - a description never stops the card
             desc["repos"].append(dict(name=names[i] or os.path.basename(path), path=path, branch=None, base=None, fork=None,
                                       commits=[], commitsTotal=0, merged=0, pushed=0, files=[], filesTotal=0, added=0, removed=0,
@@ -2963,38 +2989,162 @@ def repo_lines(r, named=False):
     return lines
 
 
-def branch_loss(desc, facts):
+REVIEWED = "it is the last revision of a merged change request"
+EVERY_ON_MAIN = "nothing is uncommitted and every commit is on main"
+VERDICT_LINE = 400  # characters of a card's verdict line
+
+
+def on_main_text(ref):
+    return "its changes are already on {} (a squash or rebase merge)".format(clean(short_ref(ref)))
+
+
+def repo_loss(r, tips=()):
+    """What deleting one repository whose branch goes with it would lose: ("kept", why), ("lost", n commits) or
+    ("unknown", why). Its tip at a merged change request's reviewed tip, or its changes on main by content, keep it
+    whole whatever its commits' marks say."""
+    n = r["commitsTotal"]
+    on = r.get("onMain") or {}
+    if r.get("head") and r["head"] in tips:
+        return "kept", REVIEWED
+    if r.get("steering") and n:
+        return "unknown", r["steering"]
+    if r["error"]:
+        return "unknown", r["error"]
+    if on.get("ref"):
+        return "kept", on_main_text(on["ref"])
+    if len(r["commits"]) < n or n > MD_COMMITS:
+        return "unknown", "more commits than described"
+    if any(c["merged"] is None and not c["pushed"] for c in r["commits"]):
+        return "unknown", "merged unknown"
+    lost = sum(1 for c in r["commits"] if c["merged"] is not True and not c["pushed"])
+    if lost and on.get("unknown"):
+        return "unknown", on["unknown"]
+    return ("lost", lost) if lost else ("kept", EVERY_ON_MAIN)
+
+
+def branch_loss(desc, facts, tips=()):
     """When deleting also deletes the branches (removesBranches) and the repositories were described: what the
-    branches' commits would come to (AC3.3). A commit merged into a main branch (the local one counts: it keeps
-    the commit) or on a remote is kept. {"lost": n or None (unknown), "lostIn": [names], "lines": {index: line}};
-    None when deleting keeps the branches or only counts are known."""
+    branches' commits would come to (repo_loss). {"lost": n or None (unknown), "lostIn": [names], "lines": {index:
+    line}, "states": {index: repo_loss}}; None when deleting keeps the branches or only counts are known."""
     if not facts.get("removesBranches") or not desc.get("repos"):
         return None
-    out = {"lost": 0, "lostIn": [], "lines": {}}
+    out = {"lost": 0, "lostIn": [], "lines": {}, "states": {}}
     unknown = bool(desc.get("error") or desc.get("notDescribed"))
     for i, r in enumerate(desc["repos"]):
         n = r["commitsTotal"]
-        lost = sum(1 for c in r["commits"] if c["merged"] is not True and not c["pushed"])
-        if r["error"]:
-            why = r["error"]
-        elif len(r["commits"]) < n or n > MD_COMMITS:
-            why = "more commits than described"
-        elif any(c["merged"] is None and not c["pushed"] for c in r["commits"]):
-            why = "merged unknown"
-        else:
-            why = None
-        if why:
+        state, said = out["states"][i] = repo_loss(r, tips)
+        if state == "unknown":
             unknown = True
-            out["lines"][i] = "  unknown if deleted: {}; Keep is recommended".format(why)
-        elif lost:
-            out["lost"] += lost
+            out["lines"][i] = "  unknown if deleted: {}; Keep is recommended".format(said)
+        elif state == "lost":
+            out["lost"] += said
             out["lostIn"].append(r["name"])
-            out["lines"][i] = "  LOST if deleted: {} of {} commits neither merged nor on a remote".format(lost, n)
+            out["lines"][i] = "  LOST if deleted: {} of {} commits neither merged nor on a remote".format(said, n)
         elif n:
-            out["lines"][i] = "  kept if deleted: all {} commits merged or pushed".format(n)
+            out["lines"][i] = "  kept if deleted: " + ("all {} commits merged or pushed".format(n) if said == EVERY_ON_MAIN else said)
     if unknown:
         out["lost"] = None
     return out
+
+
+def plural(n, word):
+    return "{} {}{}".format(n, word, "" if n == 1 else "s")
+
+
+def files_text(n, names):
+    """n uncommitted or untracked files, up to 3 of them named."""
+    shown = [clean(x) for x in names[:3]]
+    more = ", +{} more".format(n - len(shown)) if shown and n > len(shown) else ""
+    return "{} uncommitted or untracked file{}{}".format(n, "" if n == 1 else "s", " ({}{})".format(", ".join(shown), more) if shown else "")
+
+
+def verdict(lost, unknown, why):
+    """The one per-item verdict every deletion card's recommendation, lossless, line and grouping come from."""
+    return {"lossless": not lost and not unknown, "lost": lost, "unknown": unknown, "why": list(dict.fromkeys(why))}
+
+
+def card_verdict(desc, facts, tips=()):
+    """What deleting a worktree would lose. A plain git worktree loses its uncommitted and untracked files and, on a
+    detached HEAD, the commits on no ref; its branch stays unless merged and pushed. A profile worktree whose removal
+    deletes its branches also loses each repository's commits that are neither merged, pushed, nor on main by content
+    (repo_loss). tips: the reviewed tips of the tasks' merged change requests."""
+    lost, unknown, why = [], [], []
+    n = max(facts.get("uncommitted", 0), sum(r["uncommittedTotal"] for r in desc["repos"]))
+    if n:
+        lost.append(files_text(n, [u["path"] for r in desc["repos"] for u in r["uncommitted"]]))
+    if desc.get("error"):
+        unknown.append(desc["error"])
+    unknown += ["{}: git status failed".format(r["name"]) for r in desc["repos"] if r.get("statusFailed")]
+    if facts.get("removesBranches"):
+        loss = branch_loss(desc, facts, tips)
+        for w, names in (desc.get("notDescribedWhy") or {}).items():
+            unknown.append("{} not described ({})".format(", ".join(names), w))
+        if loss is None and facts.get("unpushed"):
+            unknown.append("{}; its status script counts {} on no remote".format(
+                desc.get("note") or "its repositories were not described", plural(facts["unpushed"], "commit")))
+        elif loss is None:
+            why.append(EVERY_ON_MAIN)
+        for i, r in enumerate(desc["repos"] if loss else []):
+            state, said = loss["states"][i]
+            if state == "lost":
+                lost.append("{} on branch {} in {} whose changes are not on main".format(plural(said, "commit"), r["branch"], r["name"]))
+            elif state == "unknown":
+                unknown.append("{}: {}".format(r["name"], said))
+            else:
+                why.append(said)
+        return verdict(lost, unknown, why)
+    for r in desc["repos"]:
+        if r["error"] or not r.get("branch"):
+            if not r.get("statusFailed"):
+                unknown.append("{}: {}".format(r["name"], r["error"] or "cannot read its branch"))
+            continue
+        if r.get("branch") != "HEAD":
+            done = len(r["commits"]) == r["commitsTotal"] and all(c["merged"] and c["pushed"] for c in r["commits"])
+            why.append(EVERY_ON_MAIN if done else "nothing is uncommitted and the branch {} stays with its commits".format(r["branch"]))
+            continue
+        on, orphans = r.get("onMain") or {}, r.get("orphans")
+        if r.get("steering"):
+            unknown.append(r["steering"])
+        elif orphans is None:
+            unknown.append("cannot count the commits on no branch (detached HEAD)")
+        elif not orphans:
+            why.append("nothing is uncommitted and HEAD's commits are all on a branch, tag or remote")
+        elif r.get("head") in tips:
+            why.append(REVIEWED)
+        elif on.get("ref"):
+            why.append(on_main_text(on["ref"]))
+        elif on.get("unknown"):
+            unknown.append(on["unknown"])
+        else:
+            lost.append("{} on no branch (detached HEAD)".format(plural(orphans, "commit")))
+    if not desc["repos"] and not facts.get("remove") and facts.get("ref") is None:
+        unknown.append("cannot read its commits (detached HEAD)")
+    return verdict(lost, unknown, why)
+
+
+def recommended(v):
+    return "Delete" if v["lossless"] else "Keep"
+
+
+def verdict_line(v):
+    """A single card's first line: the recommendation, then what deleting would lose, or why nothing would be."""
+    if v["lossless"]:
+        rest = "Nothing would be lost{}.".format(": " + "; ".join(v["why"]) if v["why"] else "")
+    elif v["unknown"]:
+        rest = "Cannot tell what would be lost: {}.{}".format("; ".join(v["unknown"]), " Deleting would also lose {}.".format(
+            "; ".join(v["lost"])) if v["lost"] else "")
+    else:
+        rest = "Deleting would lose {}.".format("; ".join(v["lost"]))
+    head = "Recommended: {}. ".format(recommended(v))
+    return head + cut(clean(rest), VERDICT_LINE - len(head))
+
+
+def verdict_tail(v):
+    """A batch item's line ends with this: what deleting it would lose, in the single line's words."""
+    if v["lossless"]:
+        return "; nothing lost"
+    tail = "; cannot tell: " + "; ".join(v["unknown"]) if v["unknown"] else ""
+    return clean(tail + ("; would lose " + "; ".join(v["lost"]) if v["lost"] else ""))
 
 
 def deleting_text(facts, loss=None):
@@ -3005,7 +3155,7 @@ def deleting_text(facts, loss=None):
     if facts.get("removesBranches") and loss is not None:
         said = ("; whether every commit is merged or pushed is unknown" if loss["lost"] is None else
                 "; {} commits ({}) are neither merged nor on a remote and would be LOST".format(loss["lost"], ", ".join(loss["lostIn"]))
-                if loss["lost"] else "; all their commits are merged or pushed")
+                if loss["lost"] else "; none of their commits would be lost")
         return "Its branches ({}) are deleted too{}{}.".format(facts.get("branch"), said, lost)
     if facts.get("removesBranches"):
         return "Its branches ({}) are deleted too{}{}.".format(
@@ -3015,14 +3165,15 @@ def deleting_text(facts, loss=None):
         facts.get("branch"), lost or "; nothing uncommitted is lost", holder)
 
 
-def card_context(desc, row, facts, extra=(), md_file="WORKTREE.md"):
-    """The card's context in the card text convention, at most CONTEXT_MAX characters (spec 4.5): what the task is
-    and whether anything is lost, the worktree as items, what deleting does. extra: items after the folder (the job,
-    rule (b)); md_file: the evidence file with the full lists (files, fork commits, workers)."""
-    loss, dirty = card_loss(desc, facts)
+def card_context(desc, row, facts, extra=(), md_file="WORKTREE.md", tips=()):
+    """The card's context in the card text convention, at most CONTEXT_MAX characters (spec 4.5): the recommendation
+    and what deleting would lose (verdict_line), what the task is, the worktree as items, what deleting does. extra:
+    items after the folder (the job, rule (b)); md_file: the evidence file with the full lists (files, fork commits,
+    workers); tips: the tasks' reviewed tips."""
+    loss = branch_loss(desc, facts, tips)
     kind = desc.get("kind") or facts.get("kind") or "git worktree"
     states = "; ".join('{} "{}" is {}'.format(t["id"], cut(t["title"], 60), t["state"]) for t in desc["tasks"])
-    lines = ["{}. {}".format(states, "Deleting loses something: see below." if dirty else "Nothing is lost if you delete it."), "",
+    lines = [verdict_line(card_verdict(desc, facts, tips)), states + ".", "",
              "- Folder: {}{}".format(row["path"], "" if kind == "git worktree" else " ({})".format(kind))]
     lines += ["- " + x for x in extra]
     if desc.get("error"):
@@ -3063,11 +3214,11 @@ def card_changes(desc):
     return {"tasks": desc["tasks"], "repos": repos, "note": desc.get("note"), "error": desc.get("error"), "truncated": truncated, "at": pa.now()}
 
 
-def worktree_md(desc, row, facts, gone, card_id, extra=()):
+def worktree_md(desc, row, facts, gone, card_id, extra=(), tips=()):
     """WORKTREE.md (WORKTREE-<job>.md for a job's card): the same sections as the card, with the larger caps
     (spec 4.6). Every piece of repository or ledger text goes through md(), so it stays inside its own line,
     code span or cell."""
-    loss = branch_loss(desc, facts)
+    loss = branch_loss(desc, facts, tips)
     out = ["# Worktree {}".format(md(row["path"], 1000)), "", "{}. Written {} with decision card {}.".format(
         md(desc.get("kind") or "git worktree"), pa.now(), card_id), "", "## Tasks", ""]
     out += ['- {} "{}" ({})'.format(md(t["id"]), md(t["title"]), md(t["state"])) for t in desc["tasks"]]
@@ -3484,14 +3635,6 @@ def describe_safely(row, facts, profile):
                 "kind": clean(facts.get("kind") or "git worktree")}
 
 
-def card_loss(desc, facts):
-    """(branch_loss, dirty): dirty when deleting loses something: uncommitted files, or (removesBranches) commits that
-    are neither merged nor on a remote, or not known to be."""
-    loss = branch_loss(desc, facts)
-    loses_commits = facts.get("removesBranches") and (loss["lost"] != 0 if loss else facts["unpushed"] > 0)
-    return loss, bool(facts["uncommitted"] > 0 or loses_commits)
-
-
 def card_snapshot(facts, desc):
     """What pa-worktree remove compares at removal: the counts, each repository's HEAD and its uncommitted files."""
     return {"uncommitted": facts["uncommitted"], "unpushed": facts["unpushed"],
@@ -3510,16 +3653,16 @@ def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=N
     facts = dict(facts, holderNote=holder_note(row, profile, os.path.basename(directory)))
     if desc is None:
         desc = describe_safely(row, facts, profile)
-    loss, dirty = card_loss(desc, facts)
+    tips = reviewed_tips(directory, row.get("counted") or row["tasks"])
+    word = recommended(card_verdict(desc, facts, tips))
     cid = cid or new_card_id(directory, task, job, main)
     md_file = md_for(task, cid)
     evidence = []
     try:
-        pa.write_text(os.path.join(directory, "evidence", task, md_file), worktree_md(desc, row, facts, gone, cid, extra))
+        pa.write_text(os.path.join(directory, "evidence", task, md_file), worktree_md(desc, row, facts, gone, cid, extra, tips))
         evidence = [md_file]
     except OSError:
         pass
-    squash = (" " + SQUASH if any(c["merged"] is False for r in desc["repos"] for c in r["commits"]) else "")
     titles = ", ".join('{} "{}"'.format(clean(t), cut(clean(row["titles"].get(t, "")), 60)) for t in row.get("counted") or row["tasks"])
     path = pa.card_file(directory, cid)
     carry = held_carry(worktree_holds(directory), [row]) or carried(pa.read_json(path))
@@ -3527,16 +3670,16 @@ def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=N
         "id": cid, "task": task, "worktree": row["path"], "branch": facts.get("branch") or None, "job": job, "main": main,
         "rule": rule, "tasks": row_tasks(row),
         "question": "Delete the finished worktree of {}{}?".format(titles, ", job {}".format(clean(job)) if named else ""),
-        "context": card_context(desc, row, facts, extra, md_file),
+        "context": card_context(desc, row, facts, extra, md_file, tips),
         "evidence": evidence,
         "changes": card_changes(desc),
-        "options": [{"label": "Delete", "detail": "The folder goes{}.{}".format(
-                     "; with it, everything listed above that is not saved elsewhere" if dirty else "", squash)},
+        "options": [{"label": "Delete", "detail": "The folder goes{}.".format(
+                     "; with it, everything listed above that is not saved elsewhere" if word == "Keep" else "")},
                     {"label": "Keep", "detail": "Leave the worktree. It will not be asked about again."}],
-        "recommendation": "Keep" if dirty else "Delete", "status": "open", "answer": None, "note": None,
+        "recommendation": word, "status": "open", "answer": None, "note": None,
         "snapshot": card_snapshot(facts, desc),
         "created": pa.now(), "answered": None}))
-    print("{}: opened card {} (recommends {})".format(task, cid, "Keep" if dirty else "Delete"))
+    print("{}: opened card {} (recommends {})".format(task, cid, word))
     print(pa.reference_line("worktrees.md"))
 
 
@@ -3703,38 +3846,31 @@ def worktree_item(directory, cand, profile, on_card):
     facts = dict(row["facts"], holderNote=holder_note(row, profile, os.path.basename(directory)))
     _named, extra = card_extra(row, owner, rule)
     desc = cand.get("desc") or describe_safely(row, facts, profile)
-    loss, dirty = card_loss(desc, facts)
+    tips = reviewed_tips(directory, row.get("counted") or row["tasks"])
+    v = card_verdict(desc, facts, tips)
     single = cand.get("single")
     cid = single[0] if single else cand.get("again") or new_card_id(directory, task, job, main)
-    cost = []
-    if facts["uncommitted"]:
-        cost.append("uncommitted files discarded")
-    lost = (loss["lost"] if loss else facts["unpushed"]) if facts.get("removesBranches") else 0
-    if lost != 0:
-        cost.append("{}: branches deleted, {}".format(clean(facts.get("kind") or "worktree"), "lost commits unknown" if lost is None else
-                                                       "{} commit{} LOST".format(lost, "" if lost == 1 else "s")))
     item = {"path": row["path"], "branch": facts.get("branch") or None, "task": task, "job": job, "main": main, "rule": rule,
-            "tasks": row_tasks(row), "lossless": not dirty, "snapshot": card_snapshot(facts, desc), "md": md_for(task, cid),
-            "removed": None, "skipped": None, "withdrawn": None, "cost": "; ".join(cost) or None,
+            "tasks": row_tasks(row), "lossless": v["lossless"], "verdict": v, "snapshot": card_snapshot(facts, desc),
+            "md": md_for(task, cid), "removed": None, "skipped": None, "withdrawn": None,
             "counts": {"commits": sum(r["commitsTotal"] for r in desc["repos"]), "merged": sum(r["merged"] for r in desc["repos"]),
                        "pushed": sum(r["pushed"] for r in desc["repos"]), "uncommitted": facts["uncommitted"]}}
-    return item, worktree_md(desc, row, facts, gone, on_card, extra)
+    return item, worktree_md(desc, row, facts, gone, on_card, extra, tips)
 
 
 def worktree_line(item, title=""):
-    """One worktree on a batch card, as an item: task, title, job, branch, its commits in words, what deleting costs;
+    """One worktree on a batch card, as an item: task, title, job, branch, its commits in words, what deleting loses;
     the person's earlier words on it as items under it."""
+    tail = verdict_tail(item["verdict"]) if isinstance(item.get("verdict"), dict) else ""
     if item.get("kind") in EXTRA_KINDS:
-        return cut(clean(item.get("line")), BATCH_LINE * 2)
+        return cut(clean(item.get("line")), BATCH_LINE * 2) + cut(tail, BATCH_LINE)
     c = item.get("counts") or {}
     n = c.get("commits", 0)
     named = "" if item.get("main") and item.get("job") == "main" else ", job " + cut(clean(item.get("job")), 40)
     line = '- {} "{}"{}: branch {}, {}{}'.format(
         clean(item.get("task")), cut(clean(title), 60), named, cut(clean(item.get("branch") or "?"), 60),
         "{} commit{}, ".format(n, "" if n == 1 else "s") if n else "", merged_pushed(n, c.get("merged", 0), c.get("pushed", 0)))
-    if item.get("cost"):
-        line += "; " + clean(item["cost"])
-    lines = [cut(line, BATCH_LINE)]
+    lines = [cut(line, BATCH_LINE) + cut(tail, BATCH_LINE)]
     for h in item.get("held") or []:  # the person's earlier words on this worktree, each hold on its own line
         said = ["{!r}".format(clean(h["answer"]))] if h.get("answer") is not None else []
         if h.get("note"):
@@ -3750,8 +3886,11 @@ def worktrees_card_text(items, total, titles=None):
 
     def text(shown):
         n, more = len(shown), total - len(shown)
-        lines = ["{} worktrees whose tasks are finished.".format(n)]
         kept, lossy = [i for i in shown if i["lossless"]], [i for i in shown if not i["lossless"]]
+        said = ("Nothing would be lost." if not lossy else "Each would lose what its line says." if not kept else
+                "The other would lose what its line says." if len(lossy) == 1 else
+                "The {} others would lose what their lines say.".format(len(lossy)))
+        lines = ["Recommended: {}. {}".format(batch_options(shown)[1], said), "{} worktrees whose tasks are finished.".format(n)]
         for head, group in (("Nothing is lost if you delete these ({}):", kept), ("Deleting these loses something ({}):", lossy)):
             if group:
                 lines += ["", head.format(len(group))] + [worktree_line(i, titles.get(i.get("task"), "")) for i in group]
@@ -4915,6 +5054,98 @@ def merged_and_pushed(path, profile, rev="HEAD", tips=()):
         if len(parts) == 2 and parts[1] in names and git(path, "merge-base", "--is-ancestor", rev, ref)[0] == 0:
             return True
     return False
+
+
+def steering_why(repo, run):
+    """Why the content of repo cannot be compared (a grafts or shallow file, or git cannot say where they would be), or
+    None. run: (path, *args) -> (code, out, err)."""
+    try:
+        files = repo_facts(run, repo)[1]
+    except ContentError as e:
+        return str(e)
+    for name, what in files:
+        if os.path.lexists(name):
+            return steering_refusal(repo, name, what)
+    return None
+
+
+def main_name_ok(name, g):
+    """Whether a main branch name may reach git: a branch name git accepts, never an option, a revision word or a
+    shorthand (@{-1}) that check-ref-format --branch would expand."""
+    return (isinstance(name, str) and name and not name.startswith(("-", ".", "/")) and name != "HEAD"
+            and "@{" not in name and ".." not in name and not CONTROL.search(name) and not any(c.isspace() for c in name)
+            and g("check-ref-format", "--branch", name)[0] == 0)
+
+
+def content_on_main(repo, rev, profile, own, deadline=None):
+    """Whether every change rev makes is already on a main branch, whatever its commit ids (a squash or rebase merge):
+    (True, ref) when merging rev into that main ref changes nothing, (False, None) when every main ref answered and
+    none holds it, (None, why) when it cannot tell. The main refs are refs/heads/<name> and refs/remotes/<r>/<name> for
+    each main name, read locally (no fetch), leaving out own: the full ref of the branch being judged, or "HEAD" when
+    rev is on no branch; any other own cannot tell, so a branch named main is never its own main. A remote branch it
+    tracks still counts: what is there is on a remote. merge-tree --write-tree writes unreferenced objects only: no
+    ref, index or file changes."""
+    def run(path, *args):
+        left = GIT_TIMEOUT if deadline is None else min(GIT_TIMEOUT, max(0.2, deadline - time.time()))
+        return git(path, *args, timeout=left)
+    why = steering_why(repo, run)
+    if why:
+        return None, why
+    return main_content(repo, rev, profile, lambda *a: run(repo, *(CONTENT_GIT + a)), own)
+
+
+def main_content(repo, rev, profile, g, own):
+    """content_on_main once the steering files were checked; g: (*args) -> (code, out, err) in repo."""
+    if own != "HEAD" and not (isinstance(own, str) and own.startswith("refs/heads/") and own != "refs/heads/"):
+        return None, "cannot tell which branch is being judged"
+    if not isinstance(rev, str) or not rev or rev.startswith("-"):
+        return None, "no commit to compare"
+    code, tip, _ = g("rev-parse", "--verify", "-q", rev + "^{commit}")
+    if code or not tip:
+        return None, "cannot read the commit {}".format(clean(rev))
+    names = []
+    code, target, _ = g("symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if not code and target.startswith("origin/"):
+        names.append(target[len("origin/"):])
+    names += ["main", "master", "trunk"]
+    for b in (profile or {}).get("mainBranches") or []:
+        if isinstance(b, str):
+            names.append(b[len("origin/"):] if b.startswith("origin/") else b)
+    names = [n for n in dict.fromkeys(names) if main_name_ok(n, g)]
+    code, out, err = g("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes")
+    if code:
+        return None, "cannot list the refs ({})".format(clean(err)[-200:] or "no answer")
+    have = {}  # {ref: object id}
+    for line in out.splitlines():
+        sha, _, ref = line.partition(" ")
+        have[ref] = sha
+    have.pop(own, None)
+    refs = []
+    for n in names:
+        refs += ["refs/heads/" + n] if "refs/heads/" + n in have else []
+        refs += sorted(r for r in have if r.startswith("refs/remotes/") and r[len("refs/remotes/"):].partition("/")[2] == n)
+    if not refs:
+        return None, "no main branch found"
+    failed = None
+    for ref in refs:
+        code, tree, err = g("rev-parse", "--verify", "-q", have[ref] + "^{tree}")
+        if not code and tree:
+            code, out, err = g("merge-tree", "--write-tree", have[ref], tip)
+            if code == 0 and out.split("\n", 1)[0].strip() == tree:
+                return True, ref
+            if code in (0, 1):  # another tree, or a conflict: this ref does not hold it
+                continue
+        failed = failed or "git merge-tree could not compare it with {} (exit {}: {})".format(
+            clean(short_ref(ref)), code, clean(err)[-200:] or "no message")
+    # a ref that could not answer may hold it: cannot tell
+    return (None, failed) if failed else (False, None)
+
+
+def short_ref(ref):
+    for prefix in ("refs/heads/", "refs/remotes/"):
+        if ref.startswith(prefix):
+            return ref[len(prefix):]
+    return ref
 
 
 def status_branches_why(text, repos, name, profile, tips=(), note=""):
@@ -6270,9 +6501,11 @@ def shell_why(directory, profile, h, status, tasks):
     tips, note = holder_tips(directory, profile, tasks)
     unmerged = {}
     for repo in main_repos(h, parts):
-        code, sha, _ = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + name)
-        if code or not sha:
+        code, sha, err = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + name)
+        if code == 1 and not sha:
             continue
+        if code or not sha:
+            return "cannot read its branch {} in {} ({})".format(clean(name), repo, clean(err)[-200:] or "exit {}".format(code)), {}
         code, out, _ = git(repo, "worktree", "list", "--porcelain")
         if code:
             return "cannot list the worktrees of {}".format(repo), {}
@@ -6292,7 +6525,11 @@ def holder_kind(status):
     return clean(status.get("kind")) if status and isinstance(status.get("kind"), str) and status["kind"].strip() else "holder"
 
 
-def shell_item(profile, h, task, state, status, why, unmerged, deadline):
+def shell_item(directory, profile, h, task, tids, state, status, why, unmerged, deadline):
+    """The item of a package-less holder. Deleting it deletes the branch named after it in each main checkout of its
+    workspace; that branch loses nothing when it is merged and pushed, on a remote, at a reviewed tip of the tasks'
+    merged change requests (whatever rule the removal checks follow) or on main by content (content_on_main).
+    snapshot.branches: every such branch's commit, so one that moved since the card stays at removal."""
     custom, parts = profile["worktree"], holder_glob(profile)
     own = [n for n in custom.get("own") or [] if isinstance(n, str)]
     try:
@@ -6300,36 +6537,78 @@ def shell_item(profile, h, task, state, status, why, unmerged, deadline):
     except OSError:
         names = []
     size, _sk, part = walk_size([h], deadline)
-    name = os.path.basename(h)
-    branches = []
+    name, tips = os.path.basename(h), reviewed_tips(directory, tids)
+    b = clean(name)
+    branches, shas, lost, unknown, whys = [], {}, [], [], []
     for repo in main_repos(h, parts):
-        code, sha, _ = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + name)
+        rn = clean(os.path.basename(repo))
+        code, sha, err = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + name)
+        if code == 1 and not sha:
+            branches.append("branch {}: absent ({})".format(b, rn))
+            continue
         if code or not sha:
-            said = "absent"
-        elif repo in unmerged:
-            said = "{} commits only here".format("?" if unmerged[repo]["ahead"] is None else unmerged[repo]["ahead"])
+            branches.append("branch {}: cannot tell ({})".format(b, rn))
+            unknown.append("{}: cannot read the branch {} ({})".format(rn, b, clean(err)[-200:] or "exit {}".format(code)))
+            continue
+        shas[repo] = sha
+        ahead = unmerged[repo]["ahead"] if repo in unmerged else 0
+        if sha in tips:
+            said, w = "the last revision of a merged change request", REVIEWED
+        elif repo not in unmerged:
+            said, w = "merged and pushed", EVERY_ON_MAIN
+        elif ahead == 0:
+            said, w = "on a remote", "its branch {} is on a remote".format(b)
         else:
-            said = "merged and pushed"
-        branches.append("branch {}: {} ({})".format(clean(name), said, clean(os.path.basename(repo))))
+            known, ref = content_on_main(repo, sha, profile, "refs/heads/" + name)
+            if known:
+                said, w = "its changes are on " + clean(short_ref(ref)), on_main_text(ref)
+            elif known is None or ahead is None:
+                said, w = "cannot tell", None
+                unknown.append("{}: {}".format(rn, ref if known is None else "cannot count its commits"))
+            else:
+                said, w = "{} only here".format(plural(ahead, "commit")), None
+                lost.append("{} on branch {} in {} whose changes are not on main".format(plural(ahead, "commit"), b, rn))
+        whys += [w] if w else []
+        branches.append("branch {}: {} ({})".format(b, said, rn))
+    v = verdict(lost, unknown, whys or ["nothing is in it but the tool's own files, and no branch {}".format(b)])
     line = "- {} package-less {} {} ({}{}): {}{}; task {}".format(
         clean(task), holder_kind(status), h, size_text(size), ", partial" if part else "",
         "other names: " + ", ".join(clean(n) for n in names) + "; " if names else "",
         "; ".join(branches) or "no main checkout found", state_word(state))
-    if unmerged:
+    if unmerged and not v["lossless"]:
         line += "; " + why
     return {"kind": "holder", "path": h, "branch": None, "task": task, "job": "shell", "main": False, "rule": "a",
-            "tasks": [task], "lossless": not unmerged, "md": None, "removed": None, "skipped": None, "withdrawn": None,
-            "cost": None, "line": line, "snapshot": {"branches": {r: u["sha"] for r, u in unmerged.items()}},
+            "tasks": [task], "lossless": v["lossless"], "verdict": v, "md": None, "removed": None, "skipped": None,
+            "withdrawn": None, "line": line, "snapshot": {"branches": shas},
             "holderKind": holder_kind(status)}
 
 
+def file_count(path, deadline):
+    """(files, partial) under path, a symlink and an empty folder each counted as one, never followed. Stops at
+    deadline (time.monotonic): partial."""
+    n = 0
+    for root, dirs, files in os.walk(path):
+        if time.monotonic() > deadline:
+            return n, True
+        links = [d for d in dirs if os.path.islink(os.path.join(root, d))]
+        n += len(files) + len(links) + (1 if root != path and not dirs and not files else 0)
+    return n, False
+
+
 def scratch_item(path, task, state, deadline):
+    """The item of a job scratch folder: it has no git, so deleting it loses every file in it."""
     size, _sk, part = walk_size([path], deadline)
-    line = "- {} job scratch {} ({}{}): scratch (no git): deleting loses all of it; task {}".format(
-        clean(task), path, size_text(size), ", partial" if part else "", state_word(state))
+    n, part2 = file_count(path, deadline)
+    try:
+        top = sorted(os.listdir(path))[:3]
+    except OSError:
+        top = []
+    v = verdict(["every file in it: {}, {}{} ({})".format(plural(n, "file"), size_text(size), ", partial" if part or part2 else "",
+                                                          ", ".join(clean(x) for x in top))], [], [])
+    line = "- {} job scratch {} (no git); task {}".format(clean(task), clean(path), state_word(state))
     return {"kind": "scratch", "path": path, "branch": None, "task": task, "job": os.path.basename(path)[len(task) + 1:],
-            "main": False, "rule": "a", "tasks": [task], "lossless": False, "md": None, "removed": None, "skipped": None,
-            "withdrawn": None, "cost": None, "line": line, "snapshot": {}}
+            "main": False, "rule": "a", "tasks": [task], "lossless": False, "verdict": v, "md": None, "removed": None,
+            "skipped": None, "withdrawn": None, "line": line, "snapshot": {}}
 
 
 def extra_views(directory, listing):
@@ -6405,8 +6684,8 @@ def extra_candidates(directory, agent, profile, space, open_cards, listing):
             leaving[h] = "left to pa-worktree remove --standing"
             continue
         state = (tasks.get(task) or {}).get("state")
-        items.append((h, task, lambda h=h, task=task, state=state, status=status, why=why, unmerged=unmerged:
-                      shell_item(profile, h, task, state, status, why, unmerged, deadline)))
+        items.append((h, task, lambda h=h, task=task, tids=tids, state=state, status=status, why=why, unmerged=unmerged:
+                      shell_item(directory, profile, h, task, tids, state, status, why, unmerged, deadline)))
     if emptied:
         print("removed {} empty job folder{}".format(emptied, "" if emptied == 1 else "s"))
     cands, asked = [], set()
@@ -6463,8 +6742,7 @@ def open_extra_card(directory, cand, listing=None):
     if listing is not None:
         listing.add(cid)
     what = "job scratch" if kind == "scratch" else "package-less " + item.get("holderKind", "holder")
-    context = "\n".join([("Nothing is lost if you delete it:" if item["lossless"] else "Deleting loses something:"),
-                         item["line"], "", extra_footer([item])])
+    context = "\n".join([verdict_line(item["verdict"]), worktree_line(item), "", extra_footer([item])])
     pa.write_card(directory, pa.card_file(directory, cid), {
         "id": cid, "kind": kind, "task": task, "worktree": item["path"], "branch": None, "job": item["job"], "main": False,
         "question": "Delete the {} {} of {} \"{}\"?".format(what, item["path"], clean(task),
@@ -6472,9 +6750,9 @@ def open_extra_card(directory, cand, listing=None):
         "context": context, "evidence": [],
         "options": [{"label": "Delete", "detail": "The folder goes{}.".format("" if item["lossless"] else "; with it, everything listed above")},
                     {"label": "Keep", "detail": "Leave it. It will not be asked about again."}],
-        "recommendation": "Delete" if item["lossless"] else "Keep", "status": "open", "answer": None, "note": None,
+        "recommendation": recommended(item["verdict"]), "status": "open", "answer": None, "note": None,
         "snapshot": item["snapshot"], "item": item, "created": pa.now(), "answered": None})
-    print("{}: opened card {} (recommends {})".format(task, cid, "Delete" if item["lossless"] else "Keep"))
+    print("{}: opened card {} (recommends {})".format(task, cid, recommended(item["verdict"])))
     print(pa.reference_line("worktrees.md"))
 
 
@@ -6749,17 +7027,21 @@ def status_files(path):
     Ignored files are not seen."""
     try:
         # --no-optional-locks (t-131): never the index lock, never an index refresh, in a worktree someone works in
-        r = subprocess.run(["git", "--no-optional-locks", "-C", path, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"],
+        r = subprocess.run(["git", "--no-optional-locks", "-C", path, "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=GIT_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode:
         return None
-    files = []
-    for line in r.stdout.splitlines():
-        name = line[3:].split(" -> ")[-1].strip().strip('"')
-        if name and not own_file(name):
-            files.append((line[:2].strip(), name))
+    files, parts, i = [], r.stdout.split("\0"), 0
+    while i < len(parts):
+        entry, i = parts[i], i + 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC" or entry[1] in "RC":
+            i += 1  # a rename or copy: its old path follows
+        if not own_file(entry[3:]):
+            files.append((entry[:2].strip(), entry[3:]))
     return files
 
 

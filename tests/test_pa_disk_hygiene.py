@@ -67,10 +67,11 @@ class ScratchCheck(Hygiene):
         card = self.dec(cids[0])
         self.assertEqual(card["kind"], "scratch")
         self.assertEqual(os.path.realpath(card["worktree"]), os.path.realpath(path))
-        self.assertIn("scratch (no git): deleting loses all of it", card["context"])
+        self.assertIn("job scratch {} (no git)".format(os.path.realpath(path)), card["context"])
+        self.assertIn("would lose every file in it: 1 file", card["context"])
         self.assertIn(os.path.realpath(path), card["context"])
         self.assertIn("done", card["context"])
-        self.assertIn("Deleting loses something", card["context"])
+        self.assertTrue(card["context"].startswith("Recommended: Keep. Deleting would lose every file in it: "))
         self.assertTrue(os.path.isdir(path))
 
     def test_r5_2_scratch_joins_a_worktree_on_one_batch_card(self):
@@ -85,7 +86,7 @@ class ScratchCheck(Hygiene):
         item = next(i for i in items if i.get("kind") == "scratch")
         self.assertFalse(item["lossless"])
         ctx = self.dec("d-wt-batch-1")["context"]
-        self.assertGreater(ctx.index("scratch (no git)"), ctx.index("Deleting these loses something"))
+        self.assertGreater(ctx.index("job scratch"), ctx.index("Deleting these loses something"))
 
     def test_h1_another_tasks_prefix(self):
         self.add_task("t-25", "done", None, [])
@@ -426,10 +427,9 @@ class ShellFind(ShellBase):
         self.shell("t-7-x", branch="squash")
         code, out, err = self.check()
         card = self.dec(self.shell_cards()[0])
-        self.assertIn("its branch t-7-x looks unmerged (1 commits only here); the main branch may hold it as a squash merge",
-                      card["context"])
-        self.assertIn("Deleting loses something", card["context"])
-        self.assertEqual(card["recommendation"], "Keep")
+        self.assertIn("(a squash or rebase merge)", card["context"].split("\n")[0])
+        self.assertNotIn("looks unmerged", card["context"])
+        self.assertEqual(card["recommendation"], "Delete")
         self.assertEqual(card["snapshot"]["branches"], {os.path.realpath(self.main): self.tip("t-7-x")})
 
     def test_r7_5_shell_that_gets_a_package_leaves_the_card(self):
@@ -529,7 +529,7 @@ class ShellRemove(ShellBase):
 
     def test_h30_lossless_answer_keeps_unmerged_shells(self):
         clean = self.shell("t-7-x")
-        lossy = self.shell("t-8-x", branch="squash")
+        lossy = self.shell("t-8-x", branch="unmerged")
         self.check()
         self.answer("d-wt-batch-1", self.label("d-wt-batch-1", "lossless"))
         self.remove_card("d-wt-batch-1")

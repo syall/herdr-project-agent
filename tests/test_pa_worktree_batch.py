@@ -165,7 +165,8 @@ class CheckSide(Batch):
             line = [l for l in context.split("\n") if l.startswith("- {} ".format(tid))]
             self.assertEqual(len(line), 1, context)
             self.assertIn('{} "Title of {}"{}: branch {}, '.format(tid, tid, job, branch), line[0])
-        self.assertIn('- t-005 "Title of t-005", job billing: branch t-005-billing, 1 commit, all merged, not pushed yet', context.split("\n"))
+        self.assertIn('- t-005 "Title of t-005", job billing: branch t-005-billing, 1 commit, all merged, not pushed yet; nothing lost',
+                      context.split("\n"))
         item = {"task": "t-009", "job": "main", "branch": "evil\nbranch", "lossless": True, "cost": None,
                 "counts": {"commits": 0, "merged": 0, "pushed": 0, "uncommitted": 0}}
         line = pa_hooks.worktree_line(item)
@@ -182,7 +183,7 @@ class CheckSide(Batch):
         lost = lines.index("Deleting these loses something (1):")
         self.assertIn("Nothing is lost if you delete these (1):", lines)
         self.assertTrue(lines[lost + 1].startswith('- t-004 "Title of t-004": branch t-004-x, '), lines)
-        self.assertIn("; uncommitted files discarded", lines[lost + 1])
+        self.assertTrue(lines[lost + 1].endswith("; would lose 2 uncommitted or untracked files (a.txt, b.txt)"), lines)
         self.assertEqual((self.items()["t-003"]["lossless"], self.items()["t-004"]["lossless"]), (True, False))
 
     def test_v2_4_each_item_has_its_worktree_md(self):

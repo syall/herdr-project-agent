@@ -1620,11 +1620,12 @@ class Describe(Base):
         self.assertFalse(card["changes"]["truncated"])
         self.assertEqual(card["question"], 'Delete the finished worktree of t-003 "Title of t-003"?')
         lines = card["context"].split("\n")
-        self.assertEqual(lines[:4], ['t-003 "Title of t-003" is done. Deleting loses something: see below.', "",
+        self.assertEqual(lines[:5], ["Recommended: Keep. Deleting would lose 1 uncommitted or untracked file (README).",
+                                     't-003 "Title of t-003" is done.', "",
                                      "- Folder: {}".format(os.path.realpath(self.wt)), "- Branch t-003-x: 3 commits, 1 of 3 merged into main, 2 pushed"])
-        self.assertEqual(lines[4], "  - {} c3 trims a".format(c3))
-        self.assertEqual(lines[6], "  - {} c1 adds a".format(c1))
-        self.assertEqual(lines[7:10], ["- Files changed: 2 (+2)", "- Uncommitted: 1 file", "- No worker or terminal is working in it."])
+        self.assertEqual(lines[5], "  - {} c3 trims a".format(c3))
+        self.assertEqual(lines[7], "  - {} c1 adds a".format(c1))
+        self.assertEqual(lines[8:11], ["- Files changed: 2 (+2)", "- Uncommitted: 1 file", "- No worker or terminal is working in it."])
         self.assertIn("Deleting removes the folder. The branch t-003-x is deleted when every commit is merged and pushed, else kept with "
                       "its commits; the 1 uncommitted files are DISCARDED.", lines)  # t-192 R7.3
         self.assertEqual(lines[-1], "Details: WORKTREE.md")
@@ -1656,7 +1657,9 @@ class Describe(Base):
         repo = self.open_card()["changes"]["repos"][0]
         self.assertEqual([(c["sha"], c["merged"]) for c in repo["commits"]], [(c2, False), (c1, True)])
         card = load(os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
-        self.assertIn("(a squash merge shows as not merged)", card["options"][0]["detail"])
+        self.assertNotIn("squash", card["options"][0]["detail"])
+        self.assertEqual(card["context"].split("\n")[0], "Recommended: Delete. Nothing would be lost: nothing is uncommitted "
+                                                         "and the branch t-003-x stays with its commits.")
 
     def test_d4_limits(self):
         for i in range(29):
@@ -1842,7 +1845,9 @@ class Describe(Base):
         a = self.feature_repo(os.path.join(kind, "src", "A"))
         self.profile_kind(repos=[a])
         card = self.open_card(worktree=kind)
-        self.assertIn("(a squash merge shows as not merged)", card["options"][0]["detail"])
+        self.assertNotIn("squash", card["options"][0]["detail"])
+        self.assertEqual(card["context"].split("\n")[0], "Recommended: Keep. Deleting would lose 2 uncommitted or untracked "
+                                                         "files; 1 commit on branch feat in A whose changes are not on main.")
 
     def test_d15_a_total_time_bound(self):  # M6
         kind = self.profile_kind()
@@ -2468,9 +2473,10 @@ class JobCards(Base):
                          ("d-wt-t-003-billing", "t-003", "billing", False, "b", os.path.realpath(self.bill)))
         self.assertEqual(card["question"], 'Delete the finished worktree of t-003 "Title of t-003", job billing?')
         lines = card["context"].split("\n")
-        self.assertEqual(lines[0], 't-003 "Title of t-003" is in-progress. Nothing is lost if you delete it.')
-        self.assertEqual(lines[3], "- Job: billing")
-        self.assertEqual(lines[4], "- Task still in-progress; this job's commits are all merged")
+        self.assertEqual(lines[:2], ["Recommended: Delete. Nothing would be lost: nothing is uncommitted and the branch "
+                                     "t-003-billing stays with its commits.", 't-003 "Title of t-003" is in-progress.'])
+        self.assertEqual(lines[4], "- Job: billing")
+        self.assertEqual(lines[5], "- Task still in-progress; this job's commits are all merged")
         self.assertEqual(lines[-1], "Details: WORKTREE-billing.md")
         self.assertEqual((card["recommendation"], card["status"], card["evidence"]), ("Delete", "open", ["WORKTREE-billing.md"]))
         self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", "t-003", "WORKTREE-billing.md")))
@@ -3069,7 +3075,7 @@ class JobCards(Base):
         kind = self.kind_profile(["A"])
         card, _ = self.kind_card(kind)
         self.assertIn("  - kept if deleted: all 1 commits merged or pushed", card["context"].split("\n"))
-        self.assertIn("Deleting removes the folder. Its branches (A:feat, B:feat) are deleted too; all their commits are merged or pushed.",
+        self.assertIn("Deleting removes the folder. Its branches (A:feat, B:feat) are deleted too; none of their commits would be lost.",
                       card["context"].split("\n"))
         self.assertEqual(card["recommendation"], "Delete")
         # a package that cannot be read: unknown, Keep
