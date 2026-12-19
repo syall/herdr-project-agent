@@ -192,54 +192,58 @@ def scoped(api, scopes):
 
 class Look(T.Inbox):
     def agent_posts(self):
-        return [b for b in self.api.bodies() if "attachments" in b]
+        return [b for b in self.api.bodies() if (b.get("blocks") or [{}])[-1].get("block_id") == "foot"]
 
     def say(self, text, **kw):
         sl.say(SPACE, text, **kw)
         self.lst.flush_outbox()
         return self.agent_posts()[-1]
 
-    def test_r18_one_attachment_with_header_body_and_context(self):
+    def test_d1_top_level_blocks_with_header_body_and_context(self):
         b = self.say("hello **x** <!here>", task="t-12")
-        self.assertNotIn("text", b)
+        self.assertNotIn("attachments", b)
         self.assertNotIn("username", b)
-        att = b["attachments"][0]
-        emoji, color = self.lst.agent_look(SPACE, "Proj")
-        self.assertIn(color, sl.COLORS)
+        emoji = self.lst.agent_look(SPACE, "Proj")
         self.assertIn(emoji, sl.EMOJI)
-        self.assertEqual(att["color"], color)
-        self.assertEqual(att["fallback"], "[Proj] hello **x** &lt;!here&gt;")
-        head, body, foot = att["blocks"]
+        self.assertEqual(b["text"], "[Proj] hello **x** &lt;!here&gt;")
+        head, body, foot = b["blocks"]
         self.assertEqual(head["text"], {"type": "mrkdwn", "text": emoji + " *Proj*"})
+        self.assertNotIn("expand", head)
+        self.assertEqual((body["type"], body["expand"]), ("section", True))
         self.assertEqual(body["text"]["text"], "hello *x* &lt;!here&gt;")
         self.assertEqual((foot["type"], foot["elements"][0]["text"]), ("context", "box.example \u00b7 t-12"))
-        self.assertEqual(self.say("again")["attachments"][0]["blocks"][-1]["elements"][0]["text"], "box.example")
+        self.assertEqual(self.say("again")["blocks"][-1]["elements"][0]["text"], "box.example")
         self.assertEqual([c[0] for c in self.api.calls].count("auth.test"), 1)  # the scopes are read once
+        self.assertFalse(hasattr(sl, "COLORS"))
+
+    def test_d1_fallback_text_is_the_first_line_escaped(self):
+        b = self.say("line <@U123> & one\nline two")
+        self.assertEqual(b["text"], "[Proj] line &lt;@U123&gt; &amp; one")
+        self.assertEqual(T.shown(b), "[Proj] line <@U123> & one\nline two")
 
     def test_r18_same_look_on_two_listeners_and_long_text_in_sections(self):
         other = self.listener(state=dict(self.lst.state))
         self.assertEqual(other.agent_look(SPACE, "Proj"), self.lst.agent_look(SPACE, "Proj"))
         self.assertEqual(self.lst.agent_look(SPACE, "Proj"), self.lst.agent_look(SPACE, "Proj"))
         b = self.say("&" * 3800)
-        sections = [x for x in b["attachments"][0]["blocks"] if x["type"] == "section" and x.get("block_id") != "head"]
+        sections = [x for x in b["blocks"] if x["type"] == "section" and x.get("block_id") != "head"]
         self.assertGreater(len(sections), 1)
-        self.assertTrue(all(len(x["text"]["text"]) <= sl.SECTION_MAX for x in sections))
+        self.assertTrue(all(len(x["text"]["text"]) <= sl.SECTION_MAX and x["expand"] is True for x in sections))
 
-    def test_u3_the_look_file(self):
+    def test_d1_the_look_file_with_an_old_color_key(self):
         pa.write_json(sl.look_path(), {"agents": {"Proj": {"emoji": ":tada:", "color": "#123456"},
                                                   "Other": {"emoji": "<!here>", "color": "red"}},
                                        "machines": {"box": "My box", "bad": "\x1b", "long": "x" * 61}})
         self.lst.look_at = None
-        self.assertEqual(self.lst.agent_look(SPACE, "Proj"), (":tada:", "#123456"))
-        emoji, color = self.lst.agent_look(SPACE2, "Other")
-        self.assertIn(emoji, sl.EMOJI)
-        self.assertIn(color, sl.COLORS)
+        self.assertEqual(self.lst.agent_look(SPACE, "Proj"), ":tada:")
+        self.assertIn(self.lst.agent_look(SPACE2, "Other"), sl.EMOJI)
+        self.assertEqual(sl.read_look()["agents"], {"Proj": {"emoji": ":tada:"}})
         self.assertEqual([self.lst.machine_label(m) for m in ("box", "bad", "long", "mac")], ["My box", "bad", "long", "mac"])
-        self.assertEqual(self.say("hi")["attachments"][0]["color"], "#123456")
+        self.assertNotIn("color", json.dumps(self.say("hi")))
         with open(sl.look_path(), "w") as f:
             f.write("not json")
         self.lst.look_at = None
-        self.assertIn(self.lst.agent_look(SPACE, "Proj")[0], sl.EMOJI)
+        self.assertIn(self.lst.agent_look(SPACE, "Proj"), sl.EMOJI)
         os.unlink(sl.look_path())
 
     def profile(self, body, name="tl"):
@@ -267,7 +271,7 @@ class Look(T.Inbox):
             self.look_file(None)
             self.assertEqual(sl.read_look(), {"agents": {}, "machines": {"desktop": "Work box", "mac": "Mac"}})
             self.look_file({"agents": {"Proj": {"emoji": ":tada:", "color": "#123456"}}})
-            self.assertEqual(sl.read_look(), {"agents": {"Proj": {"emoji": ":tada:", "color": "#123456"}},
+            self.assertEqual(sl.read_look(), {"agents": {"Proj": {"emoji": ":tada:"}},
                                               "machines": {"desktop": "Work box", "mac": "Mac"}})
             for raw in ([1, 2], "\"machines\"", "not json", 3, None):
                 with self.subTest(look=raw):
@@ -329,27 +333,27 @@ class Look(T.Inbox):
         make = T.make_space
         make(name="a*b_<c>&d")
         b = self.say("hi")
-        head = b["attachments"][0]["blocks"][0]["text"]
+        head = b["blocks"][0]["text"]
         self.assertEqual((head["type"], head["text"].split(" ", 1)[1]), ("plain_text", "a*b_<c>&d"))
         self.assertIn(head["text"].split(" ", 1)[0], sl.EMOJI)
+        self.assertEqual(b["text"], "[a*b_&lt;c&gt;&amp;d] hi")
         make(name="x<y>&z")
-        head = self.say("hi")["attachments"][0]["blocks"][0]["text"]
+        head = self.say("hi")["blocks"][0]["text"]
         self.assertEqual(head["text"].split(" ", 1)[1], "*x&lt;y&gt;&amp;z*")
 
     def test_r20_granted_scope_names_the_sender(self):
         self.lst.api = scoped(self.api, "im:history,chat:write,chat:write.customize")
         b = self.say("hi")
-        emoji = self.lst.agent_look(SPACE, "Proj")[0]
+        emoji = self.lst.agent_look(SPACE, "Proj")
         self.assertEqual((b["username"], b["icon_emoji"]), ("Proj", emoji))
-        blocks = b["attachments"][0]["blocks"]
-        self.assertEqual([x.get("block_id") for x in blocks], [None, "foot"])  # no header; the context stays
-        self.assertTrue(b["attachments"][0]["color"].startswith("#"))
+        self.assertEqual([x.get("block_id") for x in b["blocks"]], [None, "foot"])  # no header; the context stays
+        self.assertNotIn("attachments", b)
 
     def test_r20_no_scope_keeps_the_header_and_missing_scope_falls_back_once(self):
         self.lst.api = scoped(self.api, "im:history,chat:write")
         b = self.say("hi")
         self.assertNotIn("username", b)
-        self.assertEqual(b["attachments"][0]["blocks"][0]["block_id"], "head")
+        self.assertEqual(b["blocks"][0]["block_id"], "head")
         self.lst.customize = True  # granted, then taken away: Slack refuses the fields once
         api = self.api
 
@@ -361,7 +365,7 @@ class Look(T.Inbox):
         self.lst.api = refuse
         before = len(self.api.calls)
         b = self.say("again")
-        self.assertEqual(b["attachments"][0]["blocks"][0]["block_id"], "head")
+        self.assertEqual(b["blocks"][0]["block_id"], "head")
         self.assertEqual(len(self.api.calls) - before, 2)
         before = len(self.api.calls)
         self.say("third")
@@ -583,7 +587,8 @@ class HomeView(HomeBase):
 
 
 class ShowInDmLink(HomeBase):
-    URL = "https://slack.com/app_redirect?channel={}&team={}".format(DM, TEAM)
+    URL = "slack://channel?team={}&id={}".format(TEAM, DM)
+    WEB = "https://slack.com/app_redirect?channel={}&team={}".format(DM, TEAM)
 
     def setUp(self):
         super().setUp()
@@ -605,6 +610,47 @@ class ShowInDmLink(HomeBase):
         v, vp = self.value(), self.value("d-p")
         self.assertEqual([x for x in b if x[1] == v], [("home-opt-0", v), ("home-opt-1", v), ("home-other", v), ("home-show", v)])
         self.assertEqual([x for x in b if x[1] == vp], [("home-show", vp)])  # a push card: Show in DM only
+
+    def test_r8_the_link_is_the_apps_own_deep_link_and_the_web_one_stays(self):
+        self.assertEqual(sl.dm_link(DM, TEAM), self.URL)
+        self.assertEqual(sl.dm_link(DM, TEAM, native=False), self.WEB)
+        self.assertTrue(self.URL.startswith("slack://channel?"))
+        self.assertIsNone(sl.dm_link("D123&id=D9", TEAM))
+        self.assertIsNone(sl.dm_link(DM, "T123&id=D9"))
+
+    def publishes(self, before):
+        return [c[2]["view"] for c in self.api.calls[before:] if c[0] == "views.publish"]
+
+    def test_r8_a_refused_deep_link_falls_back_to_the_web_link_at_once(self):
+        api, refused = self.api, []
+
+        def call(method, token, body=None, timeout=None):
+            if method == "views.publish" and "slack://" in json.dumps(body):
+                api.calls.append((method, token, body))
+                refused.append(1)
+                return {"ok": False, "error": "invalid_blocks"}
+            return api(method, token, body, timeout)
+        self.lst.api = call
+        before = len(self.api.calls)
+        self.lst.home_due(force=True)
+        views = self.publishes(before)
+        self.assertEqual(len(views), 2)
+        shows = [e for e in self.elements(views[1]["blocks"]) if e["action_id"] == "home-show"]
+        self.assertTrue(shows and all(e["url"] == self.WEB for e in shows))
+        self.assertFalse(self.lst.home_native)
+        self.assertEqual(self.lst.home_sent, T.json.dumps(views[1], sort_keys=True))
+        self.lst.home_due(force=True)
+        self.assertEqual(len(refused), 1)  # the web link from then on
+
+    def test_r8_other_publish_errors_keep_the_deep_link(self):
+        for code in ("internal_error", "not_authed", "ratelimited_x"):
+            with self.subTest(code=code):
+                self.api.replies = [{"ok": False, "error": code}]
+                self.lst.home_failed_at = None
+                before = len(self.api.calls)
+                self.lst.home_due(force=True)
+                self.assertEqual(len(self.publishes(before)), 1)
+                self.assertTrue(self.lst.home_native)
 
     def test_d3_dm_and_team_patterns_are_spelled_once(self):
         with open(sl.__file__, encoding="utf-8") as f:
@@ -738,6 +784,14 @@ class HomeButtons(HomeBase):
         self.assertEqual(len(self.hc.sends()), before + 1)
         self.assertIn("(reply in thread {}".format(ts), self.hc.sends()[-1][3])
         self.assertEqual(self.submit(token, "again", "pa-message"), [])  # used once
+
+    def test_d6_message_box_sent_is_a_reaction_on_its_root(self):
+        self.lst.api = scoped(self.api, "chat:write,reactions:write")
+        token = self.opened_box("home-msg", "-:Proj")["private_metadata"]
+        self.assertEqual(self.submit(token, "hello", "pa-message"), ["Proj: hello"])
+        ts = [t for t, r in self.lst.state["threads"].items() if r["text"] == "hello" and r["space"] == SPACE][0]
+        adds = [b for m, _t, b in self.api.calls if m == "reactions.add"]
+        self.assertEqual(adds, [{"channel": DM, "timestamp": ts, "name": "outbox_tray"}])
 
     def test_r9_socket_box_open_failure_is_told(self):
         self.api.errors[("views.open", None)] = "expired_trigger_id"
@@ -1203,7 +1257,7 @@ class AgentThreads(T.Inbox):
         self.lst.flush_outbox()
         sl.say(SPACE, "second")
         self.lst.flush_outbox()
-        posts = [b for b in self.api.bodies() if "attachments" in b]
+        posts = [b for b in self.api.bodies() if (b.get("blocks") or [{}])[-1].get("block_id") == "foot"]
         self.assertEqual(len(posts), 2)
         self.assertTrue(all("thread_ts" not in b for b in posts))
         older = [t for t, r in self.lst.state["threads"].items() if r["text"] == "first"][0]

@@ -10,6 +10,7 @@ import socket
 import ssl
 import struct
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -87,6 +88,91 @@ def call_api(method, token, body=None, timeout=30):
     if isinstance(scopes, str):
         reply["_scopes"] = scopes  # the token's granted scopes, as Slack's header names them
     return reply
+
+
+# ---- a file the person sent (files:read): only from Slack's file host, the token only in the header ------------
+
+FILE_HOST = "files.slack.com"
+URL_CHARS = re.compile(r"[\x21-\x7e]+")  # printable ASCII: no space, control or look-alike character
+
+
+def file_url_ok(url):
+    """True only for https://files.slack.com/... (any case of the host, port none or 443, no user part)."""
+    if not isinstance(url, str) or not URL_CHARS.fullmatch(url) or "\\" in url:
+        return False
+    try:
+        u = urllib.parse.urlsplit(url)
+        port = u.port
+    except ValueError:
+        return False
+    return u.scheme == "https" and u.hostname == FILE_HOST and u.username is None and u.password is None \
+        and port in (None, 443) and "@" not in u.netloc
+
+
+def _open_file(req, timeout):
+    try:
+        return https_opener().open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:  # a 3xx (never followed) or an error status: its status is read
+        return e
+
+
+FILE_OPENER = _open_file  # (request, timeout) -> a response (status or code, headers, read1, close); the tests' seam
+
+
+def _read_timeout(r, seconds):
+    """The next read of an http.client response blocks at most seconds: its socket's own timeout, which each read
+    otherwise waits in full, so a drip would outlast the deadline. A response without that socket is left as it is."""
+    sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
+    if hasattr(sock, "settimeout"):
+        sock.settimeout(seconds)
+
+
+def get_file(url, token, limit, timeout, mimetype, mono=time.monotonic):
+    """(bytes, None) of one file, or (None, error code): a GET with the token in the Authorization header, no
+    redirect followed, at most limit bytes, all of it within timeout seconds (mono's clock). An HTML page for a file
+    that is not HTML is not_file (Slack's sign-in page)."""
+    if not file_url_ok(url):
+        return None, "bad_url"
+    req = urllib.request.Request(url, method="GET", headers={"Authorization": "Bearer " + token})
+    deadline = mono() + timeout
+    try:
+        r = FILE_OPENER(req, timeout)
+    except (socket.timeout, TimeoutError):
+        return None, "timeout"
+    except Exception:  # noqa: BLE001 - OSError, http.client's errors: no file
+        return None, "network"
+    try:
+        status = getattr(r, "status", None) or getattr(r, "code", None)
+        if not isinstance(status, int) or 300 <= status < 400:
+            return None, "redirect" if isinstance(status, int) else "bad_response"
+        if status != 200:
+            return None, "http_{}".format(status)
+        kind = str((r.headers or {}).get("Content-Type") or "").split(";")[0].strip().lower()
+        if kind == "text/html" and mimetype != "text/html":
+            return None, "not_file"
+        chunks, n = [], 0
+        while True:
+            left = deadline - mono()
+            if left <= 0:
+                return None, "timeout"
+            _read_timeout(r, left)
+            got = r.read1(65536)
+            if not got:
+                break
+            n += len(got)
+            if n > limit:
+                return None, "too_large"
+            chunks.append(got)
+        return b"".join(chunks), None
+    except (socket.timeout, TimeoutError):
+        return None, "timeout"
+    except Exception:  # noqa: BLE001
+        return None, "network"
+    finally:
+        try:
+            r.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ---- the WebSocket client (RFC 6455, client side) ----------------------------------------------------------------

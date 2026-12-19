@@ -440,7 +440,8 @@ Set it up once (you click; nothing here is done by an agent):
    features:
      app_home: {home_tab_enabled: true, messages_tab_enabled: true, messages_tab_read_only_enabled: false}
      bot_user: {display_name: "herdr-me", always_online: false}
-   oauth_config: {scopes: {bot: [im:history, groups:history, chat:write, chat:write.customize]}}
+   oauth_config: {scopes: {bot: [im:history, groups:history, chat:write, chat:write.customize, reactions:write,
+                                 files:read]}}
    settings:
      event_subscriptions: {bot_events: [message.im, message.groups, app_home_opened]}
      interactivity: {is_enabled: true}
@@ -448,13 +449,25 @@ Set it up once (you click; nothing here is done by an agent):
      socket_mode_enabled: true
      token_rotation_enabled: false
    ```
-   Four bot scopes only (`im:history`, `groups:history` for the private channels it is invited to, `chat:write`,
-   and `chat:write.customize` so each agent's message shows the agent's own name and emoji as its sender): it never
-   opens a DM, lists, joins or looks up a channel, or looks a user up. Interactivity comes over the same Socket Mode
-   connection, so there is no Request URL. The Home tab and its `app_home_opened` event need no scope of their own.
-   `chat:write.customize` is optional: without it each agent message carries a header line with the agent's name
-   instead (the listener reads which scopes the token has from Slack's replies). Adding it later is a scope change:
-   reinstall the app, which gives a new bot token (`pa-slack-live setup` again).
+   Six bot scopes only (`im:history`, `groups:history` for the private channels it is invited to, `chat:write`;
+   then three optional ones): it never opens a DM, lists, joins or looks up a channel, or looks a user up.
+   Interactivity comes over the same Socket Mode connection, so there is no Request URL. The Home tab and its
+   `app_home_opened` event need no scope of their own. The optional scopes, each with its fallback (the listener
+   reads which scopes the token has from Slack's replies):
+   - `chat:write.customize`: each agent's message and card in the DM shows the agent's own name and emoji as its
+     sender; without it a header line names the agent.
+   - `reactions:write`: `Sent to <agent>.` becomes a 📤 (`outbox_tray`) reaction on your message, with no extra
+     message; without it the listener posts `Sent to <agent>.` as before.
+   - `files:read`: a file you send reaches the agent as a file (below); without it a message with files is answered
+     `Files are not relayed: the app does not have files:read yet (README).` and nothing is sent.
+
+   Both are narrow: `reactions:write` adds emoji reactions only, and `files:read` reads only the files shared in
+   conversations the app is in (its DM with you and the private channels you invite it to). Where your workspace
+   rates app scopes, look up its rating of each before you add them.
+
+   Adding scopes later is one scope change and one reinstall of the app (where your workspace reviews apps, one
+   re-request covers all the scopes added together); the reinstall gives a new bot token: run `pa-slack-live setup`
+   again, or give your queue program the new token (queue transport), then restart the listener.
 3. **Settings → Socket Mode**: on; an app-level token with scope `connections:write` (`xapp-…`).
 4. **OAuth & Permissions → Install to Workspace** (`xoxb-…`).
 5. Your profile in that workspace → **⋮** → **Copy member ID** (`U…`).
@@ -489,8 +502,22 @@ success is silent, the agent answers in the channel). A reply in a message's thr
 goes to the agent that message is from (a card, its text, your own message to it; in the DM a command word is still a
 command, and a thread the listener does not know takes `<agent>: <text>`), marked `(reply in thread <ts> to: "<the
 message, cut short>")`; the agent answers in that thread with `pa-slack-say --space <id> --thread <ts>`, refused for a
-thread that is not its space's. The listener keeps the last 500 such messages (300 characters each) in its
-`state.json`; it reads no history from Slack.
+thread that is not its space's. Without `--thread`, an agent's text written within 15 minutes after the listener
+handed it your thread reply goes into that thread too, unless your newer message to it was top level (then it goes
+top level); a card or a status line never goes into a thread. The listener keeps the last 500 such messages (300
+characters each) and each space's last hand in its `state.json`; it reads no history from Slack. A message it sent
+on is acknowledged with the 📤 reaction (`reactions:write`), else `Sent to <agent>.`; a refusal is always a message
+that says why.
+
+Files: a file you send in the DM (with `<agent>: <text>`, or in a thread) or in a linked channel (`files:read`) is
+saved on the agent's machine in its space's `slack-files/` folder (mode 700; each file mode 600, named
+`<UTC time of your message>-<file id>-<its name with only letters, digits, . _ ->`) and the agent is sent its path,
+size and type after your text: `(files: <path> (<n> bytes, <type>); …)`. Any type, at most 10 files a message and
+20 MiB a file, each downloaded within 60 seconds and only from `https://files.slack.com` with the bot token; a file
+shared from outside Slack (a remote file) is refused. A file that cannot be taken is named in one reply with why;
+your text and the other files still go. The listener never opens a file; the agent reads it as data. Send only
+public or business data, and never forward a file from a conversation with other people. Files are not deleted:
+remove the folder's files when you no longer need them.
 
 Cards: every open card of every space is posted once, to its space's channel, else the DM: the question, the
 context (cut on a line end when long; the rest is in the panel), the options, the recommendation (a push card:
@@ -515,7 +542,9 @@ machine (offline machines with their last check-in, and no buttons), each runnin
 your words are posted in the DM as `<agent>: <words>` and sent to it, and a reply under that message goes to it too)
 and **Start thread** (posts `<agent>: reply here`; reply under it). Below them the open cards, newest first, with a
 button per option, Other… and **Show in DM** (push cards and cards with more than 23 options: Show in DM only).
-**Show in DM** opens the DM and posts the card there with its buttons, as the DM's newest message. A
+**Show in DM** opens the DM in the Slack app itself (its `slack://` link, on the phone and the desktop; if Slack
+refuses that link, the web link `https://slack.com/app_redirect` from then on) and posts the card there with its
+buttons, as the DM's newest message. A
 Home button is acted on by the machine that holds the agent, under the same checks as a card message's; an answer
 there closes the card's DM message too, and an answer anywhere else drops the card from Home within seconds. The
 primary machine publishes the tab, at once when you open it and whenever it changes; past 100 blocks or about 240
@@ -524,16 +553,17 @@ KB, the last ones give way to a line saying how many are not shown.
 Project Agents post with `pa-slack-say --space <id> [--copy] [--task <id>] [--status]` (text on stdin, their own
 space only). A status line (`--status`: a task started, still working, nothing new) is posted nowhere: Home shows
 the latest one on the agent's row with the time it was written (UTC), and the roster carries it to the other machine
-while it fits. Everything else is posted: in the space's channel the text alone, in the DM the agent's message: a
-colour bar, the text with its Markdown drawn as Slack's (bold, italics, lists, code, tables as code, links), and a
-grey line naming the machine and the task; with `chat:write.customize` it is sent under the agent's name and emoji,
-else under a header line naming the agent. `--copy` posts `To copy, the next message:` and then the text alone. Each
-agent's emoji and colour are picked from its space id; to choose your own, and each machine's name on the Home tab,
-write `~/.config/herdr-pa/slack-look.json` on that machine: `{"agents": {"<agent name>": {"emoji": ":rocket:",
-"color": "#2eb67d"}}, "machines": {"<machine>": "<label>"}}` (read every 30 seconds; a value that is not an emoji
-code, a `#rrggbb` colour or a label of up to 60 characters is ignored). A machine the file does not label takes the
-default profile's label, from `"slackLook": {"machines": {"<machine>": "<label>"}}` in its `profile.json`, which
-pa-sync copies to each machine it syncs to. Asked in its channel for a card again, an
+while it fits. Everything else is posted: in the space's channel the text alone, in the DM the agent's message, as
+plain blocks that are not folded (no "Show more"; only Slack's own limits on any long message apply): the text with
+its Markdown drawn as Slack's (bold, italics, lists, code, tables as code, links), and a grey line naming the machine
+and the task; with `chat:write.customize` it and the agent's cards are sent under the agent's name and emoji, else
+under a header line naming the agent. `--copy` posts `To copy, the next message:` and then the text alone. Each
+agent's emoji is picked from its space id; to choose your own, and each machine's name on the Home tab, write
+`~/.config/herdr-pa/slack-look.json` on that machine: `{"agents": {"<agent name>": {"emoji": ":rocket:"}},
+"machines": {"<machine>": "<label>"}}` (read every 30 seconds; a value that is not an emoji code or a label of up to
+60 characters is ignored, and so is any other key). A machine the file does not label takes the default profile's
+label, from `"slackLook": {"machines": {"<machine>": "<label>"}}` in its `profile.json`, which pa-sync copies to each
+machine it syncs to. Asked in its channel for a card again, an
 agent runs `pa-slack-say --space <id> --card <card-id>` (nothing on stdin, a card file of its own space only): the
 listener posts that card again, with its buttons, where the space's texts go (an answered or withdrawn card: how it
 ended). A channel that refuses the post (the app left it, it was archived) sends it to the DM with the reason; the

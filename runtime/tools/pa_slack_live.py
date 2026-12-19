@@ -58,6 +58,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 
 sys.dont_write_bytecode = True  # keep tools/ free of caches
@@ -126,15 +127,21 @@ BODY_MAX = 256 * 1024  # bytes of one queue message's body
 QUEUE_TELL_AFTER, QUEUE_TELL_EVERY = 300, 6 * 3600  # seconds the queue fails before the DM, and between DMs (monotonic)
 FOREIGN_KEPT = 100  # Other-box tokens of the other machine's cards
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", re.ASCII)  # pa-slack-say --task
-# An agent's DM look: a colour bar and an emoji by sha(space), unless the person's look file names others
-COLORS = ("#e01e5a", "#36c5f0", "#2eb67d", "#ecb22e", "#7c3aed", "#f97316", "#0ea5e9", "#14b8a6", "#db2777", "#84cc16",
-          "#6366f1", "#a16207")
+# An agent's DM look: an emoji by sha(space), unless the person's look file names another
 EMOJI = (":robot_face:", ":rocket:", ":owl:", ":fox_face:", ":octopus:", ":hammer_and_wrench:", ":seedling:",
          ":satellite:", ":compass:", ":gear:", ":zap:", ":telescope:")
 LOOK_EMOJI = re.compile(r":[a-z0-9_+'-]{1,60}:", re.ASCII)
-LOOK_COLOR = re.compile(r"#[0-9A-Fa-f]{6}", re.ASCII)
 LOOK_EVERY = 30  # seconds between reads of the look file (monotonic)
 CUSTOMIZE = "chat:write.customize"  # the scope that lets a post carry the agent's own name and emoji
+REACT = "reactions:write"  # the scope that lets "Sent to <agent>." be a reaction on the person's message
+SENT_EMOJI = "outbox_tray"
+ANSWER_WINDOW = 900  # seconds after a hand in which the agent's texts with no thread go into the thread it answers
+# Files the person sends (files:read): taken from files.info by id, downloaded only from Slack's file host
+FILE_ID = re.compile(r"F[A-Z0-9]{8,24}", re.ASCII)
+FILES_MAX, FILE_MAX, FILE_TIMEOUT = 10, 20 << 20, 60  # files per message, bytes per file, seconds per file
+FILES_TIMEOUT = 120  # seconds of downloads per message: the listener does nothing else meanwhile
+MIMETYPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9.+-]{0,63}", re.ASCII)
+NO_FILES_SCOPE = "the app does not have files:read yet (README)"
 # The Home tab: button values name the machine that acts ("-": the socket transport) and the agent's registry name
 HOME_AGENT = re.compile(r"((?:[a-z][a-z0-9-]{0,15}|-)):([A-Za-z0-9][A-Za-z0-9_.-]{0,63})", re.ASCII)
 HOME_CARD = re.compile(HOME_AGENT.pattern + r":([A-Za-z0-9][A-Za-z0-9_-]{0,79}):([0-9a-f]{12})", re.ASCII)
@@ -292,7 +299,7 @@ def linked_channels(config, dm=None):
 
 
 def look_path():
-    """The person's look file: per agent an emoji and a colour, per machine a label (outside slack-live/)."""
+    """The person's look file: per agent an emoji, per machine a label (outside slack-live/)."""
     return os.path.join(pa.ROOT, "slack-look.json")
 
 
@@ -313,19 +320,17 @@ def profile_labels():
 
 
 def read_look():
-    """{"agents": {name: {"emoji", "color"}}, "machines": {machine: label}} from the look file, each value kept only
-    when it fits (an emoji shortcode, #rrggbb, a label of 1 to 60 characters with no control character); {} parts
-    when there is no file or it is not JSON. The default profile's labels fill the machines the file does not label."""
+    """{"agents": {name: {"emoji"}}, "machines": {machine: label}} from the look file, each value kept only when it
+    fits (an emoji shortcode, a label of 1 to 60 characters with no control character); {} parts when there is no file
+    or it is not JSON. Other keys (an older file's "color") are ignored. The default profile's labels fill the machines
+    the file does not label."""
     p = look_path()
     raw = pa.read_json_safe(p) if not os.path.islink(p) and os.path.isfile(p) else None
     raw = raw if isinstance(raw, dict) else {}
     agents = {}
     for name, v in (raw.get("agents") if isinstance(raw.get("agents"), dict) else {}).items():
-        if isinstance(v, dict):
-            got = {k: v[k] for k, rx in (("emoji", LOOK_EMOJI), ("color", LOOK_COLOR))
-                   if isinstance(v.get(k), str) and rx.fullmatch(v[k])}
-            if got:
-                agents[name] = got
+        if isinstance(v, dict) and isinstance(v.get("emoji"), str) and LOOK_EMOJI.fullmatch(v["emoji"]):
+            agents[name] = {"emoji": v["emoji"]}
     return {"agents": agents, "machines": dict(profile_labels(), **look_labels(raw.get("machines")))}
 
 
@@ -369,8 +374,13 @@ def read_state():
                 threads[ts]["lent"] = True
     lines = {k: line_of(v) for k, v in s["lines"].items() if isinstance(k, str) and pa.CARD_ID.match(k) and line_of(v)} \
         if isinstance(s.get("lines"), dict) else {}
+    answers = {k: {"thread": a.get("thread"), "at": a["at"]} for k, a in s["answers"].items()
+               if isinstance(k, str) and pa.CARD_ID.match(k) and isinstance(a, dict) and is_number(a.get("at"))
+               and a["at"] >= 0 and (a.get("thread") is None or parse_ts(a.get("thread")) is not None)} \
+        if isinstance(s.get("answers"), dict) else {}
     return {"dm": dm, "highWater": high, "seen": seen, "cards": cards,
-            "threads": dict(list(threads.items())[-THREADS_KEPT:]), "home": s.get("home") is True, "lines": lines}
+            "threads": dict(list(threads.items())[-THREADS_KEPT:]), "home": s.get("home") is True, "lines": lines,
+            "answers": answers}
 
 
 def log(kind, detail=""):
@@ -816,10 +826,14 @@ def cut(text, limit):
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def dm_link(dm, team):
-    """Slack's link that opens the DM in that workspace, or None unless both ids are well formed."""
+def dm_link(dm, team, native=True):
+    """Slack's link that opens the DM in that workspace, or None unless both ids are well formed. native: the Slack
+    app's own deep link (slack://, which the phone and desktop apps open in place, not in a browser); else the web
+    redirect."""
     if not (isinstance(dm, str) and DM_ID.fullmatch(dm) and isinstance(team, str) and TEAM_ID.fullmatch(team)):
         return None
+    if native:
+        return "slack://channel?" + urllib.parse.urlencode({"team": team, "id": dm})
     return "https://slack.com/app_redirect?" + urllib.parse.urlencode({"channel": dm, "team": team})
 
 
@@ -834,6 +848,62 @@ def command_note(body):
 
 def button_text(label):
     return cut(one_line(label), 72)
+
+
+def safe_name(name):
+    """A file name from Slack as the last part of a saved file's name: NFKC, the part after the last / or \\, each run
+    of characters but letters, digits, . _ - as one _, no leading . _ -, at most 80 characters (its extension kept);
+    "file" when nothing is left."""
+    if not isinstance(name, str):
+        return "file"
+    name = re.split(r"[/\\]", unicodedata.normalize("NFKC", name))[-1]
+    name = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9._-]", "_", name, flags=re.ASCII)).lstrip("._-")
+    if len(name) > 80:
+        root, ext = os.path.splitext(name)
+        name = root[:80 - len(ext)] + ext if 1 < len(ext) <= 11 else name[:80]
+    return name or "file"
+
+
+def file_label(item, k):
+    return safe_name(item.get("name")) if isinstance(item, dict) else "item {}".format(k + 1)
+
+
+def file_labels(files):
+    """The files of an event, named as a reply names them."""
+    return ", ".join(file_label(f, k) for k, f in enumerate(files)) if isinstance(files, list) else "the files"
+
+
+def files_folder(space):
+    """(<space folder>/slack-files, None), made mode 700 when missing; (None, why) when the space folder is a link or
+    missing, or slack-files is not this user's own private folder."""
+    top = pa_phone.space_folder(space)
+    if top is None:
+        return None, "the space folder is missing or a link"
+    d = os.path.join(top, "slack-files")
+    if not os.path.lexists(d):
+        try:
+            os.mkdir(d, 0o700)
+        except OSError:
+            return None, "slack-files cannot be made"
+    why = private_refusal(d, True)
+    return (None, "slack-files: " + why) if why else (d, None)
+
+
+def save_file(d, name, data):
+    """data at d/name, mode 600: a new temp file (O_EXCL, O_NOFOLLOW) renamed over the name, so a link there is
+    replaced, never followed."""
+    final = os.path.join(d, name)
+    tmp = os.path.join(d, ".{}.{}.tmp".format(name, secrets.token_hex(6)))
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(data)
+        os.replace(tmp, final)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+    return final
 
 
 # ---- the listener ------------------------------------------------------------------------------------------------
@@ -1030,11 +1100,15 @@ class Listener:
         self.here = None  # the conversation being answered; None: the saved DM
         self.thread = None  # the thread of the message being answered (its first message's ts), else None
         self.event_ts = None  # the ts of the person's message being answered
+        self.files = None  # the files list of the person's message being answered, else None
         self.kept = False  # a thread was kept since state.json was last written
+        self.state.setdefault("answers", {})  # space -> {thread, at}: the space's last hand, the default thread of its next texts
         self.looks, self.look_at = {"agents": {}, "machines": {}}, None  # the look file, read every LOOK_EVERY s
         self.customize = None  # whether the bot token has CUSTOMIZE; None until Slack's scopes header was read
+        self.react = None  # whether it has REACT; None until then
         self.statuses, self.statuses_at = {}, None  # space -> status word, read every ROSTER_READ_EVERY s (monotonic)
         self.home_sent = self.home_failed_at = self.home_check_at = None  # the Home view last published; monotonic
+        self.home_native = True  # Show in DM links are slack:// until Slack refuses a view that holds one
         self.stop, self.events = threading.Event(), Events()
         self.intake = threading.Lock()  # the reader holds it from an ack until the envelope is queued or done
         self.status = {"pid": os.getpid(), "host": config.get("host"), "connectedSince": None, "lastEvent": None,
@@ -1066,7 +1140,8 @@ class Listener:
                     continue
                 break
         if isinstance(reply.get("_scopes"), str):
-            self.customize = CUSTOMIZE in [s.strip() for s in reply["_scopes"].split(",")]
+            scopes = [s.strip() for s in reply["_scopes"].split(",")]
+            self.customize, self.react = CUSTOMIZE in scopes, REACT in scopes
         if not reply.get("ok"):
             self.status["lastError"] = error_code(reply)
             log(method + "-failed", error_code(reply))
@@ -1108,8 +1183,35 @@ class Listener:
         return ts
 
     def save_state(self):
+        answers, now = self.state.setdefault("answers", {}), self.now()
+        for space in [s for s, a in answers.items() if now - a["at"] > ANSWER_WINDOW]:
+            del answers[space]
         write_private(path("state.json"), self.state)
         self.kept = False
+
+    def scopes(self):
+        """Reads the bot token's scopes (auth.test's header) once, when no reply has named them yet."""
+        if self.customize is None or self.react is None:
+            self.call("auth.test", {})
+            self.customize, self.react = bool(self.customize), bool(self.react)
+
+    def sender(self, space, name):
+        """The post fields that send it under the agent's name and emoji (CUSTOMIZE)."""
+        return {"username": cut(name, 79), "icon_emoji": self.agent_look(space, name)}
+
+    def ack(self, name, body):
+        """'Sent to <name>.' for the person's message being answered: a reaction on it while the token may add one
+        (the command note, when there is one, posted alone), else the message."""
+        self.scopes()
+        note = command_note(body)
+        channel = self.here or self.state.get("dm")
+        if self.react and channel and parse_ts(self.event_ts) is not None:
+            reply = self.call("reactions.add", {"channel": channel, "timestamp": self.event_ts, "name": SENT_EMOJI})
+            if reply.get("ok") or error_code(reply) == "already_reacted":
+                return self.reply(note.strip()) if note else None
+            if error_code(reply) == "missing_scope":
+                self.react = False
+        return self.reply("Sent to {}.{}".format(name, note))
 
     def save_kept(self):
         if self.kept:
@@ -1224,7 +1326,7 @@ class Listener:
         for space, name, d in self.spaces():
             agents.append({"name": name, "aliases": sorted(a for a, s in aliases.items() if s == space),
                            "channel": linked.get(space), "status": words.get(space, "unknown"),
-                           "emoji": self.agent_look(space, name)[0], "space": space})
+                           "emoji": self.agent_look(space, name), "space": space})
             if (self.state.get("lines") or {}).get(space):
                 agents[-1]["line"] = self.state["lines"][space]
             for e in pa_phone.open_cards(d):
@@ -1325,7 +1427,7 @@ class Listener:
                 note = "update this machine for buttons"
             parts.append((m, r["agents"], r["cards"], r["cardsLeft"], note, fresh, fresh and r["home"]))
         n = [0]
-        link = dm_link(self.state.get("dm"), self.config.get("team"))
+        link = dm_link(self.state.get("dm"), self.config.get("team"), self.home_native)
 
         def block_id():
             n[0] += 1
@@ -1437,6 +1539,13 @@ class Listener:
         if text == self.home_sent and not force:
             return
         reply = self.call("views.publish", {"user_id": self.config["user"], "view": view})
+        if not reply.get("ok") and self.home_native and error_code(reply) in ("invalid_blocks", "invalid_arguments") \
+                and "slack://" in text:  # the button url's scheme refused: the web link from then on
+            self.home_native = False
+            log("home-native-refused", error_code(reply))
+            view = {"type": "home", "blocks": self.home_view()}
+            text = json.dumps(view, sort_keys=True)
+            reply = self.call("views.publish", {"user_id": self.config["user"], "view": view})
         if reply.get("ok"):
             self.home_sent, self.home_failed_at = text, None
         else:
@@ -1463,7 +1572,7 @@ class Listener:
 
     def handle_item(self, item):
         """A queued envelope, or the reader thread's ("tell", conversation, text)."""
-        self.here = self.thread = None
+        self.here = self.thread = self.files = None
         if isinstance(item, tuple):
             return self.reply(item[2], item[1])
         return self.handle_envelope(item)
@@ -1501,7 +1610,7 @@ class Listener:
         else:
             return self.drop("conversation")
         by_bot = any(k in ev for k in ("bot_id", "bot_profile", "app_id", "hidden"))
-        if "subtype" in ev:
+        if "subtype" in ev and ev.get("subtype") != "file_share":  # a file_share is a plain message with files
             m = ev.get("message") if isinstance(ev.get("message"), dict) else {}
             if ev.get("subtype") == "message_changed" and here and (dm or space) and not by_bot \
                     and m.get("user") == self.config["user"] and not any(k in m for k in ("bot_id", "bot_profile", "app_id")):
@@ -1538,11 +1647,12 @@ class Listener:
         thread = ev.get("thread_ts")  # a reply in a thread names the thread's first message, not itself
         self.answering, self.here, self.event_ts = True, channel, ev["ts"]
         self.thread = thread if parse_ts(thread) is not None and thread != ev["ts"] else None
+        self.files = ev.get("files") if "files" in ev else None
         if space is None:
             self.message(ev, ts)
         else:
             self.channel_message(space, ev, ts)
-        self.answering, self.here, self.thread = False, None, None
+        self.answering, self.here, self.thread, self.files = False, None, None, None
         self.save_kept()
 
     def remember(self, event_id, ts, conversation=None):
@@ -1559,23 +1669,28 @@ class Listener:
             said = self.answers(render(ev["text"]), self.rows())
             if said is not True:
                 return self.reply(said) if said else None
-        if ev.get("files") or ev.get("attachments"):
+        if ev.get("attachments"):
             return self.reply("Files are not relayed.")
         text = render(ev["text"])
-        why = text_refusal(text)
+        why = self.message_refusal(text)
         if why:
             return self.reply("Not delivered: {}.".format(why))
         if now - ts > RELAY_AGE:
             return self.reply("Not delivered (sent {}, older than 10 min): resend it.".format(shown_time(ts, now)))
         self.dispatch(text, ts, now)
 
+    def message_refusal(self, text):
+        """text_refusal of the person's text; a blank one may come with files."""
+        why = text_refusal(text)
+        return None if why == "it is empty" and self.files is not None else why
+
     def channel_message(self, space, ev, ts):
         """A message in a linked channel: all of it to that space's agent; only a failure is answered."""
         now = self.now()
-        if ev.get("files") or ev.get("attachments"):
+        if ev.get("attachments"):
             return self.reply("Files are not relayed.")
         text = render(ev["text"])
-        why = text_refusal(text)
+        why = self.message_refusal(text)
         if why:
             return self.reply("Not delivered: {}.".format(why))
         if now - ts > RELAY_AGE:
@@ -1587,6 +1702,8 @@ class Listener:
 
     def dispatch(self, text, ts, now):
         word, words = first_word(text), text.split()
+        if word in WORDS and self.files and self.primary():
+            self.reply("Not relayed: {}: files go only with a message to an agent.".format(file_labels(self.files)))
         if word in CARD_WORDS and now - ts > CARD_AGE:
             if word == "show" and not self.primary():
                 return None  # every machine reads show; one says it is too old
@@ -1616,7 +1733,7 @@ class Listener:
             row = next((r for r in self.rows() if r["space"] == root["space"]), None)
             body = text.strip()
             why = self.hand(row, body, ts, now) if row else "Not sent: this thread's agent is not on this machine."
-            return self.reply(why or "Sent to {}.{}".format(row["name"], command_note(body)))
+            return self.reply(why) if why else self.ack(row["name"], body)
         return self.relay(text, ts, now)
 
     # -- agents and targets --
@@ -1691,17 +1808,97 @@ class Listener:
             return "Not sent: {} is {}.".format(row["name"], row["status"])
         if row["status"] == "blocked":
             return "Not sent: {} is waiting on a prompt.".format(row["name"])
+        taken, problems = [], []
+        if self.files is not None:
+            taken, problems, why = self.take_files(row["space"], self.files, ts)
+            if why:
+                return "Files are not relayed: {}.".format(why)
+            if not taken and not body:
+                return "Not sent: {}.".format("; ".join(problems) or "no text and no file")
         root, reply_to = self.thread_root(), ""
         if self.thread:
             reply_to = " (reply in thread {}{})".format(self.thread, ' to: "{}"'.format(root["text"]) if root and root["text"] else "")
-        ok, said = pa_phone.send(row["terminal"], "[Slack] (sent {}){} {}".format(shown_time(ts, now), reply_to, body))
+        words = " ".join(w for w in (body, "(files: {})".format("; ".join(taken)) if taken else "") if w)
+        at = self.now()  # before the send: the agent may answer before it returns
+        ok, said = pa_phone.send(row["terminal"], "[Slack] (sent {}){} {}".format(shown_time(ts, now), reply_to, words))
         if not ok:
             return "Not sent: {}: {}.".format(row["name"], said[:300])
+        if problems:
+            self.reply("Not relayed: {}.".format("; ".join(problems)))
+        self.state.setdefault("answers", {})[row["space"]] = {"thread": self.thread, "at": at}
+        self.kept = True
         if not self.thread:
             self.keep_thread(self.event_ts, self.here, row["space"], body)
         elif root is None:  # the agent may answer in this thread now
             self.keep_thread(self.thread, self.here, row["space"], "", lent=bool(self.others()))
         return None
+
+    def take_files(self, space, files, ts):
+        """The person's files of one message saved in the space's slack-files/: (["<path> (<n> bytes, <type>)"],
+        [why each other one was not taken], None), or ([], [], why none is) when the folder is not usable or the
+        token has no files:read. Each file object comes from files.info by its id; the event's copy is not used."""
+        if not isinstance(files, list):
+            return [], ["the files: not a list"], None
+        d, why = files_folder(space)
+        if why:
+            return [], [], why
+        taken, problems = [], []
+        budget = self.mono() + FILES_TIMEOUT
+        for k, item in enumerate(files):
+            label = file_label(item, k)
+            if k >= FILES_MAX:
+                problems.append("{}: more than {} files".format(label, FILES_MAX))
+                continue
+            fid = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(fid, str) or not FILE_ID.fullmatch(fid):
+                problems.append("{}: not a file".format(label))
+                continue
+            got = self.call("files.info", {"file": fid})
+            if not got.get("ok"):
+                if error_code(got) == "missing_scope":
+                    return [], [], NO_FILES_SCOPE
+                problems.append("{}: download failed: {}".format(label, error_code(got)))
+                continue
+            f = got.get("file")
+            if not isinstance(f, dict) or f.get("id") != fid:
+                problems.append("{}: not a file".format(label))
+                continue
+            label = safe_name(f.get("name"))
+            size = f.get("size")
+            url = f.get("url_private_download") or f.get("url_private")
+            if f.get("is_external") is True or f.get("mode") == "external" or f.get("filetype") == "remote":
+                problems.append("{}: remote file".format(label))
+            elif not isinstance(size, int) or isinstance(size, bool) or size < 0:
+                problems.append("{}: no size".format(label))
+            elif size > FILE_MAX:
+                problems.append("{}: too large ({} bytes, at most 20 MiB)".format(label, size))
+            elif not pa_slack_ws.file_url_ok(url):
+                problems.append("{}: not a Slack file address".format(label))
+            else:
+                mime = f["mimetype"] if isinstance(f.get("mimetype"), str) and MIMETYPE.fullmatch(f["mimetype"]) \
+                    else "unknown type"
+                name = "{}-{}-{}".format(time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(ts)), fid, label)
+                p = os.path.join(d, name)
+                if os.path.isfile(p) and not os.path.islink(p):  # the same message's file, saved before
+                    taken.append("{} ({} bytes, {})".format(p, os.path.getsize(p), mime))
+                    continue
+                left = budget - self.mono()
+                if left <= 0:
+                    problems.append("{}: download time used up (at most {} s per message)".format(label, FILES_TIMEOUT))
+                    continue
+                data, code = pa_slack_ws.get_file(url, self.tokens["bot"], FILE_MAX, min(FILE_TIMEOUT, left), mime,
+                                                  self.mono)
+                if code:
+                    log("file-failed", code)
+                    problems.append("{}: download failed: {}".format(label, code))
+                    continue
+                try:
+                    save_file(d, name, data)
+                except OSError as e:
+                    problems.append("{}: not saved ({})".format(label, e.strerror or "error"))
+                    continue
+                taken.append("{} ({} bytes, {})".format(p, len(data), mime))
+        return taken, problems, None
 
     def relay(self, text, ts, now):
         rows = self.rows()
@@ -1713,7 +1910,7 @@ class Listener:
         if row is None or not body:
             return self.reply("Not delivered: {}. Agents: {}.".format(why or "no text after the :", self.agent_list(rows)))
         why = self.hand(row, body, ts, now)
-        self.reply(why or "Sent to {}.{}".format(row["name"], command_note(body)))
+        return self.reply(why) if why else self.ack(row["name"], body)
 
     def tell(self, row, notice):
         row = next((r for r in self.rows() if r["space"] == row["space"]), row)
@@ -2060,7 +2257,7 @@ class Listener:
         the post. True when the state changed."""
         dm, cid = self.state.get("dm"), entry["id"]
         text, blocks, seen = self.render_card(space, name, entry, channel == dm)
-        ts = self.post(text, channel=channel, blocks=blocks, thread=False)  # a card is a thread's root, never in one
+        ts = self.card_post(space, name, text, channel, blocks)
         if ts is None:
             code = self.last_code
             if code in TRANSIENT:
@@ -2079,6 +2276,20 @@ class Listener:
             self.reply(note, dm)
         return True
 
+    def card_post(self, space, name, text, channel, blocks):
+        """A card message posted top level (a card is a thread's root, never in one); in the DM, with CUSTOMIZE, under
+        the agent's name and emoji, posted again without them on missing_scope. Its ts, or None."""
+        dm = self.state.get("dm")
+        if channel == dm:
+            self.scopes()
+        for customize in ((True, False) if channel == dm and self.customize else (False,)):
+            ts = self.post(text, channel=channel, blocks=blocks, thread=False,
+                           extra=self.sender(space, name) if customize else None)
+            if ts is not None or self.last_code != "missing_scope" or not customize:
+                return ts
+            self.customize = False
+        return ts
+
     def repost(self, space, cid, channel):
         """The card posted again in channel, with its buttons when it can be answered here. That new message becomes
         the card's only live one: the one before it is edited to say so, and a click on it finds no card. When Slack
@@ -2090,7 +2301,7 @@ class Listener:
             return self.reply("Card {} of {} cannot be shown: {}.".format(cid, name, entry["why"]), channel)
         dm, key = self.state.get("dm"), "{}/{}".format(space, cid)
         text, blocks, seen = self.render_card(space, name, entry, channel == dm)
-        ts = self.post(text, channel=channel, blocks=blocks, thread=False)  # a card is a thread's root, never in one
+        ts = self.card_post(space, name, text, channel, blocks)
         if ts is None:
             return self.reply("Card {} was not shown again ({}); its earlier message still answers it.".format(
                 cid, self.last_code), dm or channel)
@@ -2196,7 +2407,7 @@ class Listener:
         room = SECTION_MAX - len(tail)
         if len(body) > room:
             body = re.sub(r"&[a-z]*\Z", "", body[:room - 1]) + "…"  # never half an entity
-        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": body + tail}}]
+        blocks = [{"type": "section", "expand": True, "text": {"type": "mrkdwn", "text": body + tail}}]
         if not why:
             h = sha(entry["text"])[:12]
             buttons = [{"type": "button", "action_id": "opt-{}".format(i), "text": {"type": "plain_text", "text": button_text(label)},
@@ -2567,7 +2778,7 @@ class Listener:
             return self.reply("Not sent: {}.".format(self.last_code))
         self.thread, self.event_ts = None, ts
         why = self.hand(row, body, now, now)
-        self.reply(why or "Sent to {}.{}".format(row["name"], command_note(body)))
+        return self.reply(why) if why else self.ack(row["name"], body)
 
     def home_answer(self, name, cid, sha12, index, words):
         """A Home option button (index) or the Home Other box (words): answered through answer() only when the card
@@ -2665,14 +2876,17 @@ class Listener:
                 self.kept = True
                 self.discard(box, n)
                 continue
-            thread = item.get("thread") if isinstance(item, dict) else None
+            given = isinstance(item, dict) and "thread" in item  # a null thread is a bad one, not none given
+            thread = item.get("thread") if given else None
             task = item.get("task") if isinstance(item, dict) else None
             if not (isinstance(item, dict) and isinstance(item.get("text"), str) and isinstance(item.get("space"), str)
                     and not text_refusal(item["text"], SAY_MAX)
                     and (task is None or isinstance(task, str) and TASK.fullmatch(task))
-                    and (thread is None or self.thread_channel(item["space"], thread))):
+                    and (not given or self.thread_channel(item["space"], thread))):
                 self.discard(box, n, bad=True)
                 continue
+            if not given:
+                thread = self.answer_thread(item["space"], n)
             rows = rows if rows is not None else self.rows()
             posted = self.say_item(item["space"], item["text"], item.get("copy") is True, rows, thread, task)
             if posted is False:
@@ -2681,6 +2895,19 @@ class Listener:
                 break  # kept: posted again once Slack answers
             self.discard(box, n)
         self.save_kept()
+
+    def answer_thread(self, space, name):
+        """The thread of the space's last hand when the outbox file name says it was written from that hand's
+        instant to ANSWER_WINDOW after it (UTC epoch nanoseconds, compared whole) and the thread is still the space's;
+        else None."""
+        a = self.state.get("answers", {}).get(space)
+        ns = name.split("-", 1)[0]
+        if not a or not a["thread"] or not (ns.isdigit() and ns.isascii() and len(ns) <= 19):
+            return None
+        at = round(a["at"] * 1e9)
+        if not at <= int(ns) <= at + ANSWER_WINDOW * 10 ** 9:
+            return None
+        return a["thread"] if self.thread_channel(space, a["thread"]) else None
 
     def thread_channel(self, space, thread):
         """The conversation of a kept thread of the space (its channel or the DM, as they are now), else None."""
@@ -2694,37 +2921,32 @@ class Listener:
         return self.looks
 
     def agent_look(self, space, name):
-        """(emoji, colour) of an agent: the look file's for its registry name, else the defaults by sha(space)."""
+        """The emoji of an agent: the look file's for its registry name, else the default by sha(space)."""
         mine = self.look()["agents"].get(name) or {}
-        h = sha(str(space))
-        return (mine.get("emoji") or EMOJI[int(h[:8], 16) % len(EMOJI)],
-                mine.get("color") or COLORS[int(h[8:16], 16) % len(COLORS)])
+        return mine.get("emoji") or EMOJI[int(sha(str(space))[:8], 16) % len(EMOJI)]
 
     def machine_label(self, machine):
         return self.look()["machines"].get(machine) or machine
 
     def agent_post(self, space, name, text, channel, thread, task=None, note=""):
-        """An agent's message in the DM: one attachment with its colour, the body (md_to_mrkdwn, in sections) and a
-        grey `machine · task` line. With CUSTOMIZE the post carries the agent's name and emoji as its sender; without
-        it (or until Slack's scopes header says so) a header line names the agent. Its ts, or None."""
-        if self.customize is None:
-            self.call("auth.test", {})
-            self.customize = bool(self.customize)
-        emoji, color = self.agent_look(space, name)
+        """An agent's message in the DM, as top-level blocks (no attachment, which Slack folds): the body
+        (md_to_mrkdwn, in sections that always expand) and a grey `machine · task` line; its text, `[<name>] <first
+        line>`, is what notifications show. With CUSTOMIZE the post carries the agent's name and emoji as its sender;
+        without it (or until Slack's scopes header says so) a header line names the agent. Its ts, or None."""
+        self.scopes()
+        emoji = self.agent_look(space, name)
         body = md_to_mrkdwn(pa_phone.clean(text)) or escape(text.strip())
-        sections = [{"type": "section", "text": {"type": "mrkdwn", "text": p}} for p in split_sections(body + escape(note))]
+        sections = [{"type": "section", "expand": True, "text": {"type": "mrkdwn", "text": p}}
+                    for p in split_sections(body + escape(note))]
         where = (self.machine or self.config.get("host") or "?") + (" \u00b7 " + task if task else "")
         foot = {"type": "context", "block_id": "foot", "elements": [{"type": "mrkdwn", "text": escape(where)}]}
-        first = cut(one_line(text.strip().split("\n")[0]), 150)
+        first = escape("[{}] {}".format(name, cut(one_line(text.strip().split("\n")[0]), 150)))
         for customize in ((True, False) if self.customize else (False,)):
             head = [] if customize else [{"type": "section", "block_id": "head", "text": {
                 "type": "plain_text", "text": "{} {}".format(emoji, name), "emoji": True} if re.search(r"[*_~`]", name)
                 else {"type": "mrkdwn", "text": "{} *{}*".format(emoji, escape(name))}}]
-            extra = {"attachments": [{"color": color, "fallback": escape("[{}] {}".format(name, first)),
-                                      "blocks": head + sections + [foot]}]}
-            if customize:
-                extra.update(username=cut(name, 79), icon_emoji=emoji)
-            ts = self.post(None, channel=channel, thread=thread, extra=extra)
+            ts = self.post(first, channel=channel, thread=thread, raw=True, blocks=head + sections + [foot],
+                           extra=self.sender(space, name) if customize else None)
             if ts is not None or self.last_code != "missing_scope":
                 return ts
             self.customize = False
