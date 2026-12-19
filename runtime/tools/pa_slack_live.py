@@ -80,6 +80,7 @@ TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", re.ASCII)
 ALIAS = re.compile(r"[a-z][a-z0-9-]{1,31}", re.ASCII)
 DM_ID = re.compile(r"D[A-Z0-9]{2,20}", re.ASCII)
 TEAM_ID = re.compile(r"T[A-Z0-9]{2,20}", re.ASCII)
+APP_ID = re.compile(r"A[A-Z0-9]{2,20}", re.ASCII)
 CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{8,11}", re.ASCII)
 WORDS = ("help", "agents", "cards", "card", "answer", "other", "alias", "link", "unlink", "show")
 CARD_WORDS = ("card", "answer", "other", "show")
@@ -378,9 +379,12 @@ def read_state():
                if isinstance(k, str) and pa.CARD_ID.match(k) and isinstance(a, dict) and is_number(a.get("at"))
                and a["at"] >= 0 and (a.get("thread") is None or parse_ts(a.get("thread")) is not None)} \
         if isinstance(s.get("answers"), dict) else {}
-    return {"dm": dm, "highWater": high, "seen": seen, "cards": cards,
-            "threads": dict(list(threads.items())[-THREADS_KEPT:]), "home": s.get("home") is True, "lines": lines,
-            "answers": answers}
+    state = {"dm": dm, "highWater": high, "seen": seen, "cards": cards,
+             "threads": dict(list(threads.items())[-THREADS_KEPT:]), "home": s.get("home") is True, "lines": lines,
+             "answers": answers}
+    if is_app_id(s.get("app")):
+        state["app"] = s["app"]
+    return state
 
 
 def log(kind, detail=""):
@@ -826,11 +830,22 @@ def cut(text, limit):
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def dm_link(dm, team, native=True):
-    """Slack's link that opens the DM in that workspace, or None unless both ids are well formed. native: the Slack
-    app's own deep link (slack://, which the phone and desktop apps open in place, not in a browser); else the web
-    redirect."""
-    if not (isinstance(dm, str) and DM_ID.fullmatch(dm) and isinstance(team, str) and TEAM_ID.fullmatch(team)):
+def is_app_id(v):
+    return isinstance(v, str) and APP_ID.fullmatch(v) is not None
+
+
+def dm_link(dm, team, native=True, app=None):
+    """Slack's link that opens the DM in that workspace, or None unless the team and the app or DM id are well
+    formed. With the app id it opens the app's Messages tab: a link to the DM channel does nothing from the app's
+    own Home tab, which is that same conversation. native: the Slack app's own deep link (slack://, which the phone
+    and desktop apps open in place, not in a browser); else the web redirect."""
+    if not (isinstance(team, str) and TEAM_ID.fullmatch(team)):
+        return None
+    if is_app_id(app):
+        if native:
+            return "slack://app?" + urllib.parse.urlencode({"team": team, "id": app, "tab": "messages"})
+        return "https://slack.com/app_redirect?" + urllib.parse.urlencode({"app": app, "team": team})
+    if not (isinstance(dm, str) and DM_ID.fullmatch(dm)):
         return None
     if native:
         return "slack://channel?" + urllib.parse.urlencode({"team": team, "id": dm})
@@ -1427,7 +1442,7 @@ class Listener:
                 note = "update this machine for buttons"
             parts.append((m, r["agents"], r["cards"], r["cardsLeft"], note, fresh, fresh and r["home"]))
         n = [0]
-        link = dm_link(self.state.get("dm"), self.config.get("team"), self.home_native)
+        link = dm_link(self.state.get("dm"), self.config.get("team"), self.home_native, self.state.get("app"))
 
         def block_id():
             n[0] += 1
@@ -1551,14 +1566,16 @@ class Listener:
         else:
             self.home_failed_at = self.mono()
 
-    def home_opened(self, event_id, ev):
-        """app_home_opened from the person: a DM channel saved when none is (silently, on every machine); the Home tab
-        marked opened and, on the primary, published at once."""
+    def home_opened(self, event_id, ev, app_id):
+        """app_home_opened from the person: a DM channel and the app id saved when none is (silently, on every
+        machine); the Home tab marked opened and, on the primary, published at once."""
         if ev.get("user") != self.config["user"]:
             return self.drop("sender")
         channel = ev.get("channel")
         if not self.state.get("dm") and isinstance(channel, str) and DM_ID.fullmatch(channel):
             self.state["dm"] = channel
+        if not self.state.get("app") and is_app_id(app_id):
+            self.state["app"] = app_id
         if ev.get("tab") == "home":
             self.state["home"] = True
         self.remember(event_id, None)
@@ -1598,7 +1615,7 @@ class Listener:
         if not isinstance(event_id, str) or not event_id or event_id in self.seen:
             return self.drop("event id")
         if isinstance(ev, dict) and ev.get("type") == "app_home_opened":
-            return self.home_opened(event_id, ev)
+            return self.home_opened(event_id, ev, p.get("api_app_id"))
         if not isinstance(ev, dict) or ev.get("type") != "message":
             return self.drop("not a message")
         channel, dm, space = ev.get("channel"), self.state.get("dm"), None

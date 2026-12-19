@@ -418,10 +418,16 @@ def home_env(aid, value, at, user=OWNER, team=TEAM, vtype="home", ctype="view", 
     return {"envelope_id": "henv-{}".format(n[0]), "type": "interactive", "payload": p}
 
 
-def opened_env(n, user=OWNER, channel=DM, tab="home", team=TEAM, eid=None):
-    return {"envelope_id": "oenv-{}".format(n), "type": "events_api", "payload": {
+NO_APP = object()
+
+
+def opened_env(n, user=OWNER, channel=DM, tab="home", team=TEAM, eid=None, app=NO_APP):
+    env = {"envelope_id": "oenv-{}".format(n), "type": "events_api", "payload": {
         "type": "event_callback", "team_id": team, "enterprise_id": ENT, "event_id": eid or "EvH{:05d}".format(n),
         "event": {"type": "app_home_opened", "user": user, "channel": channel, "tab": tab, "view": {}}}}
+    if app is not NO_APP:
+        env["payload"]["api_app_id"] = app
+    return env
 
 
 def texts(blocks):
@@ -698,6 +704,128 @@ class ShowInDmLink(HomeBase):
         self.assertTrue(all(e["url"] == self.URL for e in shows))
         shown = len([x for x in texts(blocks) if x.startswith("Card ")])
         self.assertEqual(texts(blocks)[-1], "{} more not shown: send `cards` in the DM".format(120 - shown))
+
+
+APP = "A0ABC123"
+HOSTILE_APPS = [NO_APP, None, "", "a0abc", "A", "A0", "A0ABC/../x", "A0ABC 1", "-A0ABC", " A0ABC", "A0ABC\n", 123,
+                ["A0ABC123"], {"id": "A0ABC123"}, "A1&tab=home", "A1=x", "A1?x", "A1#x", "slack://app", "D0ABC123",
+                "A" + "B" * 21, "A0ABC\uff11", "../A0ABC"]
+
+
+class ShowInDmApp(HomeBase):
+    """The app's own Messages tab: the app id saved from app_home_opened, then the Home button's url names it."""
+    NATIVE = "slack://app?team={}&id={}&tab=messages".format(TEAM, APP)
+    WEB = "https://slack.com/app_redirect?app={}&team={}".format(APP, TEAM)
+    CHANNEL = "slack://channel?team={}&id={}".format(TEAM, DM)
+
+    def setUp(self):
+        super().setUp()
+        self.lst.state["dm"] = DM
+        self.lst.config["team"] = TEAM
+        self.lst.state.pop("app", None)
+
+    def shows(self, blocks):
+        return [e for b in blocks if b["type"] == "actions" for e in b["elements"] if e["action_id"] == "home-show"]
+
+    def urls(self, blocks):
+        shows = self.shows(blocks)
+        self.assertTrue(shows)
+        return {e.get("url") for e in shows}
+
+    def publishes(self, before=0):
+        return [c[2]["view"] for c in self.api.calls[before:] if c[0] == "views.publish"]
+
+    def test_d1_the_app_id_is_saved_from_app_home_opened(self):
+        self.lst.handle_envelope(opened_env(1, app=APP))
+        self.assertEqual(self.lst.state.get("app"), APP)
+        self.assertEqual(sl.read_state().get("app"), APP)  # written to state.json
+
+    def test_d1_saved_from_the_messages_tab_too(self):
+        self.lst.handle_envelope(opened_env(2, tab="messages", app=APP))
+        self.assertEqual(self.lst.state.get("app"), APP)
+
+    def test_d1_hostile_app_ids_are_refused_and_state_unchanged(self):
+        for k, bad in enumerate(HOSTILE_APPS):
+            with self.subTest(app=bad):
+                self.lst.state.pop("app", None)
+                self.lst.handle_envelope(opened_env(100 + k, app=bad))
+                self.assertNotIn("app", self.lst.state)
+                self.assertNotIn("app", sl.read_state())
+
+    def test_d1_a_saved_app_id_is_never_overwritten(self):
+        self.lst.handle_envelope(opened_env(1, app=APP))
+        self.lst.handle_envelope(opened_env(2, app="A0OTHER99"))
+        self.assertEqual(self.lst.state.get("app"), APP)
+        self.assertEqual(sl.read_state().get("app"), APP)
+
+    def test_d1_events_refused_for_sender_or_workspace_save_no_app_id(self):
+        self.lst.handle_envelope(opened_env(1, user=T.OTHER_USER, app=APP))
+        self.lst.handle_envelope(opened_env(2, team="T0OTHER1", app=APP))
+        self.assertNotIn("app", self.lst.state)
+
+    def test_d2_with_app_team_and_dm_the_url_opens_the_messages_tab(self):
+        self.lst.state["app"] = APP
+        self.assertEqual(self.urls(self.lst.home_view()), {self.NATIVE})
+
+    def test_d2_the_first_view_published_on_opening_already_names_the_app(self):
+        before = len(self.api.calls)
+        self.lst.handle_envelope(opened_env(1, app=APP))
+        views = self.publishes(before)
+        self.assertEqual(len(views), 1)
+        self.assertEqual(self.urls(views[0]["blocks"]), {self.NATIVE})
+
+    def test_d3_a_refused_deep_link_falls_back_to_the_apps_web_link(self):
+        for code in ("invalid_blocks", "invalid_arguments"):
+            with self.subTest(code=code):
+                self.lst.state["app"] = APP
+                self.lst.home_native, self.lst.home_failed_at, self.lst.home_sent = True, None, None
+                api, refused = self.api, []
+
+                def call(method, token, body=None, timeout=None, code=code):
+                    if method == "views.publish" and "slack://" in json.dumps(body):
+                        api.calls.append((method, token, body))
+                        refused.append(1)
+                        return {"ok": False, "error": code}
+                    return api(method, token, body, timeout)
+                self.lst.api = call
+                before = len(self.api.calls)
+                self.lst.home_due(force=True)
+                views = self.publishes(before)
+                self.assertEqual(len(views), 2)
+                self.assertEqual(self.urls(views[0]["blocks"]), {self.NATIVE})
+                self.assertEqual(self.urls(views[1]["blocks"]), {self.WEB})
+                self.assertFalse(self.lst.home_native)
+                self.assertEqual(len(refused), 1)
+
+    def test_d4_no_saved_app_id_keeps_the_channel_link(self):
+        self.assertEqual(self.urls(self.lst.home_view()), {self.CHANNEL})
+        self.lst.handle_envelope(opened_env(1))  # a payload with no api_app_id
+        self.assertNotIn("app", self.lst.state)
+        self.assertEqual(self.urls(self.lst.home_view()), {self.CHANNEL})
+
+    def test_d5_a_malformed_saved_app_id_keeps_the_channel_link(self):
+        for bad in HOSTILE_APPS:
+            if bad is NO_APP:
+                continue
+            with self.subTest(app=bad):
+                self.lst.state["app"] = bad
+                urls = self.urls(self.lst.home_view())
+                self.assertEqual(urls, {self.CHANNEL})
+
+    def test_d5_a_malformed_team_gives_no_url_even_with_an_app_id(self):
+        self.lst.state["app"] = APP
+        for team in [None, "", "E123ABC", "t123abc", "T12&x=1", "T123\n", "T" + "A" * 21, "../T123", " T123", 123]:
+            with self.subTest(team=team):
+                self.lst.config["team"] = team
+                self.assertEqual(self.urls(self.lst.home_view()), {None})
+
+    def test_d6_a_click_carrying_the_app_url_reposts_as_before(self):
+        self.lst.state["app"] = APP
+        a = {"type": "button", "action_id": "home-show", "value": self.value("d-r"), "block_id": "h2",
+             "action_ts": "{:.6f}".format(self.at()), "url": self.NATIVE}
+        got = self.deliver(home_env("home-show", None, None, actions=[a]))
+        self.assertEqual(got, ["Card d-r · Proj: Which one?"])
+        self.assertEqual(self.api.bodies()[-1]["channel"], DM)
 
 
 class HomePublish(HomeBase):
