@@ -294,6 +294,34 @@ class R1OnlyThisPrompt(Base):
             self.assertEqual(f.read().replace("{path}", self.tree), screen)
         self.assertIn(" ❯ No, exit\n   Yes, I trust this folder\n", screen)
 
+    def test_today_screen_accepted(self):  # the 2026-12-19 screen: one more sentence, the footer in lower case
+        self.accepts(self.tree, screen=[fx.new_screen(self.tree, real=fx.REAL_2026_12)] * 2)
+
+    def test_today_screen_bytes(self):
+        screen = fx.new_screen(self.tree, real=fx.REAL_2026_12)
+        with open(fx.REAL_2026_12, encoding="utf-8") as f:
+            self.assertEqual(f.read().replace("{path}", self.tree), screen)
+        self.assertIn("\n Files here can run code and change settings without asking. Security guide\n", screen)
+        self.assertTrue(screen.endswith("\n enter to confirm · esc to cancel\n"))
+
+    def test_today_screen_variants_refused(self):  # same checks: any text it does not know accepts nothing
+        today = fx.new_screen(self.tree, real=fx.REAL_2026_12)
+        footer = " enter to confirm · esc to cancel\n"
+        cases = {"esc to exit": today.replace(footer, " Enter to confirm · Esc to exit\n"),
+                 "upper case": today.replace(footer, " ENTER TO CONFIRM · ESC TO CANCEL\n"),
+                 "footer and more": today.replace(footer, footer + " press y to trust everything\n"),
+                 "other sentence": today.replace("without asking.", "without asking, ever, anywhere on this Mac."),
+                 "unknown line": fx.new_screen(self.tree, real=fx.REAL_2026_12,
+                                               extra=["Something new: read this carefully first."]),
+                 "with a permission prompt": fx.tool_permission() + today}
+        for name, screen in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(self.hc)
+                os.makedirs(self.hc)
+                self.terminal(self.tree)
+                self.screens(screen, screen)
+                self.expect("not-this-prompt")
+
     def test_old_wording_accepted(self):  # AC1.1 (remembered wording: cursor already on 1. Yes, so Enter only)
         self.accepts(self.tree, screen=[fx.old_screen(self.tree)] * 2, keys=("enter",))
 
@@ -542,6 +570,122 @@ class R3bEvidenceFolders(Base):
             self.assertFalse(pa_hooks.trust_evidence(no, self.space, ids), no)
         self.assertFalse(pa_hooks.trust_evidence(os.path.join(self.space, "evidence"), self.space, [".."]))
         self.assertFalse(pa_hooks.trust_evidence(self.space, self.space, [".."]))
+
+
+class R3eJobFolders(Base):
+    """A job that needs no worktree starts in ~/pa-scratch/<space>/<task>-<job>: accepted for a ledger task of this
+    space, on real paths; never pa-scratch, the space's scratch folder, another space's, or a link out."""
+
+    def job(self, *parts, space="sp1"):
+        path = os.path.join(self.home, "pa-scratch", space, *parts)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def outside(self, shown, cwd):
+        self.terminal(cwd)
+        self.screens(fx.new_screen(shown, real=fx.REAL_2026_12), fx.new_screen(shown, real=fx.REAL_2026_12))
+        return self.expect("outside")
+
+    def test_job_folder_accepted(self):
+        folder = self.job("t-1-design")
+        out = self.accepts(folder, cwd=folder, screen=[fx.new_screen(folder, real=fx.REAL_2026_12)] * 2)
+        self.assertEqual(os.path.realpath(folder), out["real"])
+        self.assertIn("job folder", out["why"])
+
+    def test_shown_with_tilde_accepted(self):
+        folder = self.job("t-1-review-2")
+        shown = "~/pa-scratch/sp1/t-1-review-2"
+        self.accepts(shown, cwd=folder, screen=[fx.new_screen(shown, real=fx.REAL_2026_12)] * 2)
+
+    def test_folder_inside_a_job_folder_accepted(self):
+        folder = self.job("t-1-design", "notes")
+        self.accepts(folder, cwd=folder)
+
+    def test_scratch_and_space_folders_refused(self):
+        for folder in (os.path.dirname(self.job()), self.job()):
+            with self.subTest(folder):
+                shutil.rmtree(self.hc)
+                os.makedirs(self.hc)
+                self.outside(folder, cwd=folder)
+
+    def test_names_that_are_not_a_ledger_task_job(self):
+        for name in ("t-10-design", "t-1", "t-1-", "t-1x-design", "t-9-design", "-design", ".t-1-design"):
+            with self.subTest(name):
+                shutil.rmtree(self.hc)
+                os.makedirs(self.hc)
+                folder = self.job(name)
+                self.outside(folder, cwd=folder)
+
+    def test_another_space(self):
+        folder = self.job("t-1-design", space="sp2")
+        self.outside(folder, cwd=folder)
+
+    def test_symlink_out_of_the_job_folder(self):
+        elsewhere = os.path.join(self.root, "elsewhere")
+        os.makedirs(elsewhere)
+        link = os.path.join(self.job("t-1-design"), "out")
+        os.symlink(elsewhere, link)
+        self.outside(link, cwd=link)
+
+    def test_job_folder_that_is_a_symlink(self):
+        elsewhere = os.path.join(self.root, "elsewhere")
+        os.makedirs(elsewhere)
+        link = os.path.join(self.job(), "t-1-design")
+        os.symlink(elsewhere, link)
+        self.outside(link, cwd=link)
+
+    def test_scratch_or_space_folder_that_is_a_symlink(self):
+        scratch = os.path.join(self.home, "pa-scratch")
+        for name, link in (("pa-scratch", scratch), ("space folder", os.path.join(scratch, "sp1"))):
+            with self.subTest(name):
+                elsewhere = tempfile.mkdtemp(dir=self.root)
+                os.makedirs(os.path.join(elsewhere, "sp1", "t-1-design"))
+                os.makedirs(os.path.dirname(link), exist_ok=True)
+                os.symlink(elsewhere if link == scratch else os.path.join(elsewhere, "sp1"), link)
+                folder = os.path.join(scratch, "sp1", "t-1-design")
+                shutil.rmtree(self.hc)
+                os.makedirs(self.hc)
+                try:
+                    self.outside(folder, cwd=folder)
+                    self.assertFalse(pa_hooks.trust_job_folder(folder, self.home, "sp1", ["t-1"], self.pa_home))
+                finally:
+                    os.unlink(link)
+
+    def test_job_folder_holding_the_pa_home_through_a_symlink(self):
+        folder = self.job("t-1-design")
+        os.rename(self.pa_home, os.path.join(folder, "pa"))
+        os.symlink(os.path.join(folder, "pa"), self.pa_home)
+        self.outside(folder, cwd=folder)
+
+    def test_dot_dot_out(self):
+        other = self.job("other")
+        self.job("t-1-design")
+        self.outside(os.path.join(self.job(), "t-1-design", "..", "other"), cwd=other)
+
+    def test_job_folder_with_grants(self):
+        folder = self.job("t-1-design")
+        write(os.path.join(folder, ".mcp.json"), "{}")
+        self.terminal(folder)
+        self.screens(fx.new_screen(folder), fx.new_screen(folder))
+        self.expect("grants")
+
+    def test_unit(self):
+        ids = ["t-1", "..", "", None, "a/b"]
+        job = self.job("t-1-design")
+        ok = lambda f, home=self.home, pa_home=self.pa_home: pa_hooks.trust_job_folder(f, home, "sp1", ids, pa_home)
+        self.assertTrue(ok(job))
+        self.assertTrue(ok(self.job("t-1-design", "x")))
+        for no in (self.job(), os.path.dirname(self.job()), self.job("t-10-x"), self.job("..-x"), self.home):
+            self.assertFalse(ok(no), no)
+        self.assertFalse(ok(job, pa_home=os.path.join(job, "pa")), "a job folder holding the PA home")
+        self.assertFalse(ok(job, home=os.path.join(job, "home")), "a job folder holding the home folder")
+        for space in ("", ".", "..", "a/b", None, "sp1\n"):
+            self.assertFalse(pa_hooks.trust_job_folder(job, self.home, space, ids, self.pa_home), space)
+        self.assertFalse(ok(self.job("t-1-x\n")), "a job name with a trailing newline")
+        self.assertFalse(pa_hooks.trust_job_folder(self.job("t-1\n-x"), self.home, "sp1", ["t-1\n"], self.pa_home))
+        nl = os.path.join(self.space, "evidence", "t-1\n")
+        os.makedirs(nl)
+        self.assertFalse(pa_hooks.trust_evidence(nl, self.space, ["t-1\n"]), "a task id with a trailing newline")
 
 
 # ---- R4 the worker's own folder -----------------------------------------------------------------------------

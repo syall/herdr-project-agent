@@ -36,8 +36,9 @@ Selected by the name it is invoked as (symlinks in ~/.local/bin):
   pa-worker close [<address>] --card ID          close the workers the person approved on that card (same guards)
   pa-worker keep <address> --quote TEXT [--off]  record that the person wants a worker kept open
   pa-trust <address> [--space ID]               a blocked worker's Claude Code folder trust prompt: accept it only for
-                                                the project folder or a task's evidence folder (see cmd_trust); one
-                                                JSON line, exit 0 accepted, 1 not, 2 usage or hc error
+                                                the project folder, a task's evidence folder or a job folder
+                                                (~/pa-scratch/<space>/<task>-<job>; see cmd_trust); one JSON line,
+                                                exit 0 accepted, 1 not, 2 usage or hc error
   pa-hook <name>                                one hook, called by the agent harness (reads its JSON on stdin):
       lint-after-edit   after each edit: lint the changed file
       affected-tests    when a task is marked complete, and (--stop) before the session ends; nothing when the
@@ -6568,20 +6569,22 @@ def cmd_worker(args):
 
 # ---- pa-trust: Claude Code's folder trust prompt (t-035) ---------------------------------------------------
 #
-# The marker table is built from a real screen (evidence/t-035/trust-screen.txt, kept as
-# tests/trust_screens/claude-real.txt) and, as a second set, the older wording the spec remembers. Anything else
+# The marker table is built from real screens (tests/trust_screens/claude-real.txt and claude-2026-12.txt) and,
+# as a second set, the older wording the spec remembers. Anything else
 # is not recognised and goes to the person (fail closed). Nothing here writes a file or opens Claude Code's or
 # Codex's own state.
 
 BOX = "│╭╮╰╯─┃┏┓┗┛━"
 CURSOR = "❯"
 TRUST_WORDINGS = [
-    {"name": "saved 2026-11-18", "markers": ["Accessing workspace:", "Is this a project you created or one you trust?"],
+    # One entry for both saved screens: two entries with the same markers would both match, and none is taken.
+    {"name": "saved 2026-11-18 and 2026-12-19", "markers": ["Accessing workspace:", "Is this a project you created or one you trust?"],
      "yes": "Yes, I trust this folder", "no": "No, exit",
      "text": "Accessing workspace: Quick safety check: Is this a project you created or one you trust? (Like your own "
              "code, a well-known open source project, or work from your team). If not, take a moment to review what's "
-             "in this folder first. Claude Code'll be able to read, edit, and execute files here. Security guide",
-     "footer": ["Enter to confirm · Esc to cancel"]},
+             "in this folder first. Claude Code'll be able to read, edit, and execute files here. Files here can run "
+             "code and change settings without asking. Security guide",
+     "footer": ["Enter to confirm · Esc to cancel", "enter to confirm · esc to cancel"]},
     {"name": "older, remembered", "markers": ["Do you trust the files in this folder?"],
      "yes": "1. Yes, proceed", "no": "2. No, exit",
      "text": "Do you trust the files in this folder? Claude Code may read files in this folder. Reading untrusted files "
@@ -6597,7 +6600,7 @@ GRANT_WORDS = ("allow", "permission", "director", "mcp", "server", "env", "helpe
 PERMISSION_RULE = re.compile(r"\b(Bash|Read|Edit|Write|MultiEdit|NotebookEdit|WebFetch|WebSearch|Glob|Grep|Task|Agent|Skill)\(|\bmcp__")
 PA_HOOK_COMMAND = re.compile(r"^(\$HOME/\.local/bin/|~/\.local/bin/|/[^\s;&|`$<>()]*/)?pa-hook [a-z][a-z-]*( --[a-z][a-z-]*)*$")
 PA_HOOK_LISTED = re.compile(r"(^|\s)(\S*/)?pa-hook [a-z][a-z-]*( --[a-z][a-z-]*)*$")
-TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 CONFIRM_TRIES, CONFIRM_DELAY = 10, 0.5
 
 
@@ -6825,6 +6828,30 @@ def trust_evidence(folder, state_dir, task_ids):
     return False
 
 
+JOB_FOLDERS = "pa-scratch"
+
+
+def trust_job_folder(folder, home, space, task_ids, pa_home):
+    """folder is <home>/pa-scratch/<space>/<task id>-<job>/ or inside it, for one of task_ids (plain names only), on
+    real paths; neither pa-scratch, the space folder nor the job folder a symlink (the real path must lie under
+    them), the job folder holding neither the home folder nor the Project Agent's home."""
+    if not isinstance(space, str) or not TASK_ID.match(space) or space in (".", ".."):
+        return False
+    base = os.path.join(os.path.realpath(home), JOB_FOLDERS, space)
+    real = os.path.realpath(folder)
+    if os.path.realpath(base) != base or not real.startswith(base + os.sep):
+        return False
+    name = real[len(base) + 1:].split(os.sep)[0]
+    job = os.path.join(base, name)
+    if trust_inside(home, job) or trust_inside(pa_home, job):
+        return False
+    for task_id in task_ids:
+        if isinstance(task_id, str) and TASK_ID.match(task_id) and task_id not in (".", "..") \
+                and name.startswith(task_id + "-") and TASK_ID.match(name[len(task_id) + 1:]):
+            return True
+    return False
+
+
 TRUST_GIT_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES",
                   "GIT_DISCOVERY_ACROSS_FILESYSTEM")
 
@@ -6903,11 +6930,14 @@ def trust_key(folder):
     return trust_key_why(folder)[0]
 
 
-def trust_area(folder, project, state_dir, task_ids):
+def trust_area(folder, project, state_dir, task_ids, job=None):
     """Where folder lies, or None: in the state folder only a ledger task's evidence folder counts (whatever holds
-    the state folder), else the project folder or inside it."""
+    the state folder), else a job folder (job: (home, space, Project Agent's home)), else the project folder or
+    inside it."""
     if trust_inside(folder, state_dir):
         return "a task's evidence folder in the state folder" if trust_evidence(folder, state_dir, task_ids) else None
+    if job and trust_job_folder(folder, job[0], job[1], task_ids, job[2]):
+        return "a task's job folder in ~/" + JOB_FOLDERS
     return "inside the project folder" if trust_inside(folder, project) else None
 
 
@@ -7037,16 +7067,17 @@ def cmd_trust(args):
     real = os.path.realpath(path)
     out["real"] = real
     ids = [t.get("id") for t in ledger.get("tasks", []) if isinstance(t, dict)]
-    area = trust_area(real, project, directory, ids)
+    job = (home, space, pa.ROOT)
+    area = trust_area(real, project, directory, ids, job)
     if not area:
         done("outside", "on real paths the folder is neither the project folder or inside it (outside the state "
-             "folder), nor a task's evidence folder")
+             "folder), nor a task's evidence folder, nor a task's job folder")
     key, why = trust_key_why(real)
     if not key:
         done("uncertain", why + ", so where the trust would be recorded is not known")
-    if key != real and not trust_area(key, project, directory, ids):
+    if key != real and not trust_area(key, project, directory, ids, job):
         done("outside", "Claude Code would record the trust for {}, the folder's repository (or its main checkout), "
-             "which is neither the project folder or inside it nor a task's evidence folder".format(key))
+             "which is neither the project folder or inside it nor a task's evidence or job folder".format(key))
     cwd = (info.get("foreground") or {}).get("cwd") or info.get("cwd")
     dirs = worker_dirs(cwd)
     if not dirs:

@@ -1009,6 +1009,11 @@ class T035FolderTrust(unittest.TestCase):  # t-035 spec section 6, P1-P5 (with i
         self.assertEqual(ORCHESTRATOR_SAFETY, section(self.raw, "## Safety"))
         self.assertEqual(WORKER_SAFETY, section(read("runtime", "core", "worker.md"), "## Safety"))
 
+    def test_p6_job_folder(self):  # a job with no worktree starts in its job folder, not the state folder
+        self.assertIn("Parallel workers only when they touch different files. A job with no worktree starts in "
+                      "`~/pa-scratch/<space>/<task-id>-<job>`; make it with `mkdir -p` before `hc run`.", self.workers)
+        self.assertIn("a task's evidence folder or a job folder", read("runtime", "tools", "pa_hooks.py").split('"""')[1])
+
     def test_p5_tool_listed_and_linked(self):
         self.assertIn("pa-trust <address>", read("runtime", "tools", "pa_hooks.py").split('"""')[1])
         # t-147: the pa-* commands are linked to pa_launch.py, which runs pa_hooks.py for pa-trust (its table)

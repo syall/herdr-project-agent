@@ -342,7 +342,7 @@ Run commands directly or from an array; never from a string variable (zsh does n
   `worktrees` with its job in the same ledger write as creating it, before starting a worker in it, and
   record the worker's `worktree` (its `--cwd`) in its entry. Never point the task's `worktree` at a later
   job's folder while the first one exists: add it as a `worktrees` entry. Parallel workers only when they
-  touch different files.
+  touch different files. A job with no worktree starts in `~/pa-scratch/<space>/<task-id>-<job>`; make it with `mkdir -p` before `hc run`.
 - Before starting the first worker in a worktree, install the verification hooks there: `pa-hooks install
   <worktree> --task <task-id>`; for a bug fix, once the tests worker is closed, again with `--fix` (it locks
   test files) before the fix worker (`--blocked-by "tests job"`). They lint, run the affected tests and

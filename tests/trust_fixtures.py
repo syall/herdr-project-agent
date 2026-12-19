@@ -8,26 +8,32 @@ home; this repo is public). It shows: 'Accessing workspace:', the folder alone o
 on '❯ No, exit' above 'Yes, I trust this folder' (no numbers), and 'Enter to confirm · Esc to cancel'. The screen
 is 200 columns wide.
 
+tests/trust_screens/claude-2026-12.txt is the same dialog as Claude Code 2.1.351 drew it on 2026-12-19 (run in a
+PTY 200x50 in a folder no trust covered, rendered; evidence/t-251/trust-screen-2026-12-19.txt), the path replaced
+by `{path}`: two lines differ, 'Files here can run code and change settings without asking. Security guide' and
+the footer in lower case, 'enter to confirm · esc to cancel'.
+
 `old_screen` is NOT a real screen: the older wording ("Do you trust the files in this folder?", "1. Yes, proceed")
 as the spec remembers it (spec.md 1.1). The matcher fails closed on any other wording.
 """
 import os
 
 REAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trust_screens", "claude-real.txt")
+REAL_2026_12 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trust_screens", "claude-2026-12.txt")
 WIDTH = 200
 
 
-def real_lines():
-    with open(REAL, encoding="utf-8") as f:
+def real_lines(real=REAL):
+    with open(real, encoding="utf-8") as f:
         return f.read().split("\n")
 
 
-def new_screen(path, cursor="no", extra=None, after_path=None):
+def new_screen(path, cursor="no", extra=None, after_path=None, real=REAL):
     """The real screen with this folder. cursor: "no" (as it opens), "yes" (after one down) or "none".
     extra: lines put in after the "able to read" paragraph (a listing, unknown text).
-    after_path: a line right under the path line (a wrapped path's continuation)."""
+    after_path: a line right under the path line (a wrapped path's continuation). real: the saved screen used."""
     out = []
-    for line in real_lines():
+    for line in real_lines(real):
         if line.strip() == "{path}":
             out.append(line.replace("{path}", path))
             if after_path is not None:
