@@ -597,8 +597,14 @@ it, in order: the space's open cards, newest first; its latest status line in fu
 write your message here, in this thread.` under the agent's name, in its channel (else the DM), and what you write
 in that thread goes to the agent (refused while the agent is stopped). A row with neither button (an older machine's)
 says ``In the DM write `<agent>:
-<text>` ``. Each card is one block with its question (a push or merge card: the facts `pa-push-main check` read,
-under it) and `Recommended: <option>`, and one row of buttons: each option (the recommended one highlighted),
+<text>` ``. Each card shows whole, as the DM card does: its question, context, each option with its detail,
+`Recommended: <option>`, why it is answered in the panel and its copy text (a push or merge card: no context, and
+the facts `pa-push-main check` read, under it). A status line or a card that does not fit one block (3000
+characters) goes on in the next, broken at a paragraph end, else a line end, else a sentence end, else a space;
+nothing is cut. Another machine's card comes in parts, a few in each roster, the next ones a minute later (a short
+card's in one); until all are in, Home shows its first line and says the rest is coming. A card whose whole text
+will not come (from an older machine, or past 250 parts, about 1 MB) shows only its first line and says so.
+Then one row of buttons: each option (the recommended one highlighted),
 Other…, and **Open thread** (Slack's own link to the card's message, asked once; when Slack gives none, **Post card**
 posts the card again). A push or merge card's buttons are bound to the facts shown: when the check reads other facts
 now, the click runs nothing and the card is shown again. The app never posts your words: you type them in the DM,

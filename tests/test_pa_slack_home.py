@@ -151,26 +151,32 @@ class StatusLines(T.Inbox):
         self.assertEqual(len(self.api.bodies()), before + 1)
         self.assertEqual(self.row().split("\n", 1)[1], when + " \u00b7 still working on it")
 
-    def test_a_long_status_shows_in_full_and_only_slacks_limit_cuts_it(self):
+    def test_a_long_status_shows_in_full_in_as_many_blocks_as_it_needs(self):
         sl.say(SPACE, "y" * 2500, status=True)
         self.lst.flush_outbox()
         self.assertTrue(self.row().split("\n", 1)[1].endswith(" \u00b7 " + "y" * 2500), self.row()[-20:])
         for text in ("&" * 2000, "z" * 3800):  # each & is 5 characters once escaped
-            sl.say(SPACE, text, status=True)
+            p = sl.say(SPACE, text, status=True)
             self.lst.flush_outbox()
-            block = [b for b in self.lst.home_view() if b["type"] == "context"
-                     and b["elements"][0]["text"].startswith("Status ")][0]
-            shown = block["elements"][0]["text"]
-            self.assertLessEqual(len(shown), sl.SECTION_MAX)
-            self.assertTrue(shown.endswith(("&amp;\u2026", "z\u2026")), shown[-12:])
-        r = json.loads(self.lst.roster()[0])
-        self.assertEqual(len(r["agents"][0]["line"]["text"]), sl.LINE_MAX + 1)  # the roster carries it whole
+            blocks = self.lst.home_view()
+            k = next(k for k, b in enumerate(blocks) if b["type"] == "context"
+                     and b["elements"][0]["text"].startswith("Status "))
+            shown = [blocks[k]["elements"][0]["text"]]
+            for b in blocks[k + 1:]:
+                if b["type"] != "context" or b["elements"][0]["text"].startswith(("Status ", "In the DM")):
+                    break
+                shown.append(b["elements"][0]["text"])
+            self.assertTrue(all(len(x) <= sl.SECTION_MAX and "\u2026" not in x for x in shown), [len(x) for x in shown])
+            # the first break is the space before the one long word, the others fall between its entities
+            self.assertEqual(shown[0], "Status {} \u00b7".format(time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(written(p)))))
+            self.assertEqual("".join(shown[1:]), sl.escape(text))
+        r = json.loads(self.lst.roster()[1])
+        self.assertEqual(r["agents"][0]["line"]["text"], "z" * 3800)  # the roster carries it whole
 
     def test_r24_hostile_status_lines(self):
         sl.say(SPACE, "x" * 3800, status=True)
         self.lst.flush_outbox()
-        line = self.row().split("\n", 1)[1]
-        self.assertTrue(line.endswith(" \u00b7 " + "x" * sl.LINE_MAX + "\u2026"), line[-10:])
+        self.assertEqual(self.lst.state["lines"][SPACE]["text"], "x" * 3800)  # kept whole
         box = sl.path("outbox")
         for bad in ({"space": SPACE, "text": "a\x1bb", "status": True}, {"space": SPACE, "text": "", "status": True},
                     {"space": SPACE, "text": "a", "status": True, "task": "../x"},
@@ -178,7 +184,7 @@ class StatusLines(T.Inbox):
                     {"space": SPACE2, "text": "a", "status": True}):
             sl.write_private(os.path.join(box, "{}-{}-{}.json".format(time.time_ns(), SPACE, "0" * 8)), bad)
             self.lst.flush_outbox()
-            self.assertTrue(self.row().split("\n", 1)[1].endswith("\u2026"), bad)
+            self.assertEqual(self.lst.state["lines"][SPACE]["text"], "x" * 3800, bad)
         self.assertNotIn("\n", self.row(name="Other"))  # a file of Proj's cannot set Other's line
         for name in ("9" * 200 + "-" + SPACE + "-00000000.json", "x.json", "1-" + SPACE + "-0000000g.json"):
             sl.write_private(os.path.join(box, name), {"space": SPACE, "text": "odd name", "status": True})
@@ -546,7 +552,7 @@ class HomeView(HomeBase):
         # numbered oldest first (d-p, then d-1, d-r, d-wt by id, then d-new), listed in that order
         self.assertEqual([x.split(" ")[0] for x in under], ["c1", "c2", "c3", "c4", "c5"])
         self.assertTrue(under[4].startswith("c5 \u00b7 Proj \u00b7 2026-12-17 11:00Z\n&lt;!here&gt; *new*"), under[4])
-        self.assertNotIn("second line", under[4])
+        self.assertIn("\nsecond line\n", under[4])  # the whole card
         self.assertEqual(len([x for x in t if " \u00b7 Proj \u00b7 2026-12-17" in x]), 5)  # each card once
         b = buttons(blocks)
         row = "-:" + SPACE
@@ -1008,8 +1014,8 @@ class HomeLayout(HomeBase):
         blocks = self.lst.home_view()
         k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith("c1 "))
         section, actions = blocks[k], blocks[k + 1]
-        self.assertEqual(section["text"]["text"].split("\n")[1:], ["Which one?", "Recommended: Beta"])
-        self.assertNotIn("long context", json.dumps(blocks))
+        self.assertEqual(section["text"]["text"].split("\n")[1:], ["Which one?", "", "long context here", "",
+                                                                     "\u2022 Alpha: a", "\u2022 Beta: b", "Recommended: Beta"])
         self.assertEqual(actions["type"], "actions")
         ids = [e["action_id"] for e in actions["elements"]]
         self.assertEqual(ids, ["home-opt-0", "home-opt-1", "home-other", "home-card-open"])
@@ -1277,7 +1283,7 @@ class HomeTwo(T.Two):
         self.assertEqual(status_of(blocks, "Proj"), "{} \u00b7 t-5 \u00b7 started t-5".format(when))
         good = json.loads(self.rosters["mac"][0])
         for line in ("x", {"text": 3, "at": 1.0, "task": None}, {"text": "a\x1b", "at": 1.0, "task": None},
-                     {"text": "y" * (sl.LINE_MAX + 2), "at": 1.0, "task": None}, {"text": "a", "at": "1", "task": None},
+                     {"text": "y" * (sl.SAY_MAX + 1), "at": 1.0, "task": None}, {"text": "a", "at": "1", "task": None},
                      {"text": "a", "at": True, "task": None}, {"text": "a", "at": 1.0, "task": "../x"},
                      {"text": "", "at": 1.0, "task": None}):
             with self.subTest(line=line):
@@ -1524,6 +1530,139 @@ class AgentThreads(T.Inbox):
         sl.say(SPACE, "third")
         self.lst.flush_outbox()
         self.assertNotIn("thread_ts", self.api.bodies()[-1])
+
+
+# ---- the whole status line and the whole card on Home ------------------------------------------------------------
+
+SHOT = ("API-Ref space: running its own measured disk survey. It paused new sweep batches and asked you whether each "
+        "batch may clear its build output once results are saved; the answer is on its card in the DM, and nothing "
+        "else waits on it.")
+PROSE = " ".join("Sentence {} says what the agent did next, and why it chose to.".format(i) for i in range(120))
+
+
+def joined(pieces):
+    """The pieces' words in order: what a reader sees once the blocks' breaks are ignored."""
+    return " ".join(" ".join(pieces).split())
+
+
+class SplitText(unittest.TestCase):
+    def check(self, text, limit=sl.SECTION_MAX):
+        pieces = sl.split_text(text, limit)
+        self.assertTrue(all(0 < len(x) <= limit for x in pieces), [len(x) for x in pieces])
+        self.assertTrue(all("\u2026" not in x for x in pieces))
+        return pieces
+
+    def test_one_piece_where_it_fits(self):
+        self.assertEqual(self.check("a\n\nb c"), ["a\n\nb c"])
+
+    def test_paragraphs_then_lines_then_sentences_then_words(self):
+        paras = "\n\n".join(["p{} ".format(i) + "w" * 40 for i in range(6)])
+        pieces = self.check(paras, 100)
+        self.assertTrue(all(x.startswith("p") and x.endswith("w") for x in pieces), pieces)
+        self.assertEqual(joined(pieces), joined([paras]))
+        lines = "\n".join("line {} ".format(i) + "v" * 30 for i in range(9))
+        self.assertTrue(all(x.startswith("line ") for x in self.check(lines, 100)))
+        pieces = self.check(PROSE, 300)
+        self.assertTrue(all(x.startswith("Sentence ") and x.endswith("to.") for x in pieces), pieces[:2])
+        self.assertEqual(joined(pieces), PROSE)
+        words = " ".join("word{}".format(i) for i in range(200))
+        pieces = self.check(words, 100)
+        self.assertEqual(joined(pieces), words)  # no word cut in two
+
+    def test_hostile_text_never_breaks_an_entity_a_link_or_a_fence(self):
+        link = "<https://x.example/a|a label with many words in it>"
+        text = sl.md_to_mrkdwn(" ".join(["<!here> & [a label with many words in it](https://x.example/a)"] * 40))
+        self.assertIn(link, text)
+        pieces = self.check(text, 200)
+        for x in pieces:
+            self.assertEqual(x.count("<"), x.count(">"), x)
+            self.assertNotRegex(x, r"&[a-z]*\Z")
+        self.assertEqual(joined(pieces), " ".join(text.split()))
+        code = sl.md_to_mrkdwn("before\n```\n" + "\n".join("code line {}".format(i) for i in range(60)) + "\n```\nafter")
+        pieces = self.check(code, 200)
+        self.assertGreater(len(pieces), 1)
+        self.assertTrue(all(x.count("```") % 2 == 0 for x in pieces), pieces)
+        long_word = "z" * 450
+        self.assertEqual("".join(self.check(long_word, 200)), long_word)  # one word over a block: the only cut left
+
+
+class WholeOnHome(HomeBase):
+    CONTEXT = "Why it matters:\n\n" + PROSE + "\n\n```\nlog line one\nlog line two\n```"
+    KEEP = "keep the logs " * 40
+
+    def cards(self):
+        return super().cards() + [T.card(
+            "d-big", created="2026-12-17T12:00:00Z", question="Clear the build output?\nSecond line of the question.",
+            context=self.CONTEXT, recommendation="Alpha",
+            options=[{"label": "Alpha", "detail": self.KEEP}, {"label": "Beta", "detail": "clear them all"}]),
+            T.card("d-copy", created="2026-12-17T12:30:00Z", question="Run it?", copy="pa-thing --flag <!here>",
+                   options=[{"label": "Done"}])]
+
+    def unit(self, blocks, cid):
+        """A card's sections on Home and the block after them."""
+        head = sl.card_head(next(e for e in pa_phone.open_cards(T.space_dir(SPACE)) if e["id"] == cid)) + " \u00b7 "
+        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith(head))
+        out = [blocks[k]]
+        for b in blocks[k + 1:]:
+            if b["type"] != "section" or CARD_SECTION.match(b["text"]["text"]) or "*Other*" in b["text"]["text"]:
+                break
+            out.append(b)
+        return out, blocks[k + len(out)] if k + len(out) < len(blocks) else None
+
+    def test_status_over_a_block_shows_whole_split_at_sentences(self):
+        sl.say(SPACE, SHOT, status=True)
+        self.lst.flush_outbox()
+        self.assertIn(" \u00b7 " + SHOT, [b["elements"][0]["text"][-len(SHOT) - 3:] for b in self.lst.home_view()
+                                          if b["type"] == "context"])
+        sl.say(SPACE, PROSE[:3800], status=True)
+        self.lst.flush_outbox()
+        blocks = [b for b in self.lst.home_view() if b["type"] == "context"]
+        k = next(k for k, b in enumerate(blocks) if b["elements"][0]["text"].startswith("Status "))
+        shown = [b["elements"][0]["text"] for b in blocks[k:k + 2]]
+        self.assertTrue(all(len(x) <= sl.SECTION_MAX and "\u2026" not in x for x in shown), shown)
+        self.assertTrue(shown[0].endswith("."), shown[0][-20:])  # split at a sentence end
+        self.assertTrue(joined(shown).endswith(" \u00b7 " + " ".join(PROSE[:3800].split())))
+        r = json.loads(self.lst.roster()[1])
+        self.assertEqual(r["agents"][0]["line"]["text"], " ".join(PROSE[:3800].split()))  # the roster carries it whole
+
+    def test_a_card_shows_whole_as_the_dm_card_does(self):
+        blocks = self.lst.home_view()
+        unit, after = self.unit(blocks, "d-big")
+        text = [b["text"]["text"] for b in unit]
+        self.assertGreater(len(unit), 1)
+        self.assertTrue(all(len(x) <= sl.SECTION_MAX and "\u2026" not in x and b.get("expand") is True
+                            for x, b in zip(text, unit)))
+        got = joined(text)
+        for part in ("Clear the build output? Second line of the question.", "Why it matters:", " ".join(PROSE.split()),
+                     "log line one", "\u2022 Alpha: " + " ".join(self.KEEP.split()),
+                     "\u2022 Beta: clear them all", "Recommended: Alpha"):
+            self.assertIn(part, got)
+        self.assertEqual(after["type"], "actions")  # its buttons still follow it
+        unit, _after = self.unit(blocks, "d-copy")
+        self.assertEqual(len(unit), 1)  # a card that fits one section stays one section
+        self.assertIn("```pa-thing --flag &lt;!here&gt;```", unit[0]["text"]["text"])
+        self.assertNotIn("<!here>", json.dumps(blocks))
+        short, _after = self.unit(blocks, "d-1")
+        self.assertEqual([b["text"]["text"].split("\n", 1)[1] for b in short],
+                         ["Which one?\n\u2022 Alpha: a\n\u2022 Beta: b"])
+
+    def test_the_roster_carries_the_whole_card_in_parts(self):
+        full = json.loads(self.lst.roster()[1])
+        big = next(c for c in full["cards"] if c["id"] == "d-big")
+        self.assertNotIn("whole", big)  # one path: every card's whole text goes in parts
+        got = {}
+        for start in range(40):
+            self.lst.parts_from = start
+            for p in json.loads(self.lst.roster()[1]).get("parts", []):
+                if p["card"] == "d-big" and p["sha"] == big["sha"] and p["of"] == big["of"]:
+                    got[p["n"]] = p["text"]
+        self.assertEqual(sorted(got), list(range(big["of"])))
+        w = json.loads("".join(got[n] for n in range(big["of"])))
+        self.assertEqual(w["context"], self.CONTEXT)
+        self.assertTrue(sl.whole_ok(w))
+        for bad in ({"question": 1}, {"question": "q", "options": [["a"]]}, {"question": "a\x1bb"},
+                    {"question": "q", "copy": ["x"]}, "text", dict(w, extra="x")):
+            self.assertFalse(sl.whole_ok(bad), bad)
 
 
 if __name__ == "__main__":

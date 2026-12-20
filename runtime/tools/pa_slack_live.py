@@ -203,9 +203,15 @@ SPACE_ID = re.compile(r"sp[0-9a-f]{8,64}", re.ASCII)
 CHANNEL_NAME_MAX = 74  # Slack's 80, with room for the "-" and 4 hex digits of a retry
 WAITING_KEPT = 50  # messages kept for agents that are not running or are blocked
 NAME_MAX = 80  # characters of an agent or space name on Home and in a roster
-CARD_Q = 150  # characters of a card's question line on Home
-LINE_MAX = SECTION_MAX - 100  # characters of an agent's status line (and "…" when cut): room for its time and task
-FACTS_MAX, FACT_MAX = 8, 150  # push check lines a card keeps for Home, and the characters of each
+CARD_Q = 150  # characters of a card's question line in a roster (older readers refuse a longer one)
+WHOLE_KEYS = ("question", "context", "options", "recommendation", "copy", "why")  # a card's whole text in a roster
+# A card's whole text goes in parts, a window of them per roster, the window moved on each PART_EVERY: twice the read
+# period, so every reader sees each window.
+PART_BYTES, PARTS_MAX = 4000, 250  # JSON bytes of a part's text; parts of one card
+PART_ROOM = PART_BYTES + 200  # roster bytes one part takes with its keys (a card id is at most 80 characters)
+PART_EVERY = 2 * ROSTER_READ_EVERY  # seconds (monotonic)
+PARTS_KEPT = 8 << 20  # characters of other machines' parts and joined whole texts a reader holds
+FACTS_MAX, FACT_MAX = 8, SAY_MAX  # push check lines a card keeps for Home, and the characters of each
 ROSTER_SOON = 6  # seconds (monotonic) after a click another machine owns before the rosters are read again
 COPY_HEAD = "Copy and send this yourself (the app did not run it):"
 QUEUE_DOWN = ("Slack messages for {host} are waiting: this machine cannot read its queue ({code}). Sign in again on "
@@ -401,7 +407,7 @@ def is_number(v):
 
 def line_of(v):
     """An agent's status line {text, at: UTC epoch it was written, task} as kept and sent in a roster, else None."""
-    if not isinstance(v, dict) or not isinstance(v.get("text"), str) or text_refusal(v["text"], LINE_MAX + 1) \
+    if not isinstance(v, dict) or not isinstance(v.get("text"), str) or text_refusal(v["text"], SAY_MAX) \
             or "\n" in v["text"] or not is_number(v.get("at")) \
             or not (v.get("task") is None or isinstance(v["task"], str) and TASK.fullmatch(v["task"])):
         return None
@@ -798,6 +804,8 @@ def roster_of(entry, now):
                 cards[-1]["space"] = c["space"]
             if permalink_ok(c.get("link")):
                 cards[-1]["link"] = c["link"]
+            if type(c.get("of")) is int and 0 < c["of"] <= PARTS_MAX:
+                cards[-1]["of"] = c["of"]
             if pa.card_number_ok(c.get("number")):
                 cards[-1]["number"] = c["number"]
             if type(c.get("rank")) is int and 0 <= c["rank"] <= 10 ** 6:
@@ -806,7 +814,7 @@ def roster_of(entry, now):
     code = r.get("code") if isinstance(r.get("code"), str) and SHA12.fullmatch(r["code"]) else None
     return {"machine": m, "host": r["host"], "modified": at, "code": code, "agents": agents, "home": type(r.get("home")) is int
             and r["home"] == 1, "cards": cards, "cardsLeft": left if type(left) is int and 0 <= left <= 10 ** 6 else 0,
-            "agentsLeft": more if type(more) is int and 0 <= more <= 10 ** 6 else 0,
+            "agentsLeft": more if type(more) is int and 0 <= more <= 10 ** 6 else 0, "parts": parts_of(r.get("parts")),
             "closed": [{"id": x["id"], "at": x["at"]} for x in closed if isinstance(x, dict) and isinstance(x.get("id"), str)
                        and SPACE_ID.fullmatch(x["id"]) and is_number(x.get("at"))][:CLOSED_KEPT]
             if isinstance(closed, list) else [], "gui": gui_lists(r.get("gui")) if now - at < GUI_PAST else {}}
@@ -822,6 +830,66 @@ def card_rank(c):
 def card_head(c):
     """c93 for a card with a number, else Card <id>."""
     return "c{}".format(c["number"]) if pa.card_number_ok(c.get("number")) else "Card {}".format(c["id"])
+
+
+def card_whole(card, why, options):
+    """What the DM card shows of a card, uncut, as a roster carries it (WHOLE_KEYS): a push card has no context and no
+    copy text there either; why: why it is answered in the panel, else None."""
+    push = pa.is_push(card)
+    rec = card.get("recommendation")
+    return {"question": str(card.get("question") or ""),
+            "context": card["context"] if isinstance(card.get("context"), str) and not push else None,
+            "options": [] if why else [[label, detail if isinstance(detail, str) else None] for label, detail in options],
+            "recommendation": rec if isinstance(rec, str) and rec.strip() else None,
+            "copy": None if push else copy_text(card),
+            "why": why or ("too many options" if len(options) > MAX_BUTTONS else None)}
+
+
+def whole_ok(w):
+    """A roster card's whole text as card_whole makes it, with no control character but newline and tab."""
+    def text_ok(v, none_ok=True):
+        return v is None and none_ok or isinstance(v, str) and not any(
+            ch not in "\n\t" and pa_phone.is_control(ch) for ch in v)
+    return isinstance(w, dict) and set(w) <= set(WHOLE_KEYS) and text_ok(w.get("question"), False) \
+        and all(text_ok(w.get(k)) for k in ("context", "recommendation", "copy", "why")) \
+        and isinstance(w.get("options", []), list) and all(
+            isinstance(o, list) and len(o) == 2 and text_ok(o[0], False) and text_ok(o[1]) for o in w.get("options", []))
+
+
+def whole_parts(text):
+    """A card's whole text, as ASCII compact JSON, in parts each at most PART_BYTES once JSON-encoded in a roster."""
+    parts, cur, size = [], [], 0
+    for ch in text:
+        n = 2 if ch in '"\\' else 1
+        if cur and size + n > PART_BYTES:
+            parts.append("".join(cur))
+            cur, size = [], 0
+        cur.append(ch)
+        size += n
+    return parts + ["".join(cur)]
+
+
+def parts_of(v):
+    """A roster's well-formed parts ({card, sha, n, of, text}), the rest dropped."""
+    return [{k: p[k] for k in ("card", "sha", "n", "of", "text")} for p in (v if isinstance(v, list) else [])
+            if isinstance(p, dict) and isinstance(p.get("card"), str) and pa.CARD_ID.match(p["card"])
+            and isinstance(p.get("sha"), str) and SHA12.fullmatch(p["sha"]) and type(p.get("n")) is int
+            and type(p.get("of")) is int and 0 <= p["n"] < p["of"] <= PARTS_MAX
+            and isinstance(p.get("text"), str) and len(p["text"]) <= PART_BYTES]
+
+
+def whole_text(w):
+    """A card's whole text as Home's mrkdwn, laid out as the DM card's: question, context, options with their
+    details, the recommendation, why it is answered in the panel, and the copy text; escaped, nothing cut."""
+    question = md_to_mrkdwn(pa_phone.clean(w.get("question") or ""))
+    context = md_to_mrkdwn(pa_phone.clean(w["context"])) if w.get("context") else ""
+    lines = ["\u2022 {}{}".format(label, ": " + detail if detail else "") for label, detail in w.get("options") or []]
+    if w.get("recommendation"):
+        lines.append("Recommended: " + w["recommendation"])
+    rest = unfence(escape(pa_phone.clean("\n".join(lines))))
+    return question + ("\n\n" + context + "\n" if context else "") + ("\n" + rest if rest else "") + (
+        unfence(escape("\nAnswer it in the panel: {}.".format(pa_phone.clean(w["why"])))) if w.get("why") else "") + (
+        "\n```{}```".format(unfence(escape(w["copy"]))) if w.get("copy") else "")
 
 
 def card_target(c):
@@ -1074,6 +1142,39 @@ def split_sections(text, limit=SECTION_MAX):
             code = not code
     pieces.append("\n".join(cur))
     return pieces
+
+
+def split_text(text, limit=SECTION_MAX):
+    """mrkdwn in pieces of at most limit characters that together hold all of it: each break at the last paragraph
+    end that fits, else line end, else sentence end, else space, never inside an entity or a <link>; only a word
+    longer than a piece is cut inside it (safe_cut). A code block cut in two is closed and opened again."""
+    pieces, code = [], False
+    while True:
+        head = "```\n" if code else ""
+        if not text and pieces:
+            return pieces
+        if len(head) + len(text) <= limit:
+            pieces.append(head + text)
+            return pieces
+        window = text[:limit - len(head) - 4]  # 4: the "\n```" that closes a cut code block
+
+        def last(sep):
+            i = window.rfind(sep)
+            while i > 0 and (window.rfind("<", 0, i) > window.rfind(">", 0, i) or
+                             window.rfind("&", 0, i) > window.rfind(";", 0, i)):
+                i = window.rfind(sep, 0, i)
+            return i
+        for seps, keep in ((("\n\n",), 0), (("\n",), 0), ((". ", "? ", "! "), 1), ((" ",), 0)):
+            i, sep = max((last(s), s) for s in seps)
+            if i > 0:
+                part, text = text[:i + keep], text[i + len(sep):]
+                break
+        else:
+            k = safe_cut(window, len(window))
+            part, text = text[:k], text[k:]
+        opened = code != (part.count("```") % 2 == 1)
+        pieces.append(head + part + ("\n```" if opened else ""))
+        code = opened
 
 
 def parse_ts(value):
@@ -1408,6 +1509,10 @@ class Listener:
         self.program = queue or (program_runner(queue_program()) if self.queue else None)
         self.machine = config.get("machine") if self.queue else None
         self.rosters, self.roster_clash = {}, None  # the other machines' rosters in use; this name written elsewhere
+        # parts: this roster's window start, the next one's, when the window was first put (monotonic); the other
+        # machines' parts so far, {machine: {(card, sha): {"of": n, "got": {n: text}}, {"whole": whole, "size": n}
+        # or {"unread": True}}}; and this machine's cards' parts by the sha of their whole text
+        self.parts_from, self.parts_next, self.parts_put_at, self.parts, self.whole_cache = 0, None, None, {}, {}
         self.rosters_at = self.roster_read_at = self.roster_write_at = self.roster_check_at = None  # monotonic
         self.roster_sent = None  # the roster's (head, full) last written
         self.noticed = {}  # (machine, conversation) -> monotonic: the last not-seen notice
@@ -1763,7 +1868,7 @@ class Listener:
                               "created": created if is_number(created) else None, "sha": sha(e["text"])[:12],
                               "opts": None if e["why"] or pa.is_push(c) and not bound or not options
                               or len(options) > HOME_BUTTONS else [one_line(label)[:75] or "?" for label, _d in options],
-                              "rank": rank})
+                              "rank": rank, "whole": card_whole(c, e["why"], options)})
                 rank += 1
                 if pa.card_number_ok(e.get("number")):
                     cards[-1]["number"] = e["number"]
@@ -1793,10 +1898,14 @@ class Listener:
 
     def roster(self):
         """This machine's roster as (head, full, left): compact JSON texts of at most ROSTER_HEAD_MAX and ROSTER_MAX
-        bytes, filled the same way, and how many agents the full text left out."""
+        bytes, filled the same way, and how many agents the full text left out. A full text that fits the head is the
+        head too, its parts with it (an older listener ignores them)."""
         sec, closed, gui = self.section(), read_closed(self.now()), self.gui()
-        head, full = self.fill(sec, closed, gui, ROSTER_HEAD_MAX), self.fill(sec, closed, gui, ROSTER_MAX)
-        return head[0], full[0], full[1]
+        full = self.fill(sec, closed, gui, ROSTER_MAX, self.parts_from)
+        self.parts_next = full[2]
+        if len(full[0].encode("utf-8")) <= ROSTER_HEAD_MAX - 40:
+            return full[0], full[0], full[1]
+        return self.fill(sec, closed, gui, ROSTER_HEAD_MAX)[0], full[0], full[1]
 
     def gui(self):
         """The Herdr app's spaces where it runs on this machine (read_gui)."""
@@ -1826,40 +1935,72 @@ class Listener:
                         c[e["id"]] = e.get("name")
         return cover
 
-    def fill(self, sec, closed, gui, cap):
-        """The roster as compact JSON text of at most cap bytes and how many agents did not fit: its blocked agents,
-        then the other live ones, then the rest, while they fit (agentsLeft: how many did not, which Home names), then
-        its cards by (rank, created) while they fit (cardsLeft), then the app's spaces (gui) whole when they fit, then each
-        agent's status line and then its thread link while they fit."""
+    def fill(self, sec, closed, gui, cap, parts_from=None):
+        """The roster as compact JSON text of at most cap bytes, how many agents did not fit, and where the next
+        window of parts starts (None: no part in it): its blocked agents, then the other live ones, then the rest,
+        while they fit (agentsLeft: how many did not, which Home names), then its cards by (rank, created) while they
+        fit (cardsLeft), then the app's spaces (gui) whole when they fit. With parts_from, each card's whole text goes
+        in parts (its card says how many: of), the cards and gui leave room for one, and the window from parts_from
+        follows: one part, then each agent's status line, then more parts, all while they fit."""
         r, left = {"v": 1, "machine": self.machine, "host": self.config["host"], "agents": [], "home": 1, "cards": [],
                    "cardsLeft": 0, "agentsLeft": 0, "closed": closed, "code": self.code_sha}, 0
+        room = 0 if parts_from is None else PART_ROOM
 
-        def over():  # 8 bytes kept for the counts written after the loops, 32 for the put's at (stamped)
-            return len(json.dumps(r, sort_keys=True, separators=(",", ":")).encode("utf-8")) > cap - 40
-        extras = []  # (entry, key, value) added after the cards, while they fit
+        def over(keep=0):  # 8 bytes kept for the counts written after the loops, 32 for the put's at (stamped)
+            return len(json.dumps(r, sort_keys=True, separators=(",", ":")).encode("utf-8")) > cap - 40 - keep
+        lines = []  # (agent entry, its status line) added after the first part, while they fit
         for a in sorted(sec["agents"], key=lambda a: (a["status"] != "blocked", a["status"] not in LIVE_WORDS)):
             r["agents"].append({k: v for k, v in a.items() if k != "line"})
             if over():
                 r["agents"].pop()
                 left += 1
                 r["agentsLeft"] += 1
-            else:
-                extras += [(r["agents"][-1], "line", a["line"])] if a.get("line") else []
+            elif a.get("line"):
+                lines.append((r["agents"][-1], a["line"]))
         names = {a["name"] for a in r["agents"]}
+        pending, cache = [], {}
         for c in sorted(sec["cards"], key=card_rank):
-            r["cards"].append(c)
-            if c["agent"] not in names or over():
+            entry, ps = {k: v for k, v in c.items() if k != "whole"}, []
+            if parts_from is not None and c.get("whole"):
+                text = json.dumps(c["whole"], sort_keys=True, separators=(",", ":"))
+                key = sha(text)
+                ps = cache[key] = self.whole_cache.get(key) or whole_parts(text)
+                if len(ps) <= PARTS_MAX:
+                    entry["of"] = len(ps)
+            r["cards"].append(entry)
+            if c["agent"] not in names or over(room):
                 r["cards"].pop()
                 r["cardsLeft"] += 1
+            elif "of" in entry:
+                pending += [{"card": entry["id"], "sha": entry["sha"], "n": n, "of": len(ps), "text": p}
+                            for n, p in enumerate(ps)]
+        if parts_from is not None:
+            self.whole_cache = cache
         if gui:
             r["gui"] = gui
-            if over():
+            if over(room if pending else 0):
                 del r["gui"]
-        for entry, key, value in sorted(extras, key=lambda e: e[1] != "line"):
-            entry[key] = value
+        nxt, tried = None, 0
+
+        def add_parts(most):  # the window: pending parts in turn from parts_from, while they fit
+            nonlocal nxt, tried
+            while tried < len(pending) and most:
+                i = (parts_from + tried) % len(pending)
+                r.setdefault("parts", []).append(pending[i])
+                if over():
+                    r["parts"].pop()
+                    tried = len(pending)
+                else:
+                    nxt, tried, most = (i + 1) % len(pending), tried + 1, most - 1
+        add_parts(1)  # always fits: the cards and gui left room for it
+        for entry, line in lines:
+            entry["line"] = line
             if over():
-                del entry[key]
-        return json.dumps(r, sort_keys=True, separators=(",", ":")), left
+                del entry["line"]
+        add_parts(len(pending))
+        if r.get("parts") == []:
+            del r["parts"]
+        return json.dumps(r, sort_keys=True, separators=(",", ":")), left, nxt
 
     def roster_due(self):
         """Every SCAN_EVERY s on the queue transport: this machine's roster written when it changed (failed: tried
@@ -1869,6 +2010,8 @@ class Listener:
         if not self.queue or self.roster_check_at is not None and now - self.roster_check_at < SCAN_EVERY:
             return
         self.roster_check_at = now
+        if self.parts_put_at is not None and now - self.parts_put_at >= PART_EVERY:
+            self.parts_from, self.parts_put_at = self.parts_next or 0, None
         head, full, left = self.roster()
         self.status["rosterLeftOut"] = left or None
         age = None if self.roster_write_at is None else now - self.roster_write_at
@@ -1881,6 +2024,8 @@ class Listener:
                 got = self.ask("roster-put", roster=stamp(head, at), **({"full": stamp(full, at)} if full != head else {}))
                 code = got.get("fullError")
                 self.roster_sent, self.status["rosterError"] = (head, full), None
+                if self.parts_next is not None and self.parts_put_at is None:
+                    self.parts_put_at = now
                 self.status["rosterFull"] = None if code is None else \
                     code if isinstance(code, str) and CODE.fullmatch(code) else "failed"
             except QueueFailed as e:
@@ -1905,8 +2050,45 @@ class Listener:
                 rosters[r["machine"]] = r
             elif r["host"] != self.config["host"]:
                 clash = r["host"]
+        self.join_parts(rosters)
         self.rosters, self.roster_clash, self.rosters_at = rosters, clash, self.mono()
         self.forget_closed([x for r in rosters.values() for x in r["closed"]])
+
+    def join_parts(self, rosters):
+        """Each roster's parts kept with those read before, for its cards sent in parts (by id and sha: a changed card
+        starts again), at most PARTS_KEPT characters in all, joined whole texts included. A card whose parts are all
+        here gets its whole text; one whose parts pass that bound or do not join into a whole text is marked unread."""
+        def held(v):
+            return v.get("size", 0) + sum(len(t) for t in v.get("got", {}).values())
+        kept, size = {}, 0
+        for m, r in sorted(rosters.items()):
+            cards = {(c["id"], c["sha"]): c for c in r["cards"] if c.get("of")}
+            mine = kept[m] = {k: v for k, v in self.parts.get(m, {}).items() if k in cards}
+            size += sum(held(v) for v in mine.values())
+            for p in r["parts"]:
+                key = (p["card"], p["sha"])
+                if key not in cards or p["of"] != cards[key]["of"]:
+                    continue
+                got = mine.setdefault(key, {"of": p["of"], "got": {}})
+                if "got" not in got or p["of"] != got["of"] or p["n"] in got["got"]:
+                    continue
+                if size + len(p["text"]) > PARTS_KEPT:
+                    size -= held(got)
+                    mine[key] = {"unread": True}
+                    continue
+                got["got"][p["n"]] = p["text"]
+                size += len(p["text"])
+                if len(got["got"]) == got["of"]:
+                    text = "".join(got["got"][n] for n in range(got["of"]))
+                    w = parse_json(text)
+                    mine[key] = {"whole": w, "size": len(text)} if whole_ok(w) else {"unread": True}
+                    size -= 0 if whole_ok(w) else len(text)
+            for key, v in mine.items():
+                if "whole" in v:
+                    cards[key]["whole"] = v["whole"]
+                elif v.get("unread"):
+                    cards[key]["unread"] = True
+        self.parts = kept
 
     def forget_closed(self, closed):
         """The one write a roster makes here: marks closed this machine's own open registry entries of spaces another
@@ -1988,13 +2170,18 @@ class Listener:
 
         def card_unit(token, c, live, new):
             text = escape("{} \u00b7 {} \u00b7 {}".format(card_head(c), c["agent"], full_time(c["created"])))
-            rec = escape("\nRecommended: " + cut(c["opts"][c["rec"]], 75)) if "rec" in c else ""
-            facts = escape("\n" + "\n".join(c["facts"])) if c.get("opts") and c.get("facts") else ""
-            if facts and len(text) + len(rec) + len(facts) + 2 > SECTION_MAX:  # no option bound to facts not shown
-                c, rec, facts = dict({k: v for k, v in c.items() if k not in ("rec", "facts")}, opts=None), "", ""
-            unit = [{"type": "section", "block_id": block_id(), "text": {"type": "mrkdwn", "text": text + "\n" + (
-                md_to_mrkdwn(pa_phone.clean(c["q"]))[:SECTION_MAX - len(text) - len(rec) - len(facts) - 1] or " ")
-                + facts + rec}}]
+            facts = unfence(escape("\n" + "\n".join(c["facts"]))) if c.get("opts") and c.get("facts") else ""
+            if c.get("whole"):
+                body = whole_text(c["whole"]) + facts
+            else:  # another machine's card whose parts are still coming, or whose whole text will not come
+                why = ": the whole card could not be read here" if c.get("unread") else \
+                    " so far: the whole card comes with its machine's next rosters" if c.get("of") else \
+                    ": its machine does not send the whole card"
+                body = md_to_mrkdwn(pa_phone.clean(c["q"])) + facts + (
+                    escape("\nRecommended: " + c["opts"][c["rec"]]) if "rec" in c else "") + escape(
+                    "\n(only its first line{})".format(why))
+            unit = [{"type": "section", "block_id": block_id(), "expand": True, "text": {"type": "mrkdwn", "text": p}}
+                    for p in split_text(text + "\n" + body)]
             who = card_target(c)
             if live and who:
                 value = "{}:{}:{}:{}".format(token, who, c["id"], c["sha"])
@@ -2022,14 +2209,7 @@ class Listener:
             if not line:
                 return []
             text = " \u00b7 ".join(["Status " + full_time(line["at"])] + ([line["task"]] if line["task"] else []) + [line["text"]])
-            shown = escape(text)
-            if len(shown) > SECTION_MAX:  # Slack's limit counts the escaped text: the longest prefix that fits, and …
-                n, room = 0, SECTION_MAX - 1
-                while n < len(text) and len(escape(text[n])) <= room:
-                    room -= len(escape(text[n]))
-                    n += 1
-                shown = escape(text[:n]) + "\u2026"
-            return [{"type": "context", "elements": [{"type": "mrkdwn", "text": shown}]}]
+            return [{"type": "context", "elements": [{"type": "mrkdwn", "text": p}]} for p in split_text(escape(text))]
 
         def titled(text, value, what, bid=None):
             b = {"type": "section", "block_id": bid or block_id(), "text": {"type": "mrkdwn", "text": text}}
@@ -3366,7 +3546,7 @@ class Listener:
             buttons.append({"type": "button", "action_id": "other", "text": {"type": "plain_text", "text": "Other…"}, "value": h})
             blocks.append({"type": "actions", "block_id": "card", "elements": buttons})
         first = one_line(str(c.get("question") or "").split("\n")[0])[:150]
-        kept = [cut(one_line(f), FACT_MAX - 1) for f in facts if one_line(f)][:FACTS_MAX] if seen else []
+        kept = [one_line(f) for f in facts if one_line(f)][:FACTS_MAX] if seen else []
         return "{} · {}: {}".format(head_label, name, first), blocks, seen, kept if facts_ok(kept) else None
 
     # -- clicks --
@@ -4117,7 +4297,7 @@ class Listener:
                 continue
             if isinstance(item, dict) and item.get("status") is True:
                 text, ns = item.get("text"), n.split("-", 1)[0]
-                line = line_of({"text": cut(one_line(text), LINE_MAX), "at": int(ns) / 1e9, "task": item.get("task")}) \
+                line = line_of({"text": one_line(text), "at": int(ns) / 1e9, "task": item.get("task")}) \
                     if m and len(ns) <= 19 and isinstance(text, str) and not text_refusal(text, SAY_MAX) else None
                 if line is None or item.get("space") != m.group(1) or "thread" in item or item.get("copy") is True:
                     self.discard(box, n, bad=True)

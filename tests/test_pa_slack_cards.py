@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_pa_slack_live as T  # noqa: E402
@@ -194,6 +195,128 @@ class Rosters(unittest.TestCase):
             with self.subTest(rank=bad):
                 self.assertNotIn("rank", sl.roster_of(self.entry(rank=bad), T.NOW)["cards"][0])
         self.assertEqual(sl.roster_of(self.entry(rank=10 ** 6), T.NOW)["cards"][0]["rank"], 10 ** 6)
+
+
+class WholeAcrossMachines(T.Two):
+    """A card on mac too long for one roster shows whole on desktop's Home: its parts come in turn, roster by roster."""
+    BIG = "\n\n".join("Paragraph {}: caf\u00e9 \u2014 \u2713 \U0001f680 ".format(i) + H.PROSE[:700] for i in range(40))
+
+    def question(self, cid):
+        return "Question " + cid + "?"
+
+    def mk(self, cid, context):
+        return T.card(cid, question=self.question(cid), context=context)
+
+    def card_text(self, cid="d-9"):
+        """Card cid's sections on desktop's Home."""
+        blocks = self.m["desktop"].home_view()
+        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and H.CARD_SECTION.match(b["text"]["text"])
+                 and " \u00b7 MacAgent \u00b7 " in b["text"]["text"].split("\n")[0]
+                 and b["text"]["text"].split("\n")[1:2] == [self.question(cid)])
+        out = []
+        for b in blocks[k:]:
+            if b["type"] != "section" or out and H.CARD_SECTION.match(b["text"]["text"]):
+                break
+            out.append(b["text"]["text"])
+        return out
+
+    def turn(self, until, most=40):
+        """Rosters written and read each PART_EVERY until until() holds (at most most times)."""
+        for _ in range(most):
+            self.clock.m += sl.PART_EVERY
+            self.clock.t += sl.PART_EVERY
+            self.sync()
+            if until():
+                return
+
+    def test_a_card_over_the_roster_limit_shows_whole_on_the_other_machine(self):
+        T.make_space(T.MAC_SPACE, name="MacAgent", terminal="t8", cards=[self.mk("d-9", self.BIG)])
+        self.sync()
+        self.assertIn("comes with its machine's next rosters", " ".join(self.card_text()))
+        self.turn(lambda: "Paragraph 39:" in " ".join(self.card_text()))
+        shown = self.card_text()
+        self.assertTrue(all(len(x) <= sl.SECTION_MAX and "\u2026" not in x for x in shown))
+        self.assertIn(H.joined([sl.md_to_mrkdwn(self.BIG)]), H.joined(shown))
+        self.assertNotIn("next rosters", " ".join(shown))
+        puts = [r for op, r in self.m["mac"].t_prog.calls if op == "roster-put"]
+        self.assertTrue(all(len(r["full"].encode()) <= sl.ROSTER_MAX for r in puts if "full" in r))
+        self.assertGreater(len(puts), 3)  # it took several rosters
+
+    def test_other_open_cards_never_starve_the_card_over_the_limit(self):
+        mid = H.PROSE[:2500]
+        small = [self.mk("d-{}".format(i), "Card {} context: ".format(i) + mid) for i in range(5)]
+        T.make_space(T.MAC_SPACE, name="MacAgent", terminal="t8", cards=small + [self.mk("d-9", self.BIG)])
+        ids = ["d-{}".format(i) for i in range(5)] + ["d-9"]
+
+        def all_whole():
+            return all("only its first line" not in " ".join(self.card_text(cid)) for cid in ids)
+        self.sync()
+        self.turn(all_whole)
+        self.assertIn(H.joined([sl.md_to_mrkdwn(self.BIG)]), H.joined(self.card_text("d-9")))
+        for i in range(5):
+            self.assertIn(H.joined(["Card {} context: ".format(i) + mid]), H.joined(self.card_text("d-{}".format(i))))
+        puts = [r for op, r in self.m["mac"].t_prog.calls if op == "roster-put"]
+        self.assertTrue(all(len(r["full"].encode()) <= sl.ROSTER_MAX for r in puts if "full" in r))
+
+    def test_a_card_whose_whole_will_not_come_says_only_its_first_line(self):
+        T.make_space(T.MAC_SPACE, name="MacAgent", terminal="t8", cards=[self.mk("d-9", self.BIG)])
+        self.sync()
+        r = json.loads(self.rosters["mac"][2])  # an older machine's roster: no parts, no whole
+        r.pop("parts", None)
+        for c in r["cards"]:
+            c.pop("of", None)
+            c.pop("whole", None)
+        text = json.dumps(r)
+        self.rosters["mac"] = (text, self.clock.t, text)
+        self.m["desktop"].parts = {}
+        self.sync("desktop")
+        shown = " ".join(self.card_text())
+        self.assertIn("(only its first line: its machine does not send the whole card)", shown)
+        self.assertNotIn("next rosters", shown)
+
+    def test_a_card_over_parts_max_says_only_its_first_line(self):
+        T.make_space(T.MAC_SPACE, name="MacAgent", terminal="t8", cards=[self.mk("d-9", self.BIG)])
+        with mock.patch.object(sl, "PARTS_MAX", 2):
+            self.sync()
+            self.turn(lambda: False, most=3)
+            shown = " ".join(self.card_text())
+        self.assertIn("(only its first line: its machine does not send the whole card)", shown)
+        self.assertNotIn("next rosters", shown)
+
+    def test_a_reader_holds_at_most_parts_kept_and_says_what_it_could_not_read(self):
+        small = [self.mk("d-{}".format(i), "Card {} context: ".format(i) + H.PROSE[:2500]) for i in range(3)]
+        T.make_space(T.MAC_SPACE, name="MacAgent", terminal="t8", cards=small + [self.mk("d-9", self.BIG)])
+        desk = self.m["desktop"]
+
+        def held():
+            return sum(len(json.dumps(v["whole"], sort_keys=True, separators=(",", ":"))) if "whole" in v
+                       else sum(len(t) for t in v.get("got", {}).values())
+                       for got in desk.parts.values() for v in got.values())
+        bound = len(json.dumps(sl.card_whole(self.mk("d-9", self.BIG), None, [("Alpha", "a"), ("Beta", "b")]),
+                               sort_keys=True, separators=(",", ":"))) + 1000
+        with mock.patch.object(sl, "PARTS_KEPT", bound):
+            self.sync()
+            seen = []
+
+            def done():
+                seen.append(held())
+                return "could not be read here" in " ".join(self.card_text("d-9"))
+            self.turn(done)
+        self.assertLessEqual(max(seen), bound)
+        self.assertIn("(only its first line: the whole card could not be read here)", " ".join(self.card_text("d-9")))
+        self.assertNotIn("only its first line", " ".join(self.card_text("d-0")))
+
+    def test_bad_parts_are_refused(self):
+        T.make_space(T.MAC_SPACE, name="MacAgent", terminal="t8", cards=[self.mk("d-9", self.BIG)])
+        self.sync()
+        full = json.loads(self.rosters["mac"][2])
+        self.assertTrue(full["parts"])
+        good = full["parts"][0]
+        for bad in (dict(good, n=-1), dict(good, n=good["of"]), dict(good, of=sl.PARTS_MAX + 1), dict(good, text=3),
+                    dict(good, card="../x"), dict(good, sha="z"), dict(good, text="x" * (sl.PART_BYTES + 1)), "x"):
+            text = json.dumps(dict(full, parts=[bad]))
+            r = sl.roster_of({"name": "mac", "value": text, "full": text, "modified": T.NOW}, T.NOW)
+            self.assertEqual(r["parts"], [], bad)
 
 
 class TwoMachines(T.Two):

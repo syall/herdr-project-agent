@@ -439,7 +439,7 @@ class R7Push(Base):
         c = next(c for c in self.lst.section()["cards"] if c["id"] == "d-p")
         self.assertEqual(c["opts"], ["Push", "Not now"])
         self.assertEqual(c["seen12"], SEEN[:12])
-        self.assertTrue(c["facts"] and len(c["facts"]) <= 8 and all(len(x) <= 150 and "\n" not in x for x in c["facts"]))
+        self.assertTrue(c["facts"] and len(c["facts"]) <= 8 and all(len(x) <= sl.FACT_MAX and "\n" not in x for x in c["facts"]))
 
     def test_r7_home_shows_the_facts_and_values_carry_seen12(self):
         blocks = self.lst.home_view()
@@ -506,12 +506,33 @@ class R7Push(Base):
     def test_r7_roster_facts_and_seen12(self):
         good = self.roster_card()
         self.assertEqual((good["opts"], good["facts"], good["seen12"]), (["Push", "Not now"], ["Ready to push."], SEEN[:12]))
-        for kw in ({"facts": KEEP_OUT}, {"facts": ["x"] * 9}, {"facts": ["x" * 151]}, {"facts": ["a\nb"]},
+        for kw in ({"facts": KEEP_OUT}, {"facts": ["x"] * 9}, {"facts": ["x" * (sl.FACT_MAX + 1)]}, {"facts": ["a\nb"]},
                    {"facts": "x"}, {"facts": [3]}):
             with self.subTest(kw=list(kw)):
                 got = self.roster_card(**kw)
                 self.assertTrue(got is None or got["opts"] is None, got)
         self.assertIsNone(self.roster_card(seen12="XYZ").get("seen12"))
+
+    def test_r7_a_long_check_line_shows_whole_on_home(self):
+        why = " ".join("Reason {} the remote moved on.".format(i) for i in range(40))
+        push = self.push
+
+        def check_refuses(argv, timeout):
+            code, out, said = push(argv, timeout)
+            return (code, dict(out, ok=False, refusal={"check": "C9", "message": why}), said) if argv[0] == "check" \
+                else (code, out, said)
+        self.lst.push_tool = check_refuses
+        self.show()
+        blocks = self.lst.home_view()
+        k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith(H.card_start(self.d, "d-p")))
+        unit = []
+        for b in blocks[k:]:
+            if b["type"] != "section" or unit and H.CARD_SECTION.match(b["text"]["text"]):
+                break
+            unit.append(b["text"]["text"])
+        self.assertIn("Push is not possible now: " + why, H.joined(unit))
+        self.assertTrue(all("\u2026" not in x and len(x) <= sl.SECTION_MAX for x in unit), unit)
+        self.assertEqual(blocks[k + len(unit)]["elements"][0]["value"], self.push_value())  # still bound to what it shows
 
     def test_r7_escaped_facts_too_long_drop_the_options_not_the_limit(self):
         facts = ["<&>" * 50] * 8
@@ -593,10 +614,10 @@ class R9Status(T.Two):
 
     def test_r9_a_cut_line_at_store(self):
         mac = self.m["mac"]
-        sl.say(MAC_SPACE, "y" * (sl.LINE_MAX + 50), status=True)
+        sl.say(MAC_SPACE, "y" * sl.SAY_MAX, status=True)
         mac.flush_outbox()
         line = mac.state["lines"][MAC_SPACE]["text"]
-        self.assertEqual(line, "y" * sl.LINE_MAX + "\u2026")  # cut, as now
+        self.assertEqual(line, "y" * sl.SAY_MAX)  # kept whole
 
     def test_r9_scopes_in_status(self):
         lst = self.m["desktop"]

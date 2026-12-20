@@ -5233,7 +5233,10 @@ class TwoMachines(Two):
             "agents": [{"name": "Proj", "aliases": [], "channel": None, "status": "running", "emoji": emoji,
                         "space": SPACE, "state": "idle"}],
             "cards": [{"agent": "Proj", "space": SPACE, "id": "d-1", "q": "Which one?", "created": 1797501600.0,
-                       "sha": sha(card_text("d-1"))[:12], "opts": ["Alpha", "Beta"], "rank": 0, "number": 1}]})
+                       "sha": sha(card_text("d-1"))[:12], "opts": ["Alpha", "Beta"], "rank": 0, "number": 1, "of": 1}],
+            "parts": [{"card": "d-1", "sha": sha(card_text("d-1"))[:12], "n": 0, "of": 1, "text": json.dumps(
+                {"question": "Which one?", "context": None, "options": [["Alpha", "a"], ["Beta", "b"]],
+                 "recommendation": None, "copy": None, "why": None}, sort_keys=True, separators=(",", ":"))}]})
         lst = self.m["desktop"]
         put = [r for op, r in lst.t_prog.calls if op == "roster-put"][-1]
         self.assertEqual(put, {"machine": "desktop", "roster": value})
