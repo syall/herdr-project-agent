@@ -601,8 +601,10 @@ says ``In the DM write `<agent>:
 `Recommended: <option>`, why it is answered in the panel and its copy text (a push or merge card: no context, and
 the facts `pa-push-main check` read, under it). A status line or a card that does not fit one block (3000
 characters) goes on in the next, broken at a paragraph end, else a line end, else a sentence end, else a space;
-nothing is cut. Another machine's card comes in parts, a few in each roster, the next ones a minute later (a short
-card's in one); until all are in, Home shows its first line and says the rest is coming. A card whose whole text
+nothing is cut, and no block is folded behind "See more". A line comes between machines and before each space's row
+and each card, so each starts visibly on its own. Another machine's card comes in parts, a few in each roster, the
+next ones a minute later (a short card's in one); until all are in, Home shows its first line and says the rest is
+coming. A card whose whole text
 will not come (from an older machine, or past 250 parts, about 1 MB) shows only its first line and says so.
 Then one row of buttons: each option (the recommended one highlighted),
 Other…, and **Open thread** (Slack's own link to the card's message, asked once; when Slack gives none, **Post card**

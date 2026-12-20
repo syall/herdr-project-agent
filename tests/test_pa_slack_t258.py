@@ -844,7 +844,8 @@ class R19TopOpenDm(Base):
                           "opts": ["x"]} for k in range(60)]}
         self.lst.section = lambda: sec
         blocks = self.lst.home_view()
-        self.assertEqual(len(blocks), sl.HOME_BLOCKS)
+        self.assertLessEqual(len(blocks), sl.HOME_BLOCKS)
+        self.assertGreaterEqual(len(blocks), sl.HOME_BLOCKS - 2)  # filled but for less than the smallest unit
         self.assertEqual(len(self.dms(blocks)), 1)
         self.assertEqual(blocks[0]["elements"][0]["action_id"], "home-open-dm")
         self.assertTrue(H.texts(blocks)[-1].endswith("more not shown: send `agents all` or `cards` in the DM"))

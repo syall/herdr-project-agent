@@ -2118,13 +2118,14 @@ class Listener:
         offline machine's too), then a row for each open space of the
         machine's registry, whatever its status, under the Herdr app's name of the space when its terminal carries
         one, with ✋ when its agent is blocked (💤 and "machine offline" on an offline machine) and its status line
-        only while it is live; right under a row, that space's open cards, in its agent's order (card_rank). Few buttons (a phone shows
+        only while it is live; right under a row, its status line and buttons, then that space's open cards, in its agent's order (card_rank). Few buttons (a phone shows
         each on its own line): a row's Open channel where it has one, and Start thread where its machine's code knows
         it (a roster with a code), else a line saying how to write to it in the DM (on a row with no Project Agent,
         only the publishing machine's own); a card's options, Other… and Open thread (its
         message's link; Post card when there is none) only where the machine is fresh and its roster has home: 1, a
         push card's options only with the facts they are bound to, shown under its question (none when the facts do not
-        fit its section); each card shown once;
+        fit its section); each card shown once; a divider before each row, each card and each machine but the first;
+        every section expanded (status lines too, in sections, split where long);
         every text escaped or plain_text; at most HOME_BLOCKS blocks and HOME_BYTES of JSON, blocked rows and cards
         kept first, then the other rows; no time but written ones (no now). A machine the Herdr app's lists cover
         (gui_cover) shows only the app's spaces, under the app's names, with a row and that line for each
@@ -2180,8 +2181,8 @@ class Listener:
                 body = md_to_mrkdwn(pa_phone.clean(c["q"])) + facts + (
                     escape("\nRecommended: " + c["opts"][c["rec"]]) if "rec" in c else "") + escape(
                     "\n(only its first line{})".format(why))
-            unit = [{"type": "section", "block_id": block_id(), "expand": True, "text": {"type": "mrkdwn", "text": p}}
-                    for p in split_text(text + "\n" + body)]
+            unit = [{"type": "divider"}] + [{"type": "section", "block_id": block_id(), "expand": True, "text": {
+                "type": "mrkdwn", "text": p}} for p in split_text(text + "\n" + body)]
             who = card_target(c)
             if live and who:
                 value = "{}:{}:{}:{}".format(token, who, c["id"], c["sha"])
@@ -2209,10 +2210,11 @@ class Listener:
             if not line:
                 return []
             text = " \u00b7 ".join(["Status " + full_time(line["at"])] + ([line["task"]] if line["task"] else []) + [line["text"]])
-            return [{"type": "context", "elements": [{"type": "mrkdwn", "text": p}]} for p in split_text(escape(text))]
+            # sections, not context: only a section's expand promises its whole text is shown
+            return [{"type": "section", "expand": True, "text": {"type": "mrkdwn", "text": p}} for p in split_text(escape(text))]
 
         def titled(text, value, what, bid=None):
-            b = {"type": "section", "block_id": bid or block_id(), "text": {"type": "mrkdwn", "text": text}}
+            b = {"type": "section", "block_id": bid or block_id(), "expand": True, "text": {"type": "mrkdwn", "text": text}}
             if value:
                 b["accessory"] = button("home-refresh", "\U0001f504 Refresh " + what, value)
             return b
@@ -2227,7 +2229,7 @@ class Listener:
                 "machine", "m{}".format(len(fixed)))]
             if note:
                 head.append({"type": "context", "elements": [{"type": "mrkdwn", "text": escape(note)}]})
-            fixed.append(head)
+            fixed.append(([{"type": "divider"}] if fixed else []) + head)
             i, placed = len(fixed) - 1, set()
             for j, a in enumerate(agent_list):
                 status = a.get("status") or "unknown"
@@ -2238,7 +2240,7 @@ class Listener:
                     "\u270b blocked \u00b7 waiting on you" if fresh else "\U0001f4a4 blocked \u00b7 machine offline"
                 value = "{}:{}".format(token, a["space"]) if rows and isinstance(a.get("space"), str) \
                     and SPACE_ID.fullmatch(a["space"]) else None
-                unit = [titled(agent_text(a, word), None, "space")]  # the machine's Refresh reads every row
+                unit = [{"type": "divider"}, titled(agent_text(a, word), None, "space")]  # the machine's Refresh reads every row
                 url = channel_link(a.get("channel"), team, self.home_native) if status != NO_AGENT else None
                 elements = [button("home-chan", "Open channel", url=url)] if url else []
                 if value and new and status != NO_AGENT:
@@ -2252,13 +2254,13 @@ class Listener:
                 rank = 0 if status == "blocked" else 1
                 units.append((rank, i, unit, (j, 0), "agent"))
                 if tail:
-                    units.append((rank, i, tail, (j, 10 ** 6), "tail"))
+                    units.append((rank, i, tail, (j, 1), "tail"))
                     tails[id(units[-1])] = id(units[-2])
                 mine_cards = [c for c in card_list if id(c) not in placed and (
                     c.get("space") == a.get("space") if c.get("space") else c["agent"] == a["name"])]
                 for k, c in enumerate(sorted(mine_cards, key=card_rank)):
                     placed.add(id(c))
-                    units.append((0, i, card_unit(token, c, live, new), (j, k + 1), "card"))
+                    units.append((0, i, card_unit(token, c, live, new), (j, k + 2), "card"))
             j = len(agent_list)
             for k, c in enumerate(c for c in card_list if id(c) not in placed):
                 units.append((0, i, card_unit(token, c, live, new), (j, k), "card"))

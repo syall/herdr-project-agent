@@ -159,13 +159,15 @@ class StatusLines(T.Inbox):
             p = sl.say(SPACE, text, status=True)
             self.lst.flush_outbox()
             blocks = self.lst.home_view()
-            k = next(k for k, b in enumerate(blocks) if b["type"] == "context"
-                     and b["elements"][0]["text"].startswith("Status "))
-            shown = [blocks[k]["elements"][0]["text"]]
+            k = next(k for k, b in enumerate(blocks) if b["type"] == "section"
+                     and b["text"]["text"].startswith("Status "))
+            shown = [blocks[k]["text"]["text"]]
             for b in blocks[k + 1:]:
-                if b["type"] != "context" or b["elements"][0]["text"].startswith(("Status ", "In the DM")):
+                if b["type"] != "section" or b["text"]["text"].startswith(("Status ", "In the DM")):
                     break
-                shown.append(b["elements"][0]["text"])
+                self.assertIs(b.get("expand"), True)
+                shown.append(b["text"]["text"])
+            self.assertIs(blocks[k].get("expand"), True)
             self.assertTrue(all(len(x) <= sl.SECTION_MAX and "\u2026" not in x for x in shown), [len(x) for x in shown])
             # the first break is the space before the one long word, the others fall between its entities
             self.assertEqual(shown[0], "Status {} \u00b7".format(time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(written(p)))))
@@ -490,8 +492,8 @@ def status_of(blocks, name):
     k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and "*{}* \u00b7 ".format(name) in b["text"]["text"]
              and not b.get("block_id", "").startswith("m"))
     for b in blocks[k + 1:]:
-        if b["type"] == "context" and b["elements"][0]["text"].startswith("Status "):
-            return b["elements"][0]["text"][len("Status "):]
+        if b["type"] == "section" and b["text"]["text"].startswith("Status "):
+            return b["text"]["text"][len("Status "):]
         if b["type"] == "section" and not CARD_SECTION.match(b["text"]["text"]):  # the next row or machine
             return None
     return None
@@ -623,7 +625,7 @@ class HomeView(HomeBase):
         self.assertLessEqual(len(blocks), 100)
         t = texts(blocks)
         cards = len([x for x in t if x.startswith("Card ")])
-        rows = len([x for x in t if "\u00b7 idle" in x])
+        rows = len([x for x in t if x.endswith("\u00b7 live")])
         self.assertGreater(cards, 0)
         self.assertEqual(t[-1], "{} more not shown: send `agents all` or `cards` in the DM".format(100 - cards - rows))
 
@@ -973,7 +975,7 @@ class HomeButtons(HomeBase):
 
 class HomeLayout(HomeBase):
     """The person's Home layout: a 🔄 on the machine's title row only, a short count and no list at the machine level,
-    and inside a space its cards, then its latest status (with its time), then Open channel and Start thread."""
+    and inside a space its latest status (with its time), then Open channel and Start thread, then its cards."""
 
     def space_blocks(self, blocks, name="Proj"):
         start = next(k for k, b in enumerate(blocks) if b["type"] == "section" and "*{}* \u00b7 ".format(name) in b["text"]["text"]
@@ -993,20 +995,22 @@ class HomeLayout(HomeBase):
         self.assertFalse([b for b in blocks if b["type"] == "actions" and [e.get("value") for e in b["elements"]] == ["-:needs"]])
         self.assertNotIn("Needs you", " ".join(texts(blocks)))
 
-    def test_a_space_is_title_then_cards_then_status_then_its_buttons(self):
+    def test_a_space_is_divider_title_status_buttons_then_each_card_after_a_divider(self):
         self.lst.state["lines"] = {SPACE: {"text": "working on t-1", "at": NOW - 60, "task": "t-1"}}
-        part = self.space_blocks(self.lst.home_view())
-        title = part[0]
+        blocks = self.lst.home_view()
+        start = blocks.index(self.space_blocks(blocks)[0])
+        end = next((k for k in range(start + 1, len(blocks)) if blocks[k]["type"] == "divider" and not (
+            blocks[k + 1]["type"] == "section" and " \u00b7 Proj \u00b7 " in blocks[k + 1]["text"]["text"])), len(blocks))
+        part = blocks[start - 1:end]
+        title = part[1]
         self.assertNotIn("accessory", title)  # no Refresh space: the machine's Refresh does the same
         self.assertTrue(title["text"]["text"].endswith("*Proj* \u00b7 idle"), title["text"]["text"])
-        kinds = [("card" if b["type"] == "section" and " \u00b7 Proj \u00b7 " in b["text"]["text"] else b["type"]) for b in part[1:]]
-        n = kinds.count("card")
-        self.assertEqual(n, 5)
-        self.assertEqual(kinds[-2:], ["context", "actions"])  # the status, then the space's buttons
-        self.assertTrue(all(k in ("card", "actions") for k in kinds[:-2]), kinds)
-        status = part[-2]["elements"][0]["text"]
-        self.assertEqual(status, "Status {} \u00b7 t-1 \u00b7 working on t-1".format(sl.full_time(NOW - 60)))
-        self.assertEqual([e["action_id"] for e in part[-1]["elements"]], ["home-chan", "home-start"])
+        kinds = [("card" if b["type"] == "section" and " \u00b7 Proj \u00b7 " in b["text"]["text"] else b["type"]) for b in part]
+        self.assertEqual(kinds[:4], ["divider", "section", "section", "actions"], kinds)
+        self.assertEqual(part[2]["text"]["text"], "Status {} \u00b7 t-1 \u00b7 working on t-1".format(sl.full_time(NOW - 60)))
+        self.assertEqual([e["action_id"] for e in part[3]["elements"]], ["home-chan", "home-start"])
+        cards = " ".join(kinds[4:]).replace("divider card actions", "C").replace("divider card", "C").split()
+        self.assertEqual(cards, ["C"] * 5, kinds)  # each card after its own divider, nothing of the space after them
 
     def test_a_home_card_is_two_blocks_options_other_then_open_thread(self):
         T.make_space(cards=[T.card("d-1", recommendation="Beta", context="long context here")])
@@ -1020,7 +1024,7 @@ class HomeLayout(HomeBase):
         ids = [e["action_id"] for e in actions["elements"]]
         self.assertEqual(ids, ["home-opt-0", "home-opt-1", "home-other", "home-card-open"])
         self.assertEqual([e.get("style") for e in actions["elements"]], [None, "primary", None, None])
-        self.assertIn(k + 2, [j for j, b in enumerate(blocks) if b["type"] != "actions" or "home-opt-0" not in str(b)])
+        self.assertFalse([b for b in blocks[k + 2:] if "home-opt-0" in str(b)])  # one row of options per card
         r = json.loads(self.lst.roster()[0])
         self.assertEqual(r["cards"][0]["rec"], 1)
         for bad in (2, -1, True, "1", None):
@@ -1104,7 +1108,7 @@ class HomeLayout(HomeBase):
             self.lst.statuses_at = None
             part = self.space_blocks(self.lst.home_view())
         self.assertTrue(part[0]["text"]["text"].endswith("*Proj* \u00b7 stopped"))
-        self.assertEqual(part[-2]["elements"][0]["text"], "Status {} \u00b7 done for today".format(sl.full_time(NOW - 600)))
+        self.assertEqual(part[-2]["text"]["text"], "Status {} \u00b7 done for today".format(sl.full_time(NOW - 600)))
 
     def test_a_live_agent_is_never_shown_as_running(self):
         for hc_status, word in (("idle", "idle"), ("done", "idle"), ("working", "working"),
@@ -1268,6 +1272,40 @@ class HomeTwo(T.Two):
         self.assertIn("c1 \u00b7 MacAgent", " ".join(t[mac:]))
         self.assertFalse([x for x in buttons(blocks) if x[0].startswith("home-opt") and x[1].startswith("mac:")])
         self.assertIn(("home-start", "mac:" + T.MAC_SPACE), buttons(blocks))  # an offline machine's row keeps Start thread
+    def test_spaces_and_cards_each_start_after_a_divider_on_both_machines(self):
+        for space, lst in ((SPACE, self.m["desktop"]), (T.MAC_SPACE, self.m["mac"])):
+            sl.say(space, "s" * 3500, status=True)
+            lst.flush_outbox()
+        self.sync()
+        blocks = self.m["desktop"].home_view()
+        self.assertLessEqual(len(blocks), sl.HOME_BLOCKS)
+        rows = [k for k, b in enumerate(blocks) if b["type"] == "section" and not b.get("block_id", "").startswith("m")
+                and re.search(r"\*(Proj|MacAgent)\* \u00b7 ", b["text"]["text"])]
+        cards = [k for k, b in enumerate(blocks) if b["type"] == "section" and CARD_SECTION.match(b["text"]["text"])]
+        self.assertEqual(len(rows), 2)
+        self.assertGreater(len(cards), 1)
+        for k in rows + cards:
+            self.assertEqual(blocks[k - 1]["type"], "divider", blocks[k]["text"]["text"][:40])
+        machines = [k for k, b in enumerate(blocks) if b.get("block_id", "").startswith("m")]
+        self.assertEqual(len(machines), 2)
+        self.assertEqual(blocks[machines[1] - 1]["type"], "divider")  # a line between machines too
+        for b in blocks:
+            if b["type"] == "section":
+                self.assertIs(b.get("expand"), True, b["text"]["text"][:40])
+                self.assertLessEqual(len(b["text"]["text"]), sl.SECTION_MAX)
+            if b["type"] == "context":
+                self.assertFalse(b["elements"][0]["text"].startswith("Status "))
+        starts = [k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith("Status ")]
+        self.assertEqual(len(starts), 2)
+        for k in starts:
+            shown = [blocks[k]["text"]["text"]]
+            for b in blocks[k + 1:]:
+                if b["type"] != "section":
+                    break
+                shown.append(b["text"]["text"])
+            self.assertTrue(shown[0].endswith(" \u00b7"), shown[0])  # the break before the one long word
+            self.assertEqual("".join(shown[1:]), "s" * 3500, [len(x) for x in shown])
+
     def test_r24_status_lines_in_the_roster(self):
         p = sl.say(SPACE, "started t-5", status=True, task="t-5")
         self.m["desktop"].flush_outbox()
@@ -1604,7 +1642,8 @@ class WholeOnHome(HomeBase):
         k = next(k for k, b in enumerate(blocks) if b["type"] == "section" and b["text"]["text"].startswith(head))
         out = [blocks[k]]
         for b in blocks[k + 1:]:
-            if b["type"] != "section" or CARD_SECTION.match(b["text"]["text"]) or "*Other*" in b["text"]["text"]:
+            if b["type"] != "section" or CARD_SECTION.match(b["text"]["text"]) or "*Other*" in b["text"]["text"] \
+                    or b["text"]["text"].startswith("Status "):
                 break
             out.append(b)
         return out, blocks[k + len(out)] if k + len(out) < len(blocks) else None
@@ -1612,13 +1651,14 @@ class WholeOnHome(HomeBase):
     def test_status_over_a_block_shows_whole_split_at_sentences(self):
         sl.say(SPACE, SHOT, status=True)
         self.lst.flush_outbox()
-        self.assertIn(" \u00b7 " + SHOT, [b["elements"][0]["text"][-len(SHOT) - 3:] for b in self.lst.home_view()
-                                          if b["type"] == "context"])
+        self.assertIn(" \u00b7 " + SHOT, [b["text"]["text"][-len(SHOT) - 3:] for b in self.lst.home_view()
+                                          if b["type"] == "section"])
         sl.say(SPACE, PROSE[:3800], status=True)
         self.lst.flush_outbox()
-        blocks = [b for b in self.lst.home_view() if b["type"] == "context"]
-        k = next(k for k, b in enumerate(blocks) if b["elements"][0]["text"].startswith("Status "))
-        shown = [b["elements"][0]["text"] for b in blocks[k:k + 2]]
+        blocks = [b for b in self.lst.home_view() if b["type"] == "section"]
+        k = next(k for k, b in enumerate(blocks) if b["text"]["text"].startswith("Status "))
+        shown = [b["text"]["text"] for b in blocks[k:k + 2]]
+        self.assertTrue(all(b.get("expand") is True for b in blocks[k:k + 2]))
         self.assertTrue(all(len(x) <= sl.SECTION_MAX and "\u2026" not in x for x in shown), shown)
         self.assertTrue(shown[0].endswith("."), shown[0][-20:])  # split at a sentence end
         self.assertTrue(joined(shown).endswith(" \u00b7 " + " ".join(PROSE[:3800].split())))
