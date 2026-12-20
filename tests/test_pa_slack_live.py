@@ -136,10 +136,11 @@ def card_json(cid="d-1", space=SPACE):
 
 
 class Hc:
-    """pa_phone.call_hc's stand-in: every argv kept; get says live and idle (or as set)."""
+    """pa_phone.call_hc's stand-in: every argv kept; get says live and idle (or as set); ls lists terminals when they
+    are set (else it fails), the finished ones only with --all, as hc does."""
 
     def __init__(self, status="idle", send_ok=True):
-        self.calls, self.status, self.send_ok = [], status, send_ok
+        self.calls, self.status, self.send_ok, self.terminals = [], status, send_ok, None
 
     def __call__(self, argv, timeout=30):
         self.calls.append(argv)
@@ -148,6 +149,9 @@ class Hc:
             return 0, json.dumps({"state": "live", "labels": {"herdr.pa": space}, "status": {"state": self.status}}), ""
         if argv[0] == "send":
             return (0, "sent", "") if self.send_ok else (1, "", "hc: the program is blocked")
+        if argv[0] == "ls" and self.terminals is not None:
+            listed = [t for t in self.terminals if "--all" in argv or t.get("state") == "live"]
+            return 0, json.dumps({"machines": [], "terminals": listed}), ""
         return 1, "", "unexpected"
 
     def sends(self):

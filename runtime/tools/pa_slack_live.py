@@ -198,6 +198,7 @@ HOME_RETRY = 60  # seconds after a failed views.publish before the next (monoton
 STATUS_WORDS = ("running", "blocked", "done", "stopped", "unknown", "unreadable")
 LIVE_WORDS = ("running", "blocked", "done")  # a Project Agent whose terminal is live
 LIVE_STATES = ("idle", "working")  # what Home shows for a running agent, where the roster says
+WORKER_KEYS, WORKERS_MAX = ("working", "blocked"), 999  # a space's workers' counts on Home and in a roster
 NO_AGENT = "no-agent"  # Home's status of a space the Herdr app has with no registry entry (never in a roster)
 SPACE_ID = re.compile(r"sp[0-9a-f]{8,64}", re.ASCII)
 CHANNEL_NAME_MAX = 74  # Slack's 80, with room for the "-" and 4 hex digits of a retry
@@ -728,14 +729,61 @@ def stamp(text, at):
 
 
 def stateless(*texts):
-    """Roster texts with each agent's state left out: what a put is due for at once."""
+    """Roster texts with each agent's state and worker counts left out: what a put is due for at once."""
     out = []
     for text in texts:
         r = json.loads(text)
         for a in r["agents"]:
             a.pop("state", None)
+            a.pop("workers", None)
         out.append(r)
     return out
+
+
+def hc_terminals():
+    """hc ls's terminals on this machine, finished ones too (the Herdr core's, no app needed), else [] when it cannot
+    list them."""
+    code, out, _err = pa_phone.call_hc(["ls", "--all", "--json"])
+    got = parse_json(out) if code == 0 else None
+    terminals = got.get("terminals") if isinstance(got, dict) else None
+    return [t for t in terminals if isinstance(t, dict)] if isinstance(terminals, list) else []
+
+
+def worker_counts(rows, terminals):
+    """{space: {working, blocked}} of each registry row's workers: the live terminals whose parent chain (hc's
+    parent: the terminal that started it, finished or not) reaches the row's terminal or one its agent ran in before
+    (agent.json terminals); only spaces with a working or blocked one."""
+    children = {}
+    for t in terminals:
+        if isinstance(t.get("parent"), str) and isinstance(t.get("address"), str):
+            children.setdefault(t["parent"], []).append(t)
+    out = {}
+    for r in rows:
+        if not r.get("terminal"):
+            continue
+        before = (r.get("agent") or {}).get("terminals")
+        todo = [r["terminal"]] + ([t for t in before if isinstance(t, str)] if isinstance(before, list) else [])
+        seen, counts = set(todo), dict.fromkeys(WORKER_KEYS, 0)
+        while todo:
+            for t in children.get(todo.pop(), []):
+                if t["address"] in seen:
+                    continue
+                seen.add(t["address"])
+                todo.append(t["address"])
+                if t.get("state") == "live" and pa.status_word(t) in WORKER_KEYS:
+                    counts[pa.status_word(t)] += 1
+        if any(counts.values()):
+            out[r["space"]] = {k: min(n, WORKERS_MAX) for k, n in counts.items()}
+    return out
+
+
+def workers_ok(w):
+    """A roster agent's worker counts: {working, blocked}, whole numbers 0..WORKERS_MAX (more keys ignored)."""
+    return isinstance(w, dict) and all(type(w.get(k)) is int and 0 <= w[k] <= WORKERS_MAX for k in WORKER_KEYS)
+
+
+def worker_words(n, what):
+    return "{} worker{} {}".format(n, "" if n == 1 else "s", what)
 
 
 def roster_list_reply(got):
@@ -780,6 +828,8 @@ def roster_of(entry, now):
                 agents[-1]["spaceName"] = a["spaceName"]
             if a.get("state") in LIVE_STATES:
                 agents[-1]["state"] = a["state"]
+            if workers_ok(a.get("workers")):
+                agents[-1]["workers"] = {k: a["workers"][k] for k in WORKER_KEYS}
             if line_of(a.get("line")):
                 agents[-1]["line"] = line_of(a["line"])
     names, cards = {a["name"] for a in agents}, []
@@ -1565,6 +1615,7 @@ class Listener:
         self.statuses, self.statuses_at = {}, None  # space -> status word, read every ROSTER_READ_EVERY s (monotonic)
         self.space_names = {}  # space -> the Herdr app's name of it (its PA terminal's where label), read with them
         self.states = {}  # space -> idle or working, of a running agent, read with them
+        self.workers = {}  # space -> {working, blocked}: its workers' counts (worker_counts), read with them
         self.home_sent = self.home_failed_at = self.home_check_at = None  # the Home view last published; monotonic
         self.home_native = True  # Show in DM links are slack:// until Slack refuses a view that holds one
         self.permalinks = {}  # thread ts -> (its chat.getPermalink link or None when Slack gave none, when asked)
@@ -1830,6 +1881,7 @@ class Listener:
             self.space_names = {r["space"]: r.get("spaceName") for r in rows if r.get("spaceName")}
             self.states = {r["space"]: "idle" if r["status"] == "done" else r["status"] for r in rows
                            if r["status"] in LIVE_STATES + ("done",)}  # hc's done: a finished turn, so idle
+            self.workers = worker_counts(rows, hc_terminals())
         return self.statuses
 
     def section(self):
@@ -1851,6 +1903,10 @@ class Listener:
                 agents[-1]["spaceName"] = self.space_names[space]
             if agents[-1]["status"] in ("running", "done") and self.states.get(space):
                 agents[-1]["state"] = self.states[space]
+            if agents[-1]["status"] in ("running", "done", "blocked") and self.workers.get(space):
+                agents[-1]["workers"] = dict(self.workers[space])
+                if self.workers[space]["working"] and agents[-1].get("state"):  # an older reader shows it working too
+                    agents[-1]["state"] = "working"
             if (self.state.get("lines") or {}).get(space):
                 agents[-1]["line"] = self.state["lines"][space]
             rank = 0
@@ -1949,7 +2005,8 @@ class Listener:
         def over(keep=0):  # 8 bytes kept for the counts written after the loops, 32 for the put's at (stamped)
             return len(json.dumps(r, sort_keys=True, separators=(",", ":")).encode("utf-8")) > cap - 40 - keep
         lines = []  # (agent entry, its status line) added after the first part, while they fit
-        for a in sorted(sec["agents"], key=lambda a: (a["status"] != "blocked", a["status"] not in LIVE_WORDS)):
+        for a in sorted(sec["agents"], key=lambda a: (a["status"] != "blocked" and not (a.get("workers") or {}).get(
+                "blocked"), a["status"] not in LIVE_WORDS)):
             r["agents"].append({k: v for k, v in a.items() if k != "line"})
             if over():
                 r["agents"].pop()
@@ -2223,7 +2280,8 @@ class Listener:
         fixed, units, tails = [], [], {}
         for m, agent_list, card_list, left, note, fresh, live, rows, more, new in parts:
             token = m if self.queue else "-"
-            need = sum(a.get("status") == "blocked" for a in agent_list) + len(card_list) + left
+            need = sum(a.get("status") == "blocked" or bool((a.get("workers") or {}).get("blocked"))
+                       for a in agent_list) + len(card_list) + left
             head = [titled("*{}*".format(escape(cut(("\U0001f4a4 " if not fresh else "") + self.machine_label(m) + (
                 " \u00b7 \u270b {} need you".format(need) if need else ""), 140))), rows and "{}:needs".format(token),
                 "machine", "m{}".format(len(fixed)))]
@@ -2234,10 +2292,15 @@ class Listener:
             for j, a in enumerate(agent_list):
                 status = a.get("status") or "unknown"
                 # the roster's "running" and "done" stay for older readers; Home names the live state instead
-                word = a.get("state") if status in ("running", "done") and a.get("state") in LIVE_STATES else \
-                    "live" if status in ("running", "done") else "no Project Agent" if status == NO_AGENT else \
-                    status if status != "blocked" else \
-                    "\u270b blocked \u00b7 waiting on you" if fresh else "\U0001f4a4 blocked \u00b7 machine offline"
+                workers = a.get("workers") or {}
+                word = "\U0001f4a4 blocked \u00b7 machine offline" if not fresh and (
+                    status == "blocked" or workers.get("blocked")) else \
+                    "\u270b blocked \u00b7 waiting on you" if status == "blocked" else \
+                    "\u270b blocked \u00b7 " + worker_words(workers["blocked"], "waiting on you") if workers.get("blocked") else \
+                    a.get("state") if status in ("running", "done") and a.get("state") in LIVE_STATES else \
+                    "live" if status in ("running", "done") else "no Project Agent" if status == NO_AGENT else status
+                if workers.get("working"):
+                    word += " \u00b7 " + worker_words(workers["working"], "working")
                 value = "{}:{}".format(token, a["space"]) if rows and isinstance(a.get("space"), str) \
                     and SPACE_ID.fullmatch(a["space"]) else None
                 unit = [{"type": "divider"}, titled(agent_text(a, word), None, "space")]  # the machine's Refresh reads every row
@@ -2251,7 +2314,7 @@ class Listener:
                     "In the DM write `{}: <text>`".format(a["name"]))}]}]
                 tail = status_block(a) + hint + (
                     [{"type": "actions", "block_id": block_id(), "elements": elements}] if elements else [])
-                rank = 0 if status == "blocked" else 1
+                rank = 0 if status == "blocked" or workers.get("blocked") else 1
                 units.append((rank, i, unit, (j, 0), "agent"))
                 if tail:
                     units.append((rank, i, tail, (j, 1), "tail"))

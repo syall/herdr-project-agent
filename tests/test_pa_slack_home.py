@@ -1127,6 +1127,84 @@ class HomeLayout(HomeBase):
         views = [c[2]["view"] for c in self.api.calls[before:] if c[0] == "views.publish"]
         self.assertTrue(self.space_blocks(views[-1]["blocks"])[0]["text"]["text"].endswith("*Proj* \u00b7 working"))
 
+def term(address, parent=None, status="working", state="live"):
+    """An hc ls terminal: an agent with a status, started by parent."""
+    t = {"address": address, "agent": "claude-code", "state": state, "status": status, "turn": 0}
+    if parent:
+        t["parent"] = parent
+    return t
+
+
+class HomeWorkers(HomeBase):
+    """A space's state counts its workers: hc ls terminals whose parent chain reaches its Project Agent's (t9)."""
+    space_blocks = HomeLayout.space_blocks
+
+    def title(self, terminals, pa_status="idle"):
+        self.hc.status, self.hc.terminals = pa_status, terminals
+        self.lst.statuses_at = None
+        return self.space_blocks(self.lst.home_view())[0]["text"]["text"]
+
+    def test_an_idle_agent_with_a_working_worker_reads_working(self):
+        self.assertTrue(self.title([term("t9", status="idle"), term("t20", "t9")]).endswith(
+            "*Proj* \u00b7 working \u00b7 1 worker working"))
+        self.assertTrue(self.title([term("t20", "t9"), term("t21", "t9"), term("t22", "t9", "idle")]).endswith(
+            "*Proj* \u00b7 working \u00b7 2 workers working"))
+        self.assertTrue(self.title([term("t20", "t9")], "working").endswith(
+            "*Proj* \u00b7 working \u00b7 1 worker working"))
+        self.assertEqual(self.lst.section()["agents"][0]["state"], "working")
+
+    def test_all_idle_reads_idle_and_only_its_own_workers_count(self):
+        self.assertTrue(self.title([term("t9", status="idle"), term("t20", "t9", "idle"), term("t21", "t9", "done")])
+                        .endswith("*Proj* \u00b7 idle"))
+        others = [term("t30", "t8"), term("t31"), term("t32", "t9", state="finished"),
+                  term("other-box/t9"), term("t33", "other-box/t9"), term("t40", "t41"), term("t41", "t40")]
+        self.assertTrue(self.title(others).endswith("*Proj* \u00b7 idle"), others)
+        self.assertTrue(self.title([term("t20", "t9", "idle"), term("t21", "t20"), term("t22", "t22")]).endswith(
+            "*Proj* \u00b7 working \u00b7 1 worker working"))  # a worker's own worker counts
+
+    def test_a_blocked_worker_reads_blocked_and_needs_you(self):
+        text = self.title([term("t20", "t9", "blocked"), term("t21", "t9")])
+        self.assertTrue(text.endswith("*Proj* \u00b7 \u270b blocked \u00b7 1 worker waiting on you \u00b7 1 worker working"), text)
+        t = texts(self.lst.home_view())
+        self.assertEqual(t[0], "*box.example \u00b7 \u270b 6 need you*")  # five open cards and the blocked worker
+        text = self.title([term("t20", "t9", "blocked")], "blocked")
+        self.assertTrue(text.endswith("*Proj* \u00b7 \u270b blocked \u00b7 waiting on you"), text)
+
+    def test_a_machine_with_no_herdr_app_counts_them_from_hc_alone(self):
+        self.assertFalse(os.path.exists(os.path.join(pa.ROOT, "gui-spaces.json")))
+        self.assertTrue(self.title([term("t20", "t9")]).endswith("*Proj* \u00b7 working \u00b7 1 worker working"))
+        self.assertIn(["ls", "--all", "--json"], self.hc.calls)
+
+    def test_workers_of_the_agents_earlier_terminals_count(self):
+        d = T.space_dir()
+        agent = pa.read_json_safe(os.path.join(d, "agent.json"))
+        for terminals in (["t5", 3, None, "t9"], "t5", 7, None):
+            pa.write_json(os.path.join(d, "agent.json"), dict(agent, terminals=terminals))
+            text = self.title([term("t20", "t5"), term("t21", "t6")])
+            self.assertTrue(text.endswith("*Proj* \u00b7 working \u00b7 1 worker working" if isinstance(terminals, list)
+                                          else "*Proj* \u00b7 idle"), (terminals, text))
+
+    def test_a_worker_under_a_finished_worker_counts(self):
+        self.assertTrue(self.title([term("t20", "t9", state="finished"), term("t21", "t20")]).endswith(
+            "*Proj* \u00b7 working \u00b7 1 worker working"))
+
+    def test_hc_ls_failing_leaves_the_agents_own_state(self):
+        for out in (None, "not json", "[]", '{"terminals": 3}', '{"terminals": [3, null]}'):
+            with self.subTest(out=out), mock.patch.object(self.hc, "terminals", None):
+                real = self.hc.__call__
+                with mock.patch.object(pa_phone, "call_hc", lambda argv, timeout=30: (0, out, "") if argv[0] == "ls"
+                                       and out is not None else real(argv, timeout)):
+                    self.lst.statuses_at = None
+                    self.hc.status = "working"
+                    text = self.space_blocks(self.lst.home_view())[0]["text"]["text"]
+                self.assertTrue(text.endswith("*Proj* \u00b7 working"), text)
+
+    def test_counts_do_not_hurry_a_roster_put(self):
+        a = json.dumps({"agents": [{"name": "Proj", "state": "idle"}]})
+        b = json.dumps({"agents": [{"name": "Proj", "state": "working", "workers": {"working": 2, "blocked": 0}}]})
+        self.assertEqual(sl.stateless(a), sl.stateless(b))
+
+
 class HomeRefusals(HomeBase):
     def silent(self, env):
         before_api, before_hc = len(self.api.calls), len(self.hc.sends())
@@ -1215,6 +1293,41 @@ class HomeTwo(T.Two):
 
     def relay_box(self, env, token):
         return {"type": "relay_box", "token": token, "error": None, "envelope": env}
+
+    def test_the_other_machines_worker_counts_ride_its_roster(self):
+        mac = self.m["mac"]
+        self.hc.terminals = [term("t20", "t8"), term("t21", "t8", "blocked")]
+        mac.statuses_at = None
+        head, full, _left = mac.roster()
+        for text in (head, full):
+            self.assertLessEqual(len(text.encode("utf-8")), sl.ROSTER_HEAD_MAX if text is head else sl.ROSTER_MAX)
+            a = json.loads(text)["agents"][0]
+            self.assertEqual((a["state"], a["workers"]), ("working", {"working": 1, "blocked": 1}))
+        now = self.clock.t
+        r = sl.roster_of({"name": "mac", "modified": now, "value": sl.stamp(head, now)}, now)
+        self.assertEqual(r["agents"][0]["workers"], {"working": 1, "blocked": 1})
+        self.rosters["mac"] = (head, now)
+        self.sync("desktop")
+        t = texts(self.m["desktop"].home_view())
+        self.assertTrue(any(x.endswith("*MacAgent* \u00b7 \u270b blocked \u00b7 1 worker waiting on you \u00b7 "
+                                       "1 worker working") for x in t), t)
+        for bad in ({"working": True}, {"working": -1}, {"working": 1000}, {"working": "2"}, [1], "x",
+                    {"working": 1, "blocked": 1, "x": 3}):
+            got = sl.roster_of({"name": "mac", "modified": now, "value": sl.stamp(json.dumps(dict(
+                json.loads(head), agents=[dict(json.loads(head)["agents"][0], workers=bad)])), now)}, now)
+            self.assertEqual(got["agents"][0].get("workers"), None if bad != {"working": 1, "blocked": 1, "x": 3}
+                             else {"working": 1, "blocked": 1}, bad)
+
+    def test_an_older_listener_reads_a_roster_with_workers(self):
+        mac = self.m["mac"]
+        self.hc.terminals = [term("t20", "t8")]
+        mac.statuses_at = None
+        head = mac.roster()[0]
+        now = self.clock.t
+        old = {k: v for k, v in json.loads(head)["agents"][0].items() if k in (
+            "name", "aliases", "channel", "status", "emoji", "space", "spaceName", "state", "line")}
+        self.assertEqual(old["state"], "working")  # what an older reader, which keeps only the keys it knows, shows
+        self.assertIsNotNone(sl.roster_of({"name": "mac", "modified": now, "value": sl.stamp(head, now)}, now))
 
     def test_the_other_machines_live_state_rides_its_roster(self):
         r = json.loads(self.rosters["mac"][0])

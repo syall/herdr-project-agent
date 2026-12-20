@@ -591,7 +591,12 @@ title row names the machine (💤 when it is offline, with its last check-in; `�
 blocked or it has open cards) and has a 🔄 **Refresh machine** button. Then a row for every open space in that
 machine's registry, under the Herdr app's name of the space when its terminal has one (`<space> · <agent>`). A row
 says its agent's state, read from its terminal: idle, working, ✋ blocked · waiting
-on you (💤 blocked · machine offline), or stopped (`live` for an older machine's roster that does not say). Under
+on you (💤 blocked · machine offline), or stopped (`live` for an older machine's roster that does not say). It
+counts the space's workers too, as the Herdr app does (a space is its most urgent agent): each machine's listener
+reads them from `hc ls --all` (the live terminals whose `parent` chain reaches the agent's terminal or one it ran in
+before), so no Herdr app is needed.
+A space whose agent is idle reads `working · 2 workers working`; a worker waiting on a permission reads `✋ blocked ·
+1 worker waiting on you` and counts in the machine's `need you`. Under
 it, in order: the space's open cards, newest first; its latest status line in full, with the time it was written
 (UTC); then **Open channel** where it has a linked channel, and **Start thread**: it posts `New thread with <agent>:
 write your message here, in this thread.` under the agent's name, in its channel (else the DM), and what you write
