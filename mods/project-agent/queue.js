@@ -17,6 +17,7 @@ import { home } from "herdr";
 import { gaveUp } from "./host.js";
 import { zone } from "./zone.js";
 import { workerItem, stateChip } from "./tasks.js";
+import { cardLabel } from "./store.js";
 
 export const LEFT_SHOWN = 10, MERGED_SHOWN = 10; // t-145: the 10 most recent merged; the rest behind Archived (n)
 export const STORED_LINE = "As pa-queue last wrote it; pa-queue show reads each state now.";
@@ -50,18 +51,18 @@ function waits(e) {
 // The approval line: the entry's approval (J3b), else a queue card that lists it, else not asked.
 // merged: the repository's merged records (t-116, t-084 RL-1: a merge card answered before the task's last merge was
 // that merge's approval, not this entry's).
-function approval(e, cards, merged = []) {
-  const a = e.approval;
+function approval(e, cards, merged = [], index = null) {
+  const a = e.approval, name = (id) => cardLabel({ id }, index);
   if (obj(a)) {
     if (str(a.void)) return `approval: voided (${a.void})`;
     if (str(a.carried)) return `approval: approved, carried over (${a.carried})`;
-    return `approval: approved: ${a.option ?? "?"} (${a.card ?? "?"}${a.answeredAt ? `, ${at(a.answeredAt)}` : ""})`;
+    return `approval: approved: ${a.option ?? "?"} (${a.card ? name(a.card) : "?"}${a.answeredAt ? `, ${at(a.answeredAt)}` : ""})`;
   }
   const lists = (c) => obj(c) && c.kind === "queue" && obj(c.queue) && list(c.queue.entries).some((x) => same(x, e.task, e.job));
   const open = cards.find((c) => lists(c) && c.status === "open");
-  if (open) return `approval: card asked (${open.id})`;
+  if (open) return `approval: card asked (${name(open.id)})`;
   const answered = cards.find((c) => lists(c) && c.status === "answered" && !c.queue.applied && /^Merge/.test(String(c.answer ?? "")));
-  if (answered) return `approval: answered on ${answered.id}, applied at the next pa-queue merge`;
+  if (answered) return `approval: answered on ${name(answered.id)}, applied at the next pa-queue merge`;
   // t-084 R4: the newest answered merge card for the task (not a queue card); with a job, one that names it.
   // t-116 (t-084 RL-1): after the task's (and job's) latest merge, only a card answered later than it (an older one, or
   // one with no answered time, was used by that merge): a task re-entering the queue reads "not asked yet".
@@ -102,7 +103,7 @@ function fixRound(l, ledger) {
 
 // What the view draws, from loadQueue's result (null or a give-up: loading), the ledger and the panel's cards
 // ([{ id, card }]). Pure. { state: loading | missing | error | ok, error, repos, count }.
-export function queueRows(q, ledger, cards = []) {
+export function queueRows(q, ledger, cards = [], index = null) {
   if (!q || gaveUp(q)) return { state: "loading", repos: [], count: null };
   if (q.error) return { state: "error", error: q.error, repos: [], count: null };
   if (q.missing || !obj(q.doc)) return { state: "missing", repos: [], count: null };
@@ -131,7 +132,7 @@ export function queueRows(q, ledger, cards = []) {
       const suite = s ? `suite ${s.exit === 0 ? "passed" : `failed (exit ${s.exit})`}${s.ended ? ` ${at(s.ended)}` : ""}${s.worker ? ` by ${s.worker}` : ""}` : null;
       const r = obj(e.review) ? e.review : null;
       const review = r ? `short review ${r.verdict ?? "?"}${r.ended ? ` ${at(r.ended)}` : ""}${r.worker ? ` by ${r.worker}` : ""}` : null;
-      return { key: `${path}#${i}`, task: e.task, job: str(e.job), linked: known.has(e.task), label: who(e), state: str(e.state) ?? "?", stack, waits: waits(e), suite, review, approval: approval(e, cardList, rec.merged),
+      return { key: `${path}#${i}`, task: e.task, job: str(e.job), linked: known.has(e.task), label: who(e), state: str(e.state) ?? "?", stack, waits: waits(e), suite, review, approval: approval(e, cardList, rec.merged, index),
         workers: workersOf(e, ledger), files: filesOf(e) };
     });
     // t-154: an entry that left and merged at or after it left is no longer under Left.

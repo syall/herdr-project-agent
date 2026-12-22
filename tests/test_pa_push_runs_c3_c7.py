@@ -17,8 +17,8 @@ from push_fixtures import setUpModule, tearDownModule  # noqa: F401 (the module'
 class RunChecks(Runs):
     def test_r_c3_not_push_card(self):
         dump({"id": "d-1", "question": "Q", "options": [{"label": "Push"}], "status": "open"}, os.path.join(self.dir, "decisions", "d-1.json"))
-        self.assertRefused(self.run_push(card="d-1"), "C3", "d-1 is not a push card", attempts=0)
-        self.assertRefused(self.run_push(card="d-none"), "C3", "no decision card d-none", attempts=0)
+        self.assertRefused(self.run_push(card=self.said("d-1")), "C3", self.said("d-1 is not a push card"), attempts=0)
+        self.assertRefused(self.run_push(card=self.said("d-none")), "C3", self.said("no decision card d-none"), attempts=0)
         self.assertRefused(self.run_push(card="../x"), "C3", "no decision card", attempts=0)
         self.card_edit(version=2)
         self.assertRefused(self.run_push(), "C3", "push version 2", attempts=0)
@@ -32,7 +32,7 @@ class RunChecks(Runs):
             c = self.card()
             c["status"] = status
             dump(c, self.card_path())
-            self.assertRefused(self.run_push(), "C4", "{} is {}; nothing was pushed".format(CARD, status), attempts=0)
+            self.assertRefused(self.run_push(), "C4", "{} is {}; nothing was pushed".format(self.said(CARD), status), attempts=0)
 
     def test_r_c5_bad_answer(self):
         self.assertRefused(self.run_push(answer="Yes"), "C5", "--answer must be one of: Push, Not now", attempts=0)

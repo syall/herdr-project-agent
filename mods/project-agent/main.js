@@ -1058,6 +1058,7 @@ export default class ProjectAgent extends View {
     delete this.choice[entry.id];
     delete this.failed[entry.id];
     const m = this.markSaving(space, entry, label, note);
+    const name = cardLabel(entry, this.data?.cardIndex); // read now: another space may be shown once the save ends
     this.busy[entry.id] = true;
     cx.notify();
     cx.spawn(async (cx) => {
@@ -1073,7 +1074,7 @@ export default class ProjectAgent extends View {
           try { await changeRules(space, (rules) => rules.map((r) => (r.id === entry.card.rule && r.status === "proposed" ? touched({ ...r, status: decided }, decided === "active" ? "approved" : "declined") : r))); }
           catch (e) { this.failed[entry.id] = `The answer was saved; the rule was not changed: ${String(e.message ?? e)}`; }
         }
-        this.unsent.push({ spaceId: space.id, message: other ? `decision ${entry.id} answered Other, in the person's own words: "${oneLine(saved.card.note)}"` : `decision ${entry.id} answered` });
+        this.unsent.push({ spaceId: space.id, message: other ? `card ${name} answered Other, in the person's own words: "${oneLine(saved.card.note)}"` : `card ${name} answered: ${label}` });
         this.resend(cx);
       }
       delete this.busy[entry.id];
@@ -1192,7 +1193,7 @@ export default class ProjectAgent extends View {
       this.unsent.push({ spaceId: space.id, message });
       this.resend(cx);
       this.reload(cx);
-    });
+    }, cardLabel(entry, this.data?.cardIndex));
     if (started) delete this.choice[entry.id];
     cx.notify();
   }
@@ -1358,13 +1359,14 @@ export default class ProjectAgent extends View {
   async ruleDecided(space, id, what, cx) {
     const entry = this.cards.find((c) => c.card?.status === "open" && c.card.rule === id && !this.mark(space, c));
     const label = entry?.card.options?.find((o) => (what === "declined" ? /^decline/i : /^approve/i).test(o.label))?.label;
+    const name = label ? cardLabel(entry, this.data?.cardIndex) : null; // read before the save, as in answer()
     if (label) { // marked as from the Decisions view (t-045): drawn answered from now, never answered twice
       const note = what === "edited and approved" ? "Edited before approving; read rules.json." : "";
       const m = this.markSaving(space, entry, label, note);
       try { const saved = await answerDecision(space, entry, label, note); Object.assign(m, { state: "saved", before: saved.before, after: saved.after, seq: this.seq }); }
       catch (e) { await this.notSaved(space, entry, m, String(e.message ?? e), cx); throw e; }
     }
-    this.unsent.push({ spaceId: space.id, message: label ? `decision ${entry.id} answered` : `rule ${id} ${what}` });
+    this.unsent.push({ spaceId: space.id, message: label ? `card ${name} answered: ${label}` : `rule ${id} ${what}` });
     this.resend(cx);
     this.reload(cx);
   }
@@ -1624,7 +1626,7 @@ export default class ProjectAgent extends View {
         .when(this.cards.some((c) => c.card?.status === "open" && c.card.task === task.id), (e) => e.child(h_flex().gap(6).flex_wrap()
           .children(this.cards.filter((c) => c.card?.status === "open" && c.card.task === task.id).map((c, i) =>
             div().id(`todecide-${task.id}-${i}`).flex_none().px(8).h(24).flex().items_center().rounded(6).border(1).border_color(t.blocked).text_size(11.5)
-              .text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.showCard(c.id, cx)).child(`Needs your decision: ${c.id} →`)))))
+              .text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.showCard(c.id, cx)).child(`Needs your decision: ${cardLabel(c, this.data?.cardIndex)} →`)))))
         // Its artifacts: one button per change request, issue or other link.
         .when(taskLinks(this.data.profile, task).length > 0, (e) => e.child(h_flex().gap(6).flex_wrap().children(taskLinks(this.data.profile, task).map((l, i) =>
           this.button(t, `link-${task.id}-${i}`, `${l.label} ↗`, (_e, cx) => this.openLink(l.url, cx))))))
@@ -1679,7 +1681,7 @@ export default class ProjectAgent extends View {
       ...(kind ? [kind] : []),
       ...(workers.length ? ["Workers:", ...workers] : []),
       ...(links.length ? ["Links:", ...links.map((l) => `  ${l.label}: ${l.url}`)] : []),
-      ...this.cards.filter((c) => c.card?.status === "open" && c.card.task === task.id).map((c) => `Needs your decision: ${c.id}`),
+      ...this.cards.filter((c) => c.card?.status === "open" && c.card.task === task.id).map((c) => `Needs your decision: ${cardLabel(c, this.data?.cardIndex)}`),
     ].join("\n");
   }
 
@@ -1688,7 +1690,7 @@ export default class ProjectAgent extends View {
     const open = c.status === "open", options = (isPush(c) ? pushOptions(c) : c.options ?? []).filter((o) => !ownOther(o));
     const earlier = earlierLine(c);
     return [
-      [entry.id, c.task, open ? "open" : c.status === "withdrawn" ? "withdrawn" : `answered: ${c.answer}`, when(open ? c.created : c.answered)].filter(Boolean).join(" · "),
+      [cardLabel(entry, this.data?.cardIndex), c.task, open ? "open" : c.status === "withdrawn" ? "withdrawn" : `answered: ${c.answer}`, when(open ? c.created : c.answered)].filter(Boolean).join(" · "),
       String(c.question),
       ...(isPush(c) ? pushLines : c.context ? String(c.context).split("\n") : []),
       ...(!isPush(c) && copyText(c) !== null ? ["To copy:", ...copyText(c).split("\n")] : []),
@@ -1717,7 +1719,7 @@ export default class ProjectAgent extends View {
     let c = entry.card;
     if (!c) {
       return v_flex().id(`card-${entry.id}`).flex_none().p(10).gap(4).rounded(7).border(1).border_color(t.blocked).bg(t.surface)
-        .child(div().text_size(12).text_color(t.foreground).child(`${entry.id}: can't read this card`))
+        .child(div().text_size(12).text_color(t.foreground).child(`${cardLabel(entry, this.data?.cardIndex)}: can't read this card`))
         .child(div().text_size(11.5).text_color(t.blocked).child(entry.error ?? ""))
         .child(div().text_size(11).text_color(t.dim).truncate().child(entry.path.replace(home(), "~")));
     }
@@ -1904,7 +1906,7 @@ export default class ProjectAgent extends View {
       if (state === "done" && tasks.filter((x) => x.state === "done").findIndex((x) => x.id === ask.task) >= FINISHED_SHOWN) this.doneArchive.add(space.id); // t-145: past the 10 shown
     }
     const view = this.view ?? (listed.length || !tasks.length ? "decisions" : "tasks");
-    const queue = queueRows(data.queue, { ...data.ledger, tasks: withArchive(data.ledger?.tasks, data.archive) }, this.cardsFor === space.id ? this.cards : []); // t-055: drawn only from what the load read
+    const queue = queueRows(data.queue, { ...data.ledger, tasks: withArchive(data.ledger?.tasks, data.archive) }, this.cardsFor === space.id ? this.cards : [], data.cardIndex); // t-055: drawn only from what the load read
     const reviews = this.reviewsShown = reviewRows(data.reviews, withArchive(data.ledger?.tasks, data.archive), reviewMatcher(data.profile)); // the task cards read it too
     const places = this.placesOf(space, data); // t-083 J2: the Places section and the task rows' badges
     const onMachine = (address) => (space.machine ? `${space.machine}/${address}` : address); // t-084: a worker's terminal address, as the task rows'
@@ -2007,7 +2009,7 @@ export default class ProjectAgent extends View {
         }))))
       .when(view === "queue", (el) => el.child(renderQueue(t, queue, { top: renderReviews(t, reviews, { run: this.reviewsRun[space.id], platform: window()?.platform,
           onRefresh: (cx, key = null) => { this.reviewsRefresh(space, cx, key); cx.notify(); }, onOpen: (url, cx) => this.openLink(url, cx), onTask: (task, cx) => this.costs.openTask(space, task, cx),
-          cards: this.cardsFor === space.id ? this.cards.filter((c) => c.card?.status === "open" && !this.mark(space, c)) : null, onCard: (id, cx) => this.showCard(id, cx) }),
+          cards: this.cardsFor === space.id ? this.cards.filter((c) => c.card?.status === "open" && !this.mark(space, c)) : null, onCard: (id, cx) => this.showCard(id, cx), cardIndex: this.data?.cardIndex }),
         isLive: (a) => terminals().some((x) => x.address === onMachine(a) && x.state === "live"), onWorker: (a) => this.showAgent(onMachine(a)),
         statusOf: (a) => terminals().find((x) => x.address === onMachine(a) && x.state === "live")?.status ?? null, onTask: (task, cx) => this.costs.openTask(space, task, cx), // t-154: the worker dot; a task link (Costs's "project-agent.show")
         evidence: data.evidence, onFile: (task, file) => this.showEvidence(space, task, file), // t-084: worker and evidence links

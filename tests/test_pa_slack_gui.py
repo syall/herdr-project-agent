@@ -124,8 +124,8 @@ class Rosters(T.Two):
         put = self.puts()[-1]
         self.assertEqual(sorted(put), ["machine", "roster"])
         head, full, left = self.m["desktop"].roster()
-        self.assertEqual((head, left), (full, 0))
-        self.assertEqual(unstamped(put["roster"]), json.loads(head))
+        self.assertSame((head, left), (full, 0))
+        self.assertSame(unstamped(put["roster"]), json.loads(head))
 
     def test_r9_head_and_full_from_one_fill_at_the_two_caps(self):
         lst = self.m["desktop"]
@@ -455,8 +455,8 @@ class Gui(T.Two):
         self.lists = {}
         self.m["desktop"].roster_write_at = None
         self.sync()
-        self.assertEqual(json.dumps(self.view()), self.base["desktop"])
-        self.assertEqual(json.dumps(self.view("mac")), self.base["mac"])
+        self.assertSame(json.dumps(self.view()), self.base["desktop"])
+        self.assertSame(json.dumps(self.view("mac")), self.base["mac"])
 
     def test_r18_a_machine_without_home_buttons_shows_the_row_bare(self):
         r = json.loads(self.rosters["mac"][0])

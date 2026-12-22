@@ -36,8 +36,8 @@ class Limits(mp.Standing):
     def card_answer(self, label, cid="d-queue-1", archive=False):
         self.answer(cid, label)
         if archive:
-            os.rename(os.path.join(self.dir, "decisions", cid + ".json"),
-                      os.path.join(self.dir, pa.ARCHIVE, cid + ".json"))
+            os.rename(os.path.join(self.dir, "decisions", self.cid(cid) + ".json"),
+                      os.path.join(self.dir, pa.ARCHIVE, self.cid(cid) + ".json"))
 
     def one_card(self, *extra):
         code, out, err = self.queue("card", "--repo", self.proj, "--limits", mp.LIMITS, *extra)
@@ -68,7 +68,7 @@ class R1Declined(Limits):
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.merged(), [], out + err)
-        self.assertIn("waits at t-A: the person answered d-queue-1 'Not now' for it; open a new queue card", out)
+        self.assertIn(self.said("waits at t-A: the person answered d-queue-1 'Not now' for it; open a new queue card"), out)
         self.assertEqual(self.stops(), [])
         self.assertEqual(self.remote(), remote)
         self.assertIsNone(self.approval("t-A"))
@@ -78,7 +78,7 @@ class R1Declined(Limits):
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
         self.assertEqual([(m["task"], m.get("card"), m.get("standing")) for m in self.qrepo()["merged"]],
-                         [("t-A", "d-queue-2", None)], out + err)
+                         [("t-A", self.cid("d-queue-2"), None)], out + err)
 
     def test_r1_merge_up_to_holds_the_entries_after_it(self):
         self.two()
@@ -86,8 +86,8 @@ class R1Declined(Limits):
         self.card_answer("Merge up to t-A")
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
-        self.assertEqual([(m["task"], m.get("card")) for m in self.qrepo()["merged"]], [("t-A", "d-queue-1")], out + err)
-        self.assertIn("waits at t-B: the person answered d-queue-1 'Merge up to t-A' for it", out)
+        self.assertEqual([(m["task"], m.get("card")) for m in self.qrepo()["merged"]], [("t-A", self.cid("d-queue-1"))], out + err)
+        self.assertIn(self.said("waits at t-B: the person answered d-queue-1 'Merge up to t-A' for it"), out)
         self.assertEqual(self.standing_merged(), [])
         self.assertEqual(self.stops(), [])
 
@@ -98,7 +98,7 @@ class R1Declined(Limits):
         self.card_answer("Not now", archive=True)
         code, out, err = self.smerge()
         self.assertEqual(self.merged(), [], out + err)
-        self.assertIn("answered d-queue-1 'Not now'", out)
+        self.assertIn(self.said("answered d-queue-1 'Not now'"), out)
 
     def test_r1_a_rejoined_instance_is_not_held(self):
         self.joined("t-A", "fa.txt")
@@ -118,7 +118,7 @@ class R1Declined(Limits):
         self.joined("t-A", "fa.txt")
         self.passed("t-A")
         self.one_card()
-        path = os.path.join(self.dir, "decisions", "d-queue-1.json")
+        path = os.path.join(self.dir, "decisions", self.cid("d-queue-1") + ".json")
         c = pa.read_json(path)
         c.update(status="withdrawn")
         dump(c, path)
@@ -129,7 +129,7 @@ class R1Declined(Limits):
         self.joined("t-A", "fa.txt")
         self.passed("t-A")
         self.one_card()
-        path = os.path.join(self.dir, "decisions", "d-queue-1.json")
+        path = os.path.join(self.dir, "decisions", self.cid("d-queue-1") + ".json")
         c = pa.read_json(path)
         c.update(status="answered", answer="Not now", answered=pa.now(), answeredBy="person, in the panel")
         c["queue"]["common"] = os.path.join(self.tmp, "elsewhere", ".git")
@@ -147,7 +147,7 @@ class OtherHolds(Limits):
 
     def other(self, cid="d-queue-1", only=None, archive=False):
         """Answer queue card cid Other in the panel; only: keep just the listed entries of these tasks on it."""
-        path = os.path.join(self.dir, "decisions", cid + ".json")
+        path = os.path.join(self.dir, "decisions", self.cid(cid) + ".json")
         c = pa.read_json(path)
         c.update(status="answered", answer="Other", other=True, note="wait with this one", answered=pa.now(),
                  answeredBy="person, in the panel")
@@ -166,7 +166,7 @@ class OtherHolds(Limits):
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.merged(), [], out + err)
-        self.assertIn("waits at t-A: the person answered d-queue-1 'Other' for it; open a new queue card", out)
+        self.assertIn(self.said("waits at t-A: the person answered d-queue-1 'Other' for it; open a new queue card"), out)
         self.assertEqual(self.stops(), [])
         self.assertEqual(self.remote(), remote)
         self.assertIsNone(self.approval("t-A"))
@@ -176,7 +176,7 @@ class OtherHolds(Limits):
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
         self.assertEqual([(m["task"], m.get("card"), m.get("standing")) for m in self.qrepo()["merged"]],
-                         [("t-A", "d-queue-2", None)], out + err)
+                         [("t-A", self.cid("d-queue-2"), None)], out + err)
 
     def test_h3_entries_the_card_does_not_list_still_merge(self):
         self.two()
@@ -185,7 +185,7 @@ class OtherHolds(Limits):
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.standing_merged(), ["t-A"], out + err)
-        self.assertIn("waits at t-B: the person answered d-queue-1 'Other' for it", out)
+        self.assertIn(self.said("waits at t-B: the person answered d-queue-1 'Other' for it"), out)
         self.assertEqual(self.stops(), [])
 
     def test_h4_an_archived_card_answered_other_holds(self):
@@ -195,7 +195,7 @@ class OtherHolds(Limits):
         self.other(archive=True)
         code, out, err = self.smerge()
         self.assertEqual(self.merged(), [], out + err)
-        self.assertIn("answered d-queue-1 'Other'", out)
+        self.assertIn(self.said("answered d-queue-1 'Other'"), out)
         self.assertEqual(self.stops(), [])
 
     def test_h3_a_rejoined_instance_is_not_held(self):
@@ -225,7 +225,7 @@ class R2ApplyFirst(Limits):
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
         self.assertEqual([(m["task"], m.get("card"), m.get("standing")) for m in self.qrepo()["merged"]],
-                         [("t-A", "d-queue-1", None)], out + err)
+                         [("t-A", self.cid("d-queue-1"), None)], out + err)
         self.assertEqual(len(self.push_cards()), 1, out + err)
         self.assertNotIn("next: pa-push-main run --standing", out)
 
@@ -272,17 +272,17 @@ class R3Void(Limits):
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.merged(), [], out + err)
-        self.assertIn("waits at t-A: its approval by d-queue-1 is void (a commit after the check: by hand); open a new "
-                      "queue card", out)
+        self.assertIn(self.said("waits at t-A: its approval by d-queue-1 is void (a commit after the check: by hand); open a new "
+                      "queue card"), out)
         self.assertEqual(self.stops(), [])
         self.assertEqual(self.remote(), remote)
-        self.assertEqual(self.approval("t-A")["card"], "d-queue-1")
+        self.assertEqual(self.approval("t-A")["card"], self.cid("d-queue-1"))
 
     def test_r3_a_falsy_void_is_not_void(self):
         self.void_with(void="")
         code, out, err = self.smerge()
         self.assertEqual(code, 0, out + err)
-        self.assertEqual([(m["task"], m.get("card")) for m in self.qrepo()["merged"]], [("t-A", "d-queue-1")], out + err)
+        self.assertEqual([(m["task"], m.get("card")) for m in self.qrepo()["merged"]], [("t-A", self.cid("d-queue-1"))], out + err)
 
     def test_r3_a_void_standing_approval_may_be_given_again(self):
         self.joined("t-A", "fa.txt")
@@ -612,7 +612,7 @@ class R10Errors(mp.Base):
         c = self.card("d-queue-1")
         self.assertEqual(c["status"], "answered")
         self.assertEqual((c["queue"]["push"]["result"]["state"], c["queue"]["push"]["result"]["check"]), ("failed", "error"))
-        lines = [l for l in self.all_journal()[before:] if l.get("trigger") == "panel" and l.get("decision") == "d-queue-1"]
+        lines = [l for l in self.all_journal()[before:] if l.get("trigger") == "panel" and l.get("decision") == self.cid("d-queue-1")]
         self.assertEqual(len(lines), 1, lines)
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
 

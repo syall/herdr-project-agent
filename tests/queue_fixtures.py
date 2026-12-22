@@ -19,6 +19,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import repo_template  # noqa: E402 (t-095)
+import card_find  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.realpath(os.path.join(HERE, ".."))
@@ -168,7 +169,7 @@ def build_proj(path):
     sh(path, "git", "commit", "-q", "-m", "base")
 
 
-class QBase(unittest.TestCase):
+class QBase(card_find.Names, unittest.TestCase):
     """A main checkout `proj` (main: a.txt of 200 lines, b.txt, README) and a fake space sp1."""
 
     def setUp(self):
@@ -285,7 +286,7 @@ class QBase(unittest.TestCase):
     def run_main(self, module, argv):
         out, err, code = io.StringIO(), io.StringIO(), 0
         saved = sys.argv
-        sys.argv = argv
+        sys.argv = self.argv(argv)
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 try:

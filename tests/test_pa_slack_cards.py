@@ -84,7 +84,7 @@ class Words(Base):
             self.assertEqual(self.send("show me " + word), ["No card {}.".format(word)], word)
         for word in ("c12.0", "c\uff11", "\uff11", "-c1", "--1", "c+1", "../d-1",
                      "/tmp/d-1", "d-1.json", "decisions/d-1"):
-            self.assertEqual(self.send("show me " + word), ["{} is not a card id.".format(word)], word)
+            self.assertSame(self.send("show me " + word), ["{} is not a card id.".format(word)], word)
         self.assertEqual(self.send("show me c1e3"), ["No card c1e3."])
 
     def test_r4_a_file_named_like_a_number_is_never_shown_for_it(self):
@@ -366,6 +366,13 @@ class TwoMachines(T.Two):
         t = [x for x in H.texts(desk.home_view()) if " \u00b7 MacAgent \u00b7 " in x]
         self.assertEqual([x.split(" \u00b7 ")[0] for x in t], ["Card d-9", "Card d-8"], "by id, oldest first")
         self.assertEqual(self.dm("show me c1")["desktop"][:1], ["c1 \u00b7 Proj: Which one?"])
+
+
+class NoFolder(unittest.TestCase):
+    def test_r1_a_space_with_no_folder_here_names_the_card_by_its_id(self):
+        with mock.patch.object(sl.pa_phone, "space_folder", return_value=None):
+            self.assertEqual(sl.card_name_in("sp0gone", "d-wt-batch-1"), "d-wt-batch-1")
+
 
 
 if __name__ == "__main__":

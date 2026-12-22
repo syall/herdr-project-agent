@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import card_find  # noqa: E402
 import test_pa_worker as tw  # noqa: E402
 from test_pa_worker import Base, setUpModule, tearDownModule  # noqa: E402,F401 (the module's temp homes and environment)
 
@@ -75,7 +76,7 @@ class Batch(Base):
 
     # ---- cards ----
     def path(self, cid, folder="decisions"):
-        return os.path.join(self.dir, folder, cid + ".json")
+        return os.path.join(self.dir, folder, self.cid(cid) + ".json")
 
     def dec(self, cid, folder="decisions"):
         return pa.read_json(self.path(cid, folder))
@@ -189,7 +190,9 @@ class CheckSide(Batch):
     def test_v2_4_each_item_has_its_worktree_md(self):
         self.three()
         self.check()
-        for tid, name in (("t-003", "WORKTREE.md"), ("t-004", "WORKTREE.md"), ("t-005", "WORKTREE-billing.md")):
+        batch = self.cid("d-wt-batch-1")
+        for tid, job in (("t-003", "main"), ("t-004", "main"), ("t-005", "billing")):
+            name = "WORKTREE-{}-{}.md".format(batch, job)
             self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", tid, name)), (tid, name))
             self.assertEqual(self.items()[tid]["md"], name)
 
@@ -232,7 +235,7 @@ class CheckSide(Batch):
         self.assertEqual(single["status"], "withdrawn")
         self.assertIn("moved to card d-wt-batch-1", single["note"])
         self.assertEqual(sorted(self.items()), ["t-003", "t-004"])
-        self.assertEqual(self.items()["t-003"]["md"], "WORKTREE.md")
+        self.assertEqual(self.items()["t-003"]["md"], self.md_file("d-wt-t-003"))
 
     def test_v8_2_an_answered_keep_stays_with_its_card(self):
         self.done("t-003")
@@ -392,7 +395,7 @@ class RemoveCard(Batch):
         before = raw(self.path("d-wt-batch-1"))
         import argparse
         with self.assertRaises(pa.Problem) as e:
-            pa.cmd_decide(argparse.Namespace(space="sp1", card="d-wt-batch-1", answer="Delete all 2", quote="delete them all",
+            pa.cmd_decide(argparse.Namespace(space="sp1", card=self.cid("d-wt-batch-1"), answer="Delete all 2", quote="delete them all",
                                              withdraw=False, why=None))
         self.assertIn("a card that deletes worktrees is answered in the panel, not in conversation", str(e.exception))
         self.assertEqual(raw(self.path("d-wt-batch-1")), before)
@@ -423,7 +426,7 @@ class RemoveCard(Batch):
         self.assertIn("Removed 3 of 3 on card d-wt-batch-1: t-003, t-004, t-005", out)
         for t in self.ledger()["tasks"]:
             self.assertTrue(any(e.get("removed") for e in t.get("worktrees") or []), t)
-        lines = [l for l in self.journal() if "(card d-wt-batch-1)" in str(l.get("why"))]
+        lines = [l for l in self.journal() if "(card {})".format(self.cid("d-wt-batch-1")) in str(l.get("why"))]
         self.assertEqual(len(lines), 3, self.journal())
         items = self.items()
         self.assertTrue(all(items[t]["removed"] for t in tids))
@@ -435,7 +438,7 @@ class RemoveCard(Batch):
         code, out, err = self.remove_card()
         self.assertEqual(code, 1, err + out)
         self.assertIn(reason, out)
-        self.assertRegex(out, r"Removed 2 of 3 on card d-wt-batch-1: t-003, t-005; skipped 1: {} \(".format(tid))
+        self.assertRegex(out, r"Removed 2 of 3 on card {}: t-003, t-005; skipped 1: {} \(".format(self.said("d-wt-batch-1"), tid))
         for t, p in self.trees.items():
             self.assertEqual(os.path.isdir(p), t == tid, t)
         item = self.items()[tid]
@@ -620,7 +623,7 @@ class RemoveCard(Batch):
         code, out, err = self.remove_card()
         self.assertEqual(code, 1, err + out)
         self.assertIn("is not under a worktrees folder; nothing was removed", out)
-        self.assertRegex(out, r"Removed 2 of 3 on card d-wt-batch-1: t-003 billing, t-005 billing; skipped 1: t-004 billing \(")
+        self.assertRegex(out, r"Removed 2 of 3 on card {}: t-003 billing, t-005 billing; skipped 1: t-004 billing \(".format(self.said("d-wt-batch-1")))
         for t, p in self.trees.items():
             self.assertEqual(os.path.isdir(p), t == "t-004", t)
 
@@ -1154,7 +1157,7 @@ class NoteHolds(Standing):
         self.assertTrue(self.items()["t-003"].get("withdrawn"))
         os.remove(os.path.join(self.trees["t-003"], "new.txt"))
         self.check()
-        single = [c[:-5] for c in self.files() if c.startswith("d-wt-t-003")]
+        single = [cid for cid, c in card_find.cards(self.dir) if c.get("task") == "t-003" and c.get("worktree")]
         self.assertEqual(len(single), 1, self.files())
         self.answer(single[0], "Keep")
         code, out, err = self.standing()
@@ -1713,7 +1716,7 @@ class T192HolderRemove(HolderBase):
         h, (pkg,) = self.one("t-020")
         code, out, err = self.check()
         self.assertEqual(code, 0, out + err)
-        cid = next(f[:-5] for f in self.files() if f.startswith("d-wt-t-020"))
+        cid = card_find.worktree(self.dir, "t-020")
         self.answer(cid, "Delete")
         code, out, err = self.run_cmd("pa-worktree", "remove", "t-020", "--space", "sp1")
         self.assertEqual(code, 0, out + err)
@@ -1724,7 +1727,7 @@ class T192HolderRemove(HolderBase):
         h, (pkg,) = self.one("t-021")
         code, out, err = self.check()
         self.assertEqual(code, 0, out + err)
-        cid = next(f[:-5] for f in self.files() if f.startswith("d-wt-t-021"))
+        cid = card_find.worktree(self.dir, "t-021")
         card = self.dec(cid)
         words = ("The test workspace worktree {} is deleted too when everything in it is merged, pushed and clean (holders "
                  "are on in this space); else it stays.".format(os.path.realpath(h)))
@@ -1755,7 +1758,7 @@ class T192HolderRemove(HolderBase):
                 h, (pkg,) = self.one(tid)
                 code, out, err = self.check()
                 self.assertEqual(code, 0, out + err)
-                self.answer(next(f[:-5] for f in self.files() if f.startswith("d-wt-" + tid)), "Delete")
+                self.answer(card_find.worktree(self.dir, tid), "Delete")
                 change()
                 code, out, err = self.run_cmd("pa-worktree", "remove", tid, "--space", "sp1")
                 self.assertEqual(code, 0, out + err)
@@ -1944,7 +1947,7 @@ class T192Branch(Standing):
     def card_remove(self, tid):
         code, out, err = self.check()
         self.assertEqual(code, 0, out + err)
-        self.answer(next(f[:-5] for f in self.files() if f.startswith("d-wt-" + tid)), "Delete")
+        self.answer(card_find.worktree(self.dir, tid), "Delete")
         return self.run_cmd("pa-worktree", "remove", tid, "--space", "sp1")
 
     def test_vp9_standing_deletes_a_merged_pushed_branch_only(self):

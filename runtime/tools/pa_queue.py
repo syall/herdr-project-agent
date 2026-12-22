@@ -1825,15 +1825,17 @@ def cmd_refresh(args):
 # ---- the queue card (R10) ------------------------------------------------------------------------
 
 def card_number(name):
-    m = re.match(r"^d-queue-(\d+)\.json$", name)
-    return int(m.group(1)) if m else None
+    """The order of a card file that may be a queue card (its kind says): d-queue-<n>.json, then c<n>.json, each by
+    number; None for any other name."""
+    m = re.match(r"^(?:d-queue-([0-9]+)|c([1-9][0-9]*))\.json$", name)
+    return None if not m else (0, int(m.group(1))) if m.group(1) else (1, int(m.group(2)))
 
 
 def queue_cards(directory, common, status=None):
     """[(id, card)] of the queue cards in decisions/ for the repository whose common dir is common, in number order."""
     folder = os.path.join(directory, "decisions")
     out = []
-    for name in sorted(os.listdir(folder), key=lambda x: (card_number(x) or 0, x)) if os.path.isdir(folder) else []:
+    for name in sorted(os.listdir(folder), key=lambda x: (card_number(x) or (2, 0), x)) if os.path.isdir(folder) else []:
         if card_number(name) is None:
             continue
         card = pa.read_json_safe(os.path.join(folder, name))
@@ -1844,13 +1846,6 @@ def queue_cards(directory, common, status=None):
             continue
         out.append((name[:-5], card))
     return out
-
-
-def next_card_id(directory):
-    n = 1
-    while any(os.path.lexists(os.path.join(directory, sub, "d-queue-{}.json".format(n))) for sub in ("decisions", pa.ARCHIVE)):
-        n += 1
-    return "d-queue-{}".format(n)
 
 
 def names(text, tid):
@@ -1897,7 +1892,7 @@ def cmd_card(args):
         if missing:
             raise Refused("--limits must name each listed task, with its Recorded limits or 'none' (AC10.3): {} {} not named".format(
                 ", ".join(missing), "is" if len(missing) == 1 else "are"))
-        cid = next_card_id(ctx.directory)
+        cid = pa.new_card_id(ctx.directory)
         main_tip = ctx.tip(rec["main"])
         entries = []
         context = ["Ready to merge, in this order; each passed its checks:" if len(chosen) > 1 else "Ready to merge; it passed its checks:"]
@@ -1949,7 +1944,7 @@ def cmd_card(args):
         pa.put_card(ctx.directory, cid, card)
         ctx.event("card", chosen[0][0], card=cid, entries=[{"task": e["task"], "job": e.get("job")} for e, _n in chosen])
         save(ctx, data, rec)
-    print("{} opened: {} ({})".format(cid, card["question"], ", ".join(tasks)))
+    print("{} opened: {} ({})".format(pa.card_name(ctx.directory, cid), card["question"], ", ".join(tasks)))
     print(pa.reference_line("push.md"))
     return 0
 
@@ -2002,7 +1997,7 @@ def apply_cards(ctx, rec):
         q["applied"] = {"at": now(), "approved": approved, "skipped": skipped}
         applied.append(cid)
         pa.put_card(ctx.directory, cid, card)
-        lines.append("{} ({}): approved {}{}".format(cid, card.get("answer"), ", ".join(a["task"] for a in approved) or "nothing",
+        lines.append("{} ({}): approved {}{}".format(pa.card_name(ctx.directory, cid), card.get("answer"), ", ".join(a["task"] for a in approved) or "nothing",
                                                      "; not approved: " + "; ".join(skipped) if skipped else ""))
     return lines
 
@@ -2282,7 +2277,8 @@ def push_card(ctx, rec, task_id, job=None):
         card, replaced = pa_push.plan_card(ctx.directory, space, task_id, ctx.repo, job=job or "main")
     except pa_push.Refused as r:
         return ["push card not opened: {} (the merges stand; pushing is the person's step)".format(r.message)]
-    return ["push card {} opened: {}{}".format(card["id"], card["question"], " It replaces {}, now withdrawn.".format(replaced) if replaced else "")]
+    return ["push card {} opened: {}{}".format(pa.card_name(ctx.directory, card["id"]), card["question"],
+                                               " It replaces {}, now withdrawn.".format(pa.card_name(ctx.directory, replaced)) if replaced else "")]
 
 
 def merge_run(ctx, data, rec):
@@ -2643,7 +2639,7 @@ def standing_wait(ctx, rec, e, task):
         return "its task is parked"
     cid = open_card_of(ctx.directory, e["task"])
     if cid:
-        return "its task has an open card {}".format(cid)
+        return "its task has an open card {}".format(pa.card_name(ctx.directory, cid))
     return None
 
 
@@ -2674,7 +2670,7 @@ def declined_by(ctx, rec, e):
             k = option.get("count") if option and isinstance(option.get("count"), int) and option.get("label") != NOT_NOW else 0
             ok = {(x.get("task"), x.get("job") or None) for x in listed[:max(0, k)]}
         if key not in ok:
-            return "the person answered {} '{}' for it; open a new queue card".format(cid, card.get("answer"))
+            return "the person answered {} '{}' for it; open a new queue card".format(pa.card_name(ctx.directory, cid), card.get("answer"))
     return None
 
 
@@ -2682,7 +2678,7 @@ def archived_queue_cards(directory, common):
     """[(id, card)] of the queue cards of this repository in decisions-archive/ (t-163 R1)."""
     folder = os.path.join(directory, pa.ARCHIVE)
     out = []
-    for name in sorted(os.listdir(folder), key=lambda x: (card_number(x) or 0, x)) if os.path.isdir(folder) else []:
+    for name in sorted(os.listdir(folder), key=lambda x: (card_number(x) or (2, 0), x)) if os.path.isdir(folder) else []:
         card = pa.read_json_safe(os.path.join(folder, name)) if card_number(name) is not None else None
         q = card.get("queue") if isinstance(card, dict) and card.get("kind") == "queue" else None
         if isinstance(q, dict) and q.get("common") == common:

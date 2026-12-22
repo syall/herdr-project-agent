@@ -31,7 +31,7 @@ The panel, Slack and `pa-phone` draw a card's `context` and each option's `detai
 ## The card's shape
 
 ```json
-{ "id": "d-007", "task": "t-003", "question": "...",
+{ "id": "c7", "task": "t-003", "question": "...",
   "context": "short summary, with paths to the evidence",
   "options": [ { "label": "A", "detail": "..." }, { "label": "B", "detail": "..." } ],
   "evidence": [ "spec.md" ],
@@ -52,7 +52,7 @@ When the person must do a step themselves (run a command such as an install, a l
 options are `Done` and `Won't do` (Other… as always), and `"copy"` holds the exact text to run, if there is one:
 
 ```json
-{ "id": "d-008", "task": "t-004", "question": "Install the new tools on this machine?",
+{ "id": "c8", "task": "t-004", "question": "Install the new tools on this machine?",
   "context": "...", "copy": "pa-install-all",
   "options": [ { "label": "Done", "detail": "you ran it; I check the install" },
                { "label": "Won't do", "detail": "I leave the tools as they are" } ],
@@ -74,12 +74,13 @@ Known limits you accept with this:
 
 Write `pa-queue card --limits` text and the merge report line the same way.
 
-After writing a card, run `pa-doctor --card <id>` and rewrite what it names. It only warns: it never stops a
+After writing a card, run `pa-doctor --card c<n>` and rewrite what it names. It only warns: it never stops a
 card.
 
-Every card has a short number, shown everywhere the person sees it: `pa-doctor --card <id>` prints it
-(`d-347 (c93): reads plainly`). Name a card to the person by that number, with words: `c93, the publish
-card`, not `d-347`. The person types it back as `c93` (or `93` after `show me`). When the order of open cards
+Every card has a short number, shown everywhere the person sees it. A new card's id is that number: get it
+with `pa-card-new`, which prints `c<n>`, and write `decisions/c<n>.json`. An older card's file is `d-...`;
+`pa-doctor --card` prints its number (`c93: reads plainly`). Name a card to the person only by that number, with
+words: `c93, the publish card`; never show its file id (`d-347`). The person types it back as `c93` (or `93` after `show me`). When the order of open cards
 changes what the person should do first, set it with `pa-card-order c93 c90 ...` (first first; cards you do
 not name follow, oldest first); `pa-card-order` alone lists them in that order. Workers never run it.
 

@@ -49,11 +49,14 @@ class MBase(QBase):
         return sh(self.origin, "git", "for-each-ref", "--format=%(refname) %(objectname)")
 
     def card(self, cid):
-        return pa.read_json(os.path.join(self.dir, "decisions", cid + ".json"))
+        return pa.read_json(os.path.join(self.dir, "decisions", self.cid(cid) + ".json"))
 
     def queue_cards(self):
+        """The queue cards in decisions/, by the names d-queue-<n> they had before c<n> ids (card_find.old_names)."""
         folder = os.path.join(self.dir, "decisions")
-        return sorted(n[:-5] for n in os.listdir(folder) if n.startswith("d-queue-") and n.endswith(".json"))
+        old = {v: k for k, v in card_find.old_names(self.dir).items()}
+        return sorted(old.get(n[:-5], n[:-5]) for n in os.listdir(folder) if n.endswith(".json")
+                      and old.get(n[:-5], n[:-5]).startswith("d-queue-"))
 
     def merged(self):
         return [m["task"] for m in self.qrepo().get("merged") or [] if m.get("by") == "queue"]
@@ -113,7 +116,7 @@ class M1Card(MBase):
         self.assertEqual([e["state"] for e in self.entries()], ["passed", "checking", "checking"])
         code, out, err = self.make_card()
         self.assertEqual(code, 0, out + err)
-        self.assertIn("d-queue-1", out)
+        self.assertIn(self.said("d-queue-1"), out)
         c = self.card("d-queue-1")
         self.assertEqual((c["kind"], c["task"], c["status"]), ("queue", "t-A", "open"))
         self.assertEqual([o["label"] for o in c["options"]], [ALL, "Merge up to t-B", "Merge up to t-A", "Not now"])
@@ -321,7 +324,7 @@ class M3Merge(MBase):
         m = self.qrepo()["merged"]
         self.assertEqual([x["from"] for x in m], [self.m0, m[0]["to"], m[1]["to"]])
         for x in m:
-            self.assertEqual((x["by"], x["card"]), ("queue", "d-queue-1"))
+            self.assertEqual((x["by"], x["card"]), ("queue", self.cid("d-queue-1")))
             self.assertEqual(x["tip"], x["to"])
             self.assertEqual(set(x["suite"]) >= {"tree", "worker", "started", "ended"}, True, x)
             self.assertEqual(x["commits"], 1)
@@ -339,7 +342,7 @@ class M3Merge(MBase):
         """The card applied by refresh (it records approvals even with --no-merge), then queue.json changed."""
         code, out, err = self.refresh("--no-merge")
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(self.approval("t-B")["card"], "d-queue-1")
+        self.assertEqual(self.approval("t-B")["card"], self.cid("d-queue-1"))
         self.set_entries(change)
 
     def test_m3_2_checks_saw_other_content(self):
@@ -482,7 +485,7 @@ class M5Once(MBase):
         self.approve()
         code, out, err = self.merge()
         self.assertEqual(self.merged(), ["t-A"], out + err)
-        path = os.path.join(self.dir, "decisions", "d-queue-1.json")
+        path = os.path.join(self.dir, "decisions", self.cid("d-queue-1") + ".json")
         c = pa.read_json(path)
         c["queue"].pop("applied")
         dump(c, path)
@@ -564,8 +567,8 @@ class M6M8Refresh(MBase):
         self.assertIn("pa-queue show", out)
         self.assertEqual(self.merged(), [])
         self.assertEqual(self.ref("main"), self.m0)
-        self.assertEqual(self.approval("t-A")["card"], "d-queue-1")
-        self.assertIn("d-queue-1 ({}): approved t-A, t-B, t-C".format(ALL), out)  # t-146 RL-146-1
+        self.assertEqual(self.approval("t-A")["card"], self.cid("d-queue-1"))
+        self.assertIn(self.said("d-queue-1 ({}): approved t-A, t-B, t-C").format(ALL), out)  # t-146 RL-146-1
 
     def test_m6c_a_busy_push_lock_keeps_merge_card_lines(self):
         """t-146 RL-146-1: pa-queue merge finding the push lock busy still prints the card answers it just recorded
@@ -577,16 +580,16 @@ class M6M8Refresh(MBase):
             code, out, err = self.merge()
         self.assertEqual(code, 1, out + err)
         self.assertIn("another push for this space is running", err)
-        self.assertIn("d-queue-1 ({}): approved t-A, t-B, t-C".format(ALL), out)
+        self.assertIn(self.said("d-queue-1 ({}): approved t-A, t-B, t-C").format(ALL), out)
         self.assertEqual(self.merged(), [])
-        self.assertEqual(self.approval("t-A")["card"], "d-queue-1")
+        self.assertEqual(self.approval("t-A")["card"], self.cid("d-queue-1"))
 
     def test_m8_approved_while_checking_merged_by_refresh(self):
         self.joined("t-A", "fa.txt")
         self.approve()
         code, out, err = self.refresh()
         self.assertEqual(self.merged(), [], out + err)
-        self.assertEqual(self.approval("t-A")["card"], "d-queue-1")
+        self.assertEqual(self.approval("t-A")["card"], self.cid("d-queue-1"))
         self.suite("t-A", 0)
         code, out, err = self.refresh("--no-merge")
         self.assertEqual(code, 0, out + err)
@@ -618,9 +621,9 @@ class M9PushCard(MBase):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.merged(), ["t-A", "t-B"])
         old, new = self.card("d-push-t-A-1"), self.card("d-push-t-B-1")
-        self.assertEqual((old["status"], old["replacedBy"]), ("withdrawn", "d-push-t-B-1"))
+        self.assertEqual((old["status"], old["replacedBy"]), ("withdrawn", self.cid("d-push-t-B-1")))
         self.assertEqual(new["status"], "open")
-        self.assertEqual(new["push"]["replaces"], "d-push-t-A-1")
+        self.assertEqual(new["push"]["replaces"], self.cid("d-push-t-A-1"))
         self.assertEqual([(c["sha"], c.get("queueTask")) for c in new["push"]["commits"]], [(self.tip("t-B"), "t-B"), (a, "t-A")])
         self.assertTrue(set(c["sha"] for c in old["push"]["commits"]) <= set(c["sha"] for c in new["push"]["commits"]))
         self.assertIn('- From: t-A "T" (1 commit)', new["context"].split("\n"))
@@ -639,8 +642,8 @@ class M9PushCard(MBase):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.merged(), ["t-A"])
         self.assertIn("push card not opened", out)
-        self.assertIn("d-push-t-Z-1", out)
-        self.assertFalse(os.path.exists(os.path.join(self.dir, "decisions", "d-push-t-A-1.json")))
+        self.assertIn(self.said("d-push-t-Z-1"), out)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "decisions", self.cid("d-push-t-A-1") + ".json")))
 
 
 # ---- M10: the merge is local, fast-forward only, hooks off (R11) -----------------------------------
@@ -734,9 +737,9 @@ class M11M12Brief(MBase):
         self.refresh("--no-merge")
         self.assertEqual(self.make_card()[0], 0)
         code, out, err = self.queue("show", "--repo", self.proj)
-        self.assertIn("approval: d-queue-1 (Merge up to t-A)", out)
+        self.assertIn(self.said("approval: d-queue-1 (Merge up to t-A)"), out)
         self.assertIn("approved and mergeable", out)
-        self.assertIn("open queue cards: d-queue-2 (t-B)", out)
+        self.assertIn(self.said("open queue cards: d-queue-2 (t-B)"), out)
 
 
 # ---- M13, M14: pa-decide, Not now, Other ---------------------------------------------------------
@@ -753,7 +756,7 @@ class M13M14Answers(MBase):
         code, out, err = self.merge()
         self.assertEqual(self.merged(), ["t-A"], out + err)
         a = self.qrepo()["merged"][0]
-        self.assertEqual(a["card"], "d-queue-1")
+        self.assertEqual(a["card"], self.cid("d-queue-1"))
         self.assertEqual(len(self.journal("approve")), 1)
 
     def test_m13b_other_merges_nothing(self):
@@ -882,7 +885,7 @@ class RLJ3c2EveryPin(MBase):
         self.suite("t-A", 0)
         self.approve()
         code, out, err = self.refresh("--no-merge")
-        self.assertEqual(self.approval("t-A")["card"], "d-queue-1", out + err)
+        self.assertEqual(self.approval("t-A")["card"], self.cid("d-queue-1"), out + err)
         # the other repository's change moves after the check: the gate fails on that pin only
         write(os.path.join(wt, "src", "other", "fo.txt"), "changed\n")
         sh(os.path.join(wt, "src", "other"), "git", "commit", "-q", "-am", "after the check")

@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import card_find  # noqa: E402
 import test_pa_worker as tw  # noqa: E402
 import test_pa_worktree_batch as wb  # noqa: E402
 from test_pa_worker import setUpModule, tearDownModule  # noqa: E402,F401
@@ -48,7 +49,10 @@ class Hygiene(wb.HolderBase):
         return path
 
     def single(self, prefix):
-        return [f[:-5] for f in self.files() if f.startswith(prefix)]
+        """The open-folder cards in decisions/ of the kind a tool once named <prefix><n> (d-wt-scratch-, ...), by kind."""
+        kind = dict(card_find.KINDS)[prefix]
+        live = {f[:-5] for f in self.files()}
+        return [cid for cid, c in card_find.cards(self.dir) if cid in live and c.get("kind") == kind]
 
     def journal_text(self):
         return "\n".join(str(l.get("why")) for l in self.journal())
@@ -565,7 +569,7 @@ class HolderJournal(ShellBase):
         _h, (pkg,) = self.holder("t-3-x")
         self.add_task("t-3", "done", pkg, [])
         self.check()
-        cid = next(f[:-5] for f in self.files() if f.startswith("d-wt-t-3"))
+        cid = card_find.worktree(self.dir, "t-3")
         self.answer(cid, "Delete")
         code, out, err = self.run_cmd("pa-worktree", "remove", "t-3", "--space", SPACE)
         self.assertEqual(code, 0, out + err)
@@ -652,7 +656,7 @@ class Reviewed(ShellBase):
         self.add_task(tid, "done", pkg, [], **extra)
         self.bind(holders=True)
         self.check()
-        cid = next(f[:-5] for f in self.files() if f.startswith("d-wt-" + tid))
+        cid = card_find.worktree(self.dir, tid)
         self.answer(cid, "Delete")
         with mock.patch.dict(os.environ, {"HSTATUS_UNPUSHED": "1"}):
             code, out, err = self.run_cmd("pa-worktree", "remove", tid, "--space", SPACE)
@@ -684,7 +688,7 @@ class Reviewed(ShellBase):
                                                               "merged": "2026-12-10T00:00:00Z"})
         self.bind(holders=True)
         self.check()
-        cid = next(f[:-5] for f in self.files() if f.startswith("d-wt-t-12"))
+        cid = card_find.worktree(self.dir, "t-12")
         self.answer(cid, "Delete")
         with mock.patch.dict(os.environ, {"HSTATUS_UNPUSHED": "1"}):
             code, out, err = self.run_cmd("pa-worktree", "remove", "t-12", "--space", SPACE)

@@ -69,7 +69,7 @@ class Queued(Repo):
         return self.quiet(pa_push.cmd_plan, args)
 
     def card_path(self, card):
-        return os.path.join(self.dir, "decisions", card + ".json")
+        return os.path.join(self.dir, "decisions", self.cid(card) + ".json")
 
     def card(self, card):
         return load(self.card_path(card))
@@ -192,21 +192,21 @@ class P3Replace(Queued):
         self.open_a()
         code, out, err = self.plan_for(TASK)
         self.assertEqual(code, 0, err)
-        self.assertIn(CARD, out)
+        self.assertIn(self.said(CARD), out)
         old, new = self.card(CARD_A), self.card(CARD)
         self.assertEqual(old["status"], "withdrawn")
-        self.assertEqual(old["replacedBy"], CARD)
-        self.assertEqual(old["note"], "replaced by {}: local main moved to {}, which holds its commits".format(CARD, self.b1[:7]))
+        self.assertEqual(old["replacedBy"], self.cid(CARD))
+        self.assertEqual(old["note"], "replaced by {}: local main moved to {}, which holds its commits".format(self.said(CARD), self.b1[:7]))
         self.assertFalse(old["push"]["done"])
         self.assertEqual(new["status"], "open")
-        self.assertEqual(new["push"]["replaces"], CARD_A)
-        self.assertIn("Replaces {}: this card also pushes its 1 commit.".format(CARD_A), new["context"])
+        self.assertEqual(new["push"]["replaces"], self.cid(CARD_A))
+        self.assertIn("Replaces {}: this card also pushes its 1 commit.".format(self.said(CARD_A)), new["context"])
         # never stands for a commit it does not list: sha by sha, the new card lists every commit of the old one
         new_shas = [x["sha"] for x in new["push"]["commits"]]
         for x in old["push"]["commits"]:
             self.assertIn(x["sha"], new_shas)
         self.assertEqual(new_shas, [self.b1, self.a1])
-        why = [l for l in self.journal() if l.get("decision") == CARD_A and "replaced by" in (l.get("why") or "")]
+        why = [l for l in self.journal() if l.get("decision") == self.cid(CARD_A) and "replaced by" in (l.get("why") or "")]
         self.assertEqual(len(why), 1, self.journal())
 
     def test_p3b_an_open_card_not_contained_is_refused(self):
@@ -219,7 +219,7 @@ class P3Replace(Queued):
         before = self.read(self.card_path(CARD_A))
         code, _o, err = self.plan_for(TASK)
         self.assertEqual(code, 1)
-        self.assertIn("an open push card {} exists for {} and {}; withdraw {} first".format(CARD_A, TASK_A, self.main, CARD_A), err)
+        self.assertIn("an open push card {} exists for {} and {}; withdraw {} first".format(self.said(CARD_A), TASK_A, self.main, self.said(CARD_A)), err)
         self.assertEqual(self.read(self.card_path(CARD_A)), before)
         self.assertFalse(os.path.exists(self.card_path(CARD)))
 
@@ -227,7 +227,7 @@ class P3Replace(Queued):
         self.open_a()
         origin = self.origin_head()
         self.assertEqual(self.plan_for(TASK)[0], 0)
-        code, r = pa_push.run_push(SPACE, CARD_A, "Push", None, "x" * 64, PERSON_ENV, PANEL_TREE)
+        code, r = pa_push.run_push(SPACE, self.cid(CARD_A), "Push", None, "x" * 64, PERSON_ENV, PANEL_TREE)
         self.assertEqual(code, 1, r)
         self.assertEqual(r["refusal"]["check"], "C4", r)
         self.assertIn("withdrawn", r["refusal"]["message"])
@@ -254,7 +254,7 @@ class P3Replace(Queued):
         before = self.read(self.card_path(CARD))
         code, _o, err = self.plan_for(TASK)
         self.assertEqual(code, 1)
-        self.assertIn("an open push card {} exists for {} and {}; withdraw {} first".format(CARD, TASK, self.main, CARD), err)
+        self.assertIn("an open push card {} exists for {} and {}; withdraw {} first".format(self.said(CARD), TASK, self.main, self.said(CARD)), err)
         self.assertEqual(self.read(self.card_path(CARD)), before)
 
 
@@ -269,7 +269,7 @@ class P4Onto(Queued):
         rec["entries"] = [{"task": TASK_A, "job": None, "branch": "t-A-x", "onto": "main", "state": "checking"},
                           {"task": TASK, "job": None, "branch": "t-1-x", "onto": "t-A-x", "state": "checking"}]
         self.save_queue()
-        r = pa_push.check_card(self.dir, SPACE, CARD, PERSON_ENV, PANEL_TREE)
+        r = pa_push.check_card(self.dir, SPACE, self.cid(CARD), PERSON_ENV, PANEL_TREE)
         self.assertFalse(r["ok"])
         self.assertEqual(r["refusal"]["check"], "C8h", r["refusal"])
         self.assertIn("its checks compared it against t-A-x; it merges through pa-queue after the task of that branch", r["refusal"]["message"])
@@ -286,7 +286,7 @@ class P4Onto(Queued):
         self.batch()
         code, _o, err = self.plan_for(TASK)
         self.assertEqual(code, 0, err)
-        r = pa_push.check_card(self.dir, SPACE, CARD, PERSON_ENV, PANEL_TREE)
+        r = pa_push.check_card(self.dir, SPACE, self.cid(CARD), PERSON_ENV, PANEL_TREE)
         self.assertTrue(r["ok"], r["refusal"])
 
 
@@ -325,7 +325,7 @@ class P6Max(Repo):
         self.assertEqual(self.gate(), 0)
         code, _o, err = self.plan()
         self.assertEqual(code, 0, err)
-        path = os.path.join(self.dir, "decisions", CARD + ".json")
+        path = os.path.join(self.dir, "decisions", self.cid(CARD) + ".json")
         self.assertEqual(len(load(path)["push"]["commits"]), 200)
         os.remove(path)
         self.grow(1)

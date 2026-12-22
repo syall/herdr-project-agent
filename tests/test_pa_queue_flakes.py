@@ -288,7 +288,7 @@ class V2Queue(FBase):
         self.three(self.tree("t-A"), end)
         code, out, err = self.queue("card", "--repo", self.proj, "--limits", "Recorded limits: t-A none")
         self.assertEqual(code, 0, out + err)
-        card = pa.read_json(os.path.join(self.dir, "decisions", "d-queue-1.json"))
+        card = pa.read_json(os.path.join(self.dir, "decisions", self.cid("d-queue-1") + ".json"))
         self.assertIn("flaky: " + L1, card["context"])
 
     def test_v2i_a_real_failure_still_fails_and_stops(self):

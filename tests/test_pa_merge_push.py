@@ -84,20 +84,22 @@ class Base(MBase):
         return a, b
 
     def check(self, cid="d-queue-1", env=None, tree=None):
-        return pa_push.check_card(self.dir, SPACE, cid, PERSON_ENV if env is None else env, PANEL_TREE if tree is None else tree)
+        return pa_push.check_card(self.dir, SPACE, self.cid(cid), PERSON_ENV if env is None else env, PANEL_TREE if tree is None else tree)
 
     def run_card(self, label, cid="d-queue-1", seen=None, note=None, env=None, tree=None):
         if seen is None:
             seen = self.check(cid)["seen"]
-        return pa_push.run_push(SPACE, cid, label, note, seen, PERSON_ENV if env is None else env, PANEL_TREE if tree is None else tree)
+        return pa_push.run_push(SPACE, self.cid(cid), label, note, seen, PERSON_ENV if env is None else env, PANEL_TREE if tree is None else tree)
 
     def all_journal(self):
         path = os.path.join(self.dir, "journal.jsonl")
         return [json.loads(l) for l in read(path).splitlines() if l.strip()] if os.path.exists(path) else []
 
     def push_cards(self):
+        """The push cards in decisions/, by the names d-push-<task>-<n> they had before c<n> ids."""
         folder = os.path.join(self.dir, "decisions")
-        return sorted(n[:-5] for n in os.listdir(folder) if n.startswith("d-push-"))
+        old = {v: k for k, v in card_find.old_names(self.dir).items()}
+        return sorted(old.get(n[:-5], n[:-5]) for n in os.listdir(folder) if old.get(n[:-5], n[:-5]).startswith("d-push-"))
 
 
 # ---- R1: pa-queue card marks a pushing card ------------------------------------------------------------
@@ -175,13 +177,13 @@ class A1Card(Base):
         self.set_up_push()
         self.two()
         self.assertEqual(self.make_card(LIMITS)[0], 0)
-        path = os.path.join(self.dir, "decisions", "d-queue-1.json")
+        path = os.path.join(self.dir, "decisions", self.cid("d-queue-1") + ".json")
         c = pa.read_json(path)
         c.update(status="answered", answer="Merge up to t-A and push", answered=pa.now(), answeredBy="person, in the panel")
         dump(c, path)
         code, out, err = self.refresh("--no-merge")
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(self.approval("t-A")["card"], "d-queue-1")
+        self.assertEqual(self.approval("t-A")["card"], self.cid("d-queue-1"))
         self.assertIsNone(self.approval("t-B"))
 
 
@@ -248,7 +250,7 @@ class A2Check(Base):
         import subprocess
         self.two()
         self.assertEqual(self.make_card(LIMITS)[0], 0)
-        r = subprocess.run([sys.executable, os.path.join(TOOLS, "pa_push.py"), "main", "check", "d-queue-1", "--space", SPACE, "--json"],
+        r = subprocess.run([sys.executable, os.path.join(TOOLS, "pa_push.py"), "main", "check", self.cid("d-queue-1"), "--space", SPACE, "--json"],
                            cwd=self.tmp, env=dict(os.environ, HERDR_PA_HOME=pa.ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            universal_newlines=True)
         out = json.loads(r.stdout or "{}")
@@ -290,7 +292,7 @@ class A3Run(Base):
         self.assertEqual((res["state"], res["from"], res["to"]), ("pushed", self.m0, b))
         self.assertEqual(res["merged"], ["t-A", "t-B"])
         self.assertEqual(len(self.journal("merge")), 2)
-        pushes = [l for l in self.all_journal() if l.get("trigger") == "panel" and l.get("decision") == "d-queue-1"]
+        pushes = [l for l in self.all_journal() if l.get("trigger") == "panel" and l.get("decision") == self.cid("d-queue-1")]
         self.assertEqual(len(pushes), 1, pushes)
         self.assertEqual(pushes[0]["by"], "person")
         self.assertEqual((pushes[0]["push"]["from"], pushes[0]["push"]["to"]), (self.m0, b))
@@ -414,7 +416,7 @@ class A3Run(Base):
         c = self.card("d-queue-1")
         self.assertEqual(c["status"], "answered")
         self.assertEqual(c["queue"]["push"]["result"]["state"], "none")
-        self.assertEqual(self.approval("t-A")["card"], "d-queue-1")
+        self.assertEqual(self.approval("t-A")["card"], self.cid("d-queue-1"))
         self.assertEqual(self.merged(), [])
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
         self.assertEqual(self.push_cards(), [])
@@ -437,9 +439,9 @@ class A3Run(Base):
         self.assertEqual(self.remote(), "refs/heads/main " + self.m0)
         res = self.card("d-queue-1")["queue"]["push"]["result"]
         self.assertEqual((res["state"], res["check"]), ("refused", "C13"))
-        self.assertEqual(res["pushCard"], "d-push-t-B-1")
+        self.assertEqual(res["pushCard"], self.cid("d-push-t-B-1"))
         self.assertEqual(self.push_cards(), ["d-push-t-B-1"])
-        self.assertIn("push card d-push-t-B-1 opened", out["message"])
+        self.assertIn(self.said("push card d-push-t-B-1 opened"), out["message"])
 
     def test_a5_3_git_push_failed(self):
         a, b = self.ready()
@@ -932,7 +934,7 @@ class A11StackedOrder(Standing):
         self.passed("t-A")
         self.approve()
         self.refresh("--no-merge")
-        self.assertEqual(self.approval("t-A").get("card"), "d-queue-1")
+        self.assertEqual(self.approval("t-A").get("card"), self.cid("d-queue-1"))
         undo = spoil(a)
         remote = self.remote()
         code, out, err = self.smerge()
@@ -1007,7 +1009,7 @@ class A11StackedOrder(Standing):
         self.assertNotIn("push card not opened", out)
         cards = self.push_cards()
         self.assertEqual(len(cards), 1, out + err)
-        card = pa.read_json(os.path.join(self.dir, "decisions", cards[0] + ".json"))
+        card = pa.read_json(os.path.join(self.dir, "decisions", self.cid(cards[0]) + ".json"))
         self.assertIn(b, json.dumps(card))
 
 

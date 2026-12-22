@@ -145,7 +145,7 @@ class Act(Runs):
         seen = self.seen
 
         def one():
-            results.append(pa_push.run_push(SPACE, CARD, "Push", None, seen, PERSON_ENV, PANEL_TREE, None))
+            results.append(pa_push.run_push(SPACE, self.cid(CARD), "Push", None, seen, PERSON_ENV, PANEL_TREE, None))
 
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             threads = [threading.Thread(target=one) for _ in range(2)]
@@ -164,7 +164,7 @@ class Act(Runs):
         self.assertPushed(*self.run_push())
         line = self.journal()[-1]
         c7, r7 = self.task_commit[:7], self.origin_before[:7]
-        self.assertEqual((line["by"], line["trigger"], line["task"], line["decision"]), ("person", "panel", TASK, CARD))
+        self.assertEqual((line["by"], line["trigger"], line["task"], line["decision"]), ("person", "panel", TASK, self.cid(CARD)))
         self.assertEqual(line["why"], "pushed {} main {}..{} (1 commits)".format(self.url, r7, c7))
         p = line["push"]
         self.assertEqual(set(p), {"path", "url", "branch", "from", "to", "merged", "allowSha", "allowMtime", "gateAt"})

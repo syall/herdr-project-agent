@@ -29,6 +29,7 @@ TOOLS = os.path.join(REPO, "runtime", "tools")
 TMP = os.path.realpath(tempfile.mkdtemp(prefix="t216-phone-"))
 sys.path.insert(0, HERE)
 import agent_env  # noqa: E402
+import card_find  # noqa: E402
 
 _HOMES = {"HERDR_PA_HOME": os.path.join(TMP, "pa"), "CLAUDE_CONFIG_DIR": os.path.join(TMP, "claude"),
           "HERDR_APP_HOME": os.path.join(TMP, "app")}
@@ -469,7 +470,7 @@ class Flows(unittest.TestCase):
         c = json.loads(text_of("d-1"))
         self.assertEqual((c["status"], c["answer"], c["note"], c["answeredBy"]), ("answered", "Beta", None, pa.PHONE_BY))
         self.assertNotIn("other", c)
-        self.assertEqual(rec.sends(), [["send", "t9", "--", "decision d-1 answered"]])
+        self.assertEqual(rec.sends(), [["send", "t9", "--", "card {} answered: Beta".format(card_find.label(d, "d-1"))]])
 
     def test_v6_other_answer(self):
         d = make_space(cards=[card()])
@@ -482,7 +483,7 @@ class Flows(unittest.TestCase):
         app.card_screen(row, row["cards"][0])
         c = json.loads(text_of("d-1"))
         self.assertEqual((c["answer"], c["other"], c["note"]), ("Other", True, "keep both   please"))
-        self.assertEqual(rec.sends(), [["send", "t9", "--", 'decision d-1 answered Other, in the person\'s own words: "keep both please"']])
+        self.assertEqual(rec.sends(), [["send", "t9", "--", 'card {} answered Other, in the person\'s own words: "keep both please"'.format(card_find.label(d, "d-1"))]])
 
     def test_v7_decisive_cards_need_the_code(self):
         for kind in ({"worktree": "/x/wt"}, {"kind": "worktrees"}, {"kind": "leftovers"}):
@@ -555,19 +556,19 @@ class Flows(unittest.TestCase):
         c = card("d-p", kind="push", push={})
         n = pa_phone.push_notice
         self.assertEqual(n("d-p", c, "Push", None, 0, {"ok": True, "done": True, "answer": "Push", "result": {}, "message": "d-p: pushed"}, ""),
-                         ("decision d-p answered Push; result: pushed", False))
+                         ("card d-p answered Push; result: pushed", False))
         self.assertEqual(n("d-p", c, "Not now", None, 0, {"ok": True, "answer": "Not now", "result": None}, ""),
-                         ("decision d-p answered Not now", False))
+                         ("card d-p answered Not now", False))
         self.assertEqual(n("d-p", c, "Other", "my  words", 0, {"ok": True, "answer": "Other", "result": None}, ""),
-                         ('decision d-p answered Other (nothing was pushed), in the person\'s own words: "my words"', False))
+                         ('card d-p answered Other (nothing was pushed), in the person\'s own words: "my words"', False))
         self.assertEqual(n("d-p", c, "Push", None, 1, {"ok": False, "refusal": {"message": "moved"}}, ""),
-                         ("decision d-p answered Push; refused: moved (the card stays open)", False))
+                         ("card d-p answered Push; refused: moved (the card stays open)", False))
         self.assertTrue(n("d-p", c, "Push", None, 0, {"ok": True}, "")[1])
         self.assertTrue(n("d-p", c, "Push", None, None, None, "crash")[1])
         self.assertEqual(n("d-p", c, "Not now", None, 0, {"ok": True, "done": True, "answer": "Push", "result": {}, "message": "d-p: pushed"}, ""),
-                         ("decision d-p was already answered Push; pushed", False))
-        self.assertEqual(pa.panel_notice("d-1", {"answer": "Other", "other": True, "note": "x" * 500}),
-                         'decision d-1 answered Other, in the person\'s own words: "' + "x" * 399 + '… (the rest is on the card)"')
+                         ("card d-p was already answered Push; pushed", False))
+        self.assertEqual(pa.panel_notice("c1", {"answer": "Other", "other": True, "note": "x" * 500}),
+                         'card c1 answered Other, in the person\'s own words: "' + "x" * 399 + '… (the rest is on the card)"')
 
     def test_notice_not_delivered_is_said(self):
         d = make_space(cards=[card()])
@@ -1181,10 +1182,10 @@ class SmallParity(unittest.TestCase):
         out = {"ok": True, "done": True, "answer": "Push",
                "result": {"url": "git@example.com:x.git", "branch": "main", "from": "aaaaaaa111", "to": "bbbbbbb222"}}
         self.assertEqual(pa_phone.push_notice("d-p", c, "Push", None, 0, out, ""),
-                         ("decision d-p answered Push; result: pushed git@example.com:x.git main aaaaaaa..bbbbbbb", False))
+                         ("card d-p answered Push; result: pushed git@example.com:x.git main aaaaaaa..bbbbbbb", False))
         out["result"] = {"branch": "main"}
         self.assertEqual(pa_phone.push_notice("d-p", c, "Push", None, 0, out, "")[0],
-                         "decision d-p answered Push; result: pushed  main none..none")
+                         "card d-p answered Push; result: pushed  main none..none")
 
     def test_slack_watch_file_is_600_without_a_chmod(self):
         reset_registry()

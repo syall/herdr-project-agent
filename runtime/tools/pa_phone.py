@@ -571,8 +571,8 @@ def result_line(result):
                                         short(result.get("to")))
 
 
-def push_notice(card_id, card, label, note, code, out, said):
-    """(notice, unknown) after pa-push-main run, as the panel words it."""
+def push_notice(name, card, label, note, code, out, said):
+    """(notice, unknown) after pa-push-main run, as the panel words it; `name`: the card as the person reads it."""
     queue = pa.pushing_queue_card(card)
     known = [o["label"] for o in push_options(card)] + [pa.OTHER] if queue else [PUSH, NOT_NOW, pa.OTHER]
     out = out or {}
@@ -581,24 +581,24 @@ def push_notice(card_id, card, label, note, code, out, said):
     if code not in (0, 1, 2) or (code != 0 and out.get("ok") is not False) or (code == 0 and runs_label(card, answer) and not pushed):
         unknown = "pa-push-main run exited with {}{}{}".format(
             code, " without a result that says it pushed" if code == 0 else "", ": " + said if said else "")
-        return "decision {} answered {}; result unknown ({}); the panel checks the card again".format(card_id, label, unknown), True
+        return "card {} answered {}; result unknown ({}); the panel checks the card again".format(name, label, unknown), True
     if code == 0:
         what = str(out.get("message") or result_line(out.get("result")) or "pushed")
-        if what.startswith(card_id + ": "):
-            what = what[len(card_id) + 2:]
+        if what.startswith(name + ": "):
+            what = what[len(name) + 2:]
         if answer != label:
-            return "decision {} was already answered {}; {}".format(card_id, answer, what), False
+            return "card {} was already answered {}; {}".format(name, answer, what), False
         if queue and runs_label(card, label):
-            return "decision {}".format(out.get("message") or "{} answered {}".format(card_id, label)), False
+            return "card {}".format(out.get("message") or "{} answered {}".format(name, label)), False
         if label == PUSH:
-            return "decision {} answered Push; result: {}".format(card_id, what), False
+            return "card {} answered Push; result: {}".format(name, what), False
         if label == pa.OTHER:
-            return 'decision {} answered Other (nothing was pushed), in the person\'s own words: "{}"'.format(
-                card_id, pa.words_cut(note, 400)), False
-        return "decision {} answered Not now".format(card_id), False
+            return 'card {} answered Other (nothing was pushed), in the person\'s own words: "{}"'.format(
+                name, pa.words_cut(note, 400)), False
+        return "card {} answered Not now".format(name), False
     error = str(pa.as_dict(out.get("refusal")).get("message") or out.get("message") or said
                 or "pa-push-main run exited with {}".format(code))
-    return "decision {} answered {}; refused: {} (the card stays open)".format(card_id, label, error), False
+    return "card {} answered {}; refused: {} (the card stays open)".format(name, label, error), False
 
 
 def check_lines(check, said):
@@ -729,7 +729,7 @@ class App:
         if self.unreadable(row):
             return
         if card:
-            entry = next((e for e in row["cards"] if e["id"] == card), None)
+            entry = next((e for e in row["cards"] if e["id"] == card or pa.card_word(card) == e.get("number")), None)
             if entry is None:
                 self.term.say("No open card {} in this space.".format(card))
             else:
@@ -790,7 +790,7 @@ class App:
             if got != "r" and not cards[got]["why"]:
                 self.card_screen(row, cards[got])
             elif got != "r":
-                self.term.say("Card {} is not answerable here: {}.".format(cards[got]["id"], cards[got]["why"]))
+                self.term.say("Card {} is not answerable here: {}.".format(pa.card_label(cards[got]["id"], cards[got].get("number")), cards[got]["why"]))
             row = self.refresh(row)
 
     def card_body(self, entry):
@@ -831,7 +831,7 @@ class App:
         if other and words is None:
             return
         decisive = bool(c.get("worktree")) or c.get("kind") in ("worktrees", "leftovers")
-        what = "Answer {} with {}".format(entry["id"], label)
+        what = "Answer {} with {}".format(pa.card_label(entry["id"], entry.get("number")), label)
         if not (code_confirm(self.term, what) if decisive else confirm(self.term, what + "?")):
             self.term.say("Nothing was answered.")
             return
@@ -848,7 +848,7 @@ class App:
                 pa.decide_rule(row["directory"], c["rule"], decided, "approved" if decided == "active" else "declined")
             except (OSError, ValueError) as e:
                 self.term.say("The answer was saved; the rule was not changed: {}".format(e))
-        self.tell(row, pa.panel_notice(entry["id"], saved))
+        self.tell(row, pa.panel_notice(pa.card_name(row["directory"], entry["id"]), saved))
 
     def other_words(self):
         """The person's own words for an Other answer, trimmed and shown back before the confirm; None (said why)
@@ -891,7 +891,7 @@ class App:
         note = self.other_words() if label == pa.OTHER else None
         if label == pa.OTHER and note is None:
             return
-        what = "Answer {} with {}".format(entry["id"], label)
+        what = "Answer {} with {}".format(pa.card_label(entry["id"], entry.get("number")), label)
         if not code_confirm(self.term, what):
             self.term.say("Nothing was answered.")
             return
@@ -912,7 +912,7 @@ class App:
             seen = check["seen"]
         self.term.say("Running pa-push-main run...")
         code, out, said = push_tool(run_argv(entry["id"], label, space, seen, note), RUN_TIMEOUT)
-        notice, unknown = push_notice(entry["id"], c, label, note, code, out, said)
+        notice, unknown = push_notice(pa.card_name(row["directory"], entry["id"]), c, label, note, code, out, said)
         self.term.say(notice)
         self.tell(row, notice)
         if unknown:

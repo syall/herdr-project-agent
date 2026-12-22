@@ -51,10 +51,10 @@ class ArchiveBase(Base):
         super().tearDown()
 
     def dec(self, cid):
-        return os.path.join(self.dir, "decisions", cid + ".json")
+        return os.path.join(self.dir, "decisions", self.cid(cid) + ".json")
 
     def arc(self, cid):
-        return os.path.join(self.dir, "decisions-archive", cid + ".json")
+        return os.path.join(self.dir, "decisions-archive", self.cid(cid) + ".json")
 
     def put(self, cid, status="answered", answered=OLD, where="decisions", **extra):
         card = dict({"id": cid, "question": "Q {}?".format(cid), "options": [{"label": "A"}, {"label": "B"}], "status": status,
@@ -111,7 +111,7 @@ class ArchiveTool(ArchiveBase):
         self.assertIn("3", out)
         entry = self.journal()[-1]
         self.assertEqual((entry["by"], entry["trigger"]), ("person", "archive"))
-        self.assertIn("d-001", entry["why"])
+        self.assertTrue("d-001" in entry["why"], "the journal keeps the id")
 
     def test_a1b_days_option(self):
         self.put("d-001", answered="2026-11-10T10:00:00Z")
@@ -312,9 +312,10 @@ class Leftovers(ArchiveBase):
 
 
 class Push(ArchiveBase):
-    def test_p1_next_card_id_skips_an_archived_one(self):
-        self.put("d-push-t-001-1", where="decisions-archive")
-        self.assertEqual(pa_push.next_card_id(self.dir, "t-001"), "d-push-t-001-2")
+    def test_p1_a_new_card_id_skips_an_archived_one(self):
+        self.put("c1", where="decisions-archive")  # a c1 file that cards.json does not number
+        self.assertEqual(pa.new_card_id(self.dir), "c2")
+        self.assertEqual(pa.read_json(os.path.join(self.dir, "cards.json"))["numbers"]["c2"], 2)
 
     def test_p2_load_card_reads_an_archived_one(self):
         push = {"version": 1, "space": "sp1", "path": "/r", "url": "u", "branch": "main", "task": "t-001", "commit": "c", "done": True}
@@ -427,7 +428,7 @@ class T131Limits(ArchiveBase):
         self.assertIn("d-001", out)
         entry = self.journal()[-1]
         self.assertEqual((entry["by"], entry["trigger"]), ("person", "archive"))
-        self.assertIn("d-001", entry["why"])
+        self.assertTrue("d-001" in entry["why"], "the journal keeps the id")
         self.assertEqual(before["id"], "d-001")
 
     def test_u2_unarchive_refusals(self):

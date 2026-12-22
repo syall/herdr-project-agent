@@ -28,6 +28,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import repo_template  # noqa: E402 (t-095)
+import card_find  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.realpath(os.path.join(HERE, ".."))
@@ -161,7 +162,7 @@ def build_repos(path):
     sh(wt, "git", "commit", "-q", "-m", "task work")
 
 
-class Repo(unittest.TestCase):
+class Repo(card_find.Names, unittest.TestCase):
     """origin.git (bare, the only remote), main (its clone: the main checkout), wt (a linked worktree on t-1-x
     with one commit), a space sp1 with task t-1 whose full gate passes, and an allowlist entry for main."""
 
@@ -263,7 +264,7 @@ class Repo(unittest.TestCase):
         link = os.path.join(link_dir, name)
         if not os.path.islink(link):
             os.symlink(os.path.join(TOOLS, "pa_push.py"), link)
-        r = subprocess.run([sys.executable, link] + list(args), cwd=cwd or self.tmp, env=env or dict(os.environ),
+        r = subprocess.run([sys.executable, link] + self.argv(list(args)), cwd=cwd or self.tmp, env=env or dict(os.environ),
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         return r.returncode, r.stdout, r.stderr
 
@@ -296,13 +297,13 @@ class Planned(Repo):
         return self.quiet(pa_push.cmd_plan, args)
 
     def card_path(self, card=CARD):
-        return os.path.join(self.dir, "decisions", card + ".json")
+        return os.path.join(self.dir, "decisions", self.cid(card) + ".json")
 
     def card(self, card=CARD):
         return load(self.card_path(card))
 
     def check(self, card=CARD, env=None, tree=None):
-        return pa_push.check_card(self.dir, SPACE, card, env if env is not None else PERSON_ENV, PANEL_TREE if tree is None else tree)
+        return pa_push.check_card(self.dir, SPACE, self.cid(card), env if env is not None else PERSON_ENV, PANEL_TREE if tree is None else tree)
 
     def journal(self):
         path = os.path.join(self.dir, "journal.jsonl")
@@ -342,7 +343,7 @@ class Runs(Planned):
             seen = self.seen
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            return pa_push.run_push(space, card, answer, note, seen, PERSON_ENV if env is None else env,
+            return pa_push.run_push(space, self.cid(card), answer, note, seen, PERSON_ENV if env is None else env,
                                     PANEL_TREE if tree is None else tree, deadline)
 
     def card_edit(self, **push_changes):

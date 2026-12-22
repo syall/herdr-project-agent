@@ -27,6 +27,7 @@ sys.path.insert(0, HERE)
 from unit_shards import load_tests  # noqa: E402,F401 (tests/run-all.sh runs this module in shards, t-078)
 import repo_template  # noqa: E402 (fixture repos built once and copied, t-095)
 import agent_env  # noqa: E402
+import card_find  # noqa: E402
 TMP = tempfile.mkdtemp(prefix="t008-unit-")
 
 # Load pa.py and pa_hooks.py with the temp homes, then give the environment back, so the other test
@@ -121,7 +122,7 @@ def build_repo(path):
     sh(path, "git", "commit", "-q", "-m", "base")
 
 
-class Base(unittest.TestCase):
+class Base(card_find.Reads, unittest.TestCase):
     """A space sp1 (Project Agent t0, profile test), its ledger and journal, a stub hc and git helpers."""
 
     def setUp(self):
@@ -224,7 +225,7 @@ class Base(unittest.TestCase):
         """(exit code, stdout, stderr) of main() invoked as `kind`, as __main__ does."""
         out, err, code = io.StringIO(), io.StringIO(), 0
         saved = sys.argv
-        sys.argv = [kind] + list(argv)
+        sys.argv = [kind] + self.argv(argv)
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 try:
@@ -271,7 +272,7 @@ class WorktreeRule(Base):
         return self.run_cmd("pa-worktree", "check", "--open-cards", "--space", "sp1", *extra)
 
     def card(self, task="t-003"):
-        return pa.read_json(os.path.join(self.dir, "decisions", "d-wt-{}.json".format(task)))
+        return pa.read_json(self.path("d-wt-{}".format(task)))
 
     def test_c1_in_progress_task_with_its_worker_closed_opens_no_card(self):
         self.add_task("t-003", "in-progress", self.wt, [{"address": "t31", "role": "build", "name": "t-003-tests", "finished": True}])
@@ -308,19 +309,19 @@ class WorktreeRule(Base):
         self.assertIn("opened card d-wt-t-003", out)
         card = self.card()
         self.assertIsNotNone(card)
-        self.assertIn("t-003-tests (exited)", open(os.path.join(self.dir, "evidence", "t-003", "WORKTREE.md")).read())  # the workers are in WORKTREE.md, not on the card
+        self.assertIn("t-003-tests (exited)", open(os.path.join(self.dir, "evidence", "t-003", self.md_file("d-wt-t-003"))).read())  # the workers are in the md file, not on the card
         self.assertNotIn("t-003-tests", card["context"])
 
     def test_c3b_closed_worker_reads_closed_and_no_workers_recorded(self):
         self.add_task("t-003", "done", self.wt, [{"address": "t31", "role": "build", "name": "t-003-tests", "finished": True}])
         self.check()
-        self.assertIn("t-003-tests (closed)", open(os.path.join(self.dir, "evidence", "t-003", "WORKTREE.md")).read())
-        os.unlink(os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+        self.assertIn("t-003-tests (closed)", open(os.path.join(self.dir, "evidence", "t-003", self.md_file("d-wt-t-003"))).read())
+        os.unlink(self.path("d-wt-t-003"))
         led = self.ledger()
         led["tasks"][0]["workers"] = []
         self.ledger(led)
         self.check()
-        self.assertIn("no workers recorded", open(os.path.join(self.dir, "evidence", "t-003", "WORKTREE.md")).read())
+        self.assertIn("no workers recorded", open(os.path.join(self.dir, "evidence", "t-003", self.md_file("d-wt-t-003"))).read())
 
     def test_c3c_without_open_cards_it_lists_the_candidate(self):
         self.add_task("t-003", "done", self.wt, [{"address": "t31", "role": "build", "name": "t-003-tests", "finished": True}])
@@ -353,23 +354,23 @@ class WorktreeRule(Base):
         self.ledger({"version": 1, "tasks": []})
         self.add_task("t-003", "done", self.wt, [])
         dump({"id": "d-wt-t-003", "task": "t-003", "worktree": self.wt, "status": "answered", "answer": "Keep"},
-             os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
-        before = raw(os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+             self.path("d-wt-t-003"))
+        before = raw(self.path("d-wt-t-003"))
         self.assertIn("kept, not asked again", self.check()[1])
-        self.assertEqual(raw(os.path.join(self.dir, "decisions", "d-wt-t-003.json")), before)
+        self.assertEqual(raw(self.path("d-wt-t-003")), before)
         # an open card while every task is done or parked is left as it is
         dump({"id": "d-wt-t-003", "task": "t-003", "worktree": self.wt, "status": "open", "answer": None, "context": "old one-line text"},
-             os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
-        before = raw(os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+             self.path("d-wt-t-003"))
+        before = raw(self.path("d-wt-t-003"))
         self.assertIn("card d-wt-t-003 is open", self.check()[1])
-        self.assertEqual(raw(os.path.join(self.dir, "decisions", "d-wt-t-003.json")), before)
+        self.assertEqual(raw(self.path("d-wt-t-003")), before)
         # review round 1, I1: an open card on a reopened task is withdrawn (it used to be left open)
         led = self.ledger()
         led["tasks"][0]["state"] = "queued"
         self.ledger(led)
         code, out, _ = self.run_cmd("pa-worktree", "check", "--space", "sp1")
         self.assertIn("card d-wt-t-003 is open, but tasks still t-003 queued", out)
-        self.assertEqual(raw(os.path.join(self.dir, "decisions", "d-wt-t-003.json")), before, "without --open-cards nothing is written")
+        self.assertEqual(raw(self.path("d-wt-t-003")), before, "without --open-cards nothing is written")
         self.assertIn("withdrew card d-wt-t-003: tasks still t-003 queued", self.check()[1])
         card = self.card()
         self.assertEqual((card["status"], card["answer"]), ("withdrawn", None))
@@ -386,7 +387,7 @@ class WorktreeRule(Base):
     def answered_delete(self):
         """A card opened by check, then answered Delete by the person."""
         self.check()
-        path = os.path.join(self.dir, "decisions", "d-wt-t-003.json")
+        path = self.path("d-wt-t-003")
         card = load(path)
         card.update(status="answered", answer="Delete")
         dump(card, path)
@@ -455,7 +456,7 @@ class WorktreeRule(Base):
         self.add_task("t-003", "done", self.wt, [])
         card = self.answered_delete()
         card["snapshot"] = {"uncommitted": 0, "unpushed": 0}  # a card from before round 1: counts only
-        dump(card, os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+        dump(card, self.path("d-wt-t-003"))
         write(os.path.join(self.wt, "new.txt"), "x\n")
         code, _, err = self.remove()
         self.assertEqual(code, 2)
@@ -471,7 +472,7 @@ class WorktreeRule(Base):
     def test_c7_git_status_failing_is_reported_as_a_failure(self):  # P16
         self.add_task("t-003", "done", self.wt, [])
         dump({"id": "d-wt-t-003", "task": "t-003", "worktree": os.path.realpath(self.wt), "status": "answered", "answer": "Delete",
-              "snapshot": {"uncommitted": 0, "unpushed": 0}}, os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+              "snapshot": {"uncommitted": 0, "unpushed": 0}}, self.path("d-wt-t-003"))
         saved = os.environ["PATH"]
         os.environ["PATH"] = self.failing_status() + os.pathsep + saved
         try:
@@ -489,7 +490,7 @@ class WorktreeRule(Base):
     def test_c4b_remove_still_rechecks_uncommitted_files(self):
         self.add_task("t-003", "done", self.wt, [])
         dump({"id": "d-wt-t-003", "task": "t-003", "worktree": os.path.realpath(self.wt), "status": "answered", "answer": "Delete",
-              "snapshot": {"uncommitted": 0, "unpushed": 0}}, os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+              "snapshot": {"uncommitted": 0, "unpushed": 0}}, self.path("d-wt-t-003"))
         write(os.path.join(self.wt, "new.txt"), "unsaved\n")
         code, _, err = self.run_cmd("pa-worktree", "remove", "t-003", "--space", "sp1")
         self.assertEqual(code, 2)
@@ -1112,10 +1113,10 @@ class Leftovers(Base):
         return self.worker("close", "--leftovers", *extra)
 
     def card(self):
-        return pa.read_json(os.path.join(self.dir, "decisions", "d-leftovers.json"))
+        return pa.read_json(self.path("d-leftovers"))
 
     def answer(self, label, note=None, by=None):
-        path = os.path.join(self.dir, "decisions", "d-leftovers.json")
+        path = self.path("d-leftovers")
         card = load(path)
         card.update(status="answered", answer=label, note=note, answered=pa.now())
         if by:
@@ -1150,7 +1151,7 @@ class Leftovers(Base):
         self.assertEqual(json.dumps(self.ledger()["tasks"]), before_entries, "no worker entry changes")
         card = self.card()
         self.assertEqual((card["id"], card["kind"], card["status"], card["answer"], card["recommendation"]),
-                         ("d-leftovers", "leftovers", "open", None, None))
+                         (self.cid("d-leftovers"), "leftovers", "open", None, None))
         self.assertEqual([o["label"] for o in card["options"]], ["Close all listed", "Close none"])
         listed = {w["address"]: w for w in card["workers"]}
         self.assertEqual(sorted(listed), ["t31", "t37", "t43"])
@@ -1173,7 +1174,7 @@ class Leftovers(Base):
         self.assertIn('a note or an Other answer closes nothing and withdraws it: ask the person to say "keep tNN"', out)
         self.assertIn("Then run pa-worker close --leftovers again.", out)
         policy = self.ledger()["workerPolicy"]
-        self.assertEqual((policy["style"], policy["card"]), ("per-job", "d-leftovers"))
+        self.assertEqual((policy["style"], policy["card"]), ("per-job", self.cid("d-leftovers")))
         self.assertEqual(self.journal()[-1]["trigger"], "leftovers")
         self.assertIn("t77", self.terms)
 
@@ -1217,13 +1218,28 @@ class Leftovers(Base):
         self.assertIn("--leftovers already ran", out)
         self.assertIn(steps, out)
 
-    def test_n4c_answer_steps_when_the_card_exists_already(self):
+    def test_n4c_an_open_card_the_ledger_does_not_record_is_the_card(self):
+        # a run that wrote its card but not ledger.json's workerPolicy: the next run opens no second card
         self.add("t-001", "t31", "t-001-build")
-        dump({"id": "d-leftovers", "kind": "leftovers", "status": "open"}, os.path.join(self.dir, "decisions", "d-leftovers.json"))
-        code, out, err = self.sweep()
-        self.assertEqual(code, 0, err)
-        self.assertIn("card d-leftovers exists already; nothing was closed.", out)
-        self.assertIn("Answered Close all listed: run pa-worker close --card d-leftovers", out)
+        for name in ("d-leftovers", "new"):
+            with self.subTest(name):
+                led = self.ledger()
+                led.pop("workerPolicy", None)
+                self.ledger(led)
+                cid = pa.new_card_id(self.dir) if name == "new" else name
+                path = os.path.join(self.dir, "decisions", cid + ".json")
+                dump({"id": cid, "kind": "leftovers", "status": "open", "workers": []}, path)
+                before = raw(path)
+                code, out, err = self.sweep()
+                self.assertEqual(code, 0, err)
+                label = card_find.label(self.dir, cid)
+                self.assertIn("card {} exists already; nothing was closed.".format(label), out)
+                self.assertIn("Answered Close all listed: run pa-worker close --card {}".format(label), out)
+                self.assertNotIn("opened card", out)
+                self.assertEqual(self.ledger()["workerPolicy"]["card"], cid)
+                self.assertEqual(raw(path), before)
+                self.assertEqual([c for c, k in card_find.cards(self.dir) if k.get("kind") == "leftovers"], [cid])
+                os.remove(path)
 
     def test_n4d_answered_steps_end(self):
         self.add("t-001", "t31", "t-001-build")
@@ -1231,7 +1247,7 @@ class Leftovers(Base):
         self.answer("Close all listed")
         code, out, err = self.sweep()
         self.assertEqual(code, 0, err)
-        self.assertEqual(out.count("run pa-worker close --card d-leftovers"), 1, out)
+        self.assertEqual(out.count(self.said("run pa-worker close --card d-leftovers")), 1, out)
         self.assertNotIn("again", out)
         self.assertEqual(self.worker("close", "--card", "d-leftovers")[0], 0)
         code, out, err = self.sweep()
@@ -1298,8 +1314,8 @@ class Leftovers(Base):
             self.worker("close", "--card", "d-leftovers")
             self.assertEqual(self.card()["status"], "answered" if state == "acted" else "withdrawn")
 
-    @staticmethod
-    def names_card(out, card_id):
+    def names_card(self, out, card_id):
+        card_id = card_find.label(self.dir, self.cid(card_id))
         return re.search(r"run pa-worker close --card {}(?![-\w])".format(re.escape(card_id)), out) is not None
 
     def each_state(self, check):
@@ -1328,8 +1344,8 @@ class Leftovers(Base):
             self.assertEqual(self.names_card(out, "d-leftovers"), names, out)
             if line:
                 self.assertIn(line, out)
-            self.assertEqual("opened card d-leftovers-2" in out, opens_more if more else opens_none, out)
-            if not ("opened card d-leftovers-2" in out or line):
+            self.assertEqual(self.said("opened card d-leftovers-2") in out, opens_more if more else opens_none, out)
+            if not (self.said("opened card d-leftovers-2") in out or line):
                 self.assertIn("--leftovers already ran", out)
                 self.assertIn("nothing was done", out)
         self.each_state(check)
@@ -1343,7 +1359,7 @@ class Leftovers(Base):
                 self.assertEqual(code, 0, err)
                 outs.append(out)
                 latest = self.ledger()["workerPolicy"]["card"]
-                card = load(os.path.join(self.dir, "decisions", latest + ".json"))
+                card = load(self.path(latest))
                 if card["status"] == "open":
                     break
                 step = latest if self.names_card(out, latest) else None
@@ -1353,13 +1369,13 @@ class Leftovers(Base):
                 self.worker("close", "--card", step)
                 done.append(step)
             if state in ("close-all", "note", "other"):
-                self.assertEqual(done[:1], ["d-leftovers"], "the answered card's step was dropped: {}".format(outs))
-                first = load(os.path.join(self.dir, "decisions", "d-leftovers.json"))
+                self.assertEqual(done[:1], [self.cid("d-leftovers")], "the answered card's step was dropped: {}".format(outs))
+                first = load(self.path("d-leftovers"))
                 self.assertEqual(bool(first.get("closedByCard")), state == "close-all")
                 self.assertEqual(first["status"], "answered" if state == "close-all" else "withdrawn")
             else:
                 self.assertNotIn("d-leftovers", done, outs)
-            opened = os.path.exists(os.path.join(self.dir, "decisions", "d-leftovers-2.json"))
+            opened = os.path.exists(self.path("d-leftovers-2"))
             self.assertEqual(opened, state in ("note", "other", "withdrawn") or (more and state != "open"), outs)
             # the same run again prints the same thing and changes nothing: it waits for the person
             again = self.sweep()[1]
@@ -1451,14 +1467,14 @@ class Leftovers(Base):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.ended(), [["hc", "kill", "t31"], ["hc", "rm", "t31"], ["hc", "kill", "t32"], ["hc", "rm", "t32"]])
         w = self.entry("t-001", "t31")
-        self.assertEqual((w["finished"], w["closedBy"], w["report"]), (True, "agent", "card d-leftovers"))
+        self.assertEqual((w["finished"], w["closedBy"], w["report"]), (True, "agent", self.said("card d-leftovers")))
         self.assertTrue(self.entry("t-002", "t32")["finished"])
         self.assertTrue(self.entry("t-006", "t36")["finished"])
         for tid, address, why in (("t-003", "t33", "is working"), ("t-004", "t34", "has been active since card d-leftovers opened"),
                                   ("t-005", "t35", "uncommitted file"), ("t-007", "t37", "is marked keep"),
                                   ("t-008", "t38", "is now a different terminal (someone-else)")):
             self.assertFalse(self.entry(tid, address).get("finished"), address)
-            self.assertRegex(out, r"skipped {} \(.*{}".format(address, re.escape(why)))
+            self.assertRegex(out, r"skipped {} \(.*{}".format(address, re.escape(self.said(why))))
         new = self.journal()[lines:]
         self.assertEqual([l["trigger"] for l in new], ["leftovers", "leftovers", "leftovers"])
         self.assertIn("on the person's answer to card d-leftovers", new[0]["why"])
@@ -1467,7 +1483,7 @@ class Leftovers(Base):
         self.ready()
         before_tasks = json.dumps(self.ledger()["tasks"])
         for note in ("keep t32 please", "except T40", "not the job0 worker"):
-            path = os.path.join(self.dir, "decisions", "d-leftovers.json")
+            path = self.path("d-leftovers")
             card = load(path)
             card.update(status="answered", answer="Close all listed", note=note)
             dump(card, path)
@@ -1485,7 +1501,7 @@ class Leftovers(Base):
         code, out, err = self.sweep()
         self.assertEqual(code, 0, err)
         self.assertIn("opened card d-leftovers-2", out)
-        again = load(os.path.join(self.dir, "decisions", "d-leftovers-2.json"))
+        again = load(self.path("d-leftovers-2"))
         self.assertNotIn("t32", {w["address"] for w in again["workers"]})
         self.assertIn("t31", {w["address"] for w in again["workers"]})
 
@@ -1504,10 +1520,10 @@ class Leftovers(Base):
         self.assertEqual(closed, shown, "exactly the workers the person saw are closed")
         code, out, err = self.sweep()
         self.assertEqual(code, 0, err)
-        second = load(os.path.join(self.dir, "decisions", "d-leftovers-2.json"))
+        second = load(self.path("d-leftovers-2"))
         self.assertFalse(shown & {w["address"] for w in second["workers"]})
         self.assertEqual(self.shown(second), {w["address"] for w in second["workers"]})
-        path = os.path.join(self.dir, "decisions", "d-leftovers-2.json")
+        path = self.path("d-leftovers-2")
         second.update(status="answered", answer="Close all listed", note=None)
         dump(second, path)
         self.assertEqual(self.worker("close", "--card", "d-leftovers-2")[0], 0)
@@ -1515,7 +1531,7 @@ class Leftovers(Base):
         self.assertEqual(closed, shown | self.shown(second))
         if second["more"] == 0:
             self.assertIn("--leftovers already ran", self.sweep()[1])
-        self.assertEqual(self.ledger()["workerPolicy"]["cards"][:2], ["d-leftovers", "d-leftovers-2"])
+        self.assertEqual(self.ledger()["workerPolicy"]["cards"][:2], [self.cid("d-leftovers"), self.cid("d-leftovers-2")])
 
     def test_n13_unknown_activity_is_skipped(self):  # review round 3, recommended
         self.ready()
@@ -1537,7 +1553,7 @@ class Leftovers(Base):
     def test_n10_pa_decide_cannot_answer_it(self):
         self.ready()
         with self.assertRaises(pa.Problem) as e:
-            pa.cmd_decide(argparse.Namespace(space="sp1", card="d-leftovers", answer="Close all listed", quote="close them all",
+            pa.cmd_decide(argparse.Namespace(space="sp1", card=self.cid("d-leftovers"), answer="Close all listed", quote="close them all",
                                              withdraw=False, why=None))
         self.assertIn("a card that closes workers is answered in the panel, not in conversation", str(e.exception))
         self.assertEqual(self.card()["status"], "open")
@@ -1565,10 +1581,10 @@ class Describe(Base):
         code, out, err = self.run_cmd("pa-worktree", "check", "--open-cards", "--space", "sp1")
         self.assertEqual(code, 0, err)
         self.assertIn("opened card d-wt-" + tasks[0][0], out)
-        return load(os.path.join(self.dir, "decisions", "d-wt-{}.json".format(tasks[0][0])))
+        return load(self.path("d-wt-{}".format(tasks[0][0])))
 
     def md(self, task="t-003"):
-        with open(os.path.join(self.dir, "evidence", task, "WORKTREE.md")) as f:
+        with open(os.path.join(self.dir, "evidence", task, self.md_file("d-wt-" + task))) as f:
             return f.read()
 
     def profile_kind(self, repos=None, extra=""):
@@ -1628,9 +1644,9 @@ class Describe(Base):
         self.assertEqual(lines[8:11], ["- Files changed: 2 (+2)", "- Uncommitted: 1 file", "- No worker or terminal is working in it."])
         self.assertIn("Deleting removes the folder. The branch t-003-x is deleted when every commit is merged and pushed, else kept with "
                       "its commits; the 1 uncommitted files are DISCARDED.", lines)  # t-192 R7.3
-        self.assertEqual(lines[-1], "Details: WORKTREE.md")
+        self.assertEqual(lines[-1], "Details: " + self.md_file("d-wt-t-003"))
         self.assertFalse(any(w in card["context"] for w in ("Workers", "t-003-tests", "a.txt", "last fetch", self.fork)), card["context"])
-        self.assertEqual(card["evidence"], ["WORKTREE.md"])
+        self.assertEqual(card["evidence"], [self.md_file("d-wt-t-003")])
         snap = card["snapshot"]
         self.assertEqual((snap["uncommitted"], snap["unpushed"], snap["commits"]), (1, 1, 3))
         # review round 1, I1: what pa-worktree remove compares later
@@ -1656,7 +1672,7 @@ class Describe(Base):
         sh(self.proj, "git", "cherry-pick", c1)
         repo = self.open_card()["changes"]["repos"][0]
         self.assertEqual([(c["sha"], c["merged"]) for c in repo["commits"]], [(c2, False), (c1, True)])
-        card = load(os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+        card = load(self.path("d-wt-t-003"))
         self.assertNotIn("squash", card["options"][0]["detail"])
         self.assertEqual(card["context"].split("\n")[0], "Recommended: Delete. Nothing would be lost: nothing is uncommitted "
                                                          "and the branch t-003-x stays with its commits.")
@@ -1822,7 +1838,7 @@ class Describe(Base):
     def test_d13b_a_title_cannot_add_lines(self):  # M4
         self.add_task("t-003", "done", self.wt, [], title="T\n  fake detail line")
         code, out, _ = self.run_cmd("pa-worktree", "check", "--open-cards", "--space", "sp1")
-        card = load(os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+        card = load(self.path("d-wt-t-003"))
         self.assertFalse(any(l.startswith("  fake detail") for l in card["context"].split("\n")))
         self.assertNotIn("\n", card["question"])
 
@@ -1884,7 +1900,7 @@ class Describe(Base):
         self.assertEqual(card["changes"]["repos"][0]["branch"], "feat")  # quick calls got through
         self.assertEqual(card["changes"]["repos"][0]["head"], sh(repos[0], "git", "rev-parse", "HEAD"))
         self.assertIn("Not described (time limit of 1.5 s): r1, r2", self.md())
-        self.assertIn("more repositories (WORKTREE.md)", card["context"])
+        self.assertIn("more repositories ({})".format(self.md_file("d-wt-t-003")), card["context"])
 
     def test_d16_merged_into_any_main_branch(self):  # mg-all
         bare = os.path.join(self.tmp, "remote.git")
@@ -1961,14 +1977,14 @@ class StatusShapes(Base):
             self.term(address, tid + "-build", status=status, status_ms=int((now - 3600) * 1000))
         code, out, err = self.worker("close", "--leftovers")
         self.assertEqual(code, 0, err)
-        card = pa.read_json(os.path.join(self.dir, "decisions", "d-leftovers.json"))
+        card = pa.read_json(self.path("d-leftovers"))
         self.assertIsNotNone(card, "the sweep lists the done and idle workers on a card: " + out)
         listed = {w["address"]: w["state"] for w in card["workers"]}
         self.assertEqual(listed, {"t31": "done", "t32": "idle"})
         held = {n["address"]: n["why"] for n in card["notListed"]}
         self.assertEqual(held, {"t33": "working", "t34": "blocked", "t35": "status thinking"})
         self.assertNotIn("'app'", card["context"])
-        path = os.path.join(self.dir, "decisions", "d-leftovers.json")
+        path = self.path("d-leftovers")
         card.update(status="answered", answer="Close all listed", note=None, answered=pa.now())
         dump(card, path)
         code, out, err = self.worker("close", "--card", "d-leftovers")
@@ -2098,9 +2114,9 @@ class TaskWorktrees(Base):
         self.assertIn("opened card d-wt-t-003", out)
         # J2: the other job's worktree is checked on its own and refused a card outside a worktrees folder (was "not offered yet" in J1)
         self.assertIn("t-003: {} is not under a worktrees folder; not offered".format(os.path.realpath(self.wt2)), out)
-        card = pa.read_json(os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+        card = pa.read_json(self.path("d-wt-t-003"))
         self.assertEqual(card["worktree"], os.path.realpath(self.wt))
-        self.assertEqual(sorted(os.listdir(os.path.join(self.dir, "decisions"))), ["d-wt-t-003.json"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dir, "decisions"))), [self.cid("d-wt-t-003") + ".json"])
 
     def close_setup(self, dirty):
         self.add_task("t-003", "in-progress", self.wt, [{"address": "t31", "role": "build", "name": "t-003-main"},
@@ -2405,7 +2421,7 @@ class TaskWorktrees(Base):
         self.add_task("t-009", "in-progress", other, [], worktrees=[{"path": self.wt, "job": "shared"}])
         self.add_task("t-003", "done", self.wt, [])
         dump({"id": "d-wt-t-003", "task": "t-003", "worktree": self.wt, "status": "answered", "answer": "Delete", "snapshot": {}},
-             os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+             self.path("d-wt-t-003"))
         pa_hooks.by_an_agent = lambda: False
         code, _out, err = self.run_cmd("pa-worktree", "remove", "t-003", "--space", "sp1")
         self.assertEqual(code, 2)
@@ -2444,10 +2460,10 @@ class JobCards(Base):
         return self.run_cmd("pa-worktree", "check", "--space", "sp1", *extra)
 
     def card(self, name="d-wt-t-003-billing"):
-        return pa.read_json(os.path.join(self.dir, "decisions", name + ".json"))
+        return pa.read_json(self.path(name))
 
     def answer(self, name="d-wt-t-003-billing", label="Delete"):
-        path = os.path.join(self.dir, "decisions", name + ".json")
+        path = self.path(name)
         card = load(path)
         card.update(status="answered", answer=label)
         dump(card, path)
@@ -2470,17 +2486,18 @@ class JobCards(Base):
                       "(no commits since its fork)", out)
         card = self.card()
         self.assertEqual((card["id"], card["task"], card["job"], card["main"], card["rule"], card["worktree"]),
-                         ("d-wt-t-003-billing", "t-003", "billing", False, "b", os.path.realpath(self.bill)))
+                         (self.cid("d-wt-t-003-billing"), "t-003", "billing", False, "b", os.path.realpath(self.bill)))
         self.assertEqual(card["question"], 'Delete the finished worktree of t-003 "Title of t-003", job billing?')
         lines = card["context"].split("\n")
         self.assertEqual(lines[:2], ["Recommended: Delete. Nothing would be lost: nothing is uncommitted and the branch "
                                      "t-003-billing stays with its commits.", 't-003 "Title of t-003" is in-progress.'])
         self.assertEqual(lines[4], "- Job: billing")
         self.assertEqual(lines[5], "- Task still in-progress; this job's commits are all merged")
-        self.assertEqual(lines[-1], "Details: WORKTREE-billing.md")
-        self.assertEqual((card["recommendation"], card["status"], card["evidence"]), ("Delete", "open", ["WORKTREE-billing.md"]))
-        self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", "t-003", "WORKTREE-billing.md")))
-        self.assertFalse(os.path.exists(os.path.join(self.dir, "evidence", "t-003", "WORKTREE.md")))
+        md = self.md_file("d-wt-t-003-billing")
+        self.assertEqual(lines[-1], "Details: " + md)
+        self.assertEqual((card["recommendation"], card["status"], card["evidence"]), ("Delete", "open", [md]))
+        self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", "t-003", md)))
+        self.assertEqual(os.listdir(os.path.join(self.dir, "evidence", "t-003")), [md])
         self.assertIsNone(self.card("d-wt-t-003"), "the main worktree has no commits: not offered")
         self.assertIn("card d-wt-t-003-billing is open", self.check("--open-cards")[1])
 
@@ -2590,10 +2607,10 @@ class JobCards(Base):
                     write(os.path.join(self.bill, "u.txt"), "x\n")
                 else:
                     self.term("t77", "someone", cwd=self.bill)
-                before = raw(os.path.join(self.dir, "decisions", "d-wt-t-003-billing.json"))
+                before = raw(self.path("d-wt-t-003-billing"))
                 self.assertIn("t-003: card d-wt-t-003-billing is open, but the job is no longer over ({}); --open-cards withdraws it".format(why),
                               self.check()[1])
-                self.assertEqual(raw(os.path.join(self.dir, "decisions", "d-wt-t-003-billing.json")), before)
+                self.assertEqual(raw(self.path("d-wt-t-003-billing")), before)
                 out = self.check("--open-cards")[1]
                 self.assertIn("t-003: withdrew card d-wt-t-003-billing: the job is no longer over: {}".format(why), out)
                 card = self.card()
@@ -2614,21 +2631,21 @@ class JobCards(Base):
         self.assertEqual((card["job"], card["main"], card["rule"]), ("main", True, "b"))
         self.assertEqual(card["question"], 'Delete the finished worktree of t-003 "Title of t-003", job main?')
         self.assertIn("- Task still in-progress; this job's commits are all merged", card["context"].split("\n"))
-        self.assertEqual(card["evidence"], ["WORKTREE.md"])
-        self.assertEqual(card["context"].split("\n")[-1], "Details: WORKTREE.md")
+        self.assertEqual(card["evidence"], [self.md_file("d-wt-t-003")])
+        self.assertEqual(card["context"].split("\n")[-1], "Details: " + self.md_file("d-wt-t-003"))
 
     def test_b8_card_ids_and_md_names_per_job_old_d_wt_card_still_valid(self):
         self.assertEqual(pa_hooks.card_id("t-003", "billing", False), "d-wt-t-003-billing")
         self.assertEqual(pa_hooks.card_id("t-003", "tool", True), "d-wt-t-003")
         self.assertEqual(pa_hooks.md_name("billing", False), "WORKTREE-billing.md")
         self.assertEqual(pa_hooks.md_name("tool", True), "WORKTREE.md")
-        self.assertEqual(pa_hooks.card_path(self.dir, "t-003", "billing", False), os.path.join(self.dir, "decisions", "d-wt-t-003-billing.json"))
-        self.assertEqual(pa_hooks.card_path(self.dir, "t-003"), os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+        self.assertEqual(pa_hooks.card_path(self.dir, "t-003", "billing", False), self.path("d-wt-t-003-billing"))
+        self.assertEqual(pa_hooks.card_path(self.dir, "t-003"), self.path("d-wt-t-003"))
         self.assertTrue(pa_hooks.tool_file(pa_hooks.md_name("billing-script", False)))
         # a card from before J2 (no job, main or rule) on the main worktree still counts, for check and for remove
         self.add_task("t-003", "done", self.wt, [])
         dump({"id": "d-wt-t-003", "task": "t-003", "worktree": self.wt, "status": "answered", "answer": "Delete", "snapshot": {}},
-             os.path.join(self.dir, "decisions", "d-wt-t-003.json"))
+             self.path("d-wt-t-003"))
         self.assertIn("t-003: card d-wt-t-003 answered 'Delete': run `pa-worktree remove t-003`", self.check()[1])
         code, out, err = self.remove()
         self.assertEqual(code, 0, err)
@@ -2643,7 +2660,7 @@ class JobCards(Base):
         card = self.card("d-wt-t-007-t-007b-tool")
         self.assertEqual(card["question"], 'Delete the finished worktree of t-007 "Title of t-007", job t-007b-tool?')
         self.assertIn("- Job: t-007b-tool (named from its folder; not recorded)", card["context"].split("\n"))
-        self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", "t-007", "WORKTREE-t-007b-tool.md")))
+        self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", "t-007", self.md_file("d-wt-t-007-t-007b-tool"))))
         # two tasks on one job worktree, both unfinished
         self.ledger({"version": 1, "tasks": []})
         shutil.rmtree(os.path.join(self.dir, "decisions"))
@@ -2676,12 +2693,12 @@ class JobCards(Base):
         # wrong card: it names another folder
         card = self.card()
         card["worktree"] = self.wt
-        dump(card, os.path.join(self.dir, "decisions", "d-wt-t-003-billing.json"))
+        dump(card, self.path("d-wt-t-003-billing"))
         code, _, err = self.remove("t-003", "--job", "billing")
         self.assertEqual(code, 2)
         self.assertIn("the card is for {}, not {}".format(self.wt, os.path.realpath(self.bill)), err)
         card["worktree"] = os.path.realpath(self.bill)
-        dump(card, os.path.join(self.dir, "decisions", "d-wt-t-003-billing.json"))
+        dump(card, self.path("d-wt-t-003-billing"))
         # not over any more: a new commit
         self.commit(self.bill, "b.txt", "b\n", "more")
         code, _, err = self.remove("t-003", "--job", "billing")
@@ -2692,7 +2709,7 @@ class JobCards(Base):
         sh(self.proj, "git", "merge", "-q", "--ff-only", sh(self.bill, "git", "rev-parse", "HEAD"))
         card = self.card()
         card["rule"] = "a"
-        dump(card, os.path.join(self.dir, "decisions", "d-wt-t-003-billing.json"))
+        dump(card, self.path("d-wt-t-003-billing"))
         code, _, err = self.remove("t-003", "--job", "billing")
         self.assertEqual(code, 2)
         self.assertIn("tasks still t-003 in-progress; a worktree is removed only once every task using it is done or parked. Nothing was removed", err)
@@ -2710,7 +2727,7 @@ class JobCards(Base):
         self.assertIn("t-003: {} is not under a worktrees folder; not offered".format(os.path.realpath(loose)), self.check("--open-cards")[1])
         self.assertIsNone(self.card("d-wt-t-003-loose"))
         dump({"id": "d-wt-t-003-loose", "task": "t-003", "worktree": os.path.realpath(loose), "job": "loose", "main": False, "rule": "a",
-              "status": "answered", "answer": "Delete", "snapshot": {}}, os.path.join(self.dir, "decisions", "d-wt-t-003-loose.json"))
+              "status": "answered", "answer": "Delete", "snapshot": {}}, self.path("d-wt-t-003-loose"))
         code, _, err = self.remove("t-003", "--job", "loose")
         self.assertEqual(code, 2)
         self.assertIn("{} is not under a worktrees folder; nothing was removed".format(os.path.realpath(loose)), err)
@@ -2745,7 +2762,7 @@ class JobCards(Base):
     def forged_b_card(self, path, name="d-wt-t-003", job="main", main=True):
         """An answered rule-(b) Delete card, as if the person had answered one: remove must refuse on its own."""
         dump({"id": name, "task": "t-003", "worktree": os.path.realpath(path), "job": job, "main": main, "rule": "b",
-              "status": "answered", "answer": "Delete", "snapshot": {}}, os.path.join(self.dir, "decisions", name + ".json"))
+              "status": "answered", "answer": "Delete", "snapshot": {}}, self.path(name))
 
     def assert_shared_kept(self, still, path=None, name="d-wt-t-003"):
         path = path or self.wt
@@ -2810,7 +2827,7 @@ class JobCards(Base):
         # an open rule-(b) card: the next --open-cards withdraws it
         card = self.card()
         card.update(status="open", answer=None)
-        dump(card, os.path.join(self.dir, "decisions", "d-wt-t-003-billing.json"))
+        dump(card, self.path("d-wt-t-003-billing"))
         self.assertIn("t-003: card d-wt-t-003-billing is open, but tasks still t-003 in-progress, t-004 review; --open-cards withdraws it",
                       self.check()[1])
         self.assertIn("t-003: withdrew card d-wt-t-003-billing: tasks still t-003 in-progress, t-004 review", self.check("--open-cards")[1])
@@ -2824,7 +2841,7 @@ class JobCards(Base):
                 "status": status, "answer": answer, "snapshot": {}}
         if tasks is not None:
             card["tasks"] = tasks
-        dump(card, os.path.join(self.dir, "decisions", name + ".json"))
+        dump(card, self.path(name))
 
     def reset(self):
         self.ledger({"version": 1, "tasks": []})
@@ -3070,7 +3087,7 @@ class JobCards(Base):
         self.assertIn("Deleting removes the folder. Its branches (A:feat, B:feat) are deleted too; 2 commits (B) are neither merged nor on a "
                       "remote and would be LOST; the 2 uncommitted files are DISCARDED.", lines)
         self.assertEqual(card["recommendation"], "Keep")
-        self.assertIn("would be LOST", self.md_text("t-003", "WORKTREE.md"))
+        self.assertIn("would be LOST", self.md_text("t-003", self.md_file("d-wt-t-003")))
         # every commit merged (locally): kept, Delete recommended although the script counts 1 commit on no remote
         kind = self.kind_profile(["A"])
         card, _ = self.kind_card(kind)
@@ -3126,7 +3143,7 @@ class CardPerWorktree(Base):
         return os.path.realpath(self.tmp) + "/worktrees/{}/proj".format(name)
 
     def dec(self, name, folder="decisions"):
-        return os.path.join(self.dir, folder, name + ".json")
+        return os.path.join(self.dir, folder, self.cid(name) + ".json")
 
     def old_card(self, cid, task, worktree, answer="Delete", folder="decisions", **extra):
         card = dict({"id": cid, "task": task, "worktree": worktree, "job": "main", "main": True, "rule": "b", "tasks": [task],
@@ -3165,7 +3182,7 @@ class CardPerWorktree(Base):
                 path, before = made[task]
                 item = items[task]
                 self.assertEqual((item["path"], item["job"], item["main"], item["rule"], item["md"]),
-                                 (os.path.realpath(path), "main", True, "b", "WORKTREE-main.md"))
+                                 (os.path.realpath(path), "main", True, "b", "WORKTREE-{}-main.md".format(self.cid("d-wt-batch-1"))))
                 self.assertIn('- {} "Title of {}": branch '.format(task, task), card["context"])
                 self.assertIsNone(self.card("d-wt-{}-main".format(task)))
                 self.assertEqual(raw(self.dec("d-wt-" + task)), before, "the old card is never touched")
@@ -3231,9 +3248,10 @@ class CardPerWorktree(Base):
         out = self.check("--open-cards")[1]
         self.assertIn("opened card d-wt-batch-1 (3 worktrees)", out)  # t-168: the three finished jobs on one card
         items = {i["task"]: i for i in self.card("d-wt-batch-1")["items"]}
-        for task, md, path in (("t-063", "WORKTREE.md", t063), ("t-032", "WORKTREE-main.md", fetch), ("t-046", "WORKTREE-j2.md", core)):
+        batch = self.cid("d-wt-batch-1")
+        for task, job, path in (("t-063", "main", t063), ("t-032", "main", fetch), ("t-046", "j2", core)):
             with self.subTest(task=task):
-                self.assertEqual((items[task]["path"], items[task]["md"]), (os.path.realpath(path), md))
+                self.assertEqual((items[task]["path"], items[task]["md"]), (os.path.realpath(path), "WORKTREE-{}-{}.md".format(batch, job)))
 
     def test_k6_same_folder_made_again_old_card_is_spent(self):
         path = self.job_tree("t-003-again")
@@ -3289,7 +3307,7 @@ class CardPerWorktree(Base):
         self.assertEqual(code, 0, err)
         self.assertIn("t-003: withdrew card d-wt-t-003-old: its worktree {} is no longer recorded".format(self.gone("t-003-old")), out)
         self.assertEqual(self.card("d-wt-t-003-old")["status"], "withdrawn")
-        self.assertIn("withdrew card d-wt-t-003-old", self.journal()[-1]["why"])
+        self.assertTrue("withdrew card d-wt-t-003-old" in self.journal()[-1]["why"], "the journal keeps the id")
         self.assertEqual(raw(self.dec("d-wt-t-003-older")), answered, "an answered card is never touched")
 
     def test_k10_a_new_id_never_overwrites_another_paths_card(self):
@@ -3302,8 +3320,8 @@ class CardPerWorktree(Base):
         out = self.check("--open-cards")[1]
         self.assertIn("t-003: opened card d-wt-t-003-main-2 (recommends Delete)", out)
         card = self.card("d-wt-t-003-main-2")
-        self.assertEqual((card["worktree"], card["evidence"]), (os.path.realpath(path), ["WORKTREE-main-2.md"]))
-        self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", "t-003", "WORKTREE-main-2.md")))
+        self.assertEqual((card["worktree"], card["evidence"]), (os.path.realpath(path), [self.md_file("d-wt-t-003-main-2")]))
+        self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", "t-003", self.md_file("d-wt-t-003-main-2"))))
         self.assertEqual((raw(self.dec("d-wt-t-003")), raw(self.dec("d-wt-t-003-main"))), (first, second))
         self.assertEqual((raw(md1), raw(md2)), (b"old one\n", b"old two\n"))
 
@@ -3416,7 +3434,7 @@ class Containers(Base):
     def removed_by_card(self, task="t-003"):
         code, out, err = self.run_cmd("pa-worktree", "check", "--open-cards", "--space", "sp1")
         self.assertEqual(code, 0, err)
-        path = os.path.join(self.dir, "decisions", "d-wt-{}.json".format(task))
+        path = self.path("d-wt-{}".format(task))
         card = load(path)
         card.update(status="answered", answer="Delete")
         dump(card, path)
@@ -3512,7 +3530,7 @@ class D094Limits(Base):
     def answered_main_card(self, task="t-003"):
         code, out, err = self.run_cmd("pa-worktree", "check", "--open-cards", "--space", "sp1")
         self.assertEqual(code, 0, err)
-        path = os.path.join(self.dir, "decisions", "d-wt-{}.json".format(task))
+        path = self.path("d-wt-{}".format(task))
         card = load(path)
         card.update(status="answered", answer="Delete")
         dump(card, path)
@@ -4370,21 +4388,18 @@ class Unrecorded(Base):
         return self.run_cmd("pa-worktree", "check", "--space", "sp1", *extra)
 
     def card(self, n=1):
-        return pa.read_json(os.path.join(self.dir, "decisions", "d-wt-unrecorded-{}.json".format(n)))
+        return pa.read_json(self.path("d-wt-unrecorded-{}".format(n)))
 
     def answer(self, n, label):
-        path = os.path.join(self.dir, "decisions", "d-wt-unrecorded-{}.json".format(n))
+        path = self.path("d-wt-unrecorded-{}".format(n))
         card = load(path)
         card.update(status="answered", answer=label, answered="2026-11-18T00:00:00Z")
         dump(card, path)
         return path
 
     def unrecorded_cards(self):
-        names = []
-        for sub in ("decisions", "decisions-archive"):
-            folder = os.path.join(self.dir, sub)
-            names += [n for n in os.listdir(folder) if n.startswith("d-wt-unrecorded-")] if os.path.isdir(folder) else []
-        return sorted(names)
+        """The unrecorded-worktrees cards, by their kind, in decisions/ and the archive."""
+        return [cid for cid, c in card_find.cards(self.dir) if c.get("kind") == "unrecorded-worktrees"]
 
     def test_u1_unrecorded_listed_once_with_guess(self):
         mine = self.tree("t-003-x")
@@ -4403,7 +4418,7 @@ class Unrecorded(Base):
         self.assertIn(os.path.join("core", "reference", "worktrees.md") + " before you act on this card or its answer.", out)  # the procedure the core points to
         card = self.card()
         self.assertEqual((card["id"], card["task"], card["kind"], card["status"], card["paths"]),
-                         ("d-wt-unrecorded-1", None, "unrecorded-worktrees", "open", [timing]))
+                         (self.cid("d-wt-unrecorded-1"), None, "unrecorded-worktrees", "open", [timing]))
         self.assertNotIn("worktree", card)
         self.assertEqual(card["items"], [{"path": timing, "kind": "git worktree", "branch": "t-017-timing-test", "commits": 1, "merged": 0,
                                           "pushed": 0, "uncommitted": 0, "terminals": ["t77"], "guess": "t-017", "job": "timing-test"}])
@@ -4422,7 +4437,7 @@ class Unrecorded(Base):
         code, out, err = self.check("--open-cards")
         self.assertEqual(code, 0, err)
         self.assertIn("card d-wt-unrecorded-1 is open", out)
-        self.assertEqual(self.unrecorded_cards(), ["d-wt-unrecorded-1.json"])
+        self.assertEqual(self.unrecorded_cards(), [self.cid("d-wt-unrecorded-1")])
         self.assertTrue(os.path.isdir(timing), "nothing is deleted")
 
     def test_u2_recorded_in_another_space_same_project_not_listed(self):
@@ -4482,9 +4497,9 @@ class Unrecorded(Base):
         self.assertEqual(code, 0, err)
         self.assertIn("updated card d-wt-unrecorded-1 (2 worktrees no task records)", out)
         card = self.card()
-        self.assertEqual((card["id"], card["paths"], card["status"]), ("d-wt-unrecorded-1", [a, b], "open"))
+        self.assertEqual((card["id"], card["paths"], card["status"]), (self.cid("d-wt-unrecorded-1"), [a, b], "open"))
         self.assertTrue(card.get("updated"))
-        self.assertEqual(self.unrecorded_cards(), ["d-wt-unrecorded-1.json"])
+        self.assertEqual(self.unrecorded_cards(), [self.cid("d-wt-unrecorded-1")])
         self.answer(1, "Record as guessed")
         c = self.tree("t-017-c")
         code, out, err = self.check("--open-cards")
@@ -4501,7 +4516,7 @@ class Unrecorded(Base):
         self.assertIn("withdrew card d-wt-unrecorded-2: no unrecorded worktree is left", out)
         card = self.card(2)
         self.assertEqual((card["status"], card["note"]), ("withdrawn", "Withdrawn by pa-worktree check: no unrecorded worktree is left"))
-        self.assertTrue(any("d-wt-unrecorded-2" in j.get("why", "") for j in self.journal()))
+        self.assertTrue(any(self.cid("d-wt-unrecorded-2") in j.get("why", "") for j in self.journal()))
 
     def test_u6_left_alone_never_listed_again(self):
         self.add_task("t-017", "in-progress")
@@ -4511,18 +4526,18 @@ class Unrecorded(Base):
         code, out, err = self.check("--open-cards")
         self.assertEqual(code, 0, err)
         self.assertNotIn(a, out)
-        self.assertEqual(self.unrecorded_cards(), ["d-wt-unrecorded-1.json"])
+        self.assertEqual(self.unrecorded_cards(), [self.cid("d-wt-unrecorded-1")])
         # an answered card in decisions-archive/ (t-054) still counts, and its number is not used again
         os.makedirs(os.path.join(self.dir, "decisions-archive"))
-        os.rename(os.path.join(self.dir, "decisions", "d-wt-unrecorded-1.json"),
-                  os.path.join(self.dir, "decisions-archive", "d-wt-unrecorded-1.json"))
+        first = self.cid("d-wt-unrecorded-1")
+        os.rename(os.path.join(self.dir, "decisions", first + ".json"), os.path.join(self.dir, "decisions-archive", first + ".json"))
         b = self.tree("t-017-b")
         code, out, err = self.check("--open-cards")
         self.assertEqual(code, 0, err)
         self.assertNotIn(a, out)
         self.assertIn("opened card d-wt-unrecorded-2 (1 worktree no task records)", out)
         self.assertEqual(self.card(2)["paths"], [b])
-        self.assertEqual(load(os.path.join(self.dir, "decisions-archive", "d-wt-unrecorded-1.json"))["status"], "answered")
+        self.assertEqual(load(os.path.join(self.dir, "decisions-archive", first + ".json"))["status"], "answered")
 
     def test_u7_card_has_no_worktree_field_remove_refuses_it(self):
         self.add_task("t-017", "in-progress")
@@ -4602,14 +4617,14 @@ class Unrecorded(Base):
         self.tree("t-017-a")
         self.check("--open-cards")
         with contextlib.redirect_stdout(io.StringIO()):
-            pa.cmd_decide(argparse.Namespace(space="sp1", card="d-wt-unrecorded-1", answer="Record as guessed",
+            pa.cmd_decide(argparse.Namespace(space="sp1", card=self.cid("d-wt-unrecorded-1"), answer="Record as guessed",
                                              quote="yes, record them", withdraw=False, why=None))
         card = self.card()
         self.assertEqual((card["status"], card["answer"], card["note"]), ("answered", "Record as guessed", "yes, record them"))
         code, out, err = self.check("--open-cards")
         self.assertEqual(code, 0, err)
         self.assertNotIn("unrecorded: ", out)
-        self.assertEqual(self.unrecorded_cards(), ["d-wt-unrecorded-1.json"], "answered: not listed again")
+        self.assertEqual(self.unrecorded_cards(), [self.cid("d-wt-unrecorded-1")], "answered: not listed again")
 
 
     def test_u12_a_recorded_project_folder_hides_nothing(self):  # t-131 (t-020 J4-a)

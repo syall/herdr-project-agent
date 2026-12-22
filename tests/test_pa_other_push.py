@@ -29,7 +29,7 @@ class OtherPush(Runs):
         attempts = list(self.card()["push"].get("attempts") or [])
         code, r = self.run_push(answer="Other", note="  push it after the docs change lands  ")
         self.assertEqual((code, r["ok"], r["done"], r["answer"], r["refusal"]), (0, True, False, "Other", None))
-        self.assertEqual(r["message"], "{} answered Other; nothing was pushed.".format(CARD))
+        self.assertEqual(r["message"], "{} answered Other; nothing was pushed.".format(self.said(CARD)))
         c = self.card()
         self.assertEqual((c["status"], c["answer"], c["other"], c["note"], c["answeredBy"], c["push"]["done"]),
                          ("answered", "Other", True, "push it after the docs change lands", "person, in the panel", False))
@@ -37,7 +37,7 @@ class OtherPush(Runs):
         self.assertEqual(list(c["push"].get("attempts") or []), attempts, "an Other answer is not an attempt")
         j = self.journal()[-1]
         self.assertEqual((j["by"], j["trigger"], j["decision"], j["why"]),
-                         ("person", "panel", CARD, "answered Other: push it after the docs change lands"))
+                         ("person", "panel", self.cid(CARD), "answered Other: push it after the docs change lands"))
         self.assertNothingPushed()
 
     def test_o02_other_ignores_a_valid_seen_token(self):
@@ -97,7 +97,7 @@ class DecidePushCard(Runs):
     and every pa-decide write of a push card takes the space's push lock."""
 
     def decide(self, **kw):
-        args = argparse.Namespace(**dict({"space": SPACE, "card": CARD, "withdraw": False, "answer": None, "quote": None, "why": None}, **kw))
+        args = argparse.Namespace(**dict({"space": SPACE, "card": self.cid(CARD), "withdraw": False, "answer": None, "quote": None, "why": None}, **kw))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             pa.cmd_decide(args)
@@ -113,7 +113,7 @@ class DecidePushCard(Runs):
     def test_o11_withdraw_an_other_push_card(self):
         self.assertEqual(self.run_push(answer="Other", note="ask me after the release")[0], 0)
         out = self.decide(withdraw=True, why="the person asked to be asked again")
-        self.assertIn("{} withdrawn".format(CARD), out)
+        self.assertIn("{} withdrawn".format(self.said(CARD)), out)
         c = self.card()
         self.assertEqual((c["status"], c["answer"], c["previousAnswer"], c["previousNote"], c["note"], c["answeredBy"], c["push"]["done"]),
                          ("withdrawn", None, "Other", "ask me after the release", "the person asked to be asked again",
@@ -143,7 +143,7 @@ class DecidePushCard(Runs):
         before = snapshot(self.dir)
         with self.assertRaises(pa.Problem) as e:
             self.decide(withdraw=True, why="moot")
-        self.assertIn("{} is already answered".format(CARD), str(e.exception))
+        self.assertIn("{} is already answered".format(self.said(CARD)), str(e.exception))
         self.assertEqual(snapshot(self.dir), before)
 
 

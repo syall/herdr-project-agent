@@ -397,7 +397,7 @@ class Retarget(Base):
                 self.assertEqual(posts, [])
                 self.assertEqual(len(sends), 1)
                 self.assertTrue(sends[0].endswith(") " + text))
-        self.assertEqual(T.card_text(), config)
+        self.assertSame(T.card_text(), config)
         self.assertEqual(json.dumps(self.lst.state["cards"], sort_keys=True), before_cards)
         self.assertFalse(sl.read_config().get("channels"))
 
@@ -454,7 +454,7 @@ class NeverAnAnswer(Base):
         self.assertEqual(self.api.calls[calls:], [])
         self.assertEqual(posts, [])
         self.assertEqual(T.card_json()["status"], "open")
-        self.assertEqual(before, (T.card_text(), json.dumps(self.lst.state["cards"], sort_keys=True),
+        self.assertSame(before, (T.card_text(), json.dumps(self.lst.state["cards"], sort_keys=True),
                                   sl.read_private(sl.path("state.json")).get("lines")))
 
     def test_r9_no_other_path_runs(self):

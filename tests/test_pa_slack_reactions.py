@@ -383,7 +383,7 @@ class NeverAnAnswer(Base):
         for cid, line in zip(("d-1", "d-3"), sent):
             ts = self.lst.state["cards"][SPACE + "/" + cid]["ts"]
             self.assertTrue(line.startswith("[Slack reaction] (at {}) the person added :white_check_mark: \u2705 to card {}'s "
-                                            "message ts {} (thread {}): \"".format(self.at(), cid, ts, ts)), line)
+                                            "message ts {} (thread {}): \"".format(self.at(), self.said(cid), ts, ts)), line)
             self.assertTrue(line.endswith(TAIL))
             self.assertIn("never a card's answer", line)
         self.assertEqual(snapshot(self.d), before_files)

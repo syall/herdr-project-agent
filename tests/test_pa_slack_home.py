@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import card_find  # noqa: E402
 import test_pa_slack_live as T  # noqa: E402
 
 sl, pa, pa_phone = T.sl, T.pa, T.pa_phone
@@ -562,7 +563,7 @@ class HomeView(HomeBase):
                          [("home-start", row)])
         self.assertIn(("home-refresh", "-:needs"), b)
         v = self.value()
-        self.assertEqual([x for x in b if x[1] in (v, v + ":channel")],
+        self.assertSame([x for x in b if x[1] in (v, v + ":channel")],
                          [("home-opt-0", v), ("home-opt-1", v), ("home-other", v)])
         vp = self.value("d-p")
         self.assertEqual([x for x in b if x[1].startswith(vp)], [])  # a push card with no live message: no answers
@@ -708,7 +709,7 @@ class HomeLinks(HomeBase):
         self.assertEqual(len(views), 2)
         self.assertEqual(self.urls(views[1]["blocks"]), [self.WEB])
         self.assertFalse(self.lst.home_native)
-        self.assertEqual(self.lst.home_sent, T.json.dumps(views[1], sort_keys=True))
+        self.assertSame(self.lst.home_sent, T.json.dumps(views[1], sort_keys=True))
         self.lst.home_due(force=True)
         self.assertEqual(len(refused), 1)  # the web link from then on
 
@@ -922,8 +923,8 @@ class HomeButtons(HomeBase):
         got = self.press("home-opt-1", self.value())
         c = T.card_json()
         self.assertEqual((c["status"], c["answer"], c["answeredBy"]), ("answered", "Beta", "person, in Slack (herdr-me)"))
-        self.assertEqual(self.hc.sends()[-1], ["send", "t9", "--", "decision d-1 answered"])
-        self.assertTrue(self.api.updates()[-1]["text"].startswith("Card d-1 · answered Beta"))  # its message closed
+        self.assertEqual(self.hc.sends()[-1], ["send", "t9", "--", "card d-1 answered: Beta"])
+        self.assertTrue(self.api.updates()[-1]["text"].startswith(self.said("Card d-1 · answered Beta")))  # its message closed
         self.assertEqual(got, [])
         self.assertNotIn("c2 \u00b7", " ".join(texts(self.lst.home_view())))
         self.assertEqual(self.press("home-opt-0", self.value("d-new")), [])
@@ -1580,7 +1581,7 @@ class HomeTwo(T.Two):
         self.sync()
         got = self.dm("show me d-9")
         self.assertEqual(got["desktop"], ["No card d-9 on desktop, and no open card d-9 on mac."])
-        self.assertTrue(got["mac"][0].startswith("Card d-9 · answered Beta (person, in the panel, "), got)
+        self.assertTrue(got["mac"][0].startswith(card_find.said(self.d2, "Card d-9 · answered Beta (person, in the panel, ")), got)
         self.age("mac", 700)
         self.sync("desktop")
         got = self.dm("show me d-zz")
@@ -1597,7 +1598,7 @@ class ShowMe(T.ClickBase):
         for text in ("show me", "show me d-1 now", "show d-1", "show"):
             self.assertEqual(self.send(text), ["Write: show me <card>."], text)
         for cid in ("../x", "/etc/passwd", "d-1.json", "d-1/", "-x", ".", "d" * 81, "*d-1*", "`d-1`", "d\u20101"):
-            self.assertEqual(self.send("show me " + cid), ["{} is not a card id.".format(cid[:80])], cid)
+            self.assertSame(self.send("show me " + cid), ["{} is not a card id.".format(cid[:80])], cid)
         self.assertEqual(self.send("show me d 1"), ["Write: show me <card>."])
         self.assertEqual(self.send("show me <mailto:d@x|d-1>"), ["Write: show me <card>."])  # rendered: d-1 (mailto:d@x)
         self.assertEqual(self.send("show me <mailto:d@x>"), ["mailto:d@x is not a card id."])

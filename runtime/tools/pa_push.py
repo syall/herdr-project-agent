@@ -11,7 +11,7 @@ Selected by the name it is invoked as (symlinks in ~/.local/bin):
                                                  the person's answer, run by the Project panel on their click:
                                                  every check again under a lock, then a fast-forward push of
                                                  exactly the gated commit to the allowlist URL (never a force).
-                                                 On a queue card that pushes (d-queue-N with queue.push, t-140 Part
+                                                 On a queue card that pushes (c<n> with queue.push, t-140 Part
                                                  A), check reads what each merge option would merge and push now, and
                                                  run (--answer <the card's label>) takes the queue lock, then the push
                                                  lock, merges the option's entries and pushes exactly those commits
@@ -1571,16 +1571,16 @@ def load_card(directory, space, card_id):
         raise Refused("C3", "no decision card {}".format(card_id))
     push = card.get("push")
     if not isinstance(push, dict):
-        raise Refused("C3", "{} is not a push card".format(card_id))
+        raise Refused("C3", "{} is not a push card".format(pa.card_name(directory, card_id)))
     if push.get("version") != 1:
-        raise Refused("C3", "{} has push version {}; this pa-push-main knows version 1".format(card_id, push.get("version")))
+        raise Refused("C3", "{} has push version {}; this pa-push-main knows version 1".format(pa.card_name(directory, card_id), push.get("version")))
     if push.get("space") != space:
-        raise Refused("C3", "{} belongs to space {}, not {}".format(card_id, push.get("space"), space))
+        raise Refused("C3", "{} belongs to space {}, not {}".format(pa.card_name(directory, card_id), push.get("space"), space))
     for key in ("path", "url", "branch", "task", "commit"):
         if not isinstance(push.get(key), str):
-            raise Refused("C3", "{} is not a push card (its {} is missing)".format(card_id, key))
+            raise Refused("C3", "{} is not a push card (its {} is missing)".format(pa.card_name(directory, card_id), key))
     if not pa.ID.fullmatch(push["task"]) or not os.path.isabs(push["path"]):
-        raise Refused("C3", "{} is not a push card (bad task or path)".format(card_id))
+        raise Refused("C3", "{} is not a push card (bad task or path)".format(pa.card_name(directory, card_id)))
     return card
 
 
@@ -1622,9 +1622,9 @@ def check_card(directory, space, card_id, env, ancs):
         report.update(status=card.get("status"), done=bool(push.get("done")), result=push.get("result"))
         if push.get("done"):
             r = push.get("result") or {}
-            raise Refused("C4", "{} was already pushed at {} ({}..{}); nothing to do".format(card_id, r.get("at"), short(r.get("from")), short(r.get("to"))))
+            raise Refused("C4", "{} was already pushed at {} ({}..{}); nothing to do".format(pa.card_name(directory, card_id), r.get("at"), short(r.get("from")), short(r.get("to"))))
         if card.get("status") != "open":
-            raise Refused("C4", "{} is {}; nothing was pushed".format(card_id, card.get("status")))
+            raise Refused("C4", "{} is {}; nothing was pushed".format(pa.card_name(directory, card_id), card.get("status")))
         gather(s, directory, space, push, report["facts"])
         report["facts"]["commands"] = commands(report["facts"], report["facts"]["allow"]["entry"])
         report["ok"] = True
@@ -1685,7 +1685,7 @@ def card_context(push, facts, entry, replaced=None, directory=None):
         lines += ["  - " + r for r in (review_refs(directory, tasks.get(task)) if directory else [])]
     if replaced:
         n = len(replaced["push"].get("commits") or [])
-        lines.append("- Replaces {}: this card also pushes its {} commit{}.".format(replaced["id"], n, "" if n == 1 else "s"))
+        lines.append("- Replaces {}: this card also pushes its {} commit{}.".format(pa.card_name(directory, replaced["id"]), n, "" if n == 1 else "s"))
     if any(c["fromTask"] is None and not c.get("queueTask") for c in push["commits"]):
         lines.append("- Note: which of these commits are this task's cannot be told: the record of where {} started "
                      "(its reflog) is missing; read the list yourself.".format(push["taskBranch"]))
@@ -1706,24 +1706,18 @@ def card_context(push, facts, entry, replaced=None, directory=None):
     return pa_hooks.cut("\n".join(lines), pa_hooks.CONTEXT_MAX)
 
 
-def next_card_id(directory, task_id):
-    n = 1
-    while os.path.exists(card_file(directory, "d-push-{}-{}".format(task_id, n))):
-        n += 1
-    return "d-push-{}-{}".format(task_id, n)
-
-
 def open_push_cards(directory, path):
-    """[(id, card)] of the open push cards (any task) for the main checkout path, by id."""
+    """[(id, card)] of the open push cards (any task) for the main checkout path, by id: kind push, or an older
+    d-push-* file."""
     folder = os.path.join(directory, "decisions")
     out = []
     for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-        if not (name.startswith("d-push-") and name.endswith(".json")):
+        if not name.endswith(".json"):
             continue
         card = pa.read_json(os.path.join(folder, name))
         push = card.get("push") if isinstance(card, dict) else None
-        if isinstance(push, dict) and card.get("status") == "open" and \
-                isinstance(push.get("path"), str) and os.path.realpath(push["path"]) == path:
+        if isinstance(push, dict) and card.get("status") == "open" and (name.startswith("d-push-") or card.get("kind") == "push") \
+                and isinstance(push.get("path"), str) and os.path.realpath(push["path"]) == path:
             out.append((name[:-5], card))
     return out
 
@@ -1780,16 +1774,16 @@ def plan_card(directory, space, task_id, path, job=None):
         opened = open_push_cards(directory, path)
         if len(opened) > 1:
             raise Refused("plan", "{} open push cards exist for {} ({}); withdraw all but one first, with pa-decide --withdraw".format(
-                len(opened), path, ", ".join(i for i, _c in opened)))
+                len(opened), path, ", ".join(pa.card_names(directory, [i for i, _c in opened]))))
         gather(s, directory, space, push, facts, plan=True)
         old = None
         for other, card in opened:
             if not contains(s, card, push):
                 raise Refused("plan", "an open push card {} exists for {} and {}; withdraw {} first, with pa-decide --withdraw".format(
-                    other, card["push"].get("task"), path, other))
+                    pa.card_name(directory, other), card["push"].get("task"), path, pa.card_name(directory, other)))
             old = dict(card, id=other)
         entry = facts["allow"]["entry"]
-        card_id = next_card_id(directory, task_id)
+        card_id = pa.new_card_id(directory)
         push.update(done=False, result=None, attempts=[])
         if old:
             push["replaces"] = old["id"]
@@ -1831,11 +1825,12 @@ def journal_push(push, frm, merged):
 
 def cmd_check(args):
     directory, space = space_of(args)
+    args.card = pa.card_by_word(directory, args.card)
     report = check_card(directory, space, args.card, os.environ, ancestors())
     if args.json:
         print(json.dumps(report, indent=2))
     elif report.get("kind") == "queue":
-        print("{}: {}".format(args.card, "ready" if report["ok"] else "refused ({}): {}".format(report["refusal"]["check"], report["refusal"]["message"])))
+        print("{}: {}".format(pa.card_name(directory, args.card), "ready" if report["ok"] else "refused ({}): {}".format(report["refusal"]["check"], report["refusal"]["message"])))
         for o in report["options"]:
             p = o["push"]
             print("  {}: merges now {}{}{}; {}".format(o["label"], ", ".join(o["mergeNow"]) or "nothing",
@@ -1851,7 +1846,7 @@ def cmd_check(args):
             print("seen: " + report["seen"])
     else:
         f = report["facts"]
-        print("{}: {}".format(args.card, "ready: Push would push {} {}..{} to {}".format(f["branch"], short(f["remoteNow"]), short(f["commit"]), f["url"])
+        print("{}: {}".format(pa.card_name(directory, args.card), "ready: Push would push {} {}..{} to {}".format(f["branch"], short(f["remoteNow"]), short(f["commit"]), f["url"])
                               if report["ok"] else "refused ({}): {}".format(report["refusal"]["check"], report["refusal"]["message"])))
         print("caller: {}".format("this caller may push" if report["caller"]["ok"] else "refused: " + report["caller"]["why"]))
         if report["seen"]:
@@ -1896,6 +1891,10 @@ def run_push(space, card_id, answer, note, seen, env, ancs, deadline=None):
     directory = os.path.join(pa.ROOT, "spaces", space) if pa.ID.fullmatch(space) else None
     if not directory or not os.path.isfile(os.path.join(directory, "agent.json")):
         return 1, refused(Refused("C1", "no Project Agent state for space {}".format(space)), answer)
+    try:
+        card_id = pa.card_by_word(directory, card_id) if isinstance(card_id, str) else card_id
+    except pa.Problem as e:
+        return 1, refused(Refused("C3", str(e)), answer)
     if is_queue_card(directory, card_id):  # t-140 R3: the queue lock, then the push lock
         try:
             return run_queue(directory, space, card_id, answer, note, seen, deadline)
@@ -1914,9 +1913,9 @@ def run_locked(directory, space, card_id, answer, note, seen, deadline):
     if push.get("done"):
         r = push.get("result") or {}
         return 0, outcome(True, True, card.get("answer"), result=r, message="{} was already pushed at {} ({}..{}); nothing to do.".format(
-            card_id, r.get("at"), short(r.get("from")), short(r.get("to"))))
+            pa.card_name(directory, card_id), r.get("at"), short(r.get("from")), short(r.get("to"))))
     if card.get("status") != "open":
-        raise Refused("C4", "{} is {}; nothing was pushed".format(card_id, card.get("status")))
+        raise Refused("C4", "{} is {}; nothing was pushed".format(pa.card_name(directory, card_id), card.get("status")))
     if answer not in ANSWERS:
         raise Refused("C5", "--answer must be one of: " + ", ".join(ANSWERS))
     if answer == "Not now":
@@ -1992,7 +1991,7 @@ def answer_not_now(directory, card, note):
     save_card(directory, card)
     pa_hooks.append_journal(directory, {"by": "person", "trigger": ANSWERER[1], "task": card.get("task"), "decision": card["id"],
                                         "why": "answered Not now", "push": journal_push(push, push.get("remoteBefore"), False)})
-    return 0, outcome(True, False, "Not now", message="{} answered Not now; nothing was pushed.".format(card["id"]))
+    return 0, outcome(True, False, "Not now", message="{} answered Not now; nothing was pushed.".format(pa.card_name(directory, card["id"])))
 
 
 def answer_other(directory, card, note):
@@ -2009,7 +2008,7 @@ def answer_other(directory, card, note):
     pa_hooks.append_journal(directory, {"by": "person", "trigger": ANSWERER[1], "task": card.get("task"), "decision": card["id"],
                                         "why": "answered Other: " + pa_hooks.cut(pa_hooks.clean(words), 200),
                                         "push": journal_push(push, push.get("remoteBefore"), False)})
-    return 0, outcome(True, False, pa.OTHER, message="{} answered Other; nothing was pushed.".format(card["id"]))
+    return 0, outcome(True, False, pa.OTHER, message="{} answered Other; nothing was pushed.".format(pa.card_name(directory, card["id"])))
 
 
 def local_fast_forward(s, facts):
@@ -2037,7 +2036,7 @@ def finish(s, directory, card, note, facts, how, merged, output):
                                         "why": why, "push": journal_push(push, result["from"], merged)})
     refresh_tracking(s, facts)
     return 0, outcome(True, True, "Push", result=result, message="{}: {}{}.".format(
-        card["id"], why, "; local {} fast-forwarded".format(facts["branch"]) if merged else ""))
+        pa.card_name(directory, card["id"]), why, "; local {} fast-forwarded".format(facts["branch"]) if merged else ""))
 
 
 def refresh_tracking(s, facts):
@@ -2145,15 +2144,15 @@ def load_queue_card(directory, card_id):
     """The pushing queue card (C3), or Refused."""
     card = pa.read_json_safe(card_file(directory, card_id))
     if not isinstance(card, dict) or card.get("kind") != "queue" or not isinstance(card.get("queue"), dict):
-        raise Refused("C3", "{} is not a queue card".format(card_id))
+        raise Refused("C3", "{} is not a queue card".format(pa.card_name(directory, card_id)))
     q = card["queue"]
     if not isinstance(q.get("push"), dict):
         raise Refused("C3", "{} is not a pushing queue card (it was made where pushing was not set up); it is answered as "
-                            "a queue card".format(card_id))
+                            "a queue card".format(pa.card_name(directory, card_id)))
     if q["push"].get("version") != 1:
-        raise Refused("C3", "{} has queue push version {}; this pa-push-main knows version 1".format(card_id, q["push"].get("version")))
+        raise Refused("C3", "{} has queue push version {}; this pa-push-main knows version 1".format(pa.card_name(directory, card_id), q["push"].get("version")))
     if not isinstance(q.get("repo"), str) or not os.path.isabs(q["repo"]) or not isinstance(q.get("entries"), list):
-        raise Refused("C3", "{} is not a pushing queue card (its repo or entries are missing)".format(card_id))
+        raise Refused("C3", "{} is not a pushing queue card (its repo or entries are missing)".format(pa.card_name(directory, card_id)))
     return card
 
 
@@ -2291,7 +2290,7 @@ def check_queue_card(directory, space, card_id, env, ancs):
         q = card["queue"]
         report.update(status=card.get("status"), result=q["push"].get("result"))
         if card.get("status") != "open" or q.get("applied"):
-            raise Refused("C4", "{} is {}; nothing to do".format(card_id, card.get("status") if card.get("status") != "open" else "applied"))
+            raise Refused("C4", "{} is {}; nothing to do".format(pa.card_name(directory, card_id), card.get("status") if card.get("status") != "open" else "applied"))
         Q, ctx, data, rec = queue_context(directory, card)
         got = queue_facts(s, Q, ctx, data, rec, directory, space, card)
         report.update(facts=got["facts"], options=got["options"], seen=got["seen"], ok=True)
@@ -2334,7 +2333,7 @@ def run_queue_locked(Q, directory, space, card_id, answer, note, seen, deadline)
     card["id"] = card_id
     q = card["queue"]
     if card.get("status") != "open" or q.get("applied"):
-        raise Refused("C4", "{} is {}; nothing was merged or pushed".format(card_id, card.get("status") if card.get("status") != "open" else "applied"))
+        raise Refused("C4", "{} is {}; nothing was merged or pushed".format(pa.card_name(directory, card_id), card.get("status") if card.get("status") != "open" else "applied"))
     labels = [o.get("label") for o in card.get("options") or [] if isinstance(o, dict)]
     if answer != pa.OTHER and answer not in labels:
         raise Refused("C5", "--answer must be one of: " + ", ".join([str(l) for l in labels] + [pa.OTHER]))
@@ -2348,13 +2347,13 @@ def run_queue_locked(Q, directory, space, card_id, answer, note, seen, deadline)
         card["other"] = True
         save_card(directory, card)
         queue_journal(directory, card, "answered Other: " + pa_hooks.cut(pa_hooks.clean(words), 200))
-        return 0, outcome(True, False, pa.OTHER, message="{} answered Other; nothing was merged or pushed.".format(card_id))
+        return 0, outcome(True, False, pa.OTHER, message="{} answered Other; nothing was merged or pushed.".format(pa.card_name(directory, card_id)))
     option = next(o for o in card["options"] if isinstance(o, dict) and o.get("label") == answer)
     if not (isinstance(option.get("count"), int) and option["count"] > 0):
         answered(card, answer, note)
         save_card(directory, card)
         queue_journal(directory, card, "answered " + answer)
-        return 0, outcome(True, False, answer, message="{} answered {}; nothing was merged or pushed.".format(card_id, answer))
+        return 0, outcome(True, False, answer, message="{} answered {}; nothing was merged or pushed.".format(pa.card_name(directory, card_id), answer))
     s = Session(deadline)
     Q_, ctx, data, rec = queue_context(directory, card)
     try:
@@ -2389,7 +2388,7 @@ def queue_error(Q, ctx, data, rec, directory, card, label, main_before, err):
     now_main = ctx.tip(rec["main"])
     done = "local {} {}".format(rec["main"], "unchanged" if now_main == main_before else "moved {}..{}".format(
         short(main_before), short(now_main)))
-    message = "{} answered {}: an error after the answer: {} ({}); nothing was pushed".format(card_id, label, words, done)
+    message = "{} answered {}: an error after the answer: {} ({}); nothing was pushed".format(pa.card_name(directory, card_id), label, words, done)
     result = {"at": pa.now(), "state": "failed", "from": None, "to": None, "commits": 0, "check": "error",
               "message": message, "merged": [], "pushCard": None}
     card["queue"].setdefault("push", {})["result"] = result
@@ -2468,7 +2467,7 @@ def queue_merge_and_push(s, Q, ctx, data, rec, directory, space, card, option, n
         tail_words = result["message"]
     else:
         tail_words = "not pushed: {}".format(result["message"])
-    message = "{} answered {}: {}; {}".format(card_id, label, done, tail_words)
+    message = "{} answered {}: {}; {}".format(pa.card_name(directory, card_id), label, done, tail_words)
     if stop and merged:
         message += " ({})".format(stop)
     card["queue"]["push"]["result"] = result

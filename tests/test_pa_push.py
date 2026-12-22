@@ -203,13 +203,13 @@ class Plan(Planned):
         commit = self.head(self.wt)
         code, out, err = self.plan()
         self.assertEqual(code, 0, err)
-        self.assertIn(CARD, out)
+        self.assertIn(self.said(CARD), out)
         self.assertIn(os.path.join("core", "reference", "push.md") + " before you act on this card or its answer.", out)  # the procedure the core points to
         c = self.card()
         for key in ("id", "task", "kind", "question", "context", "options", "evidence", "recommendation", "status", "answer",
                     "note", "created", "answered", "push"):
             self.assertIn(key, c)
-        self.assertEqual((c["id"], c["task"], c["kind"], c["status"], c["answer"], c["recommendation"]), (CARD, TASK, "push", "open", None, "Push"))
+        self.assertEqual((c["id"], c["task"], c["kind"], c["status"], c["answer"], c["recommendation"]), (self.cid(CARD), TASK, "push", "open", None, "Push"))
         self.assertEqual([o["label"] for o in c["options"]], ["Push", "Not now"])
         self.assertIn("No force", c["options"][0]["detail"])
         p = c["push"]
@@ -227,7 +227,7 @@ class Plan(Planned):
         self.assertIn("2 commits", c["question"])
         self.assertIn("not from this task", c["context"])
         line = self.journal()[-1]
-        self.assertEqual((line["trigger"], line["task"], line["decision"]), ("push-plan", TASK, CARD))
+        self.assertEqual((line["trigger"], line["task"], line["decision"]), ("push-plan", TASK, self.cid(CARD)))
         self.assertIn(line["by"], ("agent", "person"))
         # plan pushed and merged nothing
         self.assertEqual(self.head(self.main), earlier)
@@ -363,14 +363,14 @@ class Plan(Planned):
         self.assertEqual(self.plan()[0], 0)
         code, _o, err = self.plan()
         self.assertEqual(code, 1)
-        self.assertIn(CARD, err)
+        self.assertIn(self.said(CARD), err)
         self.assertIn("withdraw", err)
         c = self.card()
         c["status"] = "withdrawn"
         dump(c, self.card_path())
         code, out, err = self.plan()
         self.assertEqual(code, 0, err)
-        self.assertIn("d-push-t-1-2", out)
+        self.assertIn(self.said("d-push-t-1-2"), out)
 
     def test_p06_plan_refuses_gate_not_review_or_failed(self):
         gate_file = os.path.join(self.dir, "evidence", TASK, "GATE.json")
@@ -426,7 +426,7 @@ class Check(Planned):
         self.assertEqual(code, 0, err)
         r = json.loads(out)
         self.assertEqual(set(r), {"card", "ok", "refusal", "caller", "status", "done", "result", "facts", "seen"})
-        self.assertEqual((r["card"], r["ok"], r["refusal"], r["status"], r["done"]), (CARD, True, None, "open", False))
+        self.assertEqual((r["card"], r["ok"], r["refusal"], r["status"], r["done"]), (self.cid(CARD), True, None, "open", False))
         self.assertEqual(set(r["facts"]), FACT_KEYS)
         f = r["facts"]
         self.assertEqual((f["path"], f["url"], f["branch"], f["originUrl"], f["commit"], f["taskBranch"], f["branchTip"], f["merge"], f["count"]),
@@ -463,12 +463,12 @@ class Check(Planned):
         self.assertTrue(r["ok"])  # the caller line is shown; the facts are still checked
         r = self.check(env=dict(PERSON_ENV, HC_TERMINAL_ID="t9"))
         self.assertIn("Herdr terminal", r["caller"]["why"])
-        r = pa_push.check_card(self.dir, SPACE, CARD, PERSON_ENV, None)
+        r = pa_push.check_card(self.dir, SPACE, self.cid(CARD), PERSON_ENV, None)
         self.assertIn("ps failed", r["caller"]["why"])
 
     def test_d01_decide_refuses_push_card(self):
         before = snapshot(self.dir)
-        args = argparse.Namespace(space=SPACE, card=CARD, withdraw=False, answer="Push", quote="yes, push it", why=None)
+        args = argparse.Namespace(space=SPACE, card=self.cid(CARD), withdraw=False, answer="Push", quote="yes, push it", why=None)
         with self.assertRaises(pa.Problem) as e:
             pa.cmd_decide(args)
         self.assertIn("a push card is answered in the panel, not in conversation (its answer runs the push)", str(e.exception))
@@ -484,7 +484,7 @@ class Check(Planned):
         self.assertEqual(set(snapshot(self.dir)), set(before))
 
     def test_d02_decide_withdraw_works(self):
-        args = argparse.Namespace(space=SPACE, card=CARD, withdraw=True, answer=None, quote=None, why="superseded by a new card")
+        args = argparse.Namespace(space=SPACE, card=self.cid(CARD), withdraw=True, answer=None, quote=None, why="superseded by a new card")
         self.quiet(pa.cmd_decide, args)
         c = self.card()
         self.assertEqual((c["status"], c["push"]["done"]), ("withdrawn", False))

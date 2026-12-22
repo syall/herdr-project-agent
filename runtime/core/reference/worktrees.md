@@ -3,19 +3,20 @@
 Read with `orchestrator.md` (Workers); its never lines and its Safety section still hold.
 
 `pa-worktree check --open-cards` asks the person about each recorded worktree whose job is over: one alone
-gets a Delete/Keep card, `d-wt-<task>` for the task's main worktree, `d-wt-<task>-<job>` for any other; two
-or more go on one card, `d-wt-batch-<n>`. Only when every task using a worktree is done or parked, and no
-worker or other terminal is working in it, is it offered whatever its commits are. While a task is still in
-progress, a worktree of it is offered only when every repository in it has commits, all of them merged into
-the main branch, nothing is uncommitted and no terminal is working in it; a new commit, file or terminal
-withdraws that card. Each card says what is in it (tasks, job, branch, commits and whether they are merged
-or pushed, files changed, anything uncommitted) and what deleting would cost; the full list is in
-`WORKTREE.md` in the task's evidence folder (`WORKTREE-<job>.md` for a job's card).
+gets a Delete/Keep card; two or more go on one card (`"kind": "worktrees"`). A new card's id is `c<n>`, its
+number; the tools find their cards by these fields, so the older cards named `d-wt-<task>`,
+`d-wt-<task>-<job>`, `d-wt-batch-<n>`, `d-wt-scratch-<n>`, `d-wt-shell-<n>` and `d-wt-unrecorded-<n>` still
+count. Only when every task using a worktree is done or parked, and no worker or other terminal is working in
+it, is it offered whatever its commits are. While a task is still in progress, a worktree of it is offered
+only when every repository in it has commits, all of them merged into the main branch, nothing is uncommitted
+and no terminal is working in it; a new commit, file or terminal withdraws that card. Each card says what is
+in it (tasks, job, branch, commits and whether they are merged or pushed, files changed, anything uncommitted)
+and what deleting would cost; the full list is in `WORKTREE-<card id>.md` in the task's evidence folder (an
+older card's: `WORKTREE.md`, `WORKTREE-<job>.md`).
 
 One card per worktree: a worktree's Delete/Keep card answers for the one worktree it names (its path and
 branch), never for another, and the card of a removed worktree never counts again. A task's next worktree
-gets its own card: when its id is taken, the main worktree's is `d-wt-<task>-main` (`WORKTREE-main.md`), and
-a taken id then gets `-2` and on (`d-wt-<task>-<job>-2`).
+gets its own card, with a new id.
 
 When a single card is answered Delete, run `pa-worktree remove <task-id>` (add `--job <job>` for a job's
 card); it also removes the empty folder the worktree leaves. Then mark that entry `removed`, set the task's
@@ -46,7 +47,7 @@ tell (no main branch, a grafts or shallow file, git too old), the card says so a
 
 Kept job scratch (a done or parked task's `~/pa-scratch/<space>/<task-id>-<job>`) and each package-less holder
 (a holder of a package the task recorded, with no package left) go on the same Delete/Keep card, one item each,
-alone `d-wt-scratch-<n>` or `d-wt-shell-<n>`; the person's answer deletes it, by `pa-worktree remove --card
+alone (`"kind": "scratch"` or `"holder"`); the person's answer deletes it, by `pa-worktree remove --card
 <card-id>`, which checks everything again first. An empty job folder is removed by the check itself. A holder
 whose only blocker is a branch that reads as unmerged is on the card, and goes only while that branch is still
 at the commit the card shows; Delete the ones where nothing is lost takes it only when that branch loses nothing
@@ -55,7 +56,7 @@ standing permissions are on, `pa-worktree remove --standing` removes the clean o
 `pa-worktree unmerged` lists the done tasks' branches that block a removal; once their change requests are
 looked up, `pa-worktree reviewed` records each one.
 
-Worktrees no task records: `pa-worktree check --open-cards` lists them on one card, `d-wt-unrecorded-<n>`,
+Worktrees no task records: `pa-worktree check --open-cards` lists them on one card (`"kind": "unrecorded-worktrees"`),
 with the task each seems to belong to. It is answered by recording or by leaving them alone, never by
 deleting: for each one the person records, add a `worktrees` entry to that task with the job they gave or
 the guessed one, and nothing else; the ones they leave are not listed again. A worktree whose name starts

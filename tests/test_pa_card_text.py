@@ -206,7 +206,7 @@ class DoctorCard(Base):
     def test_reads_plainly(self):
         self.put("d-2", D099_AFTER)
         code, out, _err = self.run_pa("--space", "sp1", "--card", "d-2")
-        self.assertEqual((code, out.strip()), (0, "d-2 (c1): reads plainly"))
+        self.assertEqual((code, out.strip()), (0, "c1: reads plainly"))
 
     def test_archived_card(self):
         self.put("d-3", D099_BEFORE, where=pa.ARCHIVE, status="answered", answer="Fix first")

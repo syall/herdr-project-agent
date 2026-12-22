@@ -16,6 +16,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import card_find  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 TOOLS = os.path.join(REPO, "runtime", "tools")
@@ -149,7 +152,7 @@ class Base(unittest.TestCase):
         c = json.loads(card_text(d, cid))
         self.assertEqual((c["status"], c["answer"], c["note"], c["answeredBy"]), ("answered", "Done", cmd, BY))
         self.assertRegex(c["answered"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
-        self.assertEqual(out.strip(), "{} answered Done ({}).".format(cid, BY))
+        self.assertEqual(out.strip(), "{} answered Done ({}).".format(card_find.label(d, cid), BY))
         j = journal(d)[-1]
         self.assertEqual((j["by"], j["trigger"], j["task"], j["decision"]), ("orchestrator", "! command", "t-1", cid))
         self.assertEqual(j["why"], "answered Done: " + pa.words_cut(cmd))
@@ -439,8 +442,9 @@ class Cards(Base):  # R5, R6; H12-H15
         for other in ("pa-install-all", "  pa-install-all\n"):
             d = make_space([action("d-1"), action("d-2", copy=other)])
             transcript(pair("pa-install-all"))
-            msg = self.assert_refused(d, regex="d-2")
-            self.assertIn("d-1", msg)
+            msg = self.assert_refused(d)
+            self.assertIn("{} and {} are open".format(card_find.label(d, "d-1"), card_find.label(d, "d-2")), msg)
+            self.assertNotIn("d-", msg)
             self.assertEqual(json.loads(card_text(d, "d-2"))["status"], "open")
 
     def test_h12_answered_duplicate_does_not_block(self):

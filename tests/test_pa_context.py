@@ -18,6 +18,8 @@ import sys
 import tempfile
 import unittest
 
+import card_find
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.join(HERE, "..", "runtime", "tools")
 TMP = tempfile.mkdtemp(prefix="t041-context-")
@@ -1220,7 +1222,7 @@ class J4Clean(J4Base):  # R2, AC2.1, AC2.2, AC8.2
         self.card("d-007", pa.iso_time(self.base - 20))
         ok, reasons = self.clean()
         self.assertEqual([r[0] for r in reasons], ["c"])
-        self.assertIn("card d-007 answered, not acted on", self.words(reasons))
+        self.assertIn("card {} answered, not acted on".format(card_find.label(self.dir, "d-007")), self.words(reasons))
         write(os.path.join(self.dir, "journal.jsonl"), json.dumps({"at": pa.iso_time(self.base - 40), "why": "d-007"}) + "\n"
               + json.dumps({"at": pa.iso_time(self.base - 10), "why": "opened d-0071"}) + "\n")
         self.assertFalse(self.clean()[0])  # one line before the answer, one naming d-0071
@@ -1297,7 +1299,7 @@ class J4Clean(J4Base):  # R2, AC2.1, AC2.2, AC8.2
         self.once(ctx)
         self.once(ctx, self.now + 10)
         self.assertEqual(self.log().count("context not reset"), 1, self.log())
-        self.assertIn("card d-007 answered, not acted on", self.log())
+        self.assertIn("card {} answered, not acted on".format(card_find.label(self.dir, "d-007")), self.log())
         self.assertIsNone(ctx.get("after"))
 
 
@@ -1869,7 +1871,8 @@ class J7Unacted(J4Base):  # t-041 J7-R1: R2 (c) looks only at this conversation'
 
     def test_c6e_answered_in_the_slack_before_it(self):
         self.card("d-007", pa.iso_time(self.base - 50 - 1200))  # 20 min before this conversation began
-        self.assertIn("card d-007 answered, not acted on", self.words(self.clean()[1]))
+        words = self.words(self.clean()[1])
+        self.assertIn("card {} answered, not acted on".format(card_find.label(self.dir, "d-007")), words)
 
     def test_c6f_naming_line_beyond_256_kb(self):
         self.card("d-007", pa.iso_time(self.base - 20))
@@ -1887,7 +1890,7 @@ class J7Unacted(J4Base):  # t-041 J7-R1: R2 (c) looks only at this conversation'
         self.card("d-008", pa.iso_time(self.now - 2 * 3600))
         ok, reasons = self.clean(ctx)
         self.assertEqual(([r[0] for r in reasons], ok), (["c"], False))
-        self.assertIn("card d-008 answered, not acted on", self.words(reasons))
+        self.assertIn("card {} answered, not acted on".format(card_find.label(self.dir, "d-008")), self.words(reasons))
 
     def test_c6h_journal_not_read_back_that_far(self):
         self.card("d-007", pa.iso_time(self.base - 1800))  # inside W (running.since - 30 min)
@@ -1922,7 +1925,7 @@ class J7Unacted(J4Base):  # t-041 J7-R1: R2 (c) looks only at this conversation'
         finally:
             del pa.open
         self.assertFalse(ok)
-        self.assertIn("card d-007 answered, journal not read back that far", self.words(reasons))
+        self.assertIn("card {} answered, journal not read back that far".format(card_find.label(self.dir, "d-007")), self.words(reasons))
         self.assertLessEqual(sum(reads), (4 << 20) + (256 << 10))
 
 
@@ -1949,7 +1952,7 @@ class J7Unacted(J4Base):  # t-041 J7-R1: R2 (c) looks only at this conversation'
         self.assertEqual(self.edge(since, at - 86401), (True, []))
         ok, reasons = self.edge(since, at - 86400)
         self.assertEqual(([r[0] for r in reasons], ok), (["c"], False))
-        self.assertIn("card d-007 answered, not acted on", self.words(reasons))
+        self.assertIn("card {} answered, not acted on".format(card_find.label(self.dir, "d-007")), self.words(reasons))
 
 
 class J7Checkpoint(J4Base):  # t-041 J7-R2: the accepted-by-time note

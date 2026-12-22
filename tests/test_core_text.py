@@ -141,7 +141,7 @@ class Orchestrator(unittest.TestCase):
 
     def test_r4_worktree_cards(self):
         self.assertIn("Only when every task using a worktree is done or parked", flat(ref("worktrees.md")))
-        self.assertIn("the full list is in `WORKTREE.md` in the task's evidence folder", flat(ref("worktrees.md")))
+        self.assertIn("the full list is in `WORKTREE-<card id>.md` in the task's evidence folder", flat(ref("worktrees.md")))
         self.assertNotIn("Worktrees outlive idle and finished workers", self.text)
 
     def test_t020_worktrees_ledger_and_record_at_creation(self):  # t-020 R8 AC8.1, AC8.2 (plan J5)
@@ -167,15 +167,17 @@ class Orchestrator(unittest.TestCase):
         cards = flat(ref("worktrees.md"))
         self.assertIn(
             "`pa-worktree check --open-cards` asks the person about each recorded worktree whose job is over: one "
-            "alone gets a Delete/Keep card, `d-wt-<task>` for the task's main worktree, `d-wt-<task>-<job>` for any "
-            "other; two or more go on one card, `d-wt-batch-<n>`. Only when every task using a "
+            "alone gets a Delete/Keep card; two or more go on one card (`\"kind\": \"worktrees\"`). A new card's id is "
+            "`c<n>`, its number; the tools find their cards by these fields, so the older cards named `d-wt-<task>`, "
+            "`d-wt-<task>-<job>`, `d-wt-batch-<n>`, `d-wt-scratch-<n>`, `d-wt-shell-<n>` and `d-wt-unrecorded-<n>` still "
+            "count. Only when every task using a "
             "worktree is done or parked, and no worker or other terminal is working in it, is it offered whatever its "
             "commits are. While a task is still in progress, a worktree of it is offered only when every repository in "
             "it has commits, all of them merged into the main branch, nothing is uncommitted and no terminal is working "
             "in it; a new commit, file or terminal withdraws that card. Each card says what is in it (tasks, job, branch, "
             "commits and whether they are merged or pushed, files changed, anything uncommitted) and what deleting would "
-            "cost; the full list is in `WORKTREE.md` in the task's evidence folder (`WORKTREE-<job>.md` for a job's "
-            "card).", cards)
+            "cost; the full list is in `WORKTREE-<card id>.md` in the task's evidence folder (an older card's: "
+            "`WORKTREE.md`, `WORKTREE-<job>.md`).", cards)
         self.assertIn("When a single card is answered Delete, run `pa-worktree remove <task-id>` (add `--job <job>` for a "
                       "job's card); it also removes the empty folder the worktree leaves. Then mark that entry `removed`, "
                       "set the task's `worktree` to null if it was that one, and journal it. " + T046_T6_WORKTREE, cards)
@@ -186,8 +188,8 @@ class Orchestrator(unittest.TestCase):
     def test_t020_unrecorded_card(self):  # t-020 R8 AC8.3 (R4, R5), plan J5; J4 review RL-R4
         workers = flat(ref("worktrees.md"))
         self.assertIn(
-            "Worktrees no task records: `pa-worktree check --open-cards` lists them on one card, "
-            "`d-wt-unrecorded-<n>`, with the task each seems to belong to. It is answered by recording or by leaving "
+            "Worktrees no task records: `pa-worktree check --open-cards` lists them on one card "
+            "(`\"kind\": \"unrecorded-worktrees\"`), with the task each seems to belong to. It is answered by recording or by leaving "
             "them alone, never by deleting: for each one the person records, add a `worktrees` entry to that task with "
             "the job they gave or the guessed one, and nothing else; the ones they leave are not listed again. A "
             "worktree whose name starts with no task id is the person's: it is only counted, never on a card, never "
@@ -379,8 +381,8 @@ class Orchestrator(unittest.TestCase):
 
     def test_t017_j8_push_card_only_by_tool(self):  # 7b RL2
         cards = flat(self.raw[self.raw.index("## Decision cards"):self.raw.index("## Workers")])
-        self.assertIn("touching production. Write `decisions/<id>.json` in the shape `writing.md` gives (never a push card: "
-                      "only `pa-push-main plan` writes one), then run `pa-doctor --card <id>`.", cards)
+        self.assertIn("touching production. Write `decisions/<id>.json` (id: `pa-card-new`) in the shape `writing.md` gives "
+                      "(never a push card: only `pa-push-main plan` writes one), then run `pa-doctor --card <id>`.", cards)
 
     def test_t017_j8_high_full_before_card(self):  # RL-A
         self.assertIn("High tier: the check right before the first card that asks to publish or merge is full. "
@@ -2170,11 +2172,11 @@ class CoreReview(unittest.TestCase):  # the core decides, stops only on the floo
 
     def test_writing_reference_holds_the_card_shape(self):  # t-226 R2
         text = ref("writing.md")
-        self.assertIn('{ "id": "d-007", "task": "t-003", "question": "...",\n  "context": "short summary, with paths to the '
+        self.assertIn('{ "id": "c7", "task": "t-003", "question": "...",\n  "context": "short summary, with paths to the '
                       'evidence",\n  "options": [ { "label": "A", "detail": "..." }, { "label": "B", "detail": "..." } ],\n  '
                       '"evidence": [ "spec.md" ],\n  "recommendation": "A", "status": "open", "answer": null, "note": null,\n  '
                       '"created": "<UTC time>", "answered": null }', text)
-        for words in ("Known limits you accept with this:", "I recommend <label>: <one-line reason>.", "`pa-doctor --card <id>`",
+        for words in ("Known limits you accept with this:", "I recommend <label>: <one-line reason>.", "`pa-doctor --card c<n>`",
                       "(CR-1001: https://reviews.example.com/CR-1001)"):
             self.assertIn(words, text)
 

@@ -22,7 +22,7 @@ pa, pa_hooks, load, dump, raw = tw.pa, tw.pa_hooks, tw.load, tw.dump, tw.raw
 
 class Cards(Base):
     def card_path(self, cid):
-        return os.path.join(self.dir, "decisions", cid + ".json")
+        return os.path.join(self.dir, "decisions", self.cid(cid) + ".json")
 
     def put(self, cid, options=("A", "B"), **fields):
         card = dict({"id": cid, "question": "Which one?", "options": [{"label": o} for o in options], "status": "open",
@@ -38,7 +38,7 @@ class Cards(Base):
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
-                pa.cmd_decide(argparse.Namespace(space="sp1", card=cid, answer=answer, quote=quote, withdraw=withdraw, why=why))
+                pa.cmd_decide(argparse.Namespace(space="sp1", card=self.cid(cid), answer=answer, quote=quote, withdraw=withdraw, why=why))
         except pa.Problem as e:
             return 2, out.getvalue(), str(e)
         return 0, out.getvalue(), ""
@@ -51,7 +51,7 @@ class Decide(Cards):
         self.put("d-1")
         code, out, err = self.decide("d-1", answer="other", quote="  neither: ask the reviewer first  ")
         self.assertEqual(code, 0, err)
-        self.assertEqual(out, "d-1 answered Other (person, in conversation).\n")
+        self.assertEqual(out, self.said("d-1 answered Other (person, in conversation).\n"))
         c = self.read("d-1")
         self.assertEqual((c["status"], c["answer"], c["other"], c["note"], c["answeredBy"]),
                          ("answered", "Other", True, "neither: ask the reviewer first", "person, in conversation"))
@@ -75,8 +75,8 @@ class Decide(Cards):
         self.put("d-2", options=("Approve", "Decline"), rule="r-1")
         code, out, err = self.decide("d-2", answer="Other", quote="Approve, but only for tests")
         self.assertEqual(code, 0, err)
-        self.assertEqual(out, "d-2 answered Other (person, in conversation).\n"
-                              "Rule r-1 stays proposed: an Other answer is not Approve or Decline.\n")
+        self.assertEqual(out, self.said("d-2 answered Other (person, in conversation).\n"
+                                        "Rule r-1 stays proposed: an Other answer is not Approve or Decline.\n"))
         self.assertEqual(raw(rules), before)
         self.assertEqual(self.read("d-2")["answer"], "Other")
 
@@ -86,7 +86,7 @@ class Decide(Cards):
         self.put("d-2", options=("Approve", "Decline"), rule="r-1")
         code, out, err = self.decide("d-2", answer="approve", quote="yes, approve it")
         self.assertEqual(code, 0, err)
-        self.assertEqual(out, "d-2 answered Approve (person, in conversation).\n")
+        self.assertEqual(out, self.said("d-2 answered Approve (person, in conversation).\n"))
         self.assertNotIn("other", self.read("d-2"))
         self.assertEqual(load(rules)["rules"][0]["status"], "active")
 
@@ -122,7 +122,7 @@ class Decide(Cards):
             self.put(cid, status="answered", note="ask me again tomorrow", answeredBy="person, in the panel", **flag)
             code, out, err = self.decide(cid, withdraw=True, why="the person asked for the question again")
             self.assertEqual(code, 0, err)
-            self.assertEqual(out, "{} withdrawn (orchestrator: withdrawn).\n".format(cid))
+            self.assertEqual(out, "{} withdrawn (orchestrator: withdrawn).\n".format(self.said(cid)))
             c = self.read(cid)
             self.assertEqual((c["status"], c["answer"], c["previousAnswer"], c["previousNote"], c["note"], c["answeredBy"]),
                              ("withdrawn", None, "Other", "ask me again tomorrow", "the person asked for the question again",
@@ -162,7 +162,7 @@ class Decide(Cards):
             before = raw(self.card_path(cid))
             code, _o, err = self.decide(cid, withdraw=True, why="moot")
             self.assertEqual(code, 2)
-            self.assertIn("{} is already {}".format(cid, state), err)
+            self.assertIn("{} is already {}".format(self.said(cid), state), err)
             self.assertEqual(raw(self.card_path(cid)), before)
 
     def test_d10_withdraw_other_on_a_worktree_or_leftovers_card(self):

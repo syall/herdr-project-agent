@@ -9,7 +9,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { read, run } from "./host.js";
-import { capped, gaveUp, TIMED_OUT, GRACE, stateDir, paHome, localId, missingTool, firstLine as lineOf, unformat } from "./store.js";
+import { capped, gaveUp, TIMED_OUT, GRACE, stateDir, paHome, localId, missingTool, firstLine as lineOf, unformat, cardLabel } from "./store.js";
 import { at, slotBox, taskLink } from "./queue.js";
 import { stateChip } from "./tasks.js";
 
@@ -157,7 +157,7 @@ export const reviewsOf = (rows, taskId) => (rows?.byTask?.get(taskId) ?? []).map
 export const CARDS_SHOWN = 5;
 // The open decision cards of a row's linked tasks (reviews.json-only task ids bring none), from the panel's open,
 // unanswered card entries [{ id, card }]: { items: [{ id, text }] (at most CARDS_SHOWN, in input order), more }. Pure.
-export function cardsOfRow(row, cards) {
+export function cardsOfRow(row, cards, index = null) {
   const ids = new Set(list(row?.tasks).filter((x) => x?.linked).map((x) => x.id));
   const named = (c) => [c.task, ...list(c.tasks), ...(c.kind === "queue" && obj(c.queue) ? list(c.queue.entries).map((x) => (obj(x) ? x.task : null)) : [])]
     .some((x) => typeof x === "string" && ids.has(x));
@@ -167,7 +167,7 @@ export function cardsOfRow(row, cards) {
   const words = (q) => unformat(q.replace(/[\s\u0085\x1c-\x1f]+/g, " ")).replace(/\s+/g, " ").trim();
   const text = (e) => {
     const q = typeof e.card.question === "string" ? cut(words(e.card.question), TITLE_MAX).trimEnd() : "";
-    return `Needs your decision: ${q || `a card with no question (${clean(String(e.id), 64)})`} →`;
+    return `Needs your decision: ${q || `a card with no question (${clean(cardLabel(e, index), 64)})`} →`;
   };
   return { items: hits.slice(0, CARDS_SHOWN).map((e) => ({ id: e.id, text: text(e) })), more: Math.max(0, hits.length - CARDS_SHOWN) };
 }
@@ -248,7 +248,7 @@ export function renderReviews(t, rows, o = {}) {
     .child(h_flex().gap(6).flex_wrap().items_center().children(r.tasks.map((x, k) => taskLink(t, { id: `reviews-task-${r.key}-${k}`, task: x.id, linked: x.linked, onTask: o.onTask }))))
     .when(Boolean(r.facts), (b) => b.child(line(r.facts ?? "")))
     .when(Boolean(r.error), (b) => b.child(line(r.error ?? "", t.blocked)).child(line(r.asOf, t.dim)))
-    .when(Array.isArray(o.cards), (b) => { const c = cardsOfRow(r, o.cards); return b
+    .when(Array.isArray(o.cards), (b) => { const c = cardsOfRow(r, o.cards, o.cardIndex); return b
       .children(c.items.map((x, k) => div().id(`reviews-card-${r.key}-${k}`).min_w(0).truncate().text_size(11.5).text_color(t.foreground).cursor_pointer()
         .px(8).py(2).rounded(6).border(1).border_color(t.blocked).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { cx?.stop_propagation?.(); o.onCard?.(x.id, cx); }).child(x.text)))
       .when(c.more > 0, (e) => e.child(line(`and ${c.more} more open decisions`, t.dim))); });

@@ -19,7 +19,7 @@ Selected by the name it is invoked as (symlinks in ~/.local/bin):
   pa-run --report [--days N]                    which kinds of test run are faster here or on a machine (t-107)
   pa-worktree check [--open-cards]              worktrees whose tasks are all done or parked: list them, open decision cards
   pa-worktree remove <task-id>                  delete a task's worktree, only with an answered "Delete" card
-  pa-worktree remove --card <d-wt-batch-n>      delete each worktree an answered batch card covers, each re-checked;
+  pa-worktree remove --card c<n>                delete each worktree an answered batch card covers, each re-checked;
                                                 one that changed is skipped and listed (t-168)
   pa-worktree remove --standing                 the Project Agent's: delete the clean worktrees (merged into main and
                                                 pushed, nothing uncommitted or untracked, no terminal, no keep) on the
@@ -3288,6 +3288,29 @@ def card_owner(row):
 # folder or another branch is not this worktree's, and the worktree gets its own card under an id no other card holds.
 
 
+NEW_ID = re.compile(r"c[1-9][0-9]{0,8}")
+
+
+def is_new_id(cid):
+    """An id pa.new_card_id gives (c<n>): such a card is told apart by its fields only, never by its id."""
+    return isinstance(cid, str) and NEW_ID.fullmatch(cid) is not None
+
+
+def tree_card_id(cid):
+    """An id that may be a one-worktree card's (single, scratch or holder): d-wt-* but not a batch or unrecorded
+    card's, or a new id."""
+    return isinstance(cid, str) and (is_new_id(cid) or (cid.startswith("d-wt-") and not is_batch_id(cid)
+                                                         and not cid.startswith(UNRECORDED)))
+
+
+def tree_card(cid, card):
+    """Whether card `cid` is a one-worktree card (single, scratch or holder) naming a worktree: a c<n> card by its
+    kind, an older d-wt card by its name."""
+    return (tree_card_id(cid) and isinstance(card, dict) and isinstance(card.get("worktree"), str)
+            and bool(card["worktree"].strip())
+            and (not is_new_id(cid) or card.get("kind") in ("worktree",) + EXTRA_KINDS))
+
+
 def card_listing(directory):
     """The ids of every card file in decisions/ and decisions-archive/: pa-worktree check lists both once (t-131) and
     hands the set to task_cards."""
@@ -3302,15 +3325,15 @@ def card_listing(directory):
 
 def task_cards(directory, task, listing=None):
     """{card id: card} of the task's worktree cards, in decisions/ and decisions-archive/ (decisions/ wins, t-054): files
-    d-wt-<task>.json and d-wt-<task>-*.json whose `task` is the task and which name a `worktree`. listing: card_listing's
-    set, read once by the caller; None: listed now."""
+    d-wt-<task>.json and d-wt-<task>-*.json, and c<n> files of kind worktree, whose `task` is the task and which name a
+    `worktree`. listing: card_listing's set, read once by the caller; None: listed now."""
     prefix = "d-wt-" + str(task)
-    ids = {cid for cid in (card_listing(directory) if listing is None else listing) if cid == prefix or cid.startswith(prefix + "-")}
+    ids = {cid for cid in (card_listing(directory) if listing is None else listing)
+           if cid == prefix or cid.startswith(prefix + "-") or is_new_id(cid)}
     cards = {}
     for cid in sorted(ids):
         card = pa.read_json_safe(pa.card_file(directory, cid))
-        if (isinstance(card, dict) and card.get("task") == task and isinstance(card.get("worktree"), str)
-                and card["worktree"].strip()):
+        if tree_card(cid, card) and card.get("task") == task and card.get("kind") not in EXTRA_KINDS:
             cards[cid] = card
     return cards
 
@@ -3388,23 +3411,12 @@ def card_for(directory, row, task, entry, listing=None):
     return cid, pa.card_file(directory, cid), card
 
 
-def new_card_id(directory, task, job, main):
-    """The first free id of a worktree's new card: d-wt-<task> (the main worktree only), d-wt-<task>-<job>, then
-    d-wt-<task>-<job>-2, -3, ... An id held by any card (decisions/ or the archive) is never reused for another worktree."""
-    first = ["d-wt-{}".format(task)] if main else []
-    for cid in first + ["d-wt-{}-{}".format(task, job)]:
-        if not os.path.lexists(pa.card_file(directory, cid)):
-            return cid
-    n = 2
-    while os.path.lexists(pa.card_file(directory, "d-wt-{}-{}-{}".format(task, job, n))):
-        n += 1
-    return "d-wt-{}-{}-{}".format(task, job, n)
-
-
 def md_for(task, cid):
-    """The evidence file of card `cid`: WORKTREE.md for d-wt-<task>, WORKTREE-<rest>.md for d-wt-<task>-<rest>."""
+    """The evidence file of card `cid`: WORKTREE.md for d-wt-<task>, WORKTREE-<rest>.md for d-wt-<task>-<rest>,
+    WORKTREE-<id>.md for any other id."""
     prefix = "d-wt-{}".format(task)
-    return "WORKTREE.md" if cid == prefix else "WORKTREE-{}.md".format(cid[len(prefix) + 1:])
+    return "WORKTREE.md" if cid == prefix else "WORKTREE-{}.md".format(
+        cid[len(prefix) + 1:] if cid.startswith(prefix + "-") else cid)
 
 
 def stale_open_card(card, rows, entry, task=None):
@@ -3437,7 +3449,7 @@ def withdraw_stale(directory, rows, entries, open_cards, listing=None):
             if open_cards:
                 withdraw_card(directory, pa.card_file(directory, cid), card, task, why)
             else:
-                print("{}: card {} is open, but {}; --open-cards withdraws it".format(task, cid, why))
+                print("{}: card {} is open, but {}; --open-cards withdraws it".format(task, pa.card_name(directory, cid), why))
 
 
 def refuse_others(directory, row, task, entry, listing=None):
@@ -3449,12 +3461,12 @@ def refuse_others(directory, row, task, entry, listing=None):
             continue
         if card_tree(card) != row["path"]:
             found.append((str(card.get("answered") or ""), "the card is for {}, not {} (card {} answered {!r})".format(
-                clean(card.get("worktree")), row["path"], cid, card.get("answer"))))
+                clean(card.get("worktree")), row["path"], pa.card_name(directory, cid), card.get("answer"))))
         else:
             why = card_spent(card, entry) or branch_differs(card, row.get("facts"))
             if why:
                 found.append((str(card.get("answered") or ""), "card {} answered {!r} was for an earlier worktree at {}: {}".format(
-                    cid, card.get("answer"), row["path"], why)))
+                    pa.card_name(directory, cid), card.get("answer"), row["path"], why)))
     if found:
         raise pa.Problem("{}; nothing was removed. {} gets its own card from `pa-worktree check --open-cards`".format(
             max(found)[1], row["path"]))
@@ -3610,7 +3622,7 @@ def withdraw_card(directory, path, card, task, why):
     pa.write_card(directory, path, card)
     append_journal(directory, {"by": "agent" if by_an_agent() else "person", "trigger": "worktree", "task": task,
                                "why": "withdrew card {}: {}".format(card["id"], why)})
-    print("{}: withdrew card {}: {}".format(task, card["id"], why))
+    print("{}: withdrew card {}: {}".format(task, pa.card_name(directory, card["id"]), why))
 
 
 def card_extra(row, owner, rule):
@@ -3655,7 +3667,7 @@ def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=N
         desc = describe_safely(row, facts, profile)
     tips = reviewed_tips(directory, row.get("counted") or row["tasks"])
     word = recommended(card_verdict(desc, facts, tips))
-    cid = cid or new_card_id(directory, task, job, main)
+    cid = cid or pa.new_card_id(directory)
     md_file = md_for(task, cid)
     evidence = []
     try:
@@ -3667,7 +3679,7 @@ def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=N
     path = pa.card_file(directory, cid)
     carry = held_carry(worktree_holds(directory), [row]) or carried(pa.read_json(path))
     pa.write_card(directory, path, dict(carry, **{
-        "id": cid, "task": task, "worktree": row["path"], "branch": facts.get("branch") or None, "job": job, "main": main,
+        "id": cid, "kind": "worktree", "task": task, "worktree": row["path"], "branch": facts.get("branch") or None, "job": job, "main": main,
         "rule": rule, "tasks": row_tasks(row),
         "question": "Delete the finished worktree of {}{}?".format(titles, ", job {}".format(clean(job)) if named else ""),
         "context": card_context(desc, row, facts, extra, md_file, tips),
@@ -3679,7 +3691,7 @@ def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=N
         "recommendation": word, "status": "open", "answer": None, "note": None,
         "snapshot": card_snapshot(facts, desc),
         "created": pa.now(), "answered": None}))
-    print("{}: opened card {} (recommends {})".format(task, cid, word))
+    print("{}: opened card {} (recommends {})".format(task, pa.card_name(directory, cid), word))
     print(pa.reference_line("worktrees.md"))
 
 
@@ -3724,18 +3736,11 @@ def task_key(task):
 def worktrees_cards(directory, listing=None):
     """{id: card} of the batch cards in decisions/ and decisions-archive/ (decisions/ wins)."""
     cards = {}
-    for cid in sorted(c for c in (card_listing(directory) if listing is None else listing) if is_batch_id(c)):
+    for cid in sorted(c for c in (card_listing(directory) if listing is None else listing) if is_batch_id(c) or is_new_id(c)):
         card = pa.read_json_safe(pa.card_file(directory, cid))
         if isinstance(card, dict) and card.get("kind") == "worktrees" and isinstance(card.get("items"), list):
             cards[cid] = card
     return cards
-
-
-def next_batch_id(directory, listing=None):
-    """The first d-wt-batch-<n> above every one held in decisions/ or the archive: ids are never reused. listing: the
-    run's card_listing (a batch card is only ever added by this run after it)."""
-    used = [int(c[len(BATCH):]) for c in (card_listing(directory) if listing is None else listing) if is_batch_id(c)]
-    return BATCH + str(1 + max(used or [0]))
 
 
 def answer_scope(card):
@@ -3791,9 +3796,9 @@ def update_item(directory, view, **fields):
     return card
 
 
-def remove_for(card, owner):
+def remove_for(directory, card, owner):
     """The command that removes the worktree of this card: remove --card for a batch item."""
-    return "pa-worktree remove --card {}".format(card["batch"]) if card.get("batch") else remove_command(*owner)
+    return "pa-worktree remove --card {}".format(pa.card_name(directory, card["batch"])) if card.get("batch") else remove_command(*owner)
 
 
 def own_withdrawn_single(directory, row, task, entry, listing=None):
@@ -3839,7 +3844,8 @@ def candidate_why(row, profile, owner, card=None):
 
 def worktree_item(directory, cand, profile, on_card):
     """(item, WORKTREE*.md text) of one candidate on batch card on_card: what open_worktree_card would record for it.
-    The md file is the one its single card would use (md_for of that card's id), written once the card is fitted."""
+    The md file is its single card's (md_for of that card's id), else one named after the batch card and the job,
+    written once the card is fitted."""
     row, owner, rule, gone = cand["row"], cand["owner"], cand["rule"], cand["gone"]
     task, job, main = owner
     # its Deleting line names the holder
@@ -3849,7 +3855,7 @@ def worktree_item(directory, cand, profile, on_card):
     tips = reviewed_tips(directory, row.get("counted") or row["tasks"])
     v = card_verdict(desc, facts, tips)
     single = cand.get("single")
-    cid = single[0] if single else cand.get("again") or new_card_id(directory, task, job, main)
+    cid = single[0] if single else cand.get("again") or "{}-{}".format(on_card, job)
     item = {"path": row["path"], "branch": facts.get("branch") or None, "task": task, "job": job, "main": main, "rule": rule,
             "tasks": row_tasks(row), "lossless": v["lossless"], "verdict": v, "snapshot": card_snapshot(facts, desc),
             "md": md_for(task, cid), "removed": None, "skipped": None, "withdrawn": None,
@@ -3930,7 +3936,7 @@ def open_worktrees_card(directory, candidates, profile, old=None, listing=None):
     """Writes one batch card for two or more candidates (R1-R3, R10): their items in task order, then job; the open
     single cards of the ones on it are withdrawn (moved to it, R8). old: the batch card it replaces (carried)."""
     ordered = sorted(candidates, key=lambda c: (task_key(c["owner"][0]), str(c["owner"][1])))
-    cid = next_batch_id(directory, listing)
+    cid = pa.new_card_id(directory)
     if listing is not None:
         listing.add(cid)
     built = [(c["item"], None) if c.get("item") else worktree_item(directory, c, profile, cid) for c in ordered[:BATCH_MAX]]
@@ -3960,7 +3966,7 @@ def open_worktrees_card(directory, candidates, profile, old=None, listing=None):
             scid, spath, scard = c["single"]
             withdraw_card(directory, spath, scard, c["owner"][0], "moved to card " + cid)
     more = len(ordered) - n
-    print("opened card {} ({} worktrees{})".format(cid, n, "; {} more wait for the next card".format(more) if more else ""))
+    print("opened card {} ({} worktrees{})".format(pa.card_name(directory, cid), n, "; {} more wait for the next card".format(more) if more else ""))
     print(pa.reference_line("worktrees.md"))
     return cid
 
@@ -3971,7 +3977,7 @@ def withdraw_batch(directory, cid, card, why, by="pa-worktree check"):
     pa.write_card(directory, pa.card_file(directory, cid), card)
     append_journal(directory, {"by": "agent" if by_an_agent() else "person", "trigger": "worktree", "task": None,
                                "why": "withdrew card {}: {}".format(cid, why)})
-    print("withdrew card {}: {}".format(cid, why))
+    print("withdrew card {}: {}".format(pa.card_name(directory, cid), why))
 
 
 def who(owner):
@@ -3996,14 +4002,14 @@ def finish_candidates(directory, candidates, leaving, profile, open_cards, listi
                 if (os.path.realpath(i.get("path") or ""), i.get("branch")) not in keys]
         joined = [c for c in candidates if not (c.get("view") and c["view"]["batch"] == cid)]
         if not left and (not joined or card.get("more")):
-            print("card {} is open ({} worktrees)".format(cid, len(card["items"])))
+            print("card {} is open ({} worktrees)".format(pa.card_name(directory, cid), len(card["items"])))
             for c in joined:
-                print("{}: candidate; waits for the next card, once card {} is answered".format(c["owner"][0], cid))
+                print("{}: candidate; waits for the next card, once card {} is answered".format(c["owner"][0], pa.card_name(directory, cid)))
             return
         why = "the worktrees changed: " + ", ".join(["+ " + who(c["owner"]) for c in joined] +
                                                    ["- {} ({})".format(item_who(i), w) for i, w in left])
         if not open_cards:
-            print("card {} is open, but {}; --open-cards withdraws it and opens it again".format(cid, why))
+            print("card {} is open, but {}; --open-cards withdraws it and opens it again".format(pa.card_name(directory, cid), why))
             return
         withdraw_batch(directory, cid, card, why)
         old = card
@@ -4013,7 +4019,7 @@ def finish_candidates(directory, candidates, leaving, profile, open_cards, listi
         c = candidates[0]
         task = c["owner"][0]
         if c.get("single"):
-            print("{}: card {} is open".format(task, c["single"][0]))
+            print("{}: card {} is open".format(task, pa.card_name(directory, c["single"][0])))
         elif not open_cards:
             print(c["line"] + "; --open-cards asks the person")
         elif c.get("item"):
@@ -4136,9 +4142,10 @@ def unrecorded_cards(directory):
     for sub in (pa.ARCHIVE, "decisions"):  # decisions/ last: it wins over an archived copy
         folder = os.path.join(directory, sub)
         for name in os.listdir(folder) if os.path.isdir(folder) else []:
-            if re.fullmatch(re.escape(UNRECORDED) + r"[0-9]+\.json", name):
+            legacy = re.fullmatch(re.escape(UNRECORDED) + r"[0-9]+\.json", name)
+            if legacy or (name.endswith(".json") and is_new_id(name[:-len(".json")])):
                 card = pa.read_json_safe(os.path.join(folder, name))
-                if isinstance(card, dict):
+                if isinstance(card, dict) and (legacy or card.get("kind") == "unrecorded-worktrees"):
                     cards[name[:-len(".json")]] = card
     return cards
 
@@ -4293,7 +4300,7 @@ def check_unrecorded(directory, agent, profile, rows, open_cards):
             print("{} worktrees under {} not named after a task of this ledger: left alone, not listed".format(scan["persons"][folder], clean(folder)))
     if scan["unreadable"]:
         return
-    number = lambda cid: int(cid[len(UNRECORDED):])
+    number = lambda cid: (0, int(cid[len(UNRECORDED):])) if cid.startswith(UNRECORDED) else (1, int(cid[1:]))
     is_open = sorted((cid for cid, c in cards.items() if c.get("status") == "open"), key=number)
     cid = is_open[0] if is_open else None
     old = cards.get(cid) if cid else None
@@ -4305,7 +4312,7 @@ def check_unrecorded(directory, agent, profile, rows, open_cards):
                   "on card " + cid if i["path"] in on_card else "--open-cards lists it on a card"))
         if old and sorted(old.get("paths") or []) != sorted(i["path"] for i in scan["items"]):
             print("card {} is open, but the worktrees no task records changed; --open-cards {}".format(
-                cid, "updates it" if scan["items"] else "withdraws it"))
+                pa.card_name(directory, cid), "updates it" if scan["items"] else "withdraws it"))
         return
     if not scan["items"]:
         if old:
@@ -4316,17 +4323,17 @@ def check_unrecorded(directory, agent, profile, rows, open_cards):
             pa.write_card(directory, path, old)
             append_journal(directory, {"by": "agent" if by_an_agent() else "person", "trigger": "worktree", "task": None,
                                        "why": "withdrew card {}: {}".format(cid, why)})
-            print("withdrew card {}: {}".format(cid, why))
+            print("withdrew card {}: {}".format(pa.card_name(directory, cid), why))
         return
     n = len(scan["items"])
     count = "{} worktree{} no task records".format(n, "" if n == 1 else "s")
     if old and sorted(old.get("paths") or []) == sorted(i["path"] for i in scan["items"]):
-        print("card {} is open ({})".format(cid, count))
+        print("card {} is open ({})".format(pa.card_name(directory, cid), count))
         return
     if not old:
-        cid = UNRECORDED + str(1 + max([number(c) for c in cards] or [0]))
+        cid = pa.new_card_id(directory)
     pa.write_card(directory, pa.card_file(directory, cid), unrecorded_card(cid, describe_unrecorded(scan, agent, profile), old))
-    print("{} card {} ({})".format("updated" if old else "opened", cid, count))
+    print("{} card {} ({})".format("updated" if old else "opened", pa.card_name(directory, cid), count))
     print(pa.reference_line("worktrees.md"))
 
 
@@ -4362,7 +4369,7 @@ def cmd_worktree(args):
                 why, rule, desc = candidate_why(row, profile, owner, card)
                 if why:
                     leaving[row["path"]] = why
-                    print("{}: on card {}, but {}".format(task, card["id"], why))
+                    print("{}: on card {}, but {}".format(task, pa.card_name(directory, card["id"]), why))
                 else:
                     candidates.append(dict(cand, rule=rule, desc=desc, view=card))
                 continue
@@ -4379,39 +4386,39 @@ def cmd_worktree(args):
             elif card and card.get("status") == "answered" and pa.is_other(card):
                 # The person's own words: never read as Delete or Keep, and nothing is opened.
                 print("{}: card {} answered Other (\"{}\"): nothing is removed; not asked again unless the card is withdrawn".format(
-                      task, card["id"], cut(clean(card.get("note")), 200)))
+                      task, pa.card_name(directory, card["id"]), cut(clean(card.get("note")), 200)))
             elif card and card.get("status") == "answered":
                 delete = str(card.get("answer", "")).lower().startswith("delete")
                 if card.get("batch") and str(card.get("note") or "").strip():  # Delete or Keep all with a note (R7)
                     print("{}: card {} answered {!r} with a note: run `{}`; it removes nothing, withdraws the card, and you ask "
-                          "the person to say \"keep tNN\" for any to keep".format(task, card["id"], card.get("answer"), remove_for(card, owner)))
+                          "the person to say \"keep tNN\" for any to keep".format(task, pa.card_name(directory, card["id"]), card.get("answer"), remove_for(directory, card, owner)))
                 elif delete and under_rule_b(row, card) and not mismatch:
-                    print("{}: card {} answered {!r}: run `{}`; it re-checks".format(task, card["id"], card.get("answer"), remove_for(card, owner)))
+                    print("{}: card {} answered {!r}: run `{}`; it re-checks".format(task, pa.card_name(directory, card["id"]), card.get("answer"), remove_for(directory, card, owner)))
                 elif delete and still:
                     print("{}: card {} answered {!r}, but tasks still {}; pa-worktree remove refuses until every task using it is "
-                          "done or parked".format(task, card["id"], card.get("answer"), still))
+                          "done or parked".format(task, pa.card_name(directory, card["id"]), card.get("answer"), still))
                 elif delete and mismatch:
                     print("{}: card {} answered {!r}, but {}; pa-worktree remove refuses it and withdraws it, and the next "
-                          "--open-cards asks again".format(task, card["id"], card.get("answer"), mismatch))
+                          "--open-cards asks again".format(task, pa.card_name(directory, card["id"]), card.get("answer"), mismatch))
                 else:
-                    print("{}: card {} answered {!r}{}".format(task, card["id"], card.get("answer"),
-                          ": run `{}`".format(remove_for(card, owner)) if delete else ": kept, not asked again"))
+                    print("{}: card {} answered {!r}{}".format(task, pa.card_name(directory, card["id"]), card.get("answer"),
+                          ": run `{}`".format(remove_for(directory, card, owner)) if delete else ": kept, not asked again"))
             elif card and under_rule_b(row, card) and not mismatch:
                 over, why, desc = job_over(row, facts, profile)
                 if over:
                     candidates.append(dict(cand, rule="b", desc=desc, single=(cid, path, card)))
                 elif not args.open_cards:
-                    print("{}: card {} is open, but the job is no longer over ({}); --open-cards withdraws it".format(task, card["id"], why))
+                    print("{}: card {} is open, but the job is no longer over ({}); --open-cards withdraws it".format(task, pa.card_name(directory, card["id"]), why))
                 else:
                     withdraw_card(directory, path, card, task, "the job is no longer over: " + why)
             elif card and still and not args.open_cards:
-                print("{}: card {} is open, but tasks still {}; --open-cards withdraws it".format(task, card["id"], still))
+                print("{}: card {} is open, but tasks still {}; --open-cards withdraws it".format(task, pa.card_name(directory, card["id"]), still))
             elif card and still:
                 # A task was reopened after the card opened: the question no longer stands.
                 withdraw_card(directory, path, card, task,
                               "tasks still {}; it is asked again once every task using the worktree is done or parked".format(still))
             elif card and mismatch and not args.open_cards:
-                print("{}: card {} is open, but {}; --open-cards withdraws it".format(task, card["id"], mismatch))
+                print("{}: card {} is open, but {}; --open-cards withdraws it".format(task, pa.card_name(directory, card["id"]), mismatch))
             elif card and mismatch:
                 withdraw_card(directory, path, card, task, mismatch)
             elif card:
@@ -4454,7 +4461,7 @@ def cmd_worktree(args):
         return cmd_unmerged(directory, agent, profile)
     # remove: only what an answered card allows, re-checked now.
     if getattr(args, "card", None):
-        return remove_card(directory, agent, profile, args.card)
+        return remove_card(directory, agent, profile, pa.card_by_word(directory, args.card))
     if getattr(args, "standing", None):
         return remove_standing(directory, space, agent, profile)
     row = pick_row(rows, args.task, args.job)
@@ -4464,14 +4471,14 @@ def cmd_worktree(args):
     card = card or {}
     if card.get("batch"):
         raise pa.Problem("{} is on card {} ({}); run `pa-worktree remove --card {}`: it removes each worktree on it through "
-                         "these checks. Nothing was removed".format(row["path"], card["id"], card.get("status"), card["id"]))
+                         "these checks. Nothing was removed".format(row["path"], pa.card_name(directory, card["id"]), card.get("status"), pa.card_name(directory, card["id"])))
     if card.get("status") != "answered":
         refuse_others(directory, row, task, entries.get(task), listing)
     if card.get("status") == "answered" and pa.is_other(card):
         raise pa.Problem('card {id} was answered Other, in the person\'s own words: "{words}". pa-worktree removes nothing on it. '
                          'Act on their words; if they ask for the worktree to go, withdraw the card (pa-decide {id} --withdraw '
                          '--why "<reason>") and the next pa-worktree check --open-cards asks again.'.format(
-                             id=card.get("id"), words=cut(clean(card.get("note")), 200)))
+                             id=pa.card_name(directory, card.get("id")), words=cut(clean(card.get("note")), 200)))
     if card.get("status") != "answered" or not str(card.get("answer", "")).lower().startswith("delete"):
         raise pa.Problem("no answered \"Delete\" decision card for this worktree (run `pa-worktree check --open-cards`; the person answers it)")
     if os.path.realpath(card.get("worktree") or "") != row["path"]:
@@ -4538,7 +4545,7 @@ def remove_one(directory, row, card, path, owner, profile):
             mark_removed_everywhere(directory, row, "the worktree {} is gone after a failed removal (card {})".format(row["path"], card["id"]))
         raise RemoveFailed(str(e))
     spend_card(directory, path, card)
-    print(done + " (card {})".format(card["id"]))
+    print(done + " (card {})".format(pa.card_name(directory, card["id"])))
     for line in more:
         print(line)
     tidy = remove_container(row["given"])
@@ -4582,21 +4589,21 @@ def refresh_busy(row, agent, profile):
 
 def answered_batch(directory, cid):
     """(path, card) of an answered batch card that pa-worktree remove --card may act on, or a refusal (R4, R7)."""
-    path = pa.card_file(directory, cid) if is_batch_id(cid) else None
+    path = pa.card_file(directory, cid) if is_batch_id(cid) or is_new_id(cid) else None
     card = pa.read_json_safe(path) if path else None
     if not isinstance(card, dict) or card.get("kind") != "worktrees" or not isinstance(card.get("items"), list):
-        raise pa.Problem("no batch card {}; nothing was removed".format(cid))
+        raise pa.Problem("no batch card {}; nothing was removed".format(pa.card_name(directory, cid)))
     if card.get("status") == "open":
-        raise pa.Problem("card {} is not answered yet; the person answers it in the panel. Nothing was removed".format(cid))
+        raise pa.Problem("card {} is not answered yet; the person answers it in the panel. Nothing was removed".format(pa.card_name(directory, cid)))
     if card.get("status") != "answered":
-        raise pa.Problem("card {} is {}; nothing was removed".format(cid, card.get("status")))
+        raise pa.Problem("card {} is {}; nothing was removed".format(pa.card_name(directory, cid), card.get("status")))
     if "in conversation" in str(card.get("answeredBy") or ""):
-        raise pa.Problem("card {} is answered in the panel only; nothing was removed".format(cid))
+        raise pa.Problem("card {} is answered in the panel only; nothing was removed".format(pa.card_name(directory, cid)))
     if pa.is_other(card):
         raise pa.Problem('card {id} was answered Other, in the person\'s own words: "{words}". pa-worktree removes nothing on it. '
                          'Act on their words; if they ask for the worktrees to go, withdraw the card (pa-decide {id} --withdraw '
                          '--why "<reason>") and the next pa-worktree check --open-cards asks again.'.format(
-                             id=cid, words=cut(clean(card.get("note")), 200)))
+                             id=pa.card_name(directory, cid), words=cut(clean(card.get("note")), 200)))
     if str(card.get("note") or "").strip():
         # A note is never read: it could name a worktree to keep in any words. Remove nothing and ask again (as d-leftovers).
         words = cut(clean(card["note"]), 200)
@@ -4608,9 +4615,9 @@ def answered_batch(directory, cid):
                                    "why": "withdrew card {}: it was answered with a note ({}); nothing was removed".format(cid, words)})
         raise pa.Problem('card {} has a note, so nothing was removed: "{}". The note is not read. Ask the person to say "keep tNN" '
                          'for each worktree to keep (then set keep on it); the next pa-worktree check --open-cards asks again on '
-                         'a new card'.format(cid, words))
+                         'a new card'.format(pa.card_name(directory, cid), words))
     if answer_scope(card) is None:
-        raise pa.Problem("card {} was answered {!r}, which is none of its options; nothing was removed".format(cid, card.get("answer")))
+        raise pa.Problem("card {} was answered {!r}, which is none of its options; nothing was removed".format(pa.card_name(directory, cid), card.get("answer")))
     return path, card
 
 
@@ -4619,12 +4626,12 @@ def remove_card(directory, agent, profile, cid):
     pa-worktree remove <task> makes, read now and again right before each one. One that fails a check is skipped and
     listed (and asked again when it changed); the others are removed. 0 when nothing was skipped or failed this run."""
     with worktree_lock(directory):
-        if is_extra_id(cid):
+        if is_extra_card(directory, cid):
             return remove_extra_single(directory, agent, profile, cid)
         path, card = answered_batch(directory, cid)
         scope = answer_scope(card)
         if scope == "keep":
-            print("card {} answered {!r}: nothing is removed; none of them is asked about again".format(cid, card.get("answer")))
+            print("card {} answered {!r}: nothing is removed; none of them is asked about again".format(pa.card_name(directory, cid), card.get("answer")))
             return 0
         rows = worktree_state(directory, agent, profile)
         entries = ledger_tasks(directory)
@@ -4704,7 +4711,7 @@ def remove_card(directory, agent, profile, cid):
             if done:
                 removed += 1
                 names.append(label)
-        line = "Removed {} of {} on card {}: {}".format(removed, covered, cid, ", ".join(names) or "none")
+        line = "Removed {} of {} on card {}: {}".format(removed, covered, pa.card_name(directory, cid), ", ".join(names) or "none")
         if already:
             line += "; already removed {}: {}".format(len(already), ", ".join(already))
         if earlier:
@@ -5272,10 +5279,10 @@ def worktree_holds(directory, listing=None, entries=None):
     entries = ledger_tasks(directory) if entries is None else entries
     holds = {}
     for cid in sorted(listing):
-        if not cid.startswith("d-wt-") or is_batch_id(cid) or cid.startswith(UNRECORDED):
+        if not tree_card_id(cid):
             continue
         card = pa.read_json_safe(pa.card_file(directory, cid))
-        if not isinstance(card, dict) or not isinstance(card.get("worktree"), str) or not card["worktree"].strip():
+        if not tree_card(cid, card):
             continue
         if card_spent(card, entries.get(card.get("task"))):
             continue
@@ -5746,9 +5753,9 @@ def old_branches(directory, agent, profile, rows):
     listing = card_listing(directory)
     views = []
     for cid in sorted(listing):
-        if cid.startswith("d-wt-") and not is_batch_id(cid) and not cid.startswith(UNRECORDED):
+        if tree_card_id(cid):
             card = pa.read_json_safe(pa.card_file(directory, cid))
-            if isinstance(card, dict):
+            if tree_card(cid, card):
                 views.append(card)
     for cid, card in worktrees_cards(directory, listing).items():
         views += [item_view(cid, card, i) for i in range(len(card["items"]))]
@@ -6284,11 +6291,19 @@ def disk_report():
 # and d-wt-shell-<n>. Only the person's Delete answer deletes them, after every check read again.
 
 EXTRA_KINDS = ("scratch", "holder")
-EXTRA_PREFIX = {"scratch": "d-wt-scratch-", "holder": "d-wt-shell-"}
+EXTRA_PREFIX = {"scratch": "d-wt-scratch-", "holder": "d-wt-shell-"}  # the names of cards made before c<n> ids
 
 
 def is_extra_id(cid):
     return isinstance(cid, str) and any(cid.startswith(p) and cid[len(p):].isdigit() for p in EXTRA_PREFIX.values())
+
+
+def is_extra_card(directory, cid):
+    """A single scratch or holder card: a d-wt-scratch-<n> or d-wt-shell-<n> id, or a new id whose kind says so."""
+    if is_extra_id(cid):
+        return True
+    card = pa.read_json_safe(pa.card_file(directory, cid)) if is_new_id(cid) else None
+    return isinstance(card, dict) and card.get("kind") in EXTRA_KINDS
 
 
 def scratch_task(name, ids):
@@ -6615,7 +6630,7 @@ def extra_views(directory, listing):
     """{realpath: [(id, view)]} of every scratch and holder item: single cards, and batch items (item_view)."""
     out = {}
     for cid in sorted(listing):
-        if is_extra_id(cid):
+        if is_extra_id(cid) or is_new_id(cid):
             card = pa.read_json_safe(pa.card_file(directory, cid))
             if isinstance(card, dict) and card.get("kind") in EXTRA_KINDS and isinstance(card.get("worktree"), str):
                 out.setdefault(card_tree(card), []).append((cid, card))
@@ -6694,11 +6709,11 @@ def extra_candidates(directory, agent, profile, space, open_cards, listing):
         if view and view.get("status") == "answered":
             asked.add(path)
             if pa.is_other(view):
-                print("{}: card {} answered Other: nothing is removed".format(task, cid))
+                print("{}: card {} answered Other: nothing is removed".format(task, pa.card_name(directory, cid)))
             elif view_deletes(directory, view):
-                print("{}: card {} answered {!r}: run `pa-worktree remove --card {}`".format(task, cid, view.get("answer"), cid))
+                print("{}: card {} answered {!r}: run `pa-worktree remove --card {}`".format(task, pa.card_name(directory, cid), view.get("answer"), pa.card_name(directory, cid)))
             else:
-                print("{}: card {} answered {!r}: kept, not asked again".format(task, cid, view.get("answer")))
+                print("{}: card {} answered {!r}: kept, not asked again".format(task, pa.card_name(directory, cid), view.get("answer")))
             continue
         item = make()
         cand = {"row": {"path": path, "facts": {}, "titles": titles}, "owner": (task, item["job"], False), "gone": "",
@@ -6717,7 +6732,7 @@ def extra_candidates(directory, agent, profile, space, open_cards, listing):
                 if open_cards:
                     withdraw_card(directory, pa.card_file(directory, cid), v, v.get("task"), why)
                 else:
-                    print("{}: card {} is open, but {}; --open-cards withdraws it".format(v.get("task"), cid, why))
+                    print("{}: card {} is open, but {}; --open-cards withdraws it".format(v.get("task"), pa.card_name(directory, cid), why))
     return cands, leaving
 
 
@@ -6735,10 +6750,7 @@ def open_extra_card(directory, cand, listing=None):
     """Writes the single Delete/Keep card of one scratch or holder item."""
     item = cand["item"]
     task, kind = item["task"], item["kind"]
-    prefix = EXTRA_PREFIX[kind]
-    used = [int(c[len(prefix):]) for c in (card_listing(directory) if listing is None else listing)
-            if is_extra_id(c) and c.startswith(prefix)]
-    cid = prefix + str(1 + max(used or [0]))
+    cid = pa.new_card_id(directory)
     if listing is not None:
         listing.add(cid)
     what = "job scratch" if kind == "scratch" else "package-less " + item.get("holderKind", "holder")
@@ -6752,7 +6764,7 @@ def open_extra_card(directory, cand, listing=None):
                     {"label": "Keep", "detail": "Leave it. It will not be asked about again."}],
         "recommendation": recommended(item["verdict"]), "status": "open", "answer": None, "note": None,
         "snapshot": item["snapshot"], "item": item, "created": pa.now(), "answered": None})
-    print("{}: opened card {} (recommends {})".format(task, cid, recommended(item["verdict"])))
+    print("{}: opened card {} (recommends {})".format(task, pa.card_name(directory, cid), recommended(item["verdict"])))
     print(pa.reference_line("worktrees.md"))
 
 
@@ -6817,16 +6829,16 @@ def remove_extra_single(directory, agent, profile, cid):
     path = pa.card_file(directory, cid)
     card = pa.read_json_safe(path)
     if not isinstance(card, dict) or card.get("kind") not in EXTRA_KINDS or not isinstance(card.get("item"), dict):
-        raise pa.Problem("no card {}; nothing was removed".format(cid))
+        raise pa.Problem("no card {}; nothing was removed".format(pa.card_name(directory, cid)))
     if card.get("worktreeRemoved"):
-        print("card {}: already removed ({})".format(cid, clean(card["worktreeRemoved"])))
+        print("card {}: already removed ({})".format(pa.card_name(directory, cid), clean(card["worktreeRemoved"])))
         return 0
     if card.get("status") != "answered":
-        raise pa.Problem("card {} is {}; nothing was removed".format(cid, card.get("status")))
+        raise pa.Problem("card {} is {}; nothing was removed".format(pa.card_name(directory, cid), card.get("status")))
     if "in conversation" in str(card.get("answeredBy") or "") or pa.is_other(card):
-        raise pa.Problem("card {} is answered Delete or Keep in the panel only; nothing was removed".format(cid))
+        raise pa.Problem("card {} is answered Delete or Keep in the panel only; nothing was removed".format(pa.card_name(directory, cid)))
     if not str(card.get("answer") or "").strip().lower().startswith("delete"):
-        print("card {} answered {!r}: nothing is removed; it is not asked about again".format(cid, card.get("answer")))
+        print("card {} answered {!r}: nothing is removed; it is not asked about again".format(pa.card_name(directory, cid), card.get("answer")))
         return 0
     try:
         line = remove_extra(directory, agent, profile, card, card["item"])
@@ -7217,10 +7229,10 @@ def close_worker(directory, agent, profile, address, evidence, card_id=None, tri
         return ["{} is already closed.".format(address)]
     card = leftovers_card(directory, card_id) if card_id else None
     if card:
-        problem = card_refusal(card, address, task, entry, info)
+        problem = card_refusal(card, pa.card_name(directory, card["id"]), address, task, entry, info)
         if problem:
             raise pa.Problem(problem)
-        report = "card " + card_id
+        report = "card " + pa.card_name(directory, card_id)
     else:
         report = report_path(directory, task["id"], address, evidence, worker_start(entry, info))
     refusal = status_refusal(address, entry, info)
@@ -7242,7 +7254,7 @@ def close_worker(directory, agent, profile, address, evidence, card_id=None, tri
         if refusal:
             raise Refused(*refusal)
         if card:
-            problem = card_refusal(card, address, task, entry, info)
+            problem = card_refusal(card, pa.card_name(directory, card["id"]), address, task, entry, info)
             if problem:
                 raise pa.Problem(problem)
         if entry.get("finished") and not info:  # closed meanwhile (another pa-worker close)
@@ -7438,7 +7450,6 @@ def keep_worker(directory, agent, address, quote, off):
     print("{} ({}, task {}) {}.".format(address, name, task.get("id"), "is no longer kept" if off else "is marked keep: it is not closed by the agent"))
 
 
-LEFTOVERS_CARD = "d-leftovers"
 LEFTOVERS_PER_CARD = 10  # workers on one leftovers card, at most; fewer when their lines pass CONTEXT_MAX
 CLOSE_ALL, CLOSE_NONE = "Close all listed", "Close none"
 
@@ -7590,10 +7601,10 @@ def close_leftovers(directory, agent, profile, dry_run):
     if policy:
         last_id = policy.get("card")
         last = pa.read_json(pa.card_file(directory, last_id)) if last_id else None
-        step, open_next = leftovers_next(last_id, last)
+        step, open_next = leftovers_next(pa.card_name(directory, last_id), last)
         if not open_next:
             print("--leftovers already ran (workerPolicy since {}; card {}{}); nothing was done.".format(
-                policy.get("since"), last_id or "none",
+                policy.get("since"), pa.card_name(directory, last_id) or "none",
                 " is open: the person answers it first" if last and last.get("status") == "open" else ""))
         if step:
             print(step)
@@ -7604,7 +7615,6 @@ def close_leftovers(directory, agent, profile, dry_run):
     listed = [w for w in listed if (w["address"], w["task"], w["name"]) not in seen]
     on_card, context = leftovers_card_text(listed, held)
     cards = list((policy or {}).get("cards") or [])
-    card_id = LEFTOVERS_CARD if not cards else "{}-{}".format(LEFTOVERS_CARD, len(cards) + 1)
     if dry_run:
         for w in on_card:
             print("would list {} ({}, {}): {}".format(w["address"], w["name"] or "unnamed", w["task"], leftover_line(w)[0].split(": ", 1)[1]))
@@ -7616,10 +7626,15 @@ def close_leftovers(directory, agent, profile, dry_run):
             print("No old-style workers to list.")
         return
     by = "agent" if by_an_agent() else "person"
-    path = pa.card_file(directory, card_id)  # an archived card of that name counts as there (t-054)
     with ledger_lock(directory):
         ledger = read_ledger(directory)
-        opened = bool(on_card) and not os.path.exists(path)
+        # a run that wrote its card but not workerPolicy left it open: that card is the one, not a second
+        known = set(cards) | {(policy or {}).get("card")}
+        unrecorded = [cid for cid, c in pa.open_card_files(directory) if c.get("kind") == "leftovers" and cid not in known]
+        existing = unrecorded[0] if on_card and unrecorded else None
+        opened = bool(on_card) and not existing
+        card_id = existing or (pa.new_card_id(directory) if opened else None)
+        path = pa.card_file(directory, card_id) if opened else None
         if opened:
             before = carried(pa.read_json(pa.card_file(directory, last_id)) if policy and last_id else None)
             pa.write_card(directory, path, dict(dict(before, previousCard=last_id) if before else {}, **{
@@ -7633,7 +7648,7 @@ def close_leftovers(directory, agent, profile, dry_run):
                 "evidence": [], "recommendation": None, "status": "open", "answer": None, "note": None,
                 "workers": on_card, "more": len(listed) - len(on_card), "notListed": held, "created": pa.now(), "answered": None}))
         ledger["workerPolicy"] = dict(policy or {"style": "per-job", "since": pa.now()},
-                                      card=card_id if opened else (policy or {}).get("card"), cards=cards + ([card_id] if opened else []))
+                                      card=card_id or (policy or {}).get("card"), cards=cards + ([card_id] if card_id else []))
         pa.write_json(os.path.join(directory, "ledger.json"), ledger)
         append_journal(directory, {"by": by, "trigger": "leftovers", "why": "listed {} old-style worker(s) on card {} for the person: {}; {} wait for "
                                    "the next card; not listed: {}; nothing was closed".format(
@@ -7642,17 +7657,17 @@ def close_leftovers(directory, agent, profile, dry_run):
     for w in on_card:
         print("listed {} ({}, {}): {}".format(w["address"], w["name"] or "unnamed", w["task"], leftover_line(w)[0].split(": ", 1)[1]))
     if len(listed) > len(on_card):
-        print("{} more wait for the next card: once {} is answered, run pa-worker close --leftovers again".format(len(listed) - len(on_card), card_id))
+        print("{} more wait for the next card: once {} is answered, run pa-worker close --leftovers again".format(len(listed) - len(on_card), pa.card_name(directory, card_id)))
     for h in held:
         print("not listed {} ({}, {}): {}".format(h["address"], h.get("name") or "unnamed", h["task"], h["why"]))
     if not on_card:
         print("No old-style workers to list; no card opened. workerPolicy is set (per-job).")
     elif opened:
-        print("opened card {} for the person; nothing was closed. workerPolicy is set (per-job).".format(card_id))
-        print("Tell the person it is there; they answer it in the panel only. " + leftovers_steps(card_id))
+        print("opened card {} for the person; nothing was closed. workerPolicy is set (per-job).".format(pa.card_name(directory, card_id)))
+        print("Tell the person it is there; they answer it in the panel only. " + leftovers_steps(pa.card_name(directory, card_id)))
     else:
-        print("card {} exists already; nothing was closed.".format(card_id))
-        print(leftovers_steps(card_id))
+        print("card {} exists already; nothing was closed.".format(pa.card_name(directory, card_id)))
+        print(leftovers_steps(pa.card_name(directory, card_id)))
 
 
 def leftovers_steps(card_id):
@@ -7695,13 +7710,13 @@ def leftovers_card(directory, card_id):
     path = pa.card_file(directory, card_id) if pa.ID.match(card_id or "") else None
     card = pa.read_json(path) if path else None
     if not card or card.get("kind") != "leftovers":
-        raise pa.Problem("no leftovers card {}; nothing was closed".format(card_id))
+        raise pa.Problem("no leftovers card {}; nothing was closed".format(pa.card_name(directory, card_id)))
     if card.get("status") == "open":
-        raise pa.Problem("card {} is not answered yet; the person answers it in the panel. Nothing was closed".format(card_id))
+        raise pa.Problem("card {} is not answered yet; the person answers it in the panel. Nothing was closed".format(pa.card_name(directory, card_id)))
     if card.get("status") != "answered":
-        raise pa.Problem("card {} is {}; nothing was closed".format(card_id, card.get("status")))
+        raise pa.Problem("card {} is {}; nothing was closed".format(pa.card_name(directory, card_id), card.get("status")))
     if "in conversation" in str(card.get("answeredBy") or ""):
-        raise pa.Problem("card {} is answered in the panel only; nothing was closed".format(card_id))
+        raise pa.Problem("card {} is answered in the panel only; nothing was closed".format(pa.card_name(directory, card_id)))
     if pa.is_other(card):
         # The person's own words are never parsed, as a note: close nothing, withdraw, and the next sweep asks again.
         words = cut(clean(card.get("note")), 200)
@@ -7713,9 +7728,9 @@ def leftovers_card(directory, card_id):
                                    "why": "withdrew card {}: it was answered Other ({}); nothing was closed".format(card_id, words)})
         raise pa.Problem('card {} was answered Other, in the person\'s own words: "{}". Nothing was closed; the words are not read by '
                          'this tool. Act on them (ask the person to say "keep tNN" for each worker to keep), then run pa-worker close '
-                         '--leftovers to ask again on a new card.'.format(card_id, words))
+                         '--leftovers to ask again on a new card.'.format(pa.card_name(directory, card_id), words))
     if card.get("answer") != CLOSE_ALL:
-        raise pa.Problem("card {} was answered {!r}; nothing was closed".format(card_id, card.get("answer")))
+        raise pa.Problem("card {} was answered {!r}; nothing was closed".format(pa.card_name(directory, card_id), card.get("answer")))
     if str(card.get("note") or "").strip():
         # A note is never parsed: it could name a worker to keep in any words. Close nothing and ask again.
         pa.keep_previous(card, card.get("answer"))
@@ -7725,22 +7740,23 @@ def leftovers_card(directory, card_id):
                                    "why": "withdrew card {}: it was answered with a note ({}); nothing was closed".format(card_id, cut(clean(card["note"]), 200))})
         raise pa.Problem('card {} has a note, so nothing was closed: "{}". The note is not read. Ask the person to say "keep tNN" for each '
                          'worker to keep (pa-worker keep), then run pa-worker close --leftovers to ask again on a new card'.format(
-                             card_id, cut(clean(card["note"]), 200)))
+                             pa.card_name(directory, card_id), cut(clean(card["note"]), 200)))
     return card
 
 
-def card_refusal(card, address, task, entry, info):
-    """Why this worker is not closed on the card's answer: not on it, named in its note, or changed since."""
+def card_refusal(card, name, address, task, entry, info):
+    """Why this worker is not closed on the card's answer (the card named `name`, as the person reads it): not on
+    it, named in its note, or changed since."""
     listed = next((w for w in card.get("workers") or [] if w.get("address") == address and w.get("task") == task.get("id")
                    and w.get("name") == clean(entry.get("name"))), None)
     if not listed:
-        return "{} is not on card {}; nothing was closed".format(address, card["id"])
+        return "{} is not on card {}; nothing was closed".format(address, name)
     created = pa.parse_time(str(card.get("created") or ""))
     changed = (info or {}).get("status_ms")
     if info and not isinstance(changed, (int, float)):
-        return "activity since card {} opened is unknown (hc gives no status time); not closed".format(card["id"])
+        return "activity since card {} opened is unknown (hc gives no status time); not closed".format(name)
     if (listed.get("state") == "gone" and info) or (created and isinstance(changed, (int, float)) and changed / 1000.0 > created):
-        return "{} has been active since card {} opened; not closed".format(address, card["id"])
+        return "{} has been active since card {} opened; not closed".format(address, name)
     return None
 
 
@@ -7785,6 +7801,8 @@ def cmd_worker(args):
     if args.action in ("close", "keep") and "/" in given and not os.path.isdir(pa.space_dir(space)):
         raise pa.Problem("space {} lives on {}; run pa-worker there (its Project Agent does)".format(given, given.split("/")[0]))
     directory, agent, profile = load_context(space)
+    if getattr(args, "card", None):
+        args.card = pa.card_by_word(directory, args.card)
     if args.action == "close":
         if args.leftovers:
             return close_leftovers(directory, agent, profile, args.dry_run)
@@ -8515,7 +8533,7 @@ def main():
         parser.add_argument("--merged", help="reviewed: when it merged (UTC, 2026-12-10T08:00:00Z) or now")
         parser.add_argument("--open-cards", action="store_true", help="open a decision card for each candidate")
         parser.add_argument("--job", help="remove: the job whose worktree to remove (default: the task's main worktree)")
-        parser.add_argument("--card", help="remove: every worktree on this answered batch card d-wt-batch-<n> (t-168)")
+        parser.add_argument("--card", help="remove: every worktree on this answered batch card, c<n> (t-168)")
         parser.add_argument("--standing", action="store_true", help="remove: the clean worktrees, on the person's standing "
                                                                     "permission (the Project Agent's)")
         parser.add_argument("--space")

@@ -2775,7 +2775,7 @@ class Listener:
         line = "[Slack reaction] (at {}) the person {} :{}:{} {} {} ts {} (thread {}){} \u2014 a reaction, not words: " \
                "never a card's answer.".format(
                    shown_time(at, now), "added" if added else "removed", name, " " + char if char else "",
-                   "to" if added else "from", "card {}'s message".format(cid) if cid else "your message", ts,
+                   "to" if added else "from", "card {}'s message".format(card_name_in(rec["space"], cid)) if cid else "your message", ts,
                    rec["thread"], ': "{}"'.format(rec["text"]) if rec["text"] else "")
         ok, _said = pa_phone.send(row["terminal"], line)
         if not ok:
@@ -3203,7 +3203,7 @@ class Listener:
             return row, None, "No open card {} in {}.".format(cid, row["name"])
         cid = entry["id"]
         if entry["why"]:
-            return row, None, "Card {} is not answerable here: {}.".format(cid, entry["why"])
+            return row, None, "Card {} is not answerable here: {}.".format(pa.card_name(row["directory"], cid), entry["why"])
         return row, entry, None
 
     def options(self, card):
@@ -3240,7 +3240,7 @@ class Listener:
         again or saying to read it first."""
         shown = self.shown.get((row["space"], entry["id"]))
         if shown is None:
-            self.reply("Read it first: card {} {}.".format(row["name"], entry["id"]))
+            self.reply("Read it first: card {} {}.".format(row["name"], pa.card_name(row["directory"], entry["id"])))
             return None
         if shown[0] != entry["text"]:
             self.reply("The card changed; here it is again.")
@@ -3266,7 +3266,7 @@ class Listener:
         found = [l for l, _d in options if l.strip().lower() == label.strip().lower()]
         if len(found) != 1:
             return self.reply(("Two options of {} are named {}; answer it in the panel." if found else
-                               "No option {1} on {0}. Options: {2}.").format(entry["id"], label, ", ".join(l for l, _d in options)))
+                               "No option {1} on {0}. Options: {2}.").format(pa.card_name(row["directory"], entry["id"]), label, ", ".join(l for l, _d in options)))
         note = note.strip() if sep else None
         if note and len(note) > pa.OTHER_MAX:
             return self.reply(pa.OTHER_TOO_LONG)
@@ -3316,7 +3316,7 @@ class Listener:
                     return self.show_again(key, row["name"], "The push facts changed", "they are shown again")
                 seen = shown_seen
             code, out, said = self.push_tool(pa_phone.run_argv(cid, label, space, seen, note), pa_phone.RUN_TIMEOUT)
-            notice, _unknown = pa_phone.push_notice(cid, c, label, note, code, out, said)
+            notice, _unknown = pa_phone.push_notice(pa.card_name(row["directory"], cid), c, label, note, code, out, said)
             self.reply(notice)
             self.tell(row, notice)
         elif not self.write_answer(row, entry, label, note, entry["text"], quiet=click and not self.gone(key)):
@@ -3332,7 +3332,7 @@ class Listener:
         it, where the card can still be answered."""
         if self.gone(key):
             return self.reply("{}, and its message cannot be updated; answer it with card {} {} or in the panel.".format(
-                what, name, key.partition("/")[2]))
+                what, name, card_name_in(key.partition("/")[0], key.partition("/")[2])))
         self.reply("{}; {}.".format(what, again))
         self.sync(key, force=True)
 
@@ -3356,8 +3356,8 @@ class Listener:
         pa.journal_decision(row["directory"], saved.get("answered") or pa.now(), by_text(self.config), "slack",
                             c.get("task"), entry["id"], "{}: {}".format(what, saved.get("note")) if saved.get("note") else what)
         if not quiet:
-            self.reply("{} {}.".format(entry["id"], what))
-        self.tell(row, pa.panel_notice(entry["id"], saved))
+            self.reply("{} {}.".format(pa.card_name(row["directory"], entry["id"]), what))
+        self.tell(row, pa.panel_notice(pa.card_name(row["directory"], entry["id"]), saved))
         return True
 
     # -- card messages: posted once, then kept in step with the card file --
@@ -3439,7 +3439,7 @@ class Listener:
             if code in TRANSIENT:
                 return False
             ts, seen, facts, note = "", None, None, "Card {0} of {1} could not be posted ({2}); answer it with card " \
-                                                    "{1} {0} or in the panel.".format(cid, name, code)
+                                                    "{1} {0} or in the panel.".format(card_name_in(space, cid), name, code)
         with self.lock:
             self.state["cards"][key] = {"channel": channel, "ts": ts, "sha": sha(entry["text"]), "seen": seen,
                                         "gone": not ts, **({"facts": facts} if facts else {})}
@@ -3468,24 +3468,24 @@ class Listener:
         refuses the new post, the old message stays the card's."""
         name, _d, entry = self.open_entry(space, cid)
         if entry is None:
-            self.reply(self.closed_text(cid, read_card(space, cid)), channel)
+            self.reply(self.closed_text(card_name_in(space, cid), read_card(space, cid)), channel)
             return None
         if entry["card"] is None:
-            self.reply("Card {} of {} cannot be shown: {}.".format(cid, name, entry["why"]), channel)
+            self.reply("Card {} of {} cannot be shown: {}.".format(card_name_in(space, cid), name, entry["why"]), channel)
             return None
         dm, key = self.state.get("dm"), "{}/{}".format(space, cid)
         text, blocks, seen, facts = self.render_card(space, name, entry, channel == dm)
         ts = self.card_post(space, name, text, channel, blocks)
         if ts is None:
             self.reply("Card {} was not shown again ({}); its earlier message still answers it.".format(
-                cid, self.last_code), dm or channel)
+                card_name_in(space, cid), self.last_code), dm or channel)
             return None
         with self.lock:
             old = self.state["cards"].get(key)
             self.state["cards"][key] = {"channel": channel, "ts": ts, "sha": sha(entry["text"]), "seen": seen, "gone": False,
                                         **({"facts": facts} if facts else {})}
         if old and old["ts"] and not old["gone"] and (old["channel"], old["ts"]) != (channel, ts):
-            self.update(old["channel"], old["ts"], "Card {} · shown again in a newer message.".format(cid), [])
+            self.update(old["channel"], old["ts"], "Card {} · shown again in a newer message.".format(card_name_in(space, cid)), [])
         if channel == dm:
             self.shown[(space, cid)] = (entry["text"], seen)
         self.keep_thread(ts, channel, space, text)
@@ -3515,7 +3515,7 @@ class Listener:
             return False
         if code and dm and tracked["channel"] != dm and code != "message_not_found":
             return self.post_card(key, space, name, entry, dm, "Card {} of {}: its message in {} cannot be updated ({}); "
-                                  "it is posted here.".format(cid, name, tracked["channel"], code))
+                                  "it is posted here.".format(card_name_in(space, cid), name, tracked["channel"], code))
         with self.lock:
             if code:
                 tracked["gone"] = True
@@ -3526,7 +3526,7 @@ class Listener:
                     tracked["facts"] = facts
         if code:
             self.reply("Card {0} of {1}: its message cannot be updated ({2}); answer it with card {1} {0} or in the "
-                       "panel.".format(cid, name, code), dm)
+                       "panel.".format(card_name_in(space, cid), name, code), dm)
         return True
 
     def close_message(self, key):
@@ -3539,31 +3539,31 @@ class Listener:
             return False  # open, but its space left the registry: left as it is
         tracked = self.state["cards"][key]
         if not tracked["gone"]:
-            closed = self.closed_text(cid, card)
+            closed = self.closed_text(card_name_in(space, cid), card)
             reply = self.update(tracked["channel"], tracked["ts"], closed, [])
             code = None if reply.get("ok") else error_code(reply)
             if code in TRANSIENT:
                 return False
             if code and code != "message_not_found":
                 name = next((n for s, n, _d in self.spaces() if s == space), space)
-                self.reply("Card {} of {}: its message cannot be updated ({}): {}".format(cid, name, code, closed),
+                self.reply("Card {} of {}: its message cannot be updated ({}): {}".format(card_name_in(space, cid), name, code, closed),
                            self.state.get("dm"))
         with self.lock:
             self.state["cards"].pop(key, None)
         return True
 
-    def closed_text(self, cid, card):
+    def closed_text(self, name, card):
         now = self.now()
         if isinstance(card, dict) and card.get("status") == "answered":
             what = 'answered Other: "{}"'.format(cut(one_line(card.get("note") or ""), 300)) if pa.is_other(card) \
                 else "answered {}".format(one_line(card.get("answer") or ""))
-            return "Card {} · {} ({}, {})".format(cid, what, one_line(card.get("answeredBy") or "unknown"),
+            return "Card {} · {} ({}, {})".format(name, what, one_line(card.get("answeredBy") or "unknown"),
                                                   shown_time(pa.parse_stamp(card.get("answered")), now))
         if isinstance(card, dict) and card.get("status") == "withdrawn":
             note = one_line(card.get("note") or "")
-            return "Card {} · withdrawn ({}){}".format(cid, shown_time(pa.parse_stamp(card.get("withdrawnAt")), now),
+            return "Card {} · withdrawn ({}){}".format(name, shown_time(pa.parse_stamp(card.get("withdrawnAt")), now),
                                                        ": " + cut(note, 300) if note else "")
-        return "Card {} · no longer open.".format(cid)
+        return "Card {} · no longer open.".format(name)
 
     def render_card(self, space, name, entry, in_dm):
         """(notification text, blocks, the push check's seen or None, the check's lines it shows, cut for Home, or
@@ -3983,9 +3983,9 @@ class Listener:
         if kind == "msg":
             box = {"kind": "message", "space": space, "name": name, "issued": self.mono()}
             box.update(got[7] or {"to": "dm"})
-            return box, "Card {} · {}".format(box["card"], name) if box.get("card") else "To " + name
+            return box, "Card {} · {}".format(card_name_in(space, box["card"]), name) if box.get("card") else "To " + name
         return ({"kind": "other", "home": True, "key": "{}/{}".format(space, cid), "name": name, "sha12": sha12,
-                 "channel": None, "ts": None, "issued": self.mono()}, "Card {} · {}".format(cid, name))
+                 "channel": None, "ts": None, "issued": self.mono()}, "Card {} · {}".format(card_name_in(space, cid), name))
 
     def keep_box(self, token, box):
         now = self.mono()
@@ -4019,7 +4019,7 @@ class Listener:
         with self.lock:
             self.boxes = {t: b for t, b in self.boxes.items() if now - b["issued"] <= BOX_LIFE}
             self.boxes[token] = {"key": key, "channel": channel, "ts": ts, "sha12": sha12, "issued": now}
-        view = box_view("Card {} · {}".format(cid, name), token)
+        view = box_view("Card {} · {}".format(card_name_in(space, cid), name), token)
         reply = self.api("views.open", self.tokens["bot"], {"trigger_id": trigger, "view": view}, timeout=BOX_TIMEOUT) \
             if isinstance(trigger, str) and trigger else {"ok": False, "error": "invalid_trigger_id"}
         if not reply.get("ok"):
@@ -4073,7 +4073,7 @@ class Listener:
                     self.home_answer(box["name"], box["key"].partition("/")[2], box["sha12"], None, words)
             elif tracked and (tracked["channel"], tracked["ts"]) != (box["channel"], box["ts"]):
                 self.reply("Not answered: card {} was shown again; answer it on its newest message.".format(
-                    box["key"].partition("/")[2]))
+                    card_name_in(box["key"].partition("/")[0], box["key"].partition("/")[2])))
             elif why:
                 self.reply("Not answered: your words: {}; click Other again.".format(why))
             else:
@@ -4089,16 +4089,16 @@ class Listener:
             tracked = dict(self.state["cards"].get(key) or {})
         name, d, entry = self.open_entry(space, cid)
         if not tracked or entry is None or entry["card"] is None:
-            self.reply("Not answered: card {} is no longer open.".format(cid))
+            self.reply("Not answered: card {} is no longer open.".format(card_name_in(space, cid)))
             return self.sync(key)
         if entry["why"]:
-            return self.reply("Not answered: card {} cannot be answered here: {}.".format(cid, entry["why"]))
+            return self.reply("Not answered: card {} cannot be answered here: {}.".format(card_name_in(space, cid), entry["why"]))
         h = sha(entry["text"])
         if h[:12] != sha12 or h != tracked["sha"]:
-            return self.show_again(key, name, "Card {} changed".format(cid), "it is shown again")
+            return self.show_again(key, name, "Card {} changed".format(card_name_in(space, cid)), "it is shown again")
         options = self.options(entry["card"])
         if index is not None and index >= len(options):
-            return self.reply("Not answered: card {} has no option {}.".format(cid, index))
+            return self.reply("Not answered: card {} has no option {}.".format(card_name_in(space, cid), index))
         label = pa.OTHER if index is None else options[index][0]
         self.answer({"space": space, "name": name, "directory": d}, entry, label, words, tracked.get("seen"), click=True)
 
@@ -4136,9 +4136,9 @@ class Listener:
         when it is open and its file is the one the view was made from; Home published again."""
         _name, _d, entry = self.open_entry(row["space"], cid)
         if entry is None or entry["card"] is None:
-            return self.reply("Not done: card {} is no longer open.".format(cid))
+            return self.reply("Not done: card {} is no longer open.".format(card_name_in(row["space"], cid)))
         if sha(entry["text"])[:12] != sha12:
-            return self.reply("Not done: card {} changed; Home shows it as it is now.".format(cid))
+            return self.reply("Not done: card {} changed; Home shows it as it is now.".format(card_name_in(row["space"], cid)))
         self.repost(row["space"], cid, self.linked().get(row["space"]) or self.state["dm"])
         self.home_due(force=True)
 
@@ -4273,15 +4273,16 @@ class Listener:
         if row is None:
             return self.reply("Not answered: {}.".format(why))
         entry = next((e for e in pa_phone.open_cards(row["directory"]) if e["id"] == cid), None) if row["directory"] else None
+        shown = pa.card_name(row["directory"], cid)
         if entry is None or entry["card"] is None:
-            return self.reply("Not answered: card {} is no longer open.".format(cid))
+            return self.reply("Not answered: card {} is no longer open.".format(shown))
         if entry["why"]:
-            return self.reply("Not answered: card {} cannot be answered here: {}.".format(cid, entry["why"]))
+            return self.reply("Not answered: card {} cannot be answered here: {}.".format(shown, entry["why"]))
         if sha(entry["text"])[:12] != sha12:
-            return self.reply("Not answered: card {} changed; Home shows it as it is now.".format(cid))
+            return self.reply("Not answered: card {} changed; Home shows it as it is now.".format(shown))
         options = self.options(entry["card"])
         if index is not None and index >= len(options):
-            return self.reply("Not answered: card {} has no option {}.".format(cid, index))
+            return self.reply("Not answered: card {} has no option {}.".format(shown, index))
         label, seen = pa.OTHER if index is None else options[index][0], None
         if pa.is_push(entry["card"]) and pa_phone.runs_label(entry["card"], label):
             key = "{}/{}".format(row["space"], cid)
@@ -4692,6 +4693,11 @@ def space_name(space, rows):
     return next((r["name"] for r in rows if r["space"] == space), space)
 
 
+def card_name_in(space, cid):
+    """Card `cid` of a space here as the person reads it (pa.card_name)."""
+    return pa.card_name(pa_phone.space_folder(space), cid)
+
+
 def card_path(space, cid):
     """decisions/<cid>.json of the space, or None when the space has no folder here or cid is not a card id."""
     d = pa_phone.space_folder(space)
@@ -4807,6 +4813,11 @@ def say(space, text, copy=False, card=None, thread=None, task=None, status=False
     if card is not None:
         if copy:
             raise Refused("--copy is for a text, not with --card")
+        folder = pa_phone.space_folder(space)
+        try:
+            card = pa.card_by_word(folder, card) if folder and isinstance(card, str) else card
+        except pa.Problem as e:
+            raise Refused(str(e))
         p = card_path(space, card)
         if p is None or os.path.islink(p) or not os.path.isfile(p):
             raise Refused("--card must name a card file of space {}".format(space))

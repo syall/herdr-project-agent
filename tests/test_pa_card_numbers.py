@@ -49,6 +49,8 @@ def created(n):
 
 
 class CardsBase(ArchiveBase):
+    reads_names = False  # these tests check the names themselves
+
     def setUp(self):
         super().setUp()
         self.cwd = os.getcwd()
@@ -243,16 +245,23 @@ class Doctor(CardsBase):
         self.hand("d-347", 2)
         code, out, err = self.run_pa("pa-doctor", "--space", "sp1", "--card", "d-347")
         self.assertEqual(code, 0, err)
-        self.assertTrue(out.startswith("d-347 (c2): reads plainly"), out)
-        code, out, _ = self.run_pa("pa-doctor", "--space", "sp1", "--card", "d-347")
-        self.assertTrue(out.startswith("d-347 (c2):"), "the same number again")
+        self.assertTrue(out.startswith("c2: reads plainly"), out)
+        self.assertNotIn("d-347", out)
+        code, out, _ = self.run_pa("pa-doctor", "--space", "sp1", "--card", "c2")
+        self.assertTrue(out.startswith("c2:"), "the same number again, by its number")
 
     def test_r2_doctor_card_hint_for_an_id_of_the_number_form(self):
-        self.hand("c12", 1)
-        code, out, err = self.run_pa("pa-doctor", "--space", "sp1", "--card", "c12")
+        self.hand("d-x", 1)
+        w.write(self.cards_path, json.dumps({"version": 1, "last": 12, "numbers": {"d-x": 12}, "order": []}))
+        self.hand("c12", 2)  # its own number is held by d-x: it gets the next one
+        code, out, err = self.run_pa("pa-doctor", "--space", "sp1", "--card", "d-x")
+        self.assertTrue(out.startswith("c12:"), out)
+        self.assertNotIn("reads as a card number", out)
+        self.assertEqual(pa.card_name(self.dir, "c12"), "c13")
+        code, out, err = self.run_pa("pa-doctor", "--space", "sp1", "--card", "c13")
         self.assertEqual(code, 0, err)
-        self.assertIn("c12 (c1):", out)
-        self.assertIn("reads as a card number", out)
+        self.assertIn("c13:", out)
+        self.assertIn("reads as a card number (c12), but its number is c13", out)
 
     def test_r2_doctor_card_with_a_broken_cards_json_still_reads_the_card(self):
         self.hand("d-1", 1)
@@ -344,7 +353,8 @@ class Decide(CardsBase):
         code, out, err = self.run_pa("pa-decide", "c2", "--withdraw", "--why", "x", "--space", "sp1")
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(raw(self.dec("d-347")))["status"], "withdrawn")
-        self.assertIn("d-347", out)
+        self.assertIn("c2 withdrawn", out)
+        self.assertNotIn("d-347", out)
         code, out, err = self.run_pa("pa-decide", "1", "--withdraw", "--why", "x", "--space", "sp1")
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(raw(self.dec("d-1")))["status"], "withdrawn")

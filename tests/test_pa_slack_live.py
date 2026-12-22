@@ -36,6 +36,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 TOOLS = os.path.join(REPO, "runtime", "tools")
 TMP = os.path.realpath(tempfile.mkdtemp(prefix="t217-slack-"))
+sys.path.insert(0, HERE)
+import card_find  # noqa: E402
+sys.path.remove(HERE)
 
 _HOMES = {"HERDR_PA_HOME": os.path.join(TMP, "pa"), "CLAUDE_CONFIG_DIR": os.path.join(TMP, "claude"),
           "HERDR_APP_HOME": os.path.join(TMP, "app")}
@@ -86,7 +89,12 @@ def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)
 
 
-class Base(unittest.TestCase):
+class Base(card_find.Reads, unittest.TestCase):
+    @property
+    def dir(self):
+        """The space the assertions read card names in (card_find.Reads): self.d once a test made it."""
+        return getattr(self, "d", None) or space_dir()
+
     def setUp(self):
         if sl is None:
             self.fail("runtime/tools/pa_slack_live.py does not exist yet")
@@ -1042,7 +1050,7 @@ class Cards(Live):
         line = self.journal()[-1]
         self.assertEqual((line["by"], line["trigger"], line["task"], line["decision"], line["why"]),
                          ("person, in Slack (herdr-me)", "slack", "t-1", "d-1", "answered Beta: my  note"))
-        self.assertEqual(self.hc.sends()[-1], ["send", "t9", "--", "decision d-1 answered"])
+        self.assertEqual(self.hc.sends()[-1], ["send", "t9", "--", "card d-1 answered: Beta"])
 
     def test_rule_declined_in_slack(self):
         rules = {"version": 1, "rules": [{"id": "r-2", "status": "proposed"}]}
@@ -1057,7 +1065,7 @@ class Cards(Live):
         self.assertEqual(self.send("other Proj d-1 neither, ask me later"), ["d-1 answered Other."])
         c = card_json()
         self.assertEqual((c["answer"], c["other"], c["note"]), ("Other", True, "neither, ask me later"))
-        self.assertEqual(self.hc.sends()[-1][3], 'decision d-1 answered Other, in the person\'s own words: "neither, ask me later"')
+        self.assertEqual(self.hc.sends()[-1][3], 'card d-1 answered Other, in the person\'s own words: "neither, ask me later"')
         self.send("card Proj d-r")
         self.send("answer Proj d-r Approve")
         rules = pa.read_json_safe(os.path.join(self.d, "rules.json"))
@@ -1206,8 +1214,8 @@ class Cards(Live):
         run = [c for c in self.push.calls if c[0] == "run"]
         self.assertEqual(run, [["run", "d-p", "--answer", "Push", "--space", SPACE, "--seen", "S1", "--json"]])
         self.assertEqual(self.push.calls[-2][0], "check")  # checked again just before the run
-        self.assertIn("decision d-p answered Push", got[0])
-        self.assertIn("decision d-p answered Push", self.hc.sends()[-1][3])
+        self.assertIn("card d-p answered Push; result: pushed", got[0])
+        self.assertIn("card d-p answered Push; result: pushed", self.hc.sends()[-1][3])
 
     def test_h21_push_seen_changed_is_shown_again(self):
         make_space(cards=[card("d-p", kind="push", push={"commit": "abc"})])
@@ -1216,7 +1224,7 @@ class Cards(Live):
         got = self.send("answer Proj d-p Push")
         self.assertEqual(got[0], "The push facts changed; they are shown again.")
         self.assertFalse(any(c[0] == "run" for c in self.push.calls))
-        self.assertEqual(self.send("answer Proj d-p Push")[0][:24], "decision d-p answered Pu")  # S2 was shown
+        self.assertEqual(self.send("answer Proj d-p Push")[0], self.said("card d-p answered Push; result: pushed"))  # S2 was shown
         self.assertEqual([c for c in self.push.calls if c[0] == "run"][-1][-3:], ["--seen", "S2", "--json"])
 
     def test_h17_push_check_fails(self):
@@ -1977,12 +1985,12 @@ class CardPosts(Inbox):
         ups = {u["text"].split(" ")[1 if u["text"].startswith("Card ") else 0]: u for u in self.api.updates()}
         self.assertIn("Which one, really?", ups["c1"]["blocks"][0]["text"]["text"])
         self.assertEqual(len(ups["c1"]["blocks"][1]["elements"]), 4)
-        self.assertEqual(ups["d-2"]["text"],
+        self.assertEqual(ups[self.said("d-2")]["text"],
                          'Card d-2 · answered Other: "ask &lt;!channel&gt; later" (person, in the panel, 09:41Z)')
-        self.assertEqual(ups["d-3"]["text"], "Card d-3 · withdrawn (09:42Z): not needed")
-        self.assertEqual(ups["d-4"]["text"], "Card d-4 · no longer open.")
+        self.assertEqual(ups[self.said("d-3")]["text"], "Card d-3 · withdrawn (09:42Z): not needed")
+        self.assertEqual(ups[self.said("d-4")]["text"], "Card d-4 · no longer open.")
         for k in ("d-2", "d-3", "d-4"):
-            self.assertEqual(ups[k]["blocks"], [])
+            self.assertEqual(ups[self.said(k)]["blocks"], [])
         self.assertEqual(sorted(sl.read_state()["cards"]), [SPACE + "/d-1"])
         self.assertEqual(sl.read_state()["cards"][SPACE + "/d-1"]["sha"], sha(card_text()))
 
@@ -2243,10 +2251,10 @@ class Clicks(ClickBase):
         got = self.click("d-1", "opt-1")
         c = card_json()
         self.assertEqual((c["status"], c["answer"], c["answeredBy"]), ("answered", "Beta", "person, in Slack (herdr-me)"))
-        self.assertEqual(self.hc.sends()[-1], ["send", "t9", "--", "decision d-1 answered"])
+        self.assertEqual(self.hc.sends()[-1], ["send", "t9", "--", "card d-1 answered: Beta"])
         u = self.api.updates()[-1]
         self.assertEqual((u["channel"], u["blocks"]), (CH, []))
-        self.assertTrue(u["text"].startswith("Card d-1 · answered Beta (person, in Slack (herdr-me), "))
+        self.assertTrue(u["text"].startswith(self.said("Card d-1 · answered Beta (person, in Slack (herdr-me), ")))
         self.assertNotIn(SPACE + "/d-1", sl.read_state()["cards"])
         self.assertEqual(got, [])  # success: the message says it
         with open(os.path.join(self.d, "journal.jsonl")) as f:
@@ -2358,7 +2366,7 @@ class Clicks(ClickBase):
         self.deliver(env)
         self.deliver(env)  # Slack's retry of the same envelope: acted on once
         self.assertEqual(card_json()["answer"], "Alpha")
-        self.assertEqual(len([s for s in self.hc.sends() if s[3] == "decision d-1 answered"]), 1)
+        self.assertEqual(len([s for s in self.hc.sends() if s[3] == self.said("card d-1 answered: Alpha")]), 1)
         self.deliver(second)
         self.assertEqual(card_json()["answer"], "Alpha")
 
@@ -2394,7 +2402,7 @@ class PushClicks(ClickBase):
         runs = [c for c in self.push.calls if c[0] == "run"]
         self.assertEqual(runs, [["run", "d-p", "--answer", "Push", "--space", SPACE, "--seen", "S1", "--json"]])
         self.assertEqual(self.push.calls[-2][0], "check")
-        self.assertIn("decision d-p answered Push", self.hc.sends()[-1][3])
+        self.assertIn("card d-p answered Push; result: pushed", self.hc.sends()[-1][3])
 
     def test_h17_push_facts_changed(self):
         self.push.seen = "S2"
@@ -2458,7 +2466,7 @@ class OtherBox(ClickBase):
         self.assertEqual(self.submit(view["private_metadata"], "  neither, ask me later  "), [])
         c = card_json()
         self.assertEqual((c["answer"], c["other"], c["note"]), ("Other", True, "neither, ask me later"))
-        self.assertTrue(self.api.updates()[-1]["text"].startswith('Card d-1 · answered Other: "neither, ask me later"'))
+        self.assertTrue(self.api.updates()[-1]["text"].startswith(self.said('Card d-1 · answered Other: "neither, ask me later"')))
 
     def test_h19_bad_submissions(self):
         token = self.open_box()["view"]["private_metadata"]
@@ -2571,7 +2579,7 @@ class ClickRefusals(ClickBase):
         got = self.click("d-1", "opt-1")
         self.assertEqual(card_json()["answer"], "Beta")
         self.assertEqual(got, ["{} was not told (not in the registry); it reads the card on its next pass.".format(SPACE)])
-        self.assertTrue(self.api.updates()[-1]["text"].startswith("Card d-1 · answered Beta (person, in Slack"))
+        self.assertTrue(self.api.updates()[-1]["text"].startswith(self.said("Card d-1 · answered Beta (person, in Slack")))
         self.assertNotIn(SPACE + "/d-1", sl.read_state()["cards"])
 
     def test_gone_message_click_on_a_changed_card(self):
@@ -2772,7 +2780,7 @@ class Again(ClickBase):
 
     def superseded(self, calls=None):
         return [b for m, _t, b in (self.api.calls if calls is None else calls) if m == "chat.update"
-                and b["text"] == "Card d-1 · shown again in a newer message."]
+                and b["text"] == self.said("Card d-1 · shown again in a newer message.")]
 
     def test_v1_channel_request_moves_the_buttons(self):
         old = dict(self.entry())
@@ -2788,7 +2796,7 @@ class Again(ClickBase):
         self.assertEqual(posts[0]["channel"], CH)
         self.assertEqual([e["action_id"] for e in posts[0]["blocks"][1]["elements"]], ["opt-0", "opt-1", "other"])
         self.assertEqual([b for m, _t, b in calls if m == "chat.update"],
-                         [{"channel": CH, "ts": old["ts"], "text": "Card d-1 · shown again in a newer message.", "blocks": []}])
+                         [{"channel": CH, "ts": old["ts"], "text": self.said("Card d-1 · shown again in a newer message."), "blocks": []}])
         new = sl.read_state()["cards"][self.key]
         self.assertNotEqual(new["ts"], old["ts"])
         self.assertEqual((new["channel"], new["sha"], new["gone"]), (CH, old["sha"], False))
@@ -2843,7 +2851,7 @@ class Again(ClickBase):
         got = self.click("d-1", "opt-0", ts=old["ts"])
         self.assertEqual(got, [])
         self.assertEqual(self.api.calls[before:], [])
-        self.assertEqual(card_text(), text)
+        self.assertSame(card_text(), text)
         self.assertEqual(self.hc.sends(), [])
         self.assertFalse(any(c[0] == "run" for c in self.push.calls))
 
@@ -3889,7 +3897,7 @@ class Docs(unittest.TestCase):
                      "<#C…>"):
             self.assertIn(text, section)
         with open(os.path.join(REPO, "runtime", "core", "reference", "phone.md"), encoding="utf-8") as f:
-            self.assertIn("pa-slack-say --space <id> --card <card-id>", " ".join(f.read().split()))
+            self.assertIn("pa-slack-say --space <id> --card c<n>", " ".join(f.read().split()))
 
     def test_core_says_what_to_mirror(self):
         for parts in (("runtime", "core", "reference", "phone.md"), ("runtime", "core", "orchestrator.md")):

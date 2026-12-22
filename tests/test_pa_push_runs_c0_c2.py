@@ -33,7 +33,7 @@ class RunChecks(Runs):
             self.assertRefused(self.run_push(tree=tree), "C0", "codex", attempts=0)
 
     def test_r_c0_ps_fails_closed(self):
-        code, r = pa_push.run_push(SPACE, CARD, "Push", None, self.seen, PERSON_ENV, None, None)
+        code, r = pa_push.run_push(SPACE, self.cid(CARD), "Push", None, self.seen, PERSON_ENV, None, None)
         self.assertEqual((code, r["refusal"]["check"]), (1, "C0"))
         self.assertIn("ps failed", r["refusal"]["message"])
         self.assertIsNone(pa_push.ancestors(table={}))
@@ -113,6 +113,47 @@ class RunChecks(Runs):
             t = time.monotonic()
             self.assertRefused(self.run_push(), "C2", "another push for this space is running", attempts=0)
             self.assertGreaterEqual(time.monotonic() - t, 4)
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+class HostileCardWords(Runs):
+    """pa-push-main check and run refuse a card word that is not a card's number or id: nothing is written or pushed."""
+
+    def words(self):
+        return ("-c1", "c0", "c01", "c1000000000", "../c1", "c1.json", "", " c1", "c1 ", "decisions/c1",
+                self.card_path(), "c-1", "c99")
+
+    def test_r3_check_refuses_hostile_card_words(self):
+        os.remove(os.path.join(self.dir, ".push.lock"))  # made by plan; check takes no lock
+        before = snapshot(pa.ROOT)
+        for word in self.words():
+            with self.subTest(word=word):
+                code, _o, _e = self.cli("pa-push-main", "check", word, "--space", SPACE, "--json")
+                self.assertNotEqual(code, 0, word)
+        self.assertEqual(snapshot(pa.ROOT), before)
+
+    def test_r3_run_refuses_hostile_card_words(self):
+        card, cards = read_bytes(self.card_path()), read_bytes(os.path.join(self.dir, "cards.json"))
+        for word in self.words():
+            with self.subTest(word=word):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code, _result = pa_push.run_push(SPACE, word, "Push", None, self.seen, PERSON_ENV, PANEL_TREE, None)
+                self.assertEqual(code, 1, word)
+        self.assertEqual((read_bytes(self.card_path()), read_bytes(os.path.join(self.dir, "cards.json"))), (card, cards))
+        self.assertEqual((self.origin_head(), self.head(self.main)), (self.origin_before, self.main_before))
+
+    def test_r6_a_card_with_a_push_field_but_no_push_kind_is_no_push_card(self):
+        path = os.path.realpath(self.main)
+        found = [i for i, _c in pa_push.open_push_cards(self.dir, path)]
+        dump({"id": "c900", "status": "open", "question": "Q?", "options": [], "push": {"path": self.main}},
+             os.path.join(self.dir, "decisions", "c900.json"))
+        self.assertEqual([i for i, _c in pa_push.open_push_cards(self.dir, path)], found)
+
 
 if __name__ == "__main__":
     unittest.main()

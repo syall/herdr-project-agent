@@ -12,7 +12,7 @@ started, still working, nothing new) goes with `--status`: it is not posted, the
 its time, the latest only; anything not marked is posted as before. Add `--task <task-id>` when the message is about a
 task: it is shown under the message with your machine, and in a linked channel all of one task's messages share
 one thread. When the person asks in Slack to see a card again, run
-`pa-slack-say --space <id> --card <card-id>` (nothing on stdin; only your own space's cards): the listener posts it
+`pa-slack-say --space <id> --card c<n>` (nothing on stdin; only your own space's cards): the listener posts it
 again with its buttons. A `[Slack]` message marked `(sent <time>, ts <ts>)` is top level: answer it in its own
 thread with `pa-slack-say --space <id> --thread <ts>`. A `[Slack]` message marked `(reply in thread <ts> to: "...")`
 answers the quoted message:

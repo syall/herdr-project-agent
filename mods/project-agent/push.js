@@ -181,7 +181,7 @@ export class PushCards {
   // does not say ok, done, with a result): the result is unknown, and the card stays shown (kept) with
   // that line and the follow-up check's verdict until the person leaves it, as after a push.
   // After a refusal or an unknown result the card is checked again. Returns whether it started.
-  run(space, entry, label, note, cx, told) {
+  run(space, entry, label, note, cx, told, name = entry.id) {
     const st = this.of(space.id, entry.id);
     if (shownOnly(entry)) return false;
     // Not now (or Other, t-046) while a check runs: not run, and said (t-028); not queued: a run starts only from a Submit click.
@@ -222,22 +222,22 @@ export class PushCards {
         st.check = null;
         st.kept = true; // the tool may have saved the card answered before it failed: keep it shown with the check's verdict
         this.share(space.id, entry.id, label, false, true, st.note); // every window stays locked until a check of its own reads it open
-        notice = `decision ${entry.id} answered ${label}; result unknown (${st.unknown}); the panel checks the card again`;
+        notice = `card ${name} answered ${label}; result unknown (${st.unknown}); the panel checks the card again`;
       } else {
         if (r.code === 0) {
           st.result = { ...(out ?? {}), label: answer }; st.kept = runsLabel(card, answer);
           this.share(space.id, entry.id, answer, false, false, answer === OTHER ? st.note : null);
           let what = String(out?.message || resultLine(out?.result) || "pushed");
-          if (what.startsWith(`${entry.id}: `)) what = what.slice(entry.id.length + 2); // the tool's message starts with the card id
-          notice = answer !== label ? `decision ${entry.id} was already answered ${answer}; ${what}`
-            : queue && runsLabel(card, label) ? `decision ${String(out?.message || `${entry.id} answered ${label}`)}`
-            : label === PUSH ? `decision ${entry.id} answered Push; result: ${what}`
-            : label === OTHER ? `decision ${entry.id} answered Other (nothing was pushed), in the person's own words: "${oneLine(note)}"` : `decision ${entry.id} answered Not now`;
+          if (what.startsWith(`${name}: `)) what = what.slice(name.length + 2); // the tool's message starts with the card's name
+          notice = answer !== label ? `card ${name} was already answered ${answer}; ${what}`
+            : queue && runsLabel(card, label) ? `card ${String(out?.message || `${name} answered ${label}`)}`
+            : label === PUSH ? `card ${name} answered Push; result: ${what}`
+            : label === OTHER ? `card ${name} answered Other (nothing was pushed), in the person's own words: "${oneLine(note)}"` : `card ${name} answered Not now`;
         } else {
           st.error = text(out?.refusal?.message || out?.message) || said(r) || `pa-push-main run exited with ${r.code}`;
           st.check = null;
           this.share(space.id, entry.id, null); // refused: the card stays open
-          notice = `decision ${entry.id} answered ${label}; refused: ${st.error} (the card stays open)`;
+          notice = `card ${name} answered ${label}; refused: ${st.error} (the card stays open)`;
         }
       }
       told(notice, cx);

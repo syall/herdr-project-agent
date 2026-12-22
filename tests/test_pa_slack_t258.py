@@ -391,7 +391,7 @@ class R6CardLinks(Base):
         self.entry("d-1")["gone"] = True
         els = self.card_els("d-1")
         self.assertEqual(els[-1]["action_id"], "home-card-post")
-        self.assertEqual((els[-1]["text"]["text"], els[-1]["value"]), ("Post card", self.value("d-1")))
+        self.assertSame((els[-1]["text"]["text"], els[-1]["value"]), ("Post card", self.value("d-1")))
         before = len(self.api.bodies())
         self.press("home-card-post", self.value("d-1"))
         posted = self.api.bodies()[before:]
@@ -447,9 +447,9 @@ class R7Push(Base):
         self.assertIn("Ready to push.", blocks[k]["text"]["text"])
         els = blocks[k + 1]["elements"]
         self.assertEqual([e["action_id"] for e in els][:3], ["home-opt-0", "home-opt-1", "home-other"])
-        self.assertEqual(els[0]["value"], self.push_value())
+        self.assertSame(els[0]["value"], self.push_value())
         other = next(e for e in actions(blocks) if e["action_id"] == "home-opt-0" and ":d-1:" in e.get("value", ""))
-        self.assertEqual(other["value"], self.value("d-1"))  # other cards keep four fields
+        self.assertSame(other["value"], self.value("d-1"))  # other cards keep four fields
 
     def test_r7_push_with_the_shown_seen_runs_once(self):
         self.press("home-opt-0", self.push_value())
@@ -532,7 +532,7 @@ class R7Push(Base):
             unit.append(b["text"]["text"])
         self.assertIn("Push is not possible now: " + why, H.joined(unit))
         self.assertTrue(all("\u2026" not in x and len(x) <= sl.SECTION_MAX for x in unit), unit)
-        self.assertEqual(blocks[k + len(unit)]["elements"][0]["value"], self.push_value())  # still bound to what it shows
+        self.assertSame(blocks[k + len(unit)]["elements"][0]["value"], self.push_value())  # still bound to what it shows
 
     def test_r7_escaped_facts_too_long_drop_the_options_not_the_limit(self):
         facts = ["<&>" * 50] * 8

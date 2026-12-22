@@ -221,8 +221,35 @@ cases["R8-later"] = async () => { // an alive target appears: each queued notice
   g.__shared["project-agent.tabs"] = alive("t4w");
   v.resend(cx); await flush();
   v.resend(cx); await flush();
-  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "decision d-x answered"], ["send", "t4w", "decision d-y answered"]]), `sent once each, in order, to the record's terminal (got ${JSON.stringify(sends())})`);
+  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "card d-x answered: A"], ["send", "t4w", "card d-y answered: A"]]), `sent once each, in order, to the record's terminal (got ${JSON.stringify(sends())})`);
   check(!/Answer saved|hasn't been told/.test(look(v).text), "no message left");
+};
+
+cases["T268-notice-names-the-number"] = async () => { // the answer notice names a card by its c-number, first
+  world({ records: alive("t4w") });
+  for (const id of ["d-x", "c12"]) card(id);
+  g.__ls[`:${DIR}/decisions`] = ["c12.json", "d-x.json"];
+  g.__files[`:${DIR}/cards.json`] = JSON.stringify({ version: 1, last: 12, numbers: { "d-x": 7, "c12": 12 }, order: [] });
+  const v = await mount();
+  await answerCard(v, "d-x");
+  await answerCard(v, "c12");
+  const said = sends().map((x) => x[2]);
+  check(JSON.stringify(said) === JSON.stringify(["card c7 answered: A", "card c12 answered: A"]), `card c<n> answered: <label> (got ${JSON.stringify(said)})`);
+  check(!said.some((m) => m.includes("d-x")), "the file id is never in the notice");
+};
+
+cases["T268-notice-number-of-the-answered-space"] = async () => { // the number is read before the save, from the answered space
+  world({ records: alive("t4w") });
+  card("d-x");
+  g.__ls[`:${DIR}/decisions`] = ["d-x.json"];
+  g.__files[`:${DIR}/cards.json`] = JSON.stringify({ version: 1, last: 7, numbers: { "d-x": 7 }, order: [] });
+  const v = await mount();
+  await click(v, "opt-d-x-0");
+  look(v).clicks["submit-d-x"]({}, cx);
+  v.data = { ...v.data, cardIndex: { ...v.data.cardIndex, numbers: new Map([["d-x", 99]]) } }; // another space shown while the save runs
+  await flush();
+  const said = sends().map((x) => x[2]);
+  check(JSON.stringify(said) === JSON.stringify(["card c7 answered: A"]), `the answered space's number (got ${JSON.stringify(said)})`);
 };
 
 cases["P255-card-numbers-and-order"] = async () => { // the Decisions list: the agent's order, c<n> in place of the id
@@ -243,7 +270,7 @@ cases["P255-card-numbers-and-order"] = async () => { // the Decisions list: the 
 cases["R8-stale"] = async () => { // agent.json names a dead t30; the alive record names t4w: only t4w
   const v = await cardsWorld({ agentTerminal: "t30", records: alive("t4w") });
   await answerCard(v, "d-x");
-  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "decision d-x answered"]]), `sent to t4w only (got ${JSON.stringify(g.__hcs)})`);
+  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "card d-x answered: A"]]), `sent to t4w only (got ${JSON.stringify(g.__hcs)})`);
 };
 
 cases["R8-rule"] = async () => { // a rule decided in the Rules view behaves the same
@@ -269,7 +296,7 @@ cases["P-stale-keeper"] = async () => { // M2: an alive record from a keeper tha
   check(sends().length === 0, `no notice sent on a stale alive mark (got ${JSON.stringify(g.__hcs)})`);
   g.__shared["project-agent.keeper"] = { id: "K", at: T0 + 1000 };
   v.resend(cx); await flush();
-  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "decision d-x answered"]]), `sent once the lease holder's keeper has judged (got ${JSON.stringify(sends())})`);
+  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "card d-x answered: A"]]), `sent once the lease holder's keeper has judged (got ${JSON.stringify(sends())})`);
 };
 
 cases["P-offline"] = async () => { // M6: the space's machine is offline: "Machine offline", no Open
@@ -325,10 +352,10 @@ cases["R8-retry"] = async () => { // N2: a live target whose hc send fails: kept
   await answerCard(v, "d-x");
   await answerCard(v, "d-y");
   check(/hasn't been told yet \(refused\)\. Trying again every 10 s\./.test(look(v).text), `retry message (got ${look(v).text.slice(0, 400)})`);
-  check(sends().length >= 1 && !sends().some((x) => x[2] === "decision d-y answered"), `the second notice waits behind the first (got ${JSON.stringify(sends())})`);
+  check(sends().length >= 1 && !sends().some((x) => x[2] === "card d-y answered: A"), `the second notice waits behind the first (got ${JSON.stringify(sends())})`);
   g.__hcFail = []; g.__hcs = [];
   v.resend(cx); await flush();
-  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "decision d-x answered"], ["send", "t4w", "decision d-y answered"]]), `both sent, in order (got ${JSON.stringify(sends())})`);
+  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "card d-x answered: A"], ["send", "t4w", "card d-y answered: A"]]), `both sent, in order (got ${JSON.stringify(sends())})`);
 };
 
 // ---- t-003 verifier round (VERIFY.md F2, F3, §4 surviving mutations) ----
@@ -434,7 +461,7 @@ cases["P-e2e-notice"] = async () => { // N4d: no hand-written lease or mark: thi
   check(g.__shared["project-agent.keeper"]?.id === v.me, `this copy's keeper wrote its mark (got ${JSON.stringify(g.__shared["project-agent.keeper"])})`);
   check(Object.values(g.__shared["project-agent.tabs"]).some((r) => r.terminal === "t4w" && r.alive === true), `record alive (got ${JSON.stringify(g.__shared["project-agent.tabs"])})`);
   await answerCard(v, "d-x");
-  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "decision d-x answered"]]), `notice delivered (got ${JSON.stringify(g.__hcs)})`);
+  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "card d-x answered: A"]]), `notice delivered (got ${JSON.stringify(g.__hcs)})`);
 };
 
 cases["P-dead-lease"] = async () => { // N4b: the mark matches a lease whose holder went silent over 50 s ago: not trusted
@@ -2123,7 +2150,7 @@ cases["P-push-run-crash"] = async () => { // a run that exits non-zero with no J
     check(pushExecs("check").length === checks + 1, `exit ${code}: one check after it (got ${pushExecs("check").length - checks})`);
     check(pushExecs("run").length === 1, `exit ${code}: one run`);
     const said = sends().map((x) => x[2]);
-    check(said.length === 1 && said[0].startsWith(`decision ${PID} answered Push; result unknown (`) && !said[0].includes("refused"), `exit ${code}: the orchestrator is told the result is unknown (got ${JSON.stringify(said)})`);
+    check(said.length === 1 && said[0].startsWith(`card ${PID} answered Push; result unknown (`) && !said[0].includes("refused"), `exit ${code}: the orchestrator is told the result is unknown (got ${JSON.stringify(said)})`);
   }
 };
 
@@ -2152,7 +2179,7 @@ cases["P-push-run-crash-after-save"] = async () => { // REVIEW-7b-C-recheck M1: 
   check(pushExecs("check").length === checks + 1 && pushExecs("run").length === 1, `one check after it, one run (got ${pushExecs("check").length - checks} checks)`);
   check(Boolean(clicks[`push-done-${PID}`]) && !clicks[`opt-${PID}-0`] && !clicks[`submit-${PID}`], "Done drawn; no option, no Submit");
   const said = sends().map((x) => x[2]);
-  check(said.length === 1 && said[0].startsWith(`decision ${PID} answered Push; result unknown (`), `the orchestrator is told the result is unknown (got ${JSON.stringify(said)})`);
+  check(said.length === 1 && said[0].startsWith(`card ${PID} answered Push; result unknown (`), `the orchestrator is told the result is unknown (got ${JSON.stringify(said)})`);
   for (let i = 0; i < 3; i++) { advance(10000); await fire(10000); }
   text = look(v).text;
   check(text.includes(C4_DONE) && /The result is unknown/.test(text), "still shown after more reloads");
@@ -2188,7 +2215,7 @@ cases["P-push-run-exit0-unknown"] = async () => { // REVIEW-7b-C-recheck RL-1: e
     check(/The result is unknown \([\s\S]*\); checking the card again\./.test(text) && !text.includes("Pushed ") && !text.includes("Not pushed"), `${name}: result unknown, never Pushed (got ${text.slice(0, 1500)})`);
     check(pushExecs("check").length === checks + 1 && pushExecs("run").length === 1, `${name}: one check after it, one run (got ${pushExecs("check").length - checks})`);
     const said = sends().map((x) => x[2]);
-    check(said.length === 1 && said[0].startsWith(`decision ${PID} answered Push; result unknown (`) && !said[0].includes("result: pushed"), `${name}: told result unknown (got ${JSON.stringify(said)})`);
+    check(said.length === 1 && said[0].startsWith(`card ${PID} answered Push; result unknown (`) && !said[0].includes("result: pushed"), `${name}: told result unknown (got ${JSON.stringify(said)})`);
   }
 };
 
@@ -2326,9 +2353,9 @@ cases["P-push-lastknown"] = async () => { // D7: a card shown from its last know
 cases["P-push-notice"] = async () => { // §8.2: the orchestrator is told the result through the notice queue
   const msg = "the push allowlist changed since this card was made; ask for a new card";
   const outcomes = [
-    [json(0, runPushed), `decision ${PID} answered Push; result: pushed ${PURL} main aa22000..cc11000 (2 commits)`, 0],
-    [json(1, { ok: false, done: false, answer: "Push", refusal: { check: "C6i", message: msg }, result: null, message: msg }), `decision ${PID} answered Push; refused: ${msg} (the card stays open)`, 0],
-    [json(0, { ok: true, done: false, answer: "Not now", refusal: null, result: null, message: "answered Not now" }), `decision ${PID} answered Not now`, 1],
+    [json(0, runPushed), `card ${PID} answered Push; result: pushed ${PURL} main aa22000..cc11000 (2 commits)`, 0],
+    [json(1, { ok: false, done: false, answer: "Push", refusal: { check: "C6i", message: msg }, result: null, message: msg }), `card ${PID} answered Push; refused: ${msg} (the card stays open)`, 0],
+    [json(0, { ok: true, done: false, answer: "Not now", refusal: null, result: null, message: "answered Not now" }), `card ${PID} answered Not now`, 1],
   ];
   for (const [reply, want, opt] of outcomes) {
     const { v } = await pushWorld({ opts: { records: alive() }, tool: { run: () => reply } });
@@ -2342,8 +2369,8 @@ cases["P-push-tool-replies"] = async () => { // the tool's own success shapes (J
   const already = { ok: true, done: true, answer: "Push", refusal: null, message: `${PID}: already on the remote: ${PURL} main is at cc11000.`,
     result: { at: "2026-11-16T10:01:00Z", from: PR, to: PC, url: PURL, branch: "main", merged: false, how: "already", output: "" } };
   const pushed = { ...runPushed, message: `${PID}: pushed ${PURL} main aa22000..cc11000 (2 commits); local main fast-forwarded.`, result: { ...runPushed.result, how: "pushed", output: "line one\nline two" } };
-  const outcomes = [[already, "Already on the remote: file:///tmp/pa-scratch/origin.git main is at cc11000", `decision ${PID} answered Push; result: already on the remote: ${PURL} main is at cc11000.`],
-    [pushed, "line two", `decision ${PID} answered Push; result: pushed ${PURL} main aa22000..cc11000 (2 commits); local main fast-forwarded.`]];
+  const outcomes = [[already, "Already on the remote: file:///tmp/pa-scratch/origin.git main is at cc11000", `card ${PID} answered Push; result: already on the remote: ${PURL} main is at cc11000.`],
+    [pushed, "line two", `card ${PID} answered Push; result: pushed ${PURL} main aa22000..cc11000 (2 commits); local main fast-forwarded.`]];
   for (const [reply, shows, notice] of outcomes) {
     const { v } = await pushWorld({ opts: { records: alive() }, tool: { run: () => json(0, reply) } });
     await click(v, `opt-${PID}-0`); await settle();
@@ -3616,7 +3643,7 @@ async function staleClick(v, id) {
 }
 const untold = (v) => /hasn't been told yet/.test(look(v).text);
 const stuck = (v) => `sending ${v.sending}, unsent ${JSON.stringify(v.unsent)}, rejected ${JSON.stringify(g.__rejected)}`;
-const pushWant = `decision ${PID} answered Push; result: pushed ${PURL} main aa22000..cc11000 (2 commits)`;
+const pushWant = `card ${PID} answered Push; result: pushed ${PURL} main aa22000..cc11000 (2 commits)`;
 const live4w = () => ({ records: alive(), extraTabs: [paTab], extraPanes: [paPane()], extraTerms: [paTerm()], agents: [{ address: "t4w", status: "idle" }] });
 
 cases["C22-push-push"] = async () => { // a push card answered Push: its notice reaches the Project Agent; the line clears
@@ -3635,7 +3662,7 @@ cases["C22-push-notnow"] = async () => { // a push card answered Not now, with a
   await staleClick(v, `submit-${PID}`);
   const ran = pushExecs("run")[0]?.[1] ?? [];
   check(ran.includes("Not now") && ran.includes("after the release"), `ran Not now with the note (got ${JSON.stringify(ran)})`);
-  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", `decision ${PID} answered Not now`]]), `the notice is sent once (got ${JSON.stringify(sends())}; ${stuck(v)})`);
+  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", `card ${PID} answered Not now`]]), `the notice is sent once (got ${JSON.stringify(sends())}; ${stuck(v)})`);
   check(v.sending === false && !untold(v), `the line clears (${stuck(v)})`);
 };
 
@@ -3653,7 +3680,7 @@ cases["C22-after-push"] = async () => { // after a push card, an ordinary card's
   await staleClick(v, "opt-d-wt-t-1-0"); await staleClick(v, "submit-d-wt-t-1");
   await fire(10000);
   check(JSON.parse(g.__files[`:${DIR}/decisions/d-wt-t-1.json`]).status === "answered", "the worktree card is answered");
-  const want = [pushWant, "decision d-x answered", "decision d-wt-t-1 answered"];
+  const want = [pushWant, "card d-x answered: A", "card d-wt-t-1 answered: Delete"];
   check(JSON.stringify(sends().map((x) => x[2])) === JSON.stringify(want), `all three sent once, in order, within one 10 s tick (got ${JSON.stringify(sends())}; ${stuck(v)})`);
   check(v.sending === false && !untold(v), `the line clears (${stuck(v)})`);
 };
@@ -3710,7 +3737,7 @@ cases["C22-rules-view"] = async () => { // Approve in the Rules view (render's c
   check(JSON.parse(g.__files[RULES]).rules[0].status === "active", "the rule is approved");
   check(!v.rules.error, `no Rules view error (got ${v.rules.error})`);
   check(JSON.parse(g.__files[`:${DIR}/decisions/d-r.json`]).status === "answered", "its card is answered");
-  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "decision d-r answered"]]), `the Project Agent is told once (got ${JSON.stringify(sends())}; ${stuck(v)})`);
+  check(JSON.stringify(sends()) === JSON.stringify([["send", "t4w", "card d-r answered: Approve"]]), `the Project Agent is told once (got ${JSON.stringify(sends())}; ${stuck(v)})`);
 };
 
 // ---- t-026 Job 1: a Copy control on each card, task, rule and Costs block. It writes plain text lines to the
@@ -4170,7 +4197,7 @@ cases["B4-push-result-shapes"] = async () => { // item 4: the four shapes the te
     // The exit-0 reason's own words.
     const why = "run exited with 0 without a result that says it pushed";
     check(text.includes(why), `${name}: the reason (got ${text.slice(0, 1500)})`);
-    check(sends().map((x) => x[2]).some((m) => m.startsWith(`decision ${PID} answered Push; result unknown (`) && m.includes(why)), `${name}: told so (got ${JSON.stringify(sends())})`);
+    check(sends().map((x) => x[2]).some((m) => m.startsWith(`card ${PID} answered Push; result unknown (`) && m.includes(why)), `${name}: told so (got ${JSON.stringify(sends())})`);
   }
   // "Checking…" on the answered card while the follow-up check runs, then its verdict.
   let file, ran = false;
@@ -4332,7 +4359,7 @@ cases["D1-send-timeout"] = async () => { // a hung hc send is given up after 90 
   check(/hasn't been told yet \(hc send did not answer in 90 s; it may still arrive\)\. Trying again every 10 s\./.test(look(v).text), `the line says why (got ${look(v).text.slice(0, 500)})`);
   g.__hcHang = []; g.__hcs = [];
   await answerCard(v, "d-y"); await settle();
-  check(JSON.stringify(sends().map((x) => x[2])) === JSON.stringify(["decision d-x answered", "decision d-y answered"]), `sent again, then the next one, in order (got ${JSON.stringify(sends())})`);
+  check(JSON.stringify(sends().map((x) => x[2])) === JSON.stringify(["card d-x answered: A", "card d-y answered: A"]), `sent again, then the next one, in order (got ${JSON.stringify(sends())})`);
   check(v.sending === false && !/hasn't been told yet/.test(look(v).text), "the line is gone");
 };
 
@@ -5182,7 +5209,7 @@ cases["P45-push-answer-differs"] = async () => { // W4: a run whose exit 0 says 
   check(!text.includes("Answered Not now"), `not shown as Not now (got ${text.slice(0, 1200)})`);
   check(text.includes(`Pushed ${PURL} main aa22000..cc11000`), `shown as pushed (got ${text.slice(0, 1200)})`);
   const told = v.unsent.map((x) => x.message);
-  check(told.length === 1 && told[0].startsWith(`decision ${PID} was already answered Push; `) && !told.some((m) => /answered Not now/.test(m)), `the notice (got ${JSON.stringify(told)})`);
+  check(told.length === 1 && told[0].startsWith(`card ${PID} was already answered Push; `) && !told.some((m) => /answered Not now/.test(m)), `the notice (got ${JSON.stringify(told)})`);
 };
 
 // ---- t-045 round 2: the mark's resolution (REVIEW MF2, VERIFY MF1), push unlock (REVIEW MF1 = VERIFY MF2), push across windows (REVIEW MF3) ----
@@ -5675,7 +5702,7 @@ cases["P46-other-written"] = async () => { // R2 AC1, AC3: the file
   await click(v, "opt-d-y-0"); await click(v, "submit-d-y"); await settle();
   const d = JSON.parse(g.__files[cardFile("d-y")]);
   check(d.answer === "A" && !("other" in d), `a listed answer has no other key (got ${g.__files[cardFile("d-y")]})`);
-  check(JSON.stringify(queued(v)) === JSON.stringify(['decision d-x answered Other, in the person\'s own words: "do X first"', "decision d-y answered"]), `the notices (got ${JSON.stringify(queued(v))})`);
+  check(JSON.stringify(queued(v)) === JSON.stringify(['card d-x answered Other, in the person\'s own words: "do X first"', "card d-y answered: A"]), `the notices (got ${JSON.stringify(queued(v))})`);
 };
 
 cases["P46-other-notice"] = async () => { // R4 AC1, AC3: one line, cut at 400; the card keeps every word
@@ -5684,8 +5711,8 @@ cases["P46-other-notice"] = async () => { // R4 AC1, AC3: one line, cut at 400; 
   const long = "w".repeat(600);
   await answerOther(v, "d-y", long);
   const q = queued(v);
-  check(q[0] === 'decision d-x answered Other, in the person\'s own words: "first line second "line""', `one line (got ${q[0]})`);
-  check(q[1] === `decision d-y answered Other, in the person's own words: "${"w".repeat(399)}… (the rest is on the card)"`, `cut (got ${q[1]?.length})`);
+  check(q[0] === 'card d-x answered Other, in the person\'s own words: "first line second "line""', `one line (got ${q[0]})`);
+  check(q[1] === `card d-y answered Other, in the person's own words: "${"w".repeat(399)}… (the rest is on the card)"`, `cut (got ${q[1]?.length})`);
   check(JSON.parse(g.__files[cardFile("d-y")]).note === long, "the card keeps all 600");
   g.__shared["project-agent.tabs"] = alive("t4w"); v.resend(cx); await settle();
   const s = sends();
@@ -5805,20 +5832,20 @@ cases["P46-other-push"] = async () => { // R7 AC5-AC6, R4 AC2, R12 AC1/AC3: Othe
   const { text } = look(v);
   check(text.includes("answered: Other") && text.includes("Answered Other: nothing was pushed."), `shown (got ${text.slice(0, 1500)})`);
   check(!text.includes("Answered Not now"), "not called Not now");
-  check(JSON.stringify(queued(v)) === JSON.stringify([`decision ${PID} answered Other (nothing was pushed), in the person's own words: "do X first"`]), `the notice (got ${JSON.stringify(queued(v))})`);
+  check(JSON.stringify(queued(v)) === JSON.stringify([`card ${PID} answered Other (nothing was pushed), in the person's own words: "do X first"`]), `the notice (got ${JSON.stringify(queued(v))})`);
   check(!g.__execs.some(([c, a]) => c === "sh" && (a ?? []).some((x) => String(x).includes("do X first"))), "the words never reach a shell");
   // The tool says it was pushed already: shown and told as Push (t-045 R9).
   let file2;
   const { v: v2, file: f2 } = await pushWorld({ tool: { run: () => { g.__files[file2] = answeredByTool(); return json(0, { ...toolPushed, message: `${PID} was already pushed; nothing to do.` }); } } });
   file2 = f2;
   await click(v2, `opt-${PID}-other`); typeInto(v2, PID, "do X first"); await click(v2, `submit-${PID}`); await settle(); await settle();
-  check(look(v2).text.includes(`Pushed ${PURL} main aa22000..cc11000`) && queued(v2)[0].startsWith(`decision ${PID} was already answered Push; `), `already pushed: shown as Push (got ${JSON.stringify(queued(v2))})`);
+  check(look(v2).text.includes(`Pushed ${PURL} main aa22000..cc11000`) && queued(v2)[0].startsWith(`card ${PID} was already answered Push; `), `already pushed: shown as Push (got ${JSON.stringify(queued(v2))})`);
   // A refusal (C5): not saved, the card open.
   const { v: v3 } = await pushWorld({ tool: { run: () => json(2, { ok: false, answer: null, refusal: { check: "C5", message: "an Other answer needs --note with the person's own words" }, message: "refused" }) } });
   await click(v3, `opt-${PID}-other`); typeInto(v3, PID, "x"); await click(v3, `submit-${PID}`); await settle(); await settle();
   const t3 = look(v3);
   check(t3.text.includes("Not saved: an Other answer needs --note") && Boolean(t3.clicks[`opt-${PID}-other`]), `refused: Not saved, open (got ${t3.text.slice(0, 1500)})`);
-  check(queued(v3)[0] === `decision ${PID} answered Other; refused: an Other answer needs --note with the person's own words (the card stays open)`, `its notice (got ${queued(v3)[0]})`);
+  check(queued(v3)[0] === `card ${PID} answered Other; refused: an Other answer needs --note with the person's own words (the card stays open)`, `its notice (got ${queued(v3)[0]})`);
   // Other while a check runs: not run, said.
   const gate = deferred();
   let checking = false;
@@ -9968,7 +9995,7 @@ cases["P116-push-refused"] = async () => { // RL-2: a run the runtime refused (n
   ({ text } = look(v));
   check(pushExecs("run").length === 1 && text.includes(`Pushed ${PURL} main`), `the next click runs it (runs ${pushExecs("run").length}; got ${text.slice(0, 1500)})`);
   advance(11000); await fire(10000); await settle(); // a notice skipped in the quiet after the refusal is sent by the 10 s retry
-  check(sends().length === 1 && sends()[0][2].startsWith(`decision ${PID} answered Push; result:`), `told once, for the run that ran (got ${JSON.stringify(sends())})`);
+  check(sends().length === 1 && sends()[0][2].startsWith(`card ${PID} answered Push; result:`), `told once, for the run that ran (got ${JSON.stringify(sends())})`);
 };
 
 cases["P116-costs-refused"] = async () => { // RL-2 (the class): a pa-costs call the runtime refused says it was not started, never "skipped"
