@@ -431,8 +431,9 @@ class T025Removed(unittest.TestCase):  # AC1.1, AC2.1, AC3.1, AC4.4, R10
         # a publish only as the line's program, quoted words read for one, env -S refused, comments read: 476;
         # $'..' decoded, braces expanded, a word the shell rewrites refused beside a publisher, zsh glob groups: 605;
         # $'..' escapes but \\n and \\t refused, a line that is not plain refused when it names a publisher: 650;
-        # the pa-space close and open row: 652; the pa-worktree reviewed row: 654)
-        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 654)
+        # the pa-space close and open row: 652; the pa-worktree reviewed row: 654; the pa-know write row, sharing
+        # the pa-places row's function: 660)
+        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 660)
 
 
 class HookGuard(unittest.TestCase):
@@ -548,6 +549,25 @@ class AC10Unchanged(unittest.TestCase):
         code, err = self.run_hook("Read", {"file_path": os.path.join(self.wt, ".env")})
         self.assertEqual(code, 2)
         self.assertIn("an environment file with secrets", err)
+
+    def test_secret_paths_in_any_case_and_through_a_link(self):
+        folder = tempfile.mkdtemp(dir=self.wt)
+        for rel in (".SSH/id_ed25519", ".Ssh/config", "repo/.ENV", "repo/.Env.local", "x/Credentials", "x/CREDENTIALS",
+                    "x/.NETRC", "x/.Npmrc", "x/.PYPIRC"):
+            for tool, key in (("Read", "file_path"), ("Edit", "file_path"), ("Grep", "path")):
+                with self.subTest(rel=rel, tool=tool):
+                    code, err = self.run_hook(tool, {key: os.path.join(folder, rel)})
+                    self.assertEqual(code, 2, err)
+                    self.assertIn("Blocked by the Project Agent safety hook", err)
+        os.makedirs(os.path.join(folder, ".SSH"))
+        with open(os.path.join(folder, ".SSH", "id_ed25519"), "w") as f:
+            f.write("k\n")
+        os.symlink(os.path.join(folder, ".SSH", "id_ed25519"), os.path.join(folder, "notes.md"))
+        code, err = self.run_hook("Read", {"file_path": os.path.join(folder, "notes.md")})
+        self.assertEqual(code, 2, err)
+        for rel in ("notes-on-credentials.md", "x/my.env.md", "ssh-notes.md"):
+            with self.subTest(rel=rel):
+                self.assertEqual(self.run_hook("Read", {"file_path": os.path.join(folder, rel)})[0], 0)
 
     def test_wired(self):
         settings = pa_hooks.hook_settings()["PreToolUse"]
@@ -963,7 +983,29 @@ D8_ALLOWED = ["pa-places next", "pa-places show --json", "pa-places limits", "pa
               "python3 -m unittest tests.test_pa_places", "man pa-places-start"]
 
 
+D8_RUNNERS = [
+    "pa-run -- pa-places add t-1 --job b --kind working --role r", "pa-run --local -- pa-places start t-1/b --worker t5",
+    "setsid pa-places block t-1/b --why x", "watch pa-places unblock t-1/b", "script -q /dev/null pa-places drop t-1/b --why x",
+    "tmux new-window 'pa-places add t-1 --job b'", "ssh box pa-places add t-1 --job b", "hc exec --on box -- pa-places start t-1/b",
+    "hc run -- pa-places drop t-1/b --why x", "screen -dm pa-places add t-1 --job b", "timeout 5 ssh box PA-PLACES add t-1",
+    "ssh box ~/.local/bin/pa-places add t-1", "ssh box python3 runtime/tools/pa_places.py add t-1", "ssh box python3 -m pa_places block t-1/b",
+    "ssh box python3 -c 'import pa_places; pa_places.main()' add t-1",
+]
+D8_RUNNERS_ALLOWED = ["pa-run -- pa-places next", "ssh box pa-places show --json", "hc exec --on box -- pa-places tasks --json",
+                      "pa-run -- python3 -m unittest tests.test_pa_places", "watch pa-places limits", "ssh box man pa-places-start"]
+
+
 class T133Places(GuardTest):  # t-133 (t-083 RL3): workers never run the pa-places write commands
+    def test_d8_runners_refused(self):
+        for line in D8_RUNNERS:
+            with self.subTest(line=line):
+                self.assertIn(D8.split("{}")[1], self.check(line) or "")
+
+    def test_d8_reads_through_runners_allowed(self):
+        for line in D8_RUNNERS_ALLOWED:
+            with self.subTest(line=line):
+                self.assertIsNone(self.check(line))
+
     def test_d8_forms(self):
         for form in D8_FORMS:
             line, inner = form[0], form[-1]
@@ -1039,6 +1081,62 @@ D8_MODULE_ALLOWED = ["python3 -m pa_places next", "python3 -m pa_places show --j
                      "python3 -m mypa_places add t-1", "python3 -c 'import pa_places; print(pa_places.__file__)'",
                      "python3 -c 'print(1)' add t-1", "python3 -m unittest tests.test_pa_places",
                      "grep -c pa_places add", "python3 -m tools.pa_places limits"]
+
+# The person's questions and answers are written by the Project Agent only (pa-know's write subcommands); workers search
+DKNOW = ("Refused by the Project Agent's guard: {}. pa-know ask, answer, told, link, investigating and outdated are the "
+         "Project Agent's: a worker never writes the person's questions or answers (pa-know search, show, recent and index "
+         "stay open). Write your answer in your evidence folder and say in your report where it is. There is no override.")
+DKNOW_FORMS = [
+    ("pa-know ask --words x --via chat",), ("pa-know answer q-1 --answer x",), ("pa-know told q-1 --via chat",),
+    ("pa-know link q-1 --task t-1",), ("pa-know investigating q-1",), ("pa-know outdated q-1 --words x",),
+    ("~/.local/bin/pa-know told q-1 --via slack",), ("PA-KNOW investigating q-1",),
+    ("python3 runtime/tools/pa_know.py answer q-1 --answer x",), ("python3 -m pa_know outdated q-1 --words x",),
+    ("env X=1 pa-know link q-1 --card c3",), ("cd /tmp && pa-know ask --words x --via chat", "pa-know ask --words x --via chat"),
+    ("sh -c 'pa-know told q-1 --via chat'", "pa-know told q-1 --via chat"),
+    ("python3 -c '__import__(\"pa_know\").main()' answer q-1", 'python3 -c __import__("pa_know").main() answer q-1'),
+]
+DKNOW_ALLOWED = ["pa-know search -- approvals", "pa-know search --json --machines -- x", "pa-know show q-1",
+                 "pa-know show q-1 --json", "pa-know recent --days 7", "pa-know index", "pa-know search -- ask answer",
+                 "python3 runtime/tools/pa_know.py search -- x", "grep -n 'pa-know ask' README.md", "echo pa-know answer",
+                 "python3 -m unittest tests.test_pa_know"]
+# A runner or wrapper that runs the command it is given, on this Mac or another: refused as the decision tool is
+DKNOW_RUNNERS = [
+    "pa-run -- pa-know ask --words x --via chat", "pa-run --local -- pa-know answer q-1 --answer x",
+    "pa-run --commit abc1234 -- pa-know told q-1 --via chat", "setsid pa-know ask --words x --via chat",
+    "watch pa-know link q-1 --task t-1", "script -q /dev/null pa-know investigating q-1",
+    "tmux new-window 'pa-know ask --words x --via chat'", "ssh box pa-know outdated q-1 --words x",
+    "hc exec --on box -- pa-know ask --words x --via chat", "hc run -- pa-know answer q-1 --answer x",
+    "screen -dm pa-know ask --words x --via chat", "ssh box ~/.local/bin/pa-know told q-1 --via chat",
+    "ssh box python3 runtime/tools/pa_know.py answer q-1 --answer x", "ssh box python3 -m pa_know ask --words x",
+    "ssh box python3 -c 'import pa_know; pa_know.main()' answer q-1", "timeout 5 ssh box pa-know ask --words x",
+    "pa-run -- sh -c 'pa-know ask --words x --via chat'", "hc exec --on box -- PA-KNOW investigating q-1",
+]
+DKNOW_RUNNERS_ALLOWED = ["pa-run -- pa-know search -- ask answer", "ssh box pa-know show q-1",
+                         "hc exec --on box -- pa-know recent --days 7", "pa-run -- python3 -m unittest tests.test_pa_know",
+                         "tmux new-window 'pa-know index'", "watch pa-know search -- told"]
+
+
+class KnowWrites(GuardTest):  # R14: workers never run the pa-know write subcommands; reads stay open
+    def test_write_forms_refused(self):
+        for form in DKNOW_FORMS:
+            line, inner = form[0], form[-1]
+            with self.subTest(line=line):
+                self.assertEqual(self.check(line), msg(DKNOW, inner))
+
+    def test_reads_allowed(self):
+        for line in DKNOW_ALLOWED:
+            with self.subTest(line=line):
+                self.assertIsNone(self.check(line))
+
+    def test_runners_refused(self):
+        for line in DKNOW_RUNNERS:
+            with self.subTest(line=line):
+                self.assertIn(DKNOW.split("{}")[1], self.check(line) or "")
+
+    def test_reads_through_runners_allowed(self):
+        for line in DKNOW_RUNNERS_ALLOWED:
+            with self.subTest(line=line):
+                self.assertIsNone(self.check(line))
 
 
 

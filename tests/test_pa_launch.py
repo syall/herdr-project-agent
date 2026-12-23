@@ -26,7 +26,7 @@ BEFORE = {
     "pa_places.py": "pa-places",
     "pa_handoff.py": "pa-handoff",
 }
-ADDED = {"pa-slack-watch": "pa", "pa-space": "pa", "pa-card-order": "pa", "pa-card-new": "pa"}  # commands added since, run by the same launcher
+ADDED = {"pa-slack-watch": "pa", "pa-space": "pa", "pa-card-order": "pa", "pa-card-new": "pa", "pa-know": "pa_know"}  # commands added since, run by the same launcher
 NOT_LAUNCHED = {"pa-phone": "pa_phone.py", "pa-slack-live": "pa_slack_live.py", "pa-slack-say": "pa_slack_live.py", "pa-queue": "pa_queue.py", "pa-push-main": "pa_push.py", "pa-push-allow": "pa_push.py"}
 
 

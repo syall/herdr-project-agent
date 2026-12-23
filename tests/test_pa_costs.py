@@ -1987,6 +1987,17 @@ class FX_FixRound3(Collecting):
         self.assertEqual((r["task"], r["role"], r["activity"]), ("t-002", "design", "design"))
         self.assertNotEqual(r.get("match"), "journal-handoff")
 
+    def test_a_question_entrys_worker_is_attributed_to_the_question(self):
+        self.ledger({"version": 1, "tasks": [{"id": "q-1", "type": "question", "title": "Question: x", "state": "investigating",
+                                              "workers": [{"address": "t5", "role": "investigate", "name": "q-1-investigate"}]}]})
+        task = pa_costs.task_for(self.dir, "q-1-investigate")  # as the launcher records it
+        self.assertEqual(task, "q-1")
+        self.record(session=SID, kind="worker", terminal="t5", name="q-1-investigate", task=task, at=iso(T0))
+        self.turn(T0 + 2, "m1", out=900)
+        self.collect(T0 + 4000)
+        r = self.rows()[0]
+        self.assertEqual((r["task"], r["role"], r["activity"]), ("q-1", "investigate", "investigate"))
+
     def test_fx_mf1_the_old_workers_role_is_not_pinned_before_the_ledger_lists_the_new_one(self):
         self.reused_t5(new_in_ledger=False)
         self.collect(T0 + 4000)

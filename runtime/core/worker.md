@@ -126,6 +126,8 @@ folder and the address to report to.
   bullets of what changed and why: no history, ids, checks or Recorded limits. One change
   request may span several related packages of one task. On a draft, fix each automated review
   comment in a new revision, or reply to it with why; report those answered without a fix.
+- **investigate** (a question, not a task): read what the question needs and change nothing;
+  write `ANSWER.md` as `reference/knowledge.md` says (`## Answer`, `## Sources`), then report.
 
 ## Verification
 

@@ -29,6 +29,7 @@ import { Keeper, idleShell } from "./keeper.js";
 import { WorkerPane } from "./worker.js";
 import { PushCards, isPush, shownOnly, PUSH, pushOptions, runsLabel, RUN_TIMEOUT, GRACE } from "./push.js";
 import { CostsPane } from "./costs.js";
+import { KnowledgePane, spaceFor } from "./knowledge.js"; // the Knowledge view: one read-only search of every space
 import { Copier, sel } from "./copy.js";
 import { cardBlocks, cardLinks } from "./cardtext.js";
 import { tick, cadence, holdReason, setSchedule, requestPass, PRESETS, MIN_MINUTES } from "./timer.js";
@@ -200,7 +201,8 @@ export default class ProjectAgent extends View {
     this.patched = {}; // space id -> Map(card path -> { seq, entry | null }): cards the watch read alone; a load older than the read keeps them
     this.profiles = {}; // space id -> { at, busy, done, profile }: its profile, read once per session (a full load's counts)
     this.asleep = false; // not on screen: only the open-card count is read
-    this.view = null; // "decisions" | "tasks" | "queue" | "rules" | "costs"; null: decisions when any is open
+    this.view = null; // "decisions" | "tasks" | "knowledge" | "queue" | "rules" | "costs"; null: decisions when any is open
+    this.knowledge = new KnowledgePane();
     this.viewShown = null; // the view the last render drew (this.view, or the one picked for null)
     this.rules = new RulesPane((options) => this.field(options));
     this.rules.host = this.host;
@@ -1957,6 +1959,7 @@ export default class ProjectAgent extends View {
       .child(h_flex().px(8).py(6).gap(4).flex_none().border_b(1).border_color(t.border)
         .child(tab("decisions", openCards.length ? `Decisions · ${openCards.length}` : "Decisions"))
         .child(tab("tasks", `Tasks · ${current}`))
+        .child(tab("knowledge", "Knowledge"))
         .child(tab("queue", queueLabel(queue)))
         .child(tab("rules", this.rules.data?.error ? "Rules · !" : `Rules · ${(this.rules.data?.rules ?? []).filter((r) => r.status === "active").length}`))
         .child(tab("schedule", this.scheduleLabel(data))) // t-145: scheduled passes, between Rules and Costs
@@ -2014,6 +2017,8 @@ export default class ProjectAgent extends View {
         statusOf: (a) => terminals().find((x) => x.address === onMachine(a) && x.state === "live")?.status ?? null, onTask: (task, cx) => this.costs.openTask(space, task, cx), // t-154: the worker dot; a task link (Costs's "project-agent.show")
         evidence: data.evidence, onFile: (task, file) => this.showEvidence(space, task, file), // t-084: worker and evidence links
         mergedOpen: (path) => this.mergedOpen.has(`${space.id}\0${path}`), onMerged: (path, cx) => { const k = `${space.id}\0${path}`; this.mergedOpen.has(k) ? this.mergedOpen.delete(k) : this.mergedOpen.add(k); cx.notify(); } }))) // t-145
+      .when(view === "knowledge", (el) => el.child(this.knowledge.render(t, { profile: data.profile, spaceOf: (h) => spaceFor(spaces(), h),
+        onFile: (s, task, file) => this.showEvidence(s, task, file), onTask: (s, task, cx) => this.costs.openTask(s, task, cx), onOpen: (url, cx) => this.openLink(url, cx) })))
       .when(view === "costs", (el) => el.when(Boolean(costsContext), (e) => e.child(costsContext)).child(this.costs.render(t, space, (shared("project-agent.costs") ?? {})[space.id] ?? null))) // t-145: the context rows on top
       .when(view === "schedule", (el) => el.child(v_flex().id("pa-schedule").flex_1().min_h(0).overflow_y_scrollbar().child(this.scheduleBar(t, space, data)))) // t-145
       .when(view === "rules", (el) => el.child(this.rules.render(t, space, (id, what, cx) => this.ruleDecided(space, id, what, cx))))

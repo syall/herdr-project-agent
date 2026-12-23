@@ -931,8 +931,9 @@ def _hook_guard(data, _args):
         if reaches_slack([path or "."], starts[:1], pa.ROOT, recursive=tool == "Grep"):
             block("Blocked by the Project Agent safety hook: the Slack listener's tokens (its slack-live/ folder; {}). {}".format(
                 path or "the current folder", ROUTE))
-        for pattern, what in DENY_PATHS + extra_paths:
-            if path and re.search(pattern, path):
+        real = os.path.realpath(os.path.join(starts[0], path)) if path else ""  # through a link, too
+        for pattern, what in DENY_PATHS + extra_paths:  # any letter case: the Mac's file system ignores it
+            if path and (re.search(pattern, path, re.I) or re.search(pattern, real, re.I)):
                 block("Blocked by the Project Agent safety hook: {} ({}). {}".format(what, path, ROUTE))
         if tool in EDIT_TOOLS:
             refusal = _load_guard().check_edit(path, os.path.join(pa.ROOT, "spaces"), cwd=starts, home=pa.ROOT)
@@ -1285,6 +1286,49 @@ def evaluate_no_code(directory, task):
                    **({"why": "the task records {}".format(cut(clean(", ".join(trees)), 200))} if trees else {})})
     return {"task": task.get("id"), "phase": "no-code", "tier": str(task.get("tier") or "normal").lower(),
             "passed": all(c["ok"] for c in checks), "at": pa.now(), "checks": checks, "commits": [], "content": []}
+
+
+def _load_know():
+    """pa_know.py from this file's own folder (the one already loaded, when there is one), with the guard's secret
+    path patterns."""
+    module = sys.modules.get("pa_know")
+    if module is None:
+        spec = tool_spec("pa_know")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    module.DENY_PATHS = DENY_PATHS
+    return module
+
+
+def evaluate_question(directory, task, qid):
+    """pa-gate <task> --question <q>: the verdict for a task or question entry that closes by its recorded answer: the
+    record q exists in the space, lists the task (a question entry's id is q), is answered, its current version was
+    told to the person and has an evidence file inside the space's evidence/, and the task records no worktree.
+    Reads only."""
+    know = _load_know()
+    record, why = know.record_for_gate(directory, qid)
+    failed = lambda ok, reason: {} if ok else {"why": reason}
+    checks = [dict({"check": "question {}".format(clean(qid)[:20]), "ok": record is not None}, **failed(record is not None, why))]
+    if record is not None:
+        listed = task.get("id") == qid or task.get("id") in (record.get("tasks") or [])
+        checks.append(dict({"check": "the question lists the task", "ok": listed}, **failed(
+            listed, "{} lists {}".format(qid, ", ".join(record.get("tasks") or []) or "no task"))))
+        answered = record.get("state") == "answered"
+        checks.append(dict({"check": "the question is answered", "ok": answered}, **failed(
+            answered, "its state is {}".format(clean(str(record.get("state")))[:40]))))
+        version = know.current(record) or {}
+        told = isinstance(version.get("told"), dict)
+        checks.append(dict({"check": "its answer was told to the person", "ok": told}, **failed(
+            told, "the current version has no told")))
+        files = [e.get("path") for e in version.get("evidence") or [] if isinstance(e, dict) and isinstance(e.get("path"), str)]
+        present = any(know.evidence_present(directory, f) for f in files)
+        checks.append(dict({"check": "an evidence file of the answer exists", "ok": present}, **failed(
+            present, "none of {} is a file in evidence/".format(", ".join(files)[:200]) if files
+            else "the current version names no evidence file")))
+    trees = recorded_paths_of(task)
+    checks.append(dict({"check": "no worktree recorded", "ok": not trees}, **failed(
+        not trees, "the task records {}".format(cut(clean(", ".join(trees)), 200)))))
+    return {"task": task.get("id"), "phase": "question", "passed": all(c["ok"] for c in checks), "checks": checks}
 
 
 # ---- t-052: what a check saw, as content ------------------------------------------------------------
@@ -2517,6 +2561,14 @@ def cmd_gate(args):
     task = next((t for t in pa.all_tasks(directory, ledger.get("tasks", [])) if t.get("id") == args.task), None)
     if not task:
         raise pa.Problem("no task {} in {} or {}".format(args.task, os.path.join(directory, "ledger.json"), pa.LEDGER_ARCHIVE))
+    if getattr(args, "question", None) is not None:
+        if args.phase or getattr(args, "job", None) or getattr(args, "no_code", False):
+            raise pa.Problem("--question takes no --phase, --job or --no-code")
+        result = evaluate_question(directory, task, args.question)
+        for c in result["checks"]:
+            print("{}  {}{}".format("ok  " if c["ok"] else "FAIL", c["check"], "  ({})".format(c["why"]) if not c["ok"] else ""))
+        print("pa-gate {} (question): {}".format(args.task, "PASSED" if result["passed"] else "FAILED. The task does not move."))
+        sys.exit(0 if result["passed"] else 1)
     if getattr(args, "no_code", False):
         if args.phase or getattr(args, "job", None):
             raise pa.Problem("--no-code takes no --phase or --job")
@@ -8514,6 +8566,9 @@ def main():
         parser.add_argument("--no-code", action="store_true", help="a task whose fix needs no code: intent.md, FINDINGS.md, "
                                                                    "VERIFY.md ending in Verdict: pass by a checker who is no "
                                                                    "author, and no worktree recorded")
+        parser.add_argument("--question", help="a task or question entry that closes by its recorded answer: the record "
+                                               "lists it, is answered and told, has an evidence file, and no worktree is "
+                                               "recorded; writes nothing")
         parser.add_argument("--job", help="a recorded job of the task (t-192): its worktree, VERIFY-<job>.md, REVIEW-<job>.md, "
                                           "GATE-<job>.json; default or main: the task's (VERIFY.md, REVIEW.md, GATE.json)")
         parser.add_argument("--space")

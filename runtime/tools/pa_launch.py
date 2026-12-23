@@ -34,10 +34,11 @@ for _tool, _names in (
         ("pa_hooks", "pa-gate pa-hooks pa-hook pa-full-suite pa-run pa-worktree pa-worktree-allow pa-worker pa-trust"),
         ("pa_costs", "pa-costs"),
         ("pa_places", "pa-places"),
-        ("pa_handoff", "pa-handoff")):
+        ("pa_handoff", "pa-handoff"),
+        ("pa_know", "pa-know")):
     COMMANDS.update((_n, _tool) for _n in _names.split())
 # the same table written out for the wiring tests' grep: "pa-costs": "pa_costs", "pa-places": "pa_places",
-# "pa-handoff": "pa_handoff", "pa-trust": "pa_hooks"
+# "pa-handoff": "pa_handoff", "pa-trust": "pa_hooks", "pa-know": "pa_know"
 del _tool, _names
 
 _STATE = {"cache": None, "code_of": None}

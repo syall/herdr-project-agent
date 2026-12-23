@@ -1191,6 +1191,16 @@ class T190RulesBlock(Base):
             self.assertNotIn("r-orch", out)
             self.assertNotIn("r-off", out)
 
+    def test_investigate_role(self):  # a question's worker: its own rules in full, the question type's by title
+        self.write_rules({"version": 1, "rules": [rule("r-all", 30, "all"), rule("r-inv", 20, "investigate"),
+                                                  rule("r-q", 15, "question"), rule("r-build", 10, "build")]})
+        self.task("t-2")["type"] = "question"
+        self.write_ledger()
+        out = self.block("t-2", "--role", "investigate")
+        self.assertEqual(self.ids(out), ["r-all", "r-inv", "r-q"])
+        self.assertIn("- r-inv: R-INV. Text of r-inv.", out)
+        self.assertIn("- r-q: R-Q\n", out)
+
     def test_i2_h5_stamp_and_one_line(self):
         out = self.block("t-2", "--role", "verifier")
         lines = out.splitlines()

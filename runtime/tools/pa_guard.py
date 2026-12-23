@@ -51,6 +51,9 @@ DENY_SPACE = refusal(". pa-space close and open are the person's: they choose wh
                      "Say in your report which space you would close or open.", False)
 DENY_PLACES = refusal(". pa-places add, block, unblock, drop and start are the Project Agent's: a worker never changes the "
                       "waiting list. Say in your report what is ready or what it waits for.", False)
+DENY_KNOW = refusal(". pa-know ask, answer, told, link, investigating and outdated are the Project Agent's: a worker never "
+                    "writes the person's questions or answers (pa-know search, show, recent and index stay open). Write your "
+                    "answer in your evidence folder and say in your report where it is.", False)
 DENY_NAMED = refusal(" names the person's commands (pa-push-main, pa-push-allow, pa-worktree-allow, pa_push) or their grant "
                      "files (push-allow.json, worktree-allow.json or their backups) in a line that does more than read: only "
                      "plain readers may name them (cat, head, tail, grep, jq, wc, ls, diff, echo, cd; git log, show, diff, grep "
@@ -135,6 +138,7 @@ GIT_PLAIN = ("add", "commit", "log", "diff", "show", "status", "grep", "ls-files
              "checkout", "switch", "stash", "tag", "fetch", "rev-parse", "branch")  # with a rewritten word, git runs only these
 OPEN, COMMA, CLOSE = "\ue000", "\ue001", "\ue002"  # unquoted { , }, held apart from quoted ones while a word is read
 BRACE, UNBRACE = {"{": OPEN, ",": COMMA, "}": CLOSE}, {ord(OPEN): "{", ord(COMMA): ",", ord(CLOSE): "}"}
+WRITE_TEXT = {t: re.compile(r"(?<![\w-])pa[-_]{0}(\.py)?(\s+-\S*)*\s+({1})(?![\w-])|pa_{0}(?![\w-]|\.py(\s|$))\S.*?(?<![\w-])({1})(?![\w-])".format(t, w)) for t, w in (("places", "add|block|unblock|drop|start"), ("know", "ask|answer|told|link|investigating|outdated"))}  # normalized text, a runner's command too
 PROTECTED = ("gh", "pa-decide", "git-push", "git-send-pack", "git-http-push")  # with git push, what a rewritten word may not be near
 
 
@@ -315,13 +319,13 @@ def fetches(words, names, first, n):  # D7: pa-costs, pa_costs.py, a module whos
     return "prices" in rest and "fetch" in rest[rest.index("prices") + 1:]  # t-070 J2 R12: read as words, after quotes and escapes
 
 
-def places_write(words, names, first, n, after, writes=("add", "block", "unblock", "drop", "start")):
-    """D8: pa-places, pa_places.py, a module whose last dotted part is pa_places (as D7) with a write after it, or python
-    -c '<code naming pa_places>' with a write word in or after it (t-136); PYTHON is matched only on a line naming it."""
-    for k in (k for k in range(first, n) if "pa_places" in words[k].lower() or names[k] == "pa-places"):
+def tool_write(words, names, first, n, after, tool, writes):
+    """pa-<tool>, pa_<tool>.py or -m [a.b.]pa_<tool> with a write after it, or python -c naming pa_<tool> with a write word in or after it."""
+    command, module = "pa-" + tool, "pa_" + tool
+    for k in (k for k in range(first, n) if module in words[k].lower() or names[k] == command):
         if k != first and not PYTHON.match(names[first]):
             return False
-        if names[k] in ("pa-places", "pa_places.py") or (re.fullmatch(r"-[a-z]*?m([\w.]+)", names[k]) or (0, names[k]))[1].rsplit(".", 1)[-1] == "pa_places":
+        if names[k] in (command, module + ".py") or (re.fullmatch(r"-[a-z]*?m([\w.]+)", names[k]) or (0, names[k]))[1].rsplit(".", 1)[-1] == module:
             return after(k) in writes
         c = k - 1 if k - 1 > first and re.fullmatch(r"-[A-Za-z]*c", words[k - 1]) else k  # -c '<code>' or -c<code>
         if k > first and re.fullmatch(r"-[A-Za-z]*?c.*", words[c], re.S):
@@ -430,8 +434,10 @@ def row_of(words, d7=True, publish=None):
     elif pa and (tool in ("restart", "context") or any(runs(words, names, first, n, t) for t in RUNS)):  # pa-restart, pa-context
         row = DENY_CONTEXT if tool == "context" else DENY_RESTART if tool == "restart" or runs(
             words, names, first, n, "restart") else DENY_SLACK if runs(words, names, first, n, "slack") else DENY_PHONE
-    elif pa and places_write(words, names, first, n, after):
+    elif pa and tool_write(words, names, first, n, after, "places", ("add", "block", "unblock", "drop", "start")):
         row = DENY_PLACES
+    elif pa and tool_write(words, names, first, n, after, "know", ("ask", "answer", "told", "link", "investigating", "outdated")):
+        row = DENY_KNOW
     elif pa and tool == "space" and any(w.lower() in ("close", "open") for w in words[first + 1:]):
         row = DENY_SPACE
     elif d7 and fetches(words, names, first, n):  # d7: the line names pa-costs or pa_costs (check_command's prefilter)
@@ -567,10 +573,10 @@ def check_command(line, publish=None, names=()):
     d7 = re.search("pa[_-]costs", re.sub(r"[\\'\"$\n]", "", line).lower())
     found = judge(line, 0, d7, publish, False, names) or names_the_person(line)
     text = None if found else normalized(line)
-    decide = text is not None and re.search("pa[-_]decide", text)
-    if found or not (decide or not plain(line) and names_a_publisher(text)) or reads_only(line):
+    decide, wrote = text is not None and re.search("pa[-_]decide", text), text is not None and next((t for t, r in WRITE_TEXT.items() if r.search(text)), None)
+    if found or not (decide or wrote or not plain(line) and names_a_publisher(text)) or reads_only(line):
         return found
-    return (DENY_DECIDE if decide else WRITTEN_OUT).format(shown(line))
+    return (DENY_DECIDE if decide else {"know": DENY_KNOW, "places": DENY_PLACES}.get(wrote, WRITTEN_OUT)).format(shown(line))
 
 
 # ---- The editor rule (t-007 R8, kept by t-025) --------------------------------------------------------------------

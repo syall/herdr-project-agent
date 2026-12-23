@@ -778,7 +778,7 @@ class T262NoCardStops(unittest.TestCase):
         self.assertNotIn("in its area", text)
 
     def test_h16_orchestrator_does_not_grow(self):
-        self.assertLessEqual(len(read("runtime", "core", "orchestrator.md").splitlines()), 508)
+        self.assertLessEqual(len(read("runtime", "core", "orchestrator.md").splitlines()), 510)  # 2: the knowledge trigger
 
     def test_readme_says_no_card_stops_it(self):
         readme = flat(read("README.md"))
@@ -1991,9 +1991,10 @@ REFERENCE = {"push.md": "a repository on the person's push allowlist",
              "task-order.md": "`taskOrder`",
              "phone.md": "a message channel",
              "writing.md": "a card or a message to the person",
-             "publish.md": "the card that asks to publish a change request"}
-# Line caps on the always-loaded core files (DECISIONS D2 for worker.md).
-CORE_CAPS = {"orchestrator.md": 510, "worker.md": 160, "sdlc.md": 55}
+             "publish.md": "the card that asks to publish a change request",
+             "knowledge.md": "a question the person asks"}
+# Line caps on the always-loaded core files (DECISIONS D2 for worker.md; 2 more for the investigate role).
+CORE_CAPS = {"orchestrator.md": 510, "worker.md": 162, "sdlc.md": 55}
 STOP_PHRASES = ("confidence is below high", "Start nothing else until asked", "open a card with \"New task\"",
                 "open a decision card or park", "open a decision card saying what was lost", "ask the person to move it",
                 "never more than the person can review", "Add workers only while review keeps up")
@@ -2276,7 +2277,7 @@ class T250DiskHygiene(unittest.TestCase):  # t-250 R1-R4, R5.5, R6.5, R9.2, U1, 
     def test_r4_short(self):
         lines = [l for l in read("runtime", "core", "worker.md").splitlines() if "scratch" in l or "df -k" in l or "disk <" in l]
         self.assertLessEqual(len(lines), 7)
-        self.assertLessEqual(len(read("runtime", "core", "worker.md").splitlines()), 153 + 7)
+        self.assertLessEqual(len(read("runtime", "core", "worker.md").splitlines()), 153 + 7 + 2)  # 2: the investigate role
 
     def test_r5_5_r6_5_orchestrator(self):
         text = flat(read("runtime", "core", "orchestrator.md"))
@@ -2337,6 +2338,49 @@ class BangActionCard(unittest.TestCase):  # an action card closed by the person'
         cards = flat(section(read("runtime", "core", "reference", "writing.md"), "## Action cards"))
         self.assertIn("When the person runs the copy with `!` in your tab, `pa-decide <card-id> --ran` records Done, "
                       "unless its output shows it failed (`orchestrator.md`, Decision cards).", cards)
+
+
+class Knowledge(unittest.TestCase):  # the person's questions are recorded, searched first, re-checked and closed
+    def setUp(self):
+        self.ref = flat(ref("knowledge.md"))
+
+    def test_orchestrator_names_it(self):
+        orch_raw = read("runtime", "core", "orchestrator.md")
+        self.assertIn("Read `reference/knowledge.md` before you record or answer a question the person asks",
+                      flat(part(orch_raw, "## The pass", "## Settings")))
+        restart = flat(part(orch_raw, "## After a restart or a compaction", "## What must be on disk"))
+        first = restart[restart.index("Before anything else:"):restart.index("Then continue without asking")]
+        self.assertIn("to see which workers still exist. Also run `pa-know recent` before anything else (the recent questions).", first)
+        self.assertNotIn("Run `pa-know recent` too", restart)
+
+    def test_record_search_answer(self):
+        for words in ("in the pass it arrives, run `pa-know ask --words", "An instruction that asks nothing is not a question.",
+                      "Before you answer, run `pa-know search -- <its key words>` and build on what was already said",
+                      "`pa-know answer q-<n> --answer \"<what you said>\" --told chat|slack`",
+                      "Journal each write with one line: `{\"question\": \"q-<n>\", \"what\":"):
+            self.assertIn(words, self.ref)
+
+    def test_flags_and_rechecks(self):
+        for words in ("`out of date (<their words>, <date>)`", "`may be out of date (<file> changed|gone)`",
+                      "run `pa-know outdated q-<n> --words \"<their words>\"` at once", "start one worker for the question, not a task",
+                      "\"type\": \"question\"", "at the top of your `taskOrder.order`", "kind `no-test`, role `investigate`, no worktree",
+                      "re-check adds `--changed \"<what changed>\" --why \"<why it was redone>\"`",
+                      "run `pa-gate q-<n> --question q-<n>`", "No check worker, no other gate, no card.",
+                      "tell the person (in chat, or in its Slack thread for a Slack question)",
+                      "with the rules block `pa-handoff rules q-<n> --role investigate` prints"):
+            self.assertIn(words, self.ref)
+
+    def test_slack_and_restart(self):
+        for words in ("answered there with at most 5 matches", "No file bodies beyond the matched line", "under 3,900 characters",
+                      "Run `pa-know recent` (your space, the last 14 days)"):
+            self.assertIn(words, self.ref)
+
+    def test_worker_role(self):
+        self.assertIn("- **investigate** (a question, not a task): read what the question needs and change nothing; write "
+                      "`ANSWER.md` as `reference/knowledge.md` says", flat(read("runtime", "core", "worker.md")))
+
+    def test_sdlc_names_the_mode(self):
+        self.assertIn("A question closes on `pa-gate <task-id> --question <q>`", flat(read("runtime", "core", "sdlc.md")))
 
 
 if __name__ == "__main__":

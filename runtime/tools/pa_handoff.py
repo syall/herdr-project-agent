@@ -48,11 +48,12 @@ import pa  # noqa: E402
 import pa_hooks  # noqa: E402
 
 KINDS = ("check", "recheck", "fix", "verify", "review", "queue")
-ROLES = ("design", "build", "verifier", "reviewer", "check")  # pa-handoff rules --role (t-190 R3)
+ROLES = ("design", "build", "verifier", "reviewer", "check", "investigate")  # pa-handoff rules --role (t-190 R3)
 KIND_ROLE = {"check": "check", "recheck": "check", "queue": "check", "fix": "build", "verify": "verifier",
              "review": "reviewer"}
 ROLE_TARGETS = {"design": ("design",), "build": ("build", "plan", "test"), "verifier": ("verifier", "test"),
-                "reviewer": ("reviewer", "review"), "check": ("check", "verifier", "reviewer", "test", "review")}
+                "reviewer": ("reviewer", "review"), "check": ("check", "verifier", "reviewer", "test", "review"),
+                "investigate": ("investigate",)}
 BLOCK_MAX = 6000  # characters of the rules block
 BRIEF_KINDS = ("check", "recheck", "verify", "review")  # handoffs that carry the diff and the plan's verification points
 DIFF_MAX = 100000  # characters of diff text copied into a handoff; over it, the stat only

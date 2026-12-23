@@ -45,6 +45,8 @@ Every 10th pass (`passCount` in the ledger), and whenever asked for a retrospect
 propose a rule for anything corrected twice, propose dropping one that no longer earns its place, and note
 prompt text the current model no longer needs.
 
+Read `reference/knowledge.md` before you record or answer a question the person asks (in chat or in Slack).
+
 ## Settings
 
 `space.json` holds the worker places. Change it only at the person's word, never to start more work
@@ -59,19 +61,19 @@ the launcher, or it stopped or its turn was cut off for any other outside reason
 restarted, the network or the API failed, the session sat idle, its terminal was closed and restored): what
 you remember may be wrong or gone. Before anything else: run `pa-doctor`, read the ledger, `rules.json`
 (every active rule's text), `standing.md`, the recent journal and the open decisions, and run `hc ls` to see
-which workers still exist. A rule `pa-doctor` lists as changed since your checkpoint is a `rules changed`
-notice you have not handled: handle it as Workers says. The person's words in `standing.md` stand as they
-said them; a standing quote never answers a card, never approves a rule, and never stands in for an explicit
-yes to anything irreversible or outward-facing. Then continue without asking: read and close the reports of
-workers started before it, take each task's next step from its `next` and the journal, start a fresh worker
-for a job whose worker stopped (in the ledger, not running and not `finished`: read its evidence folder
-first), and run the pass as usual. Continuing never answers a prompt, a permission or a card for the person:
-those still wait for them. When the person says to hold or to resume, append a journal line recording it, in
-their words. If the last such line in the journal is a hold, start nothing at all until the person says go,
-and only report a stopped worker. `paused` in `schedule.json` stops timed passes only; it is not a hold.
-`pa-restart` and `pa-context fresh` are the person's: run them only at their word, with `--why` quoting them.
-If `pa-doctor` reports a broken ledger, do not guess: rebuild it from `ledger.last-good.json` and the
-journal, journal what was lost, and tell the person in one line.
+which workers still exist. Also run `pa-know recent` before anything else (the recent questions). A rule
+`pa-doctor` lists as changed since your checkpoint is a `rules changed` notice you have not handled: handle it
+as Workers says. The person's words in `standing.md` stand as they said them; a standing quote never answers a
+card, never approves a rule, and never stands in for an explicit yes to anything irreversible or outward-facing.
+Then continue without asking: read and close the reports of workers started before it, take each task's next
+step from its `next` and the journal, start a fresh worker for a job whose worker stopped (in the ledger, not
+running and not `finished`: read its evidence folder first), and run the pass as usual. Continuing never answers
+a prompt, a permission or a card for the person: those still wait for them. When the person says to hold or to
+resume, append a journal line recording it, in their words. If the last such line in the journal is a hold,
+start nothing at all until the person says go, and only report a stopped worker. `paused` in `schedule.json`
+stops timed passes only; it is not a hold. `pa-restart` and `pa-context fresh` are the person's: run them only
+at their word, with `--why` quoting them. If `pa-doctor` reports a broken ledger, do not guess: rebuild it from
+`ledger.last-good.json` and the journal, journal what was lost, and tell the person in one line.
 
 ## What must be on disk
 

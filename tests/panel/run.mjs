@@ -10206,6 +10206,103 @@ cases["P249-archive-line"] = async () => { // R10: the Tasks view's done heading
   }
 };
 
+// The Knowledge view: one pa-know search on this Mac per Search, its groups, flags and the machines not searched.
+const KNOW_DOC = {
+  words: ["CR", "approvals"],
+  groups: {
+    questions: { more: 0, hits: [{ kind: "question", id: "q-3", space: { id: S, name: "proj" }, machine: null, title: "What did I ask about CR approvals?",
+      date: "2026-12-22T19:55:00Z", asked: "2026-12-22T19:50:00Z", checked: "2026-12-22T19:55:00Z", versions: 2, text: "Two reviewers approve a CR.",
+      flags: ["out of date (the rule changed, 2026-12-23 08:00Z)", "may be out of date (evidence/t-1/FINDINGS.md changed)"],
+      links: { evidence: ["evidence/t-1/FINDINGS.md"], tasks: ["t-1"], cards: ["d-7"], changeRequests: [{ id: "CR-12", url: "https://example.com/cr/12" }] } }] },
+    cards: { more: 2, hits: [{ kind: "card", id: "d-9", number: 9, space: { id: "sp2", name: "Other" }, machine: "m2", title: "Approve the CR approvals change?",
+      date: "2026-12-20T10:00:00Z", text: "Approve", links: { tasks: ["t-50"], evidence: ["evidence/t-50/notes.md"] } }] },
+    tasks: { more: 0, hits: [] },
+    files: { more: 0, hits: [{ kind: "file", id: "t-1/FINDINGS.md", space: { id: S, name: "proj" }, machine: null, title: "FINDINGS.md", date: "2026-12-21T09:00:00Z",
+      text: "findings", line: "CR approvals need two reviewers.", links: { tasks: ["t-1"], evidence: ["evidence/t-1/FINDINGS.md"] } }] },
+  },
+  machines: [{ name: null, searched: true }, { name: "m3", searched: false, why: "offline (disconnected)" }],
+};
+
+cases["P-knowledge-search"] = async () => { // R12: one local search per Search, groups, flags, links, machines not searched
+  world();
+  let release = null;
+  g.__execFn = (command, args, on, options) => command === "pa-know"
+    ? new Promise((r) => { release = () => r({ code: 0, stdout: JSON.stringify(KNOW_DOC), stderr: "" }); }) : undefined;
+  const v = await mount(); await settle();
+  check(/Decisions[^|]*\| Tasks · \d+ \| Knowledge \| Queue/.test(look(v).text), `Knowledge comes after Tasks (got ${look(v).text.slice(0, 600)})`);
+  await click(v, "view-knowledge"); await settle();
+  const writes = g.__writes.length, before = g.__execs.length;
+  v.knowledge.input.set("CR   approvals");
+  await click(v, "know-search");
+  await click(v, "know-search"); // a second press while it runs starts nothing
+  v.knowledge.input.fire("submit"); await settle();
+  const know = () => g.__execs.slice(before).filter(([c]) => c === "pa-know");
+  check(know().length === 1, `one pa-know run (got ${JSON.stringify(know())})`);
+  const [, args, on, options] = know()[0];
+  check(JSON.stringify(args) === JSON.stringify(["search", "--json", "--machines", "--", "CR", "approvals"]) && on === null && options?.timeout === 60000,
+    `the search's argv, here, 60 s (got ${JSON.stringify([args, on, options])})`);
+  check(look(v).text.includes("Searching…"), "busy while it runs");
+  release(); await settle();
+  const text = look(v).text;
+  for (const want of ["Questions · 1", "What did I ask about CR approvals?", "Two reviewers approve a CR.", "asked 2026-12-22 19:50", "checked 2026-12-22 19:55",
+    "2 versions", "out of date (the rule changed, 2026-12-23 08:00Z)", "may be out of date (evidence/t-1/FINDINGS.md changed)", "Cards · 1 (2 more)",
+    "c9 · Approve the CR approvals change?", "Other on m2", "Evidence files · 1", "“CR approvals need two reviewers.”", "Not searched: m3: offline (disconnected)", "CR-12", "d-7"]) {
+    check(text.includes(want), `shows ${want} (got ${text.slice(0, 1500)})`);
+  }
+  check(g.__execs.slice(before).every(([c]) => c === "pa-know"), `it runs nothing else (got ${JSON.stringify(g.__execs.slice(before).map(([c]) => c))})`);
+  check(g.__writes.length === writes, `it writes nothing (got ${JSON.stringify(g.__writes.slice(writes))})`);
+  // links: an evidence file of a known space opens in the Files view; one of an unknown space is text only
+  const { clicks } = look(v);
+  const ids = Object.keys(clicks).filter((k) => k.startsWith("know-questions-0-l"));
+  check(ids.length >= 3, `question links (got ${Object.keys(clicks)})`);
+  clicks[ids[0]]({}, cx); await flush();
+  const root = g.__shared["my-files.root"];
+  check(root?.path === `${DIR}/evidence/t-1` && root?.file === "FINDINGS.md", `the evidence file opens in Files (got ${JSON.stringify(root)})`);
+  check(!Object.keys(clicks).some((k) => k.startsWith("know-cards-0-l")), "a card hit of a space this panel does not show has no links to click");
+  check(text.includes("evidence/t-50/notes.md"), "its evidence path is shown as text");
+};
+
+cases["P-knowledge-errors"] = async () => { // R12: an empty field runs nothing; a failed run says why
+  world();
+  g.__execFn = (command) => (command === "pa-know" ? { code: 1, stdout: "", stderr: "pa-know: refused: the search words are longer than 500 characters\n" } : undefined);
+  const v = await mount(); await settle();
+  await click(v, "view-knowledge"); await settle();
+  const before = g.__execs.length;
+  await click(v, "know-search"); await settle();
+  check(g.__execs.length === before && look(v).text.includes("Type the words to search for."), "nothing typed: nothing runs");
+  v.knowledge.input.set("x"); await click(v, "know-search"); await settle();
+  check(look(v).text.includes("The search failed: pa-know: refused: the search words are longer than 500 characters"), `says why (got ${look(v).text.slice(0, 800)})`);
+};
+
+cases["P-knowledge-links-and-spaces"] = async () => { // an http:// page or change request is shown as text; a space not searched is named
+  world();
+  const doc = { groups: { questions: { more: 0, hits: [{ kind: "question", id: "q-4", space: { id: S, name: "proj" }, machine: null, title: "Plain links?",
+    date: "2026-12-22T19:55:00Z", asked: "2026-12-22T19:50:00Z", versions: 1, text: "Yes.",
+    links: { pages: ["http://intranet.example/page", "https://example.com/safe"], changeRequests: [{ id: "CR-8", url: "http://example.com/cr/8" }] } }] },
+    cards: { more: 0, hits: [] }, tasks: { more: 0, hits: [] }, files: { more: 0, hits: [] } },
+    machines: [{ name: null, searched: true }], spaces: [{ id: "sp9", why: "its knowledge folder is a symlink" }] };
+  g.__execFn = (command) => (command === "pa-know" ? { code: 0, stdout: JSON.stringify(doc), stderr: "" } : undefined);
+  const v = await mount(); await settle();
+  await click(v, "view-knowledge"); await settle();
+  v.knowledge.input.set("links"); await click(v, "know-search"); await settle();
+  const text = look(v).text;
+  for (const want of ["http://intranet.example/page", "CR-8 http://example.com/cr/8", "Not searched: space sp9: its knowledge folder is a symlink"]) {
+    check(text.includes(want), `shows ${want} (got ${text.slice(0, 1200)})`);
+  }
+};
+
+cases["P-knowledge-question-entry"] = async () => { // a q-<n> question entry is drawn in the Tasks tab like a task
+  world();
+  g.__files[`:${DIR}/ledger.json`] = JSON.stringify({ tasks: [{ id: "q-3", type: "question", title: "Question: CR approvals", state: "investigating",
+    tier: "low", phase: "intent", updated: "2026-11-16T10:02:00Z", evidence: "evidence/q-3", workers: [{ address: "t41", role: "investigate", name: "q-3-investigate" }] }] });
+  const v = await mount(); await settle();
+  await click(v, "view-tasks"); await settle();
+  check(/Tasks · 1/.test(look(v).text), `counted in the Tasks tab (got ${look(v).text.slice(0, 400)})`);
+  await click(v, "task-head-q-3"); await settle();
+  const text = look(v).text;
+  check(text.includes("Question: CR approvals") && text.includes("q-3"), `drawn with its id and title (got ${text.slice(0, 1200)})`);
+};
+
 // --list prints the names that would run and runs none. An unknown name or option exits 2.
 const refuse = (why) => { fs.rmSync(dst, { recursive: true, force: true }); console.error(`run.mjs: ${why}`); process.exit(2); };
 const pick = [];

@@ -1,0 +1,945 @@
+"""pa-know: question records, the evidence index, the one search, pa-gate --question and the question entry's ride
+through the worker tools.
+
+Run: python3 -m unittest -v tests/test_pa_know.py
+Temp homes only (test_pa_worker's): a space sp1 (and sp2 where a test needs two), hc stubbed; no real state is read.
+"""
+import base64
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import test_pa_worker as tw  # noqa: E402
+from test_pa_worker import dump, load, raw, write, pa, pa_hooks  # noqa: E402
+
+setUpModule = tw.setUpModule
+tearDownModule = tw.tearDownModule
+
+
+def _load(name):
+    saved = {k: sys.modules.get(k) for k in ("pa", "pa_hooks")}
+    sys.modules["pa"], sys.modules["pa_hooks"] = pa, pa_hooks
+    try:
+        spec = importlib.util.spec_from_file_location(name, os.path.join(tw.TOOLS, name + ".py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+pa_know = _load("pa_know")
+pa_know.DENY_PATHS = pa_hooks.DENY_PATHS
+pa_places = _load("pa_places")
+TOOLS = os.path.realpath(tw.TOOLS)
+
+
+def snapshot(folder):
+    """{relative path: bytes or 'link'} of everything under folder (a missing folder: {})."""
+    out = {}
+    for d, dirs, files in os.walk(folder):
+        for n in dirs + files:
+            p = os.path.join(d, n)
+            out[os.path.relpath(p, folder)] = "link" if os.path.islink(p) else (raw(p) if os.path.isfile(p) else "dir")
+    return out
+
+
+class KnowBase(tw.Base):
+    def setUp(self):
+        super().setUp()
+        self.term("t0", "PA", labels={"herdr.pa": "sp1"})
+        env = mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t0"})
+        env.start()
+        self.addCleanup(env.stop)
+        mods = mock.patch.dict(sys.modules, {"pa_know": pa_know})
+        mods.start()
+        self.addCleanup(mods.stop)
+        self.add_task("t-1", "in-progress")
+        self.evidence("t-1", "FINDINGS.md", "# Findings of t-1\n\nCR approvals need two reviewers.\n")
+        self.know_dir = os.path.join(self.dir, "knowledge")
+        cwd = os.getcwd()
+        os.chdir(tw.TMP)  # no task record above the test's folder (the repo may be a worker's worktree)
+        self.addCleanup(os.chdir, cwd)
+
+    def know(self, *argv, stdin=None):
+        out, err = io.StringIO(), io.StringIO()
+        fake_in = io.TextIOWrapper(io.BytesIO(stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch.object(sys, "stdin", fake_in):
+            code = pa_know.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def ok(self, *argv, stdin=None):
+        code, out, err = self.know(*argv, stdin=stdin)
+        self.assertEqual(code, 0, "pa-know {} failed: {}{}".format(" ".join(argv), out, err))
+        return out
+
+    def record(self, qid="q-1"):
+        return load(os.path.join(self.know_dir, qid + ".json"))
+
+    def asked(self, words="What did I ask about CR approvals?", *extra):
+        return self.ok("ask", "--words", words, "--via", "chat", *extra).strip()
+
+    def source_file(self, name="notes.md", text="a source\n"):
+        path = os.path.join(self.tmp, name)
+        write(path, text)
+        return os.path.realpath(path)
+
+    def search(self, *words, space=None):
+        argv = ["search", "--json"] + (["--space", space] if space else []) + ["--"] + list(words)
+        return json.loads(self.ok(*argv))
+
+    def gate(self, task, q):
+        mods = mock.patch.dict(sys.modules, {"pa": pa})
+        with mods:
+            return self.run_cmd("pa-gate", task, "--question", q, "--space", "sp1")
+
+
+# ---- Done when 1: records -----------------------------------------------------------------------------------------
+
+class Records(KnowBase):
+    def test_ask_then_answer_writes_the_fields(self):
+        src = self.source_file()
+        self.assertEqual(self.asked("What did I ask about CR approvals?", "--task", "t-1"), "q-1")
+        self.ok("answer", "q-1", "--answer", "Two reviewers approve a CR.", "--evidence", "evidence/t-1/FINDINGS.md",
+                "--source", "file:" + src + "@abc1234", "--source", "cr:CR-12@https://example.com/cr/12",
+                "--source", "page:https://example.com/doc", "--told", "chat")
+        r = self.record()
+        self.assertEqual(sorted(r), sorted(["id", "words", "via", "thread", "asked", "state", "tasks", "cards", "current",
+                                            "versions"]))
+        self.assertEqual((r["id"], r["via"], r["thread"], r["state"], r["tasks"], r["cards"], r["current"]),
+                         ("q-1", "chat", None, "answered", ["t-1"], [], 1))
+        self.assertRegex(r["asked"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        v = r["versions"][0]
+        self.assertEqual(sorted(v), sorted(["n", "answer", "checked", "evidence", "sources", "told", "outOfDate",
+                                            "changed", "why"]))
+        self.assertEqual((v["n"], v["answer"], v["outOfDate"], v["changed"], v["why"], v["told"]["via"]),
+                         (1, "Two reviewers approve a CR.", None, None, None, "chat"))
+        self.assertEqual(v["evidence"][0]["path"], "evidence/t-1/FINDINGS.md")
+        self.assertEqual(len(v["evidence"][0]["sha256"]), 64)
+        self.assertEqual([s["kind"] for s in v["sources"]], ["file", "cr", "page"])
+        self.assertEqual((v["sources"][0]["path"], v["sources"][0]["commit"]), (src, "abc1234"))
+        self.assertNotIn("a source", json.dumps(r))  # no source content is stored
+        self.assertEqual(self.asked("Second question"), "q-2")
+
+    def test_ask_with_the_answer_in_one_write(self):
+        self.ok("ask", "--words", "Is it on?", "--via", "slack", "--thread", "1734900000.123456", "--answer-file", "-",
+                stdin="Yes, since Monday.\n")
+        r = self.record()
+        self.assertEqual((r["thread"], r["state"], r["current"], r["versions"][0]["answer"]),
+                         ("1734900000.123456", "answered", 1, "Yes, since Monday.\n"))
+
+    def test_told_link_investigating(self):
+        self.asked()
+        self.know("told", "q-1", "--via", "chat")  # no answer yet: refused
+        self.assertIsNone(self.record().get("current"))
+        self.ok("investigating", "q-1")
+        self.assertEqual(self.record()["state"], "investigating")
+        self.ok("answer", "q-1", "--answer", "Done.")
+        self.ok("told", "q-1", "--via", "slack")
+        self.assertEqual(self.record()["versions"][0]["told"]["via"], "slack")
+        write(os.path.join(self.dir, "decisions", "d-x.json"), json.dumps({"id": "d-x", "status": "answered"}))
+        self.ok("link", "q-1", "--card", "d-x")
+        self.ok("link", "q-1", "--task", "t-1")
+        self.ok("link", "q-1", "--task", "t-1")
+        self.assertEqual((self.record()["cards"], self.record()["tasks"]), (["d-x"], ["t-1"]))
+
+    def test_concurrent_asks_get_two_ids(self):
+        script = ("import sys; sys.path.insert(0, sys.argv[1]); sys.dont_write_bytecode = True; import pa, pa_know; "
+                  "pa.space_for_command = lambda e: (sys.argv[2], {}); sys.exit(pa_know.main(['ask', '--words', sys.argv[3], "
+                  "'--via', 'chat']))")
+        env = dict(os.environ, HERDR_PA_HOME=pa.ROOT)
+        procs = [subprocess.Popen([sys.executable, "-c", script, TOOLS, self.dir, "question {}".format(i)], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True) for i in range(8)]
+        outs = [p.communicate(timeout=60) for p in procs]
+        self.assertEqual([p.returncode for p in procs], [0] * 8, outs)
+        ids = sorted(o.strip() for o, _ in outs)
+        self.assertEqual(sorted(ids), sorted("q-{}".format(i) for i in range(1, 9)))
+        words = sorted(self.record(q)["words"] for q in ids)
+        self.assertEqual(words, sorted("question {}".format(i) for i in range(8)))
+
+
+# ---- Done when 2, 3, 4: found again, re-check, out of date --------------------------------------------------------
+
+class FoundAgain(KnowBase):
+    def test_a_fresh_process_finds_it_by_search_and_recent(self):
+        self.asked("What did I ask about CR approvals?", "--task", "t-1")
+        self.ok("answer", "q-1", "--answer", "Two reviewers approve.", "--evidence", "evidence/t-1/FINDINGS.md", "--told", "chat")
+        env = dict(os.environ, HERDR_PA_HOME=pa.ROOT)
+        for argv, wanted in ((["search", "--space", "sp1", "--", "approvals"], ["q-1", "What did I ask about CR approvals?",
+                                                                                 "Two reviewers approve.", "evidence/t-1/FINDINGS.md", "t-1"]),
+                             (["recent", "--space", "sp1"], ["q-1", "What did I ask about CR approvals?", "Two reviewers approve."])):
+            r = subprocess.run([sys.executable, os.path.join(TOOLS, "pa_know.py")] + argv, env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for w in wanted:
+                self.assertIn(w, r.stdout, argv)
+            self.assertRegex(r.stdout, r"\d{4}-\d\d-\d\d \d\d:\d\dZ")
+
+    def test_recheck_makes_version_2(self):
+        self.asked()
+        self.ok("answer", "q-1", "--answer", "First answer.", "--evidence", "evidence/t-1/FINDINGS.md", "--told", "chat")
+        self.ok("outdated", "q-1", "--words", "that changed last week")
+        v1 = self.record()["versions"][0]
+        self.assertEqual(self.know("answer", "q-1", "--answer", "Second.")[0], 1)  # a later version needs --changed, --why
+        time.sleep(1.1)
+        self.ok("answer", "q-1", "--answer", "Second answer.", "--changed", "the count went up", "--why", "person said so",
+                "--evidence", "evidence/t-1/FINDINGS.md", "--told", "chat")
+        r = self.record()
+        self.assertEqual((r["current"], len(r["versions"])), (2, 2))
+        self.assertEqual(r["versions"][0], v1)
+        self.assertEqual(r["versions"][0]["outOfDate"]["words"], "that changed last week")
+        self.assertEqual((r["versions"][1]["changed"], r["versions"][1]["why"]), ("the count went up", "person said so"))
+        hit = self.search("approvals")["groups"]["questions"]["hits"][0]
+        self.assertEqual((hit["text"], hit["checked"], hit["versions"], hit["flags"]),
+                         ("Second answer.", r["versions"][1]["checked"], 2, []))
+        shown = self.ok("show", "q-1")
+        self.assertIn("version 1", shown)
+        self.assertIn("version 2 (current)", shown)
+        self.assertIn("First answer.", shown)
+        self.assertIn("changed: the count went up", shown)
+
+    def test_out_of_date_shown(self):
+        src = self.source_file()
+        self.asked()
+        self.ok("answer", "q-1", "--answer", "Yes.", "--source", "file:" + src, "--source", "cr:CR-9")
+        flags = lambda: self.search("approvals")["groups"]["questions"]["hits"][0]["flags"]
+        self.assertEqual([f for f in flags() if f.startswith(("out", "may"))], [])
+        self.assertTrue(any(f.startswith("rests on CR-9, checked ") for f in flags()))
+        self.ok("outdated", "q-1", "--words", "the rule changed")
+        self.assertRegex(flags()[0], r"^out of date \(the rule changed, \d{4}-\d\d-\d\d \d\d:\d\dZ\)$")
+        write(src, "changed\n")
+        self.assertIn("may be out of date ({} changed)".format(src), flags())
+        os.unlink(src)
+        self.assertIn("may be out of date ({} gone)".format(src), flags())
+
+
+# ---- Done when 5, 6: closing by the answer ------------------------------------------------------------------------
+
+ANSWER = """# Answer to q-1
+
+## Answer
+
+Two reviewers approve a CR in this team.
+
+## Sources
+
+- file {src} @ 0123abcd
+- file {src}
+- cr CR-77 https://example.com/cr/77
+- page https://example.com/policy
+
+## Work that follows
+
+None.
+"""
+
+
+class Closing(KnowBase):
+    def entry(self, **extra):
+        self.add_task("q-1", "investigating", type="question", title="Question: CR approvals", tier="low", phase="intent", **extra)
+
+    def answered(self, told=True, evidence=True):
+        src = self.source_file()
+        self.asked()
+        if evidence:
+            self.evidence("q-1", "ANSWER.md", ANSWER.format(src=src))
+            self.ok("answer", "q-1", "--file", "evidence/q-1/ANSWER.md", *(["--told", "chat"] if told else []))
+        else:
+            self.ok("answer", "q-1", "--answer", "x", *(["--told", "chat"] if told else []))
+        return src
+
+    def test_answer_file_is_parsed(self):
+        src = self.answered()
+        v = self.record()["versions"][0]
+        self.assertEqual(v["answer"], "Two reviewers approve a CR in this team.")
+        self.assertEqual([s.get("path") or s.get("id") or s.get("url") for s in v["sources"]],
+                         [src, src, "CR-77", "https://example.com/policy"])
+        self.assertEqual((v["sources"][0]["commit"], v["sources"][2]["url"]), ("0123abcd", "https://example.com/cr/77"))
+        self.assertEqual(v["evidence"][0]["path"], "evidence/q-1/ANSWER.md")
+
+    def test_a_broken_answer_file_writes_nothing(self):
+        self.asked()
+        before = snapshot(self.know_dir)
+        for text, named in (("## Answer\n\nok\n\n## Sources\n\n- file relative/x.md\n", "absolute"),
+                            ("## Answer\n\nok\n\n## Sources\n\nsee the wiki\n", "see the wiki"),
+                            ("## Answer\n\n\n## Sources\n", "Answer"), ("no sections\n", "Answer"),
+                            ("## Answer\n\nok\n\n## Sources\n\n- cr CR-1 https://a.example extra\n", "cr CR-1")):
+            with self.subTest(text=text):
+                self.evidence("q-1", "ANSWER.md", text)
+                code, _, err = self.know("answer", "q-1", "--file", "evidence/q-1/ANSWER.md")
+                self.assertEqual(code, 1)
+                self.assertIn(named, err)
+                self.assertEqual(snapshot(self.know_dir), before)
+
+    def test_question_entry_closes_by_itself(self):
+        self.entry()
+        self.answered()
+        code, out, err = self.gate("q-1", "q-1")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("PASSED", out)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "evidence", "q-1", "GATE.json")))  # reads only
+
+    def recheck(self):
+        self.ok("investigating", "q-1")
+        self.evidence("q-1", "ANSWER.md", "## Answer\n\nThree now.\n")
+        self.ok("answer", "q-1", "--file", "evidence/q-1/ANSWER.md", "--told", "chat", "--changed", "three", "--why", "asked again")
+        r = self.record()
+        self.assertEqual([v["answer"] for v in r["versions"]], ["Two reviewers approve a CR in this team.", "Three now."])
+        self.assertEqual(r["state"], "answered")
+
+    def test_recheck_of_a_done_entry(self):
+        self.entry()
+        self.answered()
+        led = self.ledger()
+        led["tasks"][-1]["state"] = "done"
+        self.ledger(led)
+        led["tasks"][-1]["state"] = "investigating"
+        self.ledger(led)
+        self.recheck()
+        code, out, err = self.gate("q-1", "q-1")
+        self.assertEqual(code, 0, out + err)
+
+    def test_recheck_of_an_archived_entry(self):
+        self.entry()
+        self.answered()
+        led = self.ledger()
+        entry = dict(led["tasks"].pop(), state="done", updated="2026-12-01T00:00:00Z")
+        self.ledger(led)
+        dump({"version": 1, "tasks": [entry]}, os.path.join(self.dir, "ledger-archive.json"))
+        self.recheck()  # the record is the question's truth: it takes the new version while the entry is archived
+        led["tasks"].append(dict(entry, state="investigating"))  # added back to the ledger, as knowledge.md says
+        self.ledger(led)
+        code, out, err = self.gate("q-1", "q-1")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("q-1", [t["id"] for t in pa.all_tasks(self.dir)])
+
+    def test_without_told_it_fails_naming_it(self):
+        self.entry()
+        self.answered(told=False)
+        code, out, _ = self.gate("q-1", "q-1")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL  its answer was told to the person", out)
+
+    def test_without_evidence_it_fails_naming_it(self):
+        self.entry()
+        self.answered(evidence=False)
+        code, out, _ = self.gate("q-1", "q-1")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL  an evidence file of the answer exists", out)
+
+    def test_with_a_worktree_it_fails_naming_it(self):
+        self.entry(worktrees=[{"path": "/x/y", "job": "main", "removed": "2026-12-01T00:00:00Z"}])
+        self.answered()
+        code, out, _ = self.gate("q-1", "q-1")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL  no worktree recorded", out)
+
+    def test_evidence_deleted_after_answering_fails(self):
+        self.entry()
+        self.answered()
+        os.unlink(os.path.join(self.dir, "evidence", "q-1", "ANSWER.md"))
+        code, out, _ = self.gate("q-1", "q-1")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL  an evidence file of the answer exists", out)
+
+    def test_bad_question_ids_fail(self):
+        self.entry()
+        self.answered()
+        for word in ("t-129", "q-07", "q-1 ", "../q-1", "q-2"):
+            with self.subTest(word=word):
+                code, out, _ = self.gate("q-1", word)
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL  question", out)
+
+    def test_the_t129_kind(self):
+        self.add_task("t-9", "investigating", type="question", workers=[{"address": "t20", "role": "build"}])
+        self.evidence("t-9", "intent.md", "# Intent\n\nWhat does CR-334 change?\n")
+        self.evidence("t-9", "CR-334-answer.md", "# What CR-334 changes\n\nIt moves the cache.\n")
+        self.assertEqual(self.run_cmd("pa-gate", "t-9", "--no-code", "--space", "sp1")[0], 1)  # as before
+        os.unlink(os.path.join(self.dir, "evidence", "t-9", "GATE.json"))
+        qid = self.asked("What does CR-334 change?", "--task", "t-9")
+        self.ok("answer", qid, "--answer", "It moves the cache.", "--evidence", "evidence/t-9/CR-334-answer.md", "--told", "chat")
+        code, out, err = self.gate("t-9", qid)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.run_cmd("pa-gate", "t-9", "--no-code", "--space", "sp1")[0], 1)  # --no-code unchanged
+
+    def test_a_task_not_listed_fails(self):
+        self.add_task("t-9", "investigating")
+        self.answered()
+        code, out, _ = self.gate("t-9", "q-1")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL  the question lists the task", out)
+
+    def test_question_with_other_gate_modes_is_refused(self):
+        self.entry()
+        code, _, err = self.run_cmd("pa-gate", "q-1", "--question", "q-1", "--no-code", "--space", "sp1")
+        self.assertEqual(code, 2)
+        self.assertIn("--question takes no", err)
+
+
+# ---- concern 1: the question entry through places, worker close and the ledger archive ----------------------------
+
+class QuestionEntry(KnowBase):
+    def setUp(self):
+        super().setUp()
+        cwd = os.getcwd()
+        os.chdir(tw.TMP)  # no task record above the test's folder
+        self.addCleanup(os.chdir, cwd)
+
+    def places(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        saved = sys.argv
+        sys.argv = ["pa-places"] + list(argv) + ["--space", "sp1"]
+        env = mock.patch.dict(os.environ, {"HC_TERMINAL_ID": ""})
+        try:
+            with env, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = pa_places.main()
+        finally:
+            sys.argv = saved
+        return code, out.getvalue(), err.getvalue()
+
+    def test_places_take_a_question_job(self):
+        self.add_task("q-1", "investigating", type="question", title="Question: x", tier="low", phase="intent")
+        code, out, err = self.places("add", "q-1", "--job", "investigate", "--kind", "no-test", "--role", "investigate")
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.places("next")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("q-1/investigate", out)
+
+    def test_worker_close_and_archive(self):
+        self.add_task("q-1", "investigating", type="question", title="Question: x",
+                      workers=[{"address": "t31", "role": "investigate", "name": "q-1-investigate"}])
+        self.term("t31", "q-1-investigate")
+        self.evidence("q-1", "ANSWER.md", "## Answer\n\nYes.\n")
+        pa_hooks.by_an_agent = lambda: True
+        code, out, err = self.worker("close", "t31", "--evidence", "ANSWER.md")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("task q-1", out)
+        led = self.ledger()
+        led["tasks"][-1].update(state="done", updated="2026-12-01T00:00:00Z")
+        self.ledger(led)
+        out, err = io.StringIO(), io.StringIO()
+        saved, sys.argv = sys.argv, ["pa-ledger", "archive", "--space", "sp1"]
+        try:
+            with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": ""}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    pa.main()
+                except SystemExit:
+                    pass
+        finally:
+            sys.argv = saved
+        self.assertIn("q-1", [t["id"] for t in load(os.path.join(self.dir, "ledger-archive.json"))["tasks"]], out.getvalue() + err.getvalue())
+
+
+# ---- Done when 11: the tool itself refuses a worker's write, however the line spells it --------------------------
+
+WRITES = (["ask", "--words", "x", "--via", "chat"], ["answer", "q-1", "--answer", "y", "--changed", "c", "--why", "w"],
+          ["told", "q-1", "--via", "chat"], ["link", "q-1", "--task", "t-1"], ["investigating", "q-1"],
+          ["outdated", "q-1", "--words", "y"])
+W = "ask --words x --via chat"
+SPELLINGS = ("pa-know " + W, "`echo pa-know` " + W, "$(echo pa-know) " + W, "pa-know$(true) " + W, "pa-know`true` " + W,
+             '"$B"/pa-kno? ' + W, '"$B"/pa-kno[w] ' + W, "p''a-know " + W, "X=pa-know; $X " + W,
+             "X='pa-know " + W + "'; sh -c \"$X\"", "echo 'pa-know " + W + "' | sh", "env A=1 nice pa-know " + W,
+             'PYTHONPATH="$T" "$PY" -mpa_know ' + W, '"$PY" "$T"/pa_know.py ' + W,
+             '"$PY" -c \'import sys; sys.path.insert(0, sys.argv[1]); import pa_know; sys.exit(pa_know.main(sys.argv[2:]))\' '
+             '"$T" ' + W)
+
+
+class WorkerWrites(KnowBase):
+    def setUp(self):
+        super().setUp()
+        self.asked()
+        self.ok("answer", "q-1", "--answer", "First.")
+        self.add_task("t-2", "in-progress", workers=[{"address": "t31", "role": "build", "name": "t-2-build"}])
+        self.term("t31", "t-2-build")
+        self.term("t32", "a terminal of the space, no worker in the ledger")
+        self.tree = os.path.join(self.tmp, "worktree")
+        write(os.path.join(self.tree, ".claude", "pa-task.json"), json.dumps({"task": "t-2", "space": "sp1"}))
+
+    def as_terminal(self, address):
+        env = mock.patch.dict(os.environ, {"HC_TERMINAL_ID": address})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def refused_all(self):
+        before = snapshot(self.know_dir)
+        for argv in WRITES:
+            with self.subTest(argv=argv):
+                code, out, err = self.know(*argv)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("workers do not run pa-know", err)
+                self.assertEqual(snapshot(self.know_dir), before)
+
+    def test_a_ledger_worker_writes_nothing(self):
+        self.as_terminal("t31")
+        self.refused_all()
+
+    def test_a_terminal_in_a_worktree_writes_nothing(self):
+        self.as_terminal("t32")
+        os.chdir(os.path.join(self.tree, ".claude"))
+        self.refused_all()
+
+    def test_a_workers_child_terminal_writes_nothing(self):
+        self.term("t33", "started by the worker with hc run", parent="t31")
+        self.as_terminal("t33")
+        self.refused_all()
+
+    def test_a_labelled_terminal_without_a_parent_writes_nothing(self):
+        self.term("t34", "hc run --no-parent --label herdr.space=sp1", parent=None, labels={"herdr.space": "sp1"})
+        self.as_terminal("t34")
+        self.refused_all()
+
+    def test_a_terminal_of_the_space_writes_nothing(self):
+        self.as_terminal("t32")
+        self.refused_all()
+
+    def test_no_project_agent_terminal_writes_nothing(self):
+        agent = load(os.path.join(self.dir, "agent.json"))
+        agent.pop("terminal")
+        dump(agent, os.path.join(self.dir, "agent.json"))
+        self.refused_all()
+
+    def test_the_project_agent_still_writes(self):
+        for argv in WRITES:
+            with self.subTest(argv=argv):
+                self.ok(*argv)
+
+    def test_reads_stay_open_to_a_worker(self):
+        self.as_terminal("t31")
+        os.chdir(self.tree)
+        for argv in (["show", "q-1"], ["recent"], ["search", "--", "x"], ["index"]):
+            with self.subTest(argv=argv):
+                self.ok(*argv)
+
+
+class WorkerSpellings(KnowBase):
+    """Each spelling runs the real tool in a shell, with an hc that only answers `get`: as a worker nothing is written;
+    as the Project Agent the same line writes a record, so the line did reach the tool."""
+
+    def setUp(self):
+        super().setUp()
+        self.add_task("t-2", "in-progress", workers=[{"address": "t31", "role": "build", "name": "t-2-build"}])
+        self.bin = os.path.join(self.tmp, "bin")
+        write(os.path.join(self.bin, "hc"), "#!/bin/sh\n[ \"$1\" = get ] || exit 1\n"
+              "printf '{\"address\":\"%s\",\"labels\":{\"herdr.space\":\"sp1\"}}\\n' \"$2\"\n")
+        write(os.path.join(self.bin, "pa-know"), "#!/bin/sh\nexec \"$PY\" \"$T\"/pa_know.py \"$@\"\n")
+        for name in ("hc", "pa-know"):
+            os.chmod(os.path.join(self.bin, name), 0o755)
+        self.tree = os.path.join(self.tmp, "worktree")
+        write(os.path.join(self.tree, ".claude", "pa-task.json"), json.dumps({"task": "t-2", "space": "sp1"}))
+
+    def run_line(self, line, terminal, cwd):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
+        env.update(HERDR_PA_HOME=pa.ROOT, HC_TERMINAL_ID=terminal, B=self.bin, T=TOOLS, PY=sys.executable,
+                   PATH=self.bin + os.pathsep + os.environ.get("PATH", ""), PYTHONDONTWRITEBYTECODE="1")
+        return subprocess.run(["/bin/sh", "-c", line], cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=60)
+
+    def test_no_spelling_writes_for_a_worker(self):
+        for line in SPELLINGS:
+            for terminal, cwd in (("t31", tw.TMP), ("t32", self.tree), ("t33", tw.TMP)):
+                with self.subTest(line=line, terminal=terminal):
+                    before = snapshot(self.know_dir)
+                    r = self.run_line(line, terminal, cwd)
+                    self.assertNotEqual(r.returncode, 0, r.stdout)
+                    self.assertIn("workers do not run pa-know", r.stderr)
+                    self.assertEqual(snapshot(self.know_dir), before)
+
+    def test_each_spelling_reaches_the_tool_for_the_project_agent(self):
+        for n, line in enumerate(SPELLINGS, 1):
+            with self.subTest(line=line):
+                r = self.run_line(line, "t0", tw.TMP)
+                self.assertEqual((r.returncode, r.stdout.strip()), (0, "q-{}".format(n)), r.stderr)
+
+
+# ---- Done when 7: one search over two spaces and machines ---------------------------------------------------------
+
+class Search(KnowBase):
+    def setUp(self):
+        super().setUp()
+        self.dir2 = os.path.join(pa.ROOT, "spaces", "sp2")
+        dump({"space": "sp2", "profile": "test", "name": "Other"}, os.path.join(self.dir2, "agent.json"))
+        dump({"version": 1, "tasks": [{"id": "t-50", "title": "CR approvals in the other space", "goal": "g",
+                                       "state": "done", "updated": "2026-12-01T00:00:00Z"}]},
+             os.path.join(self.dir2, "ledger.json"))
+        dump({"id": "d-1", "status": "answered", "question": "Approve the CR approvals change?", "context": "c",
+              "answer": "Approve", "note": "fine", "answered": "2026-12-02T00:00:00Z", "task": "t-50"},
+             os.path.join(self.dir2, "decisions", "d-1.json"))
+        dump({"id": "d-2", "status": "open", "question": "CR approvals open card", "answer": None},
+             os.path.join(self.dir2, "decisions", "d-2.json"))
+        write(os.path.join(self.dir2, "evidence", "t-50", "notes.md"), "# Notes\n\nline one\nthe zebrafish line\n")
+        write(os.path.join(self.dir2, "evidence", "t-50", "run-1.out"), "only here: quokka\n")
+        self.asked("What about CR approvals?")
+        self.ok("answer", "q-1", "--answer", "Two.")
+
+    def test_two_spaces_grouped_by_kind(self):
+        g = self.search("CR", "approvals")["groups"]
+        self.assertEqual([h["id"] for h in g["questions"]["hits"]], ["q-1"])
+        self.assertEqual([(h["id"], h["space"]["name"]) for h in g["cards"]["hits"]], [("d-1", "Other")])
+        self.assertEqual([h["id"] for h in g["tasks"]["hits"]], ["t-50"])
+        self.assertIn("t-1/FINDINGS.md", [h["id"] for h in g["files"]["hits"]])
+        spaces = {h["space"]["id"] for kind in g.values() for h in kind["hits"]}
+        self.assertEqual(spaces, {"sp1", "sp2"})
+
+    def test_a_word_only_in_a_body(self):
+        g = self.search("zebrafish")["groups"]
+        self.assertEqual([(h["id"], h["line"]) for h in g["files"]["hits"]], [("t-50/notes.md", "the zebrafish line")])
+        self.assertEqual(self.search("quokka")["groups"]["files"]["hits"], [])  # run outputs are not read
+        self.assertEqual(self.search("run-1.out")["groups"]["files"]["hits"][0]["text"], "test run output")
+
+    def test_limit_and_more(self):
+        for i in range(3):
+            self.asked("CR approvals {}".format(i))
+        g = json.loads(self.ok("search", "--json", "--limit", "2", "--", "approvals"))["groups"]["questions"]
+        self.assertEqual((len(g["hits"]), g["more"]), (2, 2))
+
+    def test_trailing_s_and_plain_text(self):
+        self.assertEqual(self.search("approval")["groups"]["questions"]["hits"][0]["id"], "q-1")
+        self.assertEqual(self.search("APPROVALS")["groups"]["questions"]["hits"][0]["id"], "q-1")
+        for word in (".*", "[a]", "\\d", "--all", "\"x\"", "ünï"):
+            with self.subTest(word=word):
+                self.assertEqual(sum(len(k["hits"]) for k in self.search(word)["groups"].values()), 0)
+
+    def test_machines_merged_and_named(self):
+        remote_doc = {"words": ["approvals"], "machines": [{"name": None, "searched": True}],
+                      "groups": {"questions": {"hits": [{"kind": "question", "id": "q-5", "title": "remote one",
+                                                         "date": "2027-01-01T00:00:00Z", "space": {"id": "spr", "name": "R"},
+                                                         "machine": None, "links": {}}], "more": 0},
+                                 "cards": {"hits": [], "more": 0}, "tasks": {"hits": [], "more": 0},
+                                 "files": {"hits": [], "more": 0}}}
+        calls = []
+
+        def fake(argv, **kw):
+            calls.append(argv)
+            if argv[:3] == ["hc", "machine", "ls"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"machines": [
+                    {"name": "m2", "state": "connected"}, {"name": "m3", "state": "disconnected"},
+                    {"name": "m4", "state": "connected"}, {"name": "m5", "state": "connected"}]}), "")
+            on = argv[argv.index("--on") + 1]
+            if on == "m2":
+                return subprocess.CompletedProcess(argv, 0, json.dumps(remote_doc), "")
+            if on == "m4":
+                return subprocess.CompletedProcess(argv, 127, "", "sh: pa-know: not found")
+            return subprocess.CompletedProcess(argv, 124, "", "[hc] timed out")
+        with mock.patch.object(pa_know.subprocess, "run", fake):
+            doc = json.loads(self.ok("search", "--json", "--machines", "--", "approvals; rm -rf x"[:9]))
+        hits = doc["groups"]["questions"]["hits"]
+        self.assertEqual([(h["id"], h["machine"]) for h in hits], [("q-5", "m2"), ("q-1", None)])
+        why = {m["name"]: (m["searched"], m.get("why")) for m in doc["machines"]}
+        self.assertEqual(why["m2"], (True, None))
+        self.assertEqual(why["m3"][0], False)
+        self.assertIn("offline", why["m3"][1])
+        self.assertIn("pa-sync --on m4", why["m4"][1])
+        self.assertEqual(why["m5"], (False, "timed out"))
+        remote_call = next(c for c in calls if "--on" in c and c[c.index("--on") + 1] == "m2")
+        q64 = remote_call[remote_call.index("--q64") + 1]
+        self.assertEqual(json.loads(base64.urlsafe_b64decode(q64 + "=" * (-len(q64) % 4))), ["approvals"])
+        self.assertEqual(remote_call[remote_call.index("--") + 1:remote_call.index("--") + 3], ["sh", "-c"])
+        self.assertEqual(remote_call[remote_call.index("-c") + 1], pa_know.REMOTE)
+        self.assertNotIn("approvals", " ".join(remote_call))  # the words travel only as base64url
+
+    def test_a_symlinked_knowledge_folder_skips_that_space_only(self):
+        real = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(real)
+        os.symlink(real, os.path.join(self.dir2, "knowledge"))
+        doc = self.search("CR", "approvals")
+        self.assertEqual([h["id"] for h in doc["groups"]["questions"]["hits"]], ["q-1"])
+        self.assertEqual([s["id"] for s in doc["spaces"]], ["sp2"])
+        self.assertIn("symlink", doc["spaces"][0]["why"])
+        self.assertEqual(os.listdir(real), [])
+        self.assertIn("not searched: space sp2", self.ok("search", "--", "approvals"))
+
+    def test_machines_are_searched_together_within_the_bound(self):
+        started, timeouts = [], []
+
+        def fake(argv, **kw):
+            timeouts.append(kw.get("timeout"))
+            if argv[:3] == ["hc", "machine", "ls"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"machines": [
+                    {"name": m, "state": "connected"} for m in ("m2", "m3", "m4")]}), "")
+            started.append(time.monotonic())
+            time.sleep(min(kw["timeout"], 5))
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        t0 = time.monotonic()
+        with mock.patch.object(pa_know.subprocess, "run", fake), mock.patch.object(pa_know, "SEARCH_BUDGET", 1.5):
+            doc = json.loads(self.ok("search", "--json", "--machines", "--", "approvals"))
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertEqual(len(started), 3)
+        self.assertLess(max(started) - min(started), 0.5)  # together, not one after another
+        self.assertTrue(all(t is not None and t <= 1.5 for t in timeouts), timeouts)
+        self.assertEqual([h["id"] for h in doc["groups"]["questions"]["hits"]], ["q-1"])  # the local hits are kept
+        self.assertEqual({m["name"]: m.get("why") for m in doc["machines"] if m["name"]},
+                         {"m2": "timed out", "m3": "timed out", "m4": "timed out"})
+        self.assertLess(pa_know.SEARCH_BUDGET, 60)  # the panel's run has 60 s
+
+    def test_q64(self):
+        q = base64.urlsafe_b64encode(json.dumps(["zebrafish"]).encode()).decode().rstrip("=")
+        doc = json.loads(self.ok("search", "--json", "--q64", q))
+        self.assertEqual(doc["groups"]["files"]["hits"][0]["id"], "t-50/notes.md")
+
+
+# ---- Done when 8: the evidence index ------------------------------------------------------------------------------
+
+class Index(KnowBase):
+    def lines(self):
+        with open(os.path.join(self.know_dir, "evidence.jsonl")) as f:
+            return {(l["task"], l["file"]): l for l in map(json.loads, f)}
+
+    def test_lines_and_what(self):
+        ev = lambda name, text: self.evidence("t-2", name, text)
+        for name in ("intent.md", "spec.md", "plan.md", "DECISIONS.md", "VERIFY.md", "REVIEW.md", "ANSWER.md", "build.log"):
+            ev(name, "x\n")
+        ev("handoff-build.md", "# Handoff\n")
+        ev("run-abc.out", "output\n")
+        ev("other.md", "\n\nplain first line\n# Heading later\n")
+        ev("plain.txt", "\n first line of text \n")
+        ev("long.md", "# " + "w" * 300 + "\n")
+        with open(os.path.join(self.dir, "evidence", "t-2", "bin.dat"), "wb") as f:
+            f.write(b"\0\1\2" * 10)
+        with open(os.path.join(self.dir, "evidence", "t-2", "big.md"), "wb") as f:
+            f.write(b"# big\n" + b"x" * (1 << 20))
+        ev("sub/inner.md", "# Inner\n")
+        ev(".hidden.md", "# Hidden\n")
+        os.symlink(os.path.expanduser("~"), os.path.join(self.dir, "evidence", "t-2", "home-link"))
+        os.symlink(os.path.join(self.dir, "ledger.json"), os.path.join(self.dir, "evidence", "t-2", "file-link.md"))
+        os.mkfifo(os.path.join(self.dir, "evidence", "t-2", "fifo"))
+        self.ok("index")
+        lines = self.lines()
+        what = {f: l["what"] for (t, f), l in lines.items() if t == "t-2"}
+        self.assertEqual(what["intent.md"], "intent")
+        self.assertEqual(what["build.log"], "build log")
+        self.assertEqual(what["handoff-build.md"], "handoff for build")
+        self.assertEqual(what["run-abc.out"], "test run output")
+        self.assertEqual(what["other.md"], "Heading later")
+        self.assertEqual(what["plain.txt"], "first line of text")
+        self.assertEqual(what["long.md"], "w" * 120)
+        self.assertEqual(what["bin.dat"], "dat file, 30 B")
+        self.assertEqual(what["big.md"], "md file, 1.0 MB")
+        self.assertEqual(what["sub/inner.md"], "Inner")
+        self.assertEqual(what[".hidden.md"], "Hidden")
+        for gone in ("home-link", "file-link.md", "fifo"):
+            self.assertNotIn(gone, what)
+        self.assertEqual(lines[("t-1", "FINDINGS.md")]["what"], "findings")
+        line = lines[("t-2", "intent.md")]
+        self.assertEqual(sorted(line), ["file", "mtime", "size", "space", "task", "what"])
+        self.assertEqual((line["space"], line["size"]), ("sp1", 2))
+
+    def test_unchanged_lines_are_reused(self):
+        path = self.evidence("t-2", "note.md", "# One\n")
+        other = self.evidence("t-2", "other.md", "# Two\n")
+        self.ok("index")
+        st = os.stat(path)
+        write(path, "# Uno\n")  # same size
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        write(other, "# Dos\n")
+        os.utime(other, (st.st_mtime + 5, st.st_mtime + 5))
+        self.ok("index")
+        lines = self.lines()
+        self.assertEqual(lines[("t-2", "note.md")]["what"], "One")  # not re-read
+        self.assertEqual(lines[("t-2", "other.md")]["what"], "Dos")  # re-read
+
+    def test_a_broken_index_is_rebuilt(self):
+        self.ok("index")
+        for text in ("{not json\n", '{"task": "t-1"}\n', "[1]\n"):
+            with self.subTest(text=text):
+                write(os.path.join(self.know_dir, "evidence.jsonl"), text)
+                self.ok("index")
+                self.assertIn(("t-1", "FINDINGS.md"), self.lines())
+
+    def test_secret_names_are_not_listed(self):
+        self.evidence("t-2", ".env", "X=1\n")
+        self.evidence("t-2", "credentials", "x\n")
+        self.evidence("t-3", ".ENV", "X=1\n")
+        self.evidence("t-3", "Credentials", "[default]\n")
+        self.evidence("t-3", ".SSH/id_ed25519", "k\n")
+        self.evidence("t-3", "SLACK-LIVE/tokens.json", "k\n")
+        self.evidence("t-3", "kept.md", "x\n")
+        self.ok("index")
+        self.assertEqual([f for (t, f) in self.lines() if t == "t-2"], [])
+        self.assertEqual([f for (t, f) in self.lines() if t == "t-3"], ["kept.md"])
+
+
+# ---- Done when 10: hostile inputs ---------------------------------------------------------------------------------
+
+class Hostile(KnowBase):
+    def setUp(self):
+        super().setUp()
+        self.asked()
+        self.ok("answer", "q-1", "--answer", "First.")
+        write(os.path.join(self.dir, "decisions", "d-1.json"), json.dumps({"id": "d-1", "status": "answered"}))
+        self.src = self.source_file()
+        self.other = os.path.join(pa.ROOT, "spaces", "sp2")
+        dump({"space": "sp2", "profile": "test"}, os.path.join(self.other, "agent.json"))
+        dump({"version": 1, "tasks": [{"id": "t-77", "title": "x"}]}, os.path.join(self.other, "ledger.json"))
+        write(os.path.join(self.other, "evidence", "t-77", "x.md"), "x\n")
+        write(os.path.join(self.dir, "evidence", "t-1", "real.md"), "x\n")
+        os.makedirs(os.path.join(self.dir, "evidence", "t-1", "folder"))
+        os.symlink(os.path.join(self.dir, "evidence", "t-1", "real.md"), os.path.join(self.dir, "evidence", "t-1", "link.md"))
+        os.symlink(os.path.join(self.dir, "evidence", "t-1"), os.path.join(self.dir, "evidence", "t-link"))
+        os.mkfifo(os.path.join(self.dir, "evidence", "t-1", "fifo"))
+        write(os.path.join(self.dir, "evidence", "t-1", ".env"), "X=1\n")
+        write(os.path.join(self.tmp, "repo", ".env"), "X=1\n")
+        os.symlink(os.path.join(self.tmp, "repo", ".env"), os.path.join(self.tmp, "repo", "settings.md"))
+        write(os.path.join(self.tmp, ".ssh", "id_ed25519"), "k\n")
+        write(os.path.join(self.tmp, ".cloud", "credentials"), "k\n")
+        os.makedirs(os.path.join(self.tmp, "dir"))
+        with open(os.path.join(self.tmp, "big.bin"), "wb") as f:
+            f.truncate(50 * (1 << 20) + 1)
+
+    def refused(self, *argv, stdin=None):
+        before = snapshot(self.know_dir)
+        code, out, err = self.know(*argv, stdin=stdin)
+        self.assertEqual(code, 1, "accepted: pa-know {} -> {}{}".format(argv, out, err))
+        self.assertEqual(len(err.strip().splitlines()), 1, err)
+        self.assertEqual(snapshot(self.know_dir), before, argv)
+        return err
+
+    def test_question_ids(self):
+        for word in ("q-0", "q-07", "Q-7", "q-1 ", "q-1/../x", "../q-1", "q-12345678", "", "-q", "--help", "t-129", "q-9"):
+            for argv in (["show", word], ["answer", word, "--answer", "x", "--changed", "c", "--why", "w"],
+                         ["told", word, "--via", "chat"], ["investigating", word], ["outdated", word, "--words", "x"],
+                         ["link", word, "--task", "t-1"]):
+                with self.subTest(argv=argv):
+                    self.refused(*argv)
+
+    def test_a_symlinked_or_broken_record(self):
+        os.symlink(os.path.join(self.know_dir, "q-1.json"), os.path.join(self.know_dir, "q-2.json"))
+        write(os.path.join(self.know_dir, "q-3.json"), "{broken")
+        for q in ("q-2", "q-3"):
+            for argv in (["show", q], ["investigating", q], ["answer", q, "--answer", "x"]):
+                with self.subTest(argv=argv):
+                    self.refused(*argv)
+        self.assertEqual(raw(os.path.join(self.know_dir, "q-3.json")), b"{broken")
+        self.assertEqual(self.asked("next"), "q-4")  # a broken record keeps its number
+
+    def test_task_and_card_ids(self):
+        for argv in (["--task", "t-404"], ["--task", "t-1;rm"], ["--task", "--x"], ["--task", ""], ["--task", "t-77"],
+                     ["--card", "c999"], ["--card", "d-404"], ["--card", "--x"], ["--card", ""], ["--card", "../d-1"]):
+            with self.subTest(argv=argv):
+                self.refused("ask", "--words", "x", "--via", "chat", *argv)
+                self.refused("link", "q-1", *argv)
+
+    def test_evidence_paths(self):
+        ev = os.path.join(self.dir, "evidence")
+        for word in ("evidence/t-1/../../ledger.json", os.path.join(self.dir, "ledger.json"), "/etc/hosts",
+                     os.path.join(self.other, "evidence", "t-77", "x.md"), "evidence/t-1/link.md", "evidence/t-link/real.md",
+                     "evidence/t-1/folder", "evidence/t-1/missing.md", "evidence/t-1/fifo", "evidence/t-1/.env",
+                     os.path.join(pa.ROOT, "slack-live", "x"), "evidence/slack-live/x.md", "", "evidence", "evidence/t-1",
+                     os.path.join(ev, "t-1", ".", "..", "..", "ledger.json")):
+            with self.subTest(word=word):
+                self.refused("answer", "q-1", "--answer", "x", "--changed", "c", "--why", "w", "--evidence", word)
+                self.refused("answer", "q-1", "--file", word, "--changed", "c", "--why", "w")
+
+    def test_sources(self):
+        repo_link = os.path.join(self.tmp, "repo", "settings.md")
+        for word in ("file:relative/x.md", "file:~/x", "file:" + os.path.join(self.tmp, "dir"), "file:/dev/zero",
+                     "file:" + os.path.join(self.tmp, "big.bin"), "file:" + os.path.join(self.tmp, "repo", ".env"),
+                     "file:" + os.path.join(self.tmp, ".ssh", "id_ed25519"), "file:" + os.path.join(self.tmp, ".cloud", "credentials"),
+                     "file:" + repo_link, "file:" + self.src + "@xyz", "file:" + self.src + "@abc12",
+                     "file:" + self.src + "@" + "a" * 65, "page:javascript:alert(1)", "page:file:///etc/passwd",
+                     "page:data:text/plain,x", "page:https://", "page:ftp://x.example", "cr:", "file:", "page:",
+                     "cr:CR 1", "cr:-x", "x:y", "", "file:" + self.src + "\x07", "page:https://a.example/" + "a" * 2000,
+                     "cr:CR-1@javascript:x", "file:" + os.path.join(self.tmp, "missing.md")):
+            with self.subTest(word=word):
+                self.refused("answer", "q-1", "--answer", "x", "--changed", "c", "--why", "w", "--source", word)
+
+    def test_secret_paths_in_another_case(self):
+        upper = os.path.join(self.tmp, "upper")
+        for rel in (".SSH/id_ed25519", ".Ssh/config", "repo/.ENV", "repo/.Env.local", ".cloud/Credentials", "x/.NETRC"):
+            write(os.path.join(upper, rel), "k\n")
+            with self.subTest(rel=rel):
+                self.refused("answer", "q-1", "--answer", "x", "--changed", "c", "--why", "w",
+                             "--source", "file:" + os.path.join(upper, rel))
+        os.symlink(os.path.join(upper, ".SSH", "id_ed25519"), os.path.join(upper, "plain.md"))
+        self.refused("answer", "q-1", "--answer", "x", "--changed", "c", "--why", "w", "--source", "file:" + os.path.join(upper, "plain.md"))
+        for name in (".ENV", "Credentials", ".SSH/key", ".NPMRC", "SLACK-LIVE/tokens"):
+            write(os.path.join(self.dir, "evidence", "t-1", name), "## Answer\n\nk\n")
+            for argv in (["answer", "q-1", "--answer", "x", "--changed", "c", "--why", "w", "--evidence", "evidence/t-1/" + name],
+                         ["answer", "q-1", "--file", "evidence/t-1/" + name, "--changed", "c", "--why", "w"]):
+                with self.subTest(argv=argv):
+                    self.refused(*argv)
+
+    def test_a_file_name_holding_an_at_sign(self):
+        path = self.source_file("notes@v2.md")
+        self.ok("answer", "q-1", "--answer", "x", "--changed", "c", "--why", "w", "--source", "file:" + path)
+        self.ok("answer", "q-1", "--answer", "y", "--changed", "c", "--why", "w", "--source", "file:" + path + "@abc1234")
+        got = [(v["sources"][0]["path"], v["sources"][0]["commit"]) for v in self.record()["versions"][1:]]
+        self.assertEqual(got, [(path, None), (path, "abc1234")])
+
+    def test_texts(self):
+        cases = [("--words", ""), ("--words", "   \n"), ("--words", "a\0b"), ("--words", "w" * 4001),
+                 ("--words", "my key -----BEGIN OPENSSH PRIVATE KEY----- x"), ("--words", "token xoxb-1234567890-abcdef"),
+                 ("--words", "gh token ghp_" + "a" * 36), ("--words", "AKIA" + "ABCDEFGHIJKLMNOP"),
+                 ("--words", "bad \udcff utf-8")]
+        for opt, text in cases:
+            with self.subTest(text=text[:30]):
+                err = self.refused("ask", opt, text, "--via", "chat")
+                for secret in ("xoxb-1234567890", "ghp_aaaa", "AKIAABCD"):
+                    self.assertNotIn(secret, err)
+        for argv in (["answer", "q-1", "--answer", "a" * 20001, "--changed", "c", "--why", "w"],
+                     ["answer", "q-1", "--answer", "x", "--changed", "c" * 2001, "--why", "w"],
+                     ["answer", "q-1", "--answer", "x", "--changed", "c", "--why", ""],
+                     ["answer", "q-1", "--answer", "x", "--changed", "c"],
+                     ["outdated", "q-1", "--words", ""], ["outdated", "q-1", "--words", "x" * 2001],
+                     ["ask", "--words", "x", "--via", "email"], ["ask", "--words", "x", "--via", "chat", "--thread", "1;rm"],
+                     ["ask", "--words", "x", "--via", "chat", "--answer", "x", "--answer-file", "-"],
+                     ["ask", "--words", "x", "--via", "chat", "--answer-file", "/etc/hosts"]):
+            with self.subTest(argv=argv[:4]):
+                self.refused(*argv)
+        self.refused("ask", "--words", "x", "--via", "chat", "--answer-file", "-", stdin=b"\xff\xfe")
+        self.refused("ask", "--words", "x", "--via", "chat", "--answer-file", "-", stdin=b"key xoxp-12345678901-x")
+
+    def test_search_words_and_numbers(self):
+        for argv in (["search"], ["search", "--", ""], ["search", "--", "  "], ["search", "--", "a" * 501],
+                     ["search", "--", "a\0b"], ["search", "--q64", "!!"], ["search", "--q64", "e30"],
+                     ["search", "--q64", base64.urlsafe_b64encode(b'["a", 1]').decode()],
+                     ["search", "--limit", "0", "--", "x"], ["search", "--limit", "201", "--", "x"],
+                     ["search", "--limit", "x", "--", "x"], ["recent", "--days", "0"], ["recent", "--days", "3651"],
+                     ["recent", "--limit", "-1"], ["search", "--space", "../sp1", "--", "x"],
+                     ["search", "--space", "nope", "--", "x"], ["show", "q-1", "--space", ""],
+                     ["search", "--machines", "--q64", "WyJ4Il0", ]):
+            with self.subTest(argv=argv):
+                self.refused(*argv)
+        os.symlink(self.dir, os.path.join(pa.ROOT, "spaces", "sp-link"))
+        self.refused("search", "--space", "sp-link", "--", "x")
+
+    def test_accepted(self):
+        for words in (["--all"], [".*"], ["[a]"], ["\\d"], ["\"quoted\""], ["ünïcode"]):
+            with self.subTest(words=words):
+                self.assertEqual(self.know("search", "--", *words)[0], 0)
+        self.ok("ask", "--words", "ünïcode question with \"quotes\"", "--via", "slack", "--thread", "1734900000.1")
+        self.ok("answer", "q-1", "--answer", "x", "--changed", "c", "--why", "w", "--source", "file:" + self.src + "@ABCDEF0",
+                "--source", "cr:CR-1", "--source", "page:http://a.example/x?y=1", "--evidence",
+                os.path.join(self.dir, "evidence", "t-1", "real.md"), "--evidence", "evidence/t-1/FINDINGS.md")
+        self.ok("link", "q-1", "--card", "d-1")
+        self.ok("recent", "--days", "3650", "--limit", "200")
+
+    def test_writes_stay_in_knowledge(self):
+        before = {n: raw(os.path.join(self.dir, n)) for n in ("ledger.json", "journal.jsonl")}
+        self.ok("answer", "q-1", "--answer", "x", "--changed", "c", "--why", "w", "--told", "chat")
+        self.ok("search", "--", "x")
+        self.assertEqual({n: raw(os.path.join(self.dir, n)) for n in before}, before)
+        self.assertEqual(sorted(os.listdir(self.know_dir)), [".lock", "evidence.jsonl", "q-1.json"])
+
+    def test_a_symlinked_knowledge_folder(self):
+        os.rename(self.know_dir, self.know_dir + "-real")
+        os.symlink(self.know_dir + "-real", self.know_dir)
+        self.refused("ask", "--words", "x", "--via", "chat")
+        self.refused("show", "q-1")
+
+
+if __name__ == "__main__":
+    unittest.main()
