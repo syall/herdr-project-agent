@@ -75,7 +75,7 @@ class ScratchCheck(Hygiene):
         self.assertIn("would lose every file in it: 1 file", card["context"])
         self.assertIn(os.path.realpath(path), card["context"])
         self.assertIn("done", card["context"])
-        self.assertTrue(card["context"].startswith("Recommended: Keep. Deleting would lose every file in it: "))
+        self.assertTrue(card["context"].startswith("Recommended: Delete. Deleting would lose every file in it: "))
         self.assertTrue(os.path.isdir(path))
 
     def test_r5_2_scratch_joins_a_worktree_on_one_batch_card(self):
@@ -90,7 +90,7 @@ class ScratchCheck(Hygiene):
         item = next(i for i in items if i.get("kind") == "scratch")
         self.assertFalse(item["lossless"])
         ctx = self.dec("d-wt-batch-1")["context"]
-        self.assertGreater(ctx.index("job scratch"), ctx.index("Deleting these loses something"))
+        self.assertGreater(ctx.index("- t-5 job scratch"), ctx.index("Deleting these loses only job scratch of finished tasks"))
 
     def test_h1_another_tasks_prefix(self):
         self.add_task("t-25", "done", None, [])
@@ -505,7 +505,7 @@ class ShellRemove(ShellBase):
         code, out, err = self.remove(cid)
         self.assertEqual(code, 0, out + err)
         self.assertFalse(os.path.exists(h))
-        self.assertIn("taken on the person's answer", self.journal_text())
+        self.assertIn("; its branch t-7-x stays at ", self.journal_text())
 
     def test_h28_branch_moved_since_the_card(self):
         h = self.shell("t-7-x", branch="squash")
@@ -531,14 +531,18 @@ class ShellRemove(ShellBase):
         self.assertNotEqual(code, 0, out + err)
         self.assertTrue(os.path.isdir(h))
 
-    def test_h30_lossless_answer_keeps_unmerged_shells(self):
+    def test_h30_lossless_answer_takes_unmerged_shells_whose_branch_stays(self):
         clean = self.shell("t-7-x")
-        lossy = self.shell("t-8-x", branch="unmerged")
+        unmerged = self.shell("t-8-x", branch="unmerged")
+        tree = self.done("t-4")
+        write(os.path.join(tree, "README"), "edited\n")
         self.check()
         self.answer("d-wt-batch-1", self.label("d-wt-batch-1", "lossless"))
         self.remove_card("d-wt-batch-1")
         self.assertFalse(os.path.exists(clean))
-        self.assertTrue(os.path.isdir(lossy))
+        self.assertFalse(os.path.exists(unmerged))
+        self.assertTrue(os.path.isdir(tree))
+        self.assertTrue(self.tip("t-8-x"))
 
     def test_h24_remove_script_exits_0_but_the_folder_remains(self):
         noop = os.path.join(self.tmp, "noop.sh")

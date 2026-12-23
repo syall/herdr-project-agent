@@ -1230,7 +1230,8 @@ WORKTREES_BULLET = (
     "reviewed <task> --sha <sha> --cr <id>`, and its merge with `--merged <UTC time>`; once per space, `pa-worktree "
     "unmerged` lists the ones to record.")
 T168_BATCH = ("A batch card lists each worktree on one line (task, job, branch, its commits and how many are merged and "
-              "pushed, anything uncommitted, what deleting loses) under Nothing is lost or Deleting loses something, and "
+              "pushed, anything uncommitted, what deleting loses) under Nothing is lost, Deleting these loses only job scratch of finished "
+              "tasks, or Deleting loses something, and "
               "offers Delete the ones where nothing is lost (when some lose something), Delete all and Keep all; it is "
               "answered in the panel only. Answered Delete: run `pa-worktree remove --card <card-id>`. It removes each "
               "worktree the answer covers through the same checks, read again now, skips and lists any that changed, and "

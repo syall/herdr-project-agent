@@ -3110,9 +3110,11 @@ def files_text(n, names):
     return "{} uncommitted or untracked file{}{}".format(n, "" if n == 1 else "s", " ({}{})".format(", ".join(shown), more) if shown else "")
 
 
-def verdict(lost, unknown, why):
-    """The one per-item verdict every deletion card's recommendation, lossless, line and grouping come from."""
-    return {"lossless": not lost and not unknown, "lost": lost, "unknown": unknown, "why": list(dict.fromkeys(why))}
+def verdict(lost, unknown, why, expendable=None):
+    """The one per-item verdict every deletion card's recommendation, lossless, line and grouping come from.
+    expendable: why what it loses may go (a finished task's job scratch); such an item is never lossless."""
+    return {"lossless": not lost and not unknown, "lost": lost, "unknown": unknown, "why": list(dict.fromkeys(why)),
+            "expendable": expendable}
 
 
 def card_verdict(desc, facts, tips=()):
@@ -3175,7 +3177,7 @@ def card_verdict(desc, facts, tips=()):
 
 
 def recommended(v):
-    return "Delete" if v["lossless"] else "Keep"
+    return "Delete" if v["lossless"] or (v.get("expendable") and not v["unknown"]) else "Keep"
 
 
 def verdict_line(v):
@@ -3186,7 +3188,7 @@ def verdict_line(v):
         rest = "Cannot tell what would be lost: {}.{}".format("; ".join(v["unknown"]), " Deleting would also lose {}.".format(
             "; ".join(v["lost"])) if v["lost"] else "")
     else:
-        rest = "Deleting would lose {}.".format("; ".join(v["lost"]))
+        rest = "Deleting would lose {}{}.".format("; ".join(v["lost"]), ", " + v["expendable"] if v.get("expendable") else "")
     head = "Recommended: {}. ".format(recommended(v))
     return head + cut(clean(rest), VERDICT_LINE - len(head))
 
@@ -3944,12 +3946,19 @@ def worktrees_card_text(items, total, titles=None):
 
     def text(shown):
         n, more = len(shown), total - len(shown)
-        kept, lossy = [i for i in shown if i["lossless"]], [i for i in shown if not i["lossless"]]
-        said = ("Nothing would be lost." if not lossy else "Each would lose what its line says." if not kept else
-                "The other would lose what its line says." if len(lossy) == 1 else
-                "The {} others would lose what their lines say.".format(len(lossy)))
+        kept = [i for i in shown if i["lossless"]]
+        spare = [i for i in shown if not i["lossless"] and expendable(i)]
+        lossy = [i for i in shown if not i["lossless"] and not expendable(i)]
+        others = len(spare) + len(lossy)
+        said = ("Nothing would be lost." if not others else
+                "Only job scratch of finished tasks would be lost." if not lossy else
+                "Each would lose what its line says." if not kept else
+                "The other would lose what its line says." if others == 1 else
+                "The {} others would lose what their lines say.".format(others))
         lines = ["Recommended: {}. {}".format(batch_options(shown)[1], said), "{} worktrees whose tasks are finished.".format(n)]
-        for head, group in (("Nothing is lost if you delete these ({}):", kept), ("Deleting these loses something ({}):", lossy)):
+        for head, group in (("Nothing is lost if you delete these ({}):", kept),
+                            ("Deleting these loses only job scratch of finished tasks ({}):", spare),
+                            ("Deleting these loses something ({}):", lossy)):
             if group:
                 lines += ["", head.format(len(group))] + [worktree_line(i, titles.get(i.get("task"), "")) for i in group]
         if more:
@@ -3965,6 +3974,12 @@ def worktrees_card_text(items, total, titles=None):
     return shown, text(shown)
 
 
+def expendable(item):
+    """Whether a batch item loses only what may go (its verdict's expendable), with nothing it cannot read."""
+    v = item.get("verdict")
+    return isinstance(v, dict) and bool(v.get("expendable")) and not v.get("unknown")
+
+
 def batch_options(shown):
     n = len(shown)
     k = sum(1 for i in shown if i["lossless"])
@@ -3976,11 +3991,13 @@ def batch_options(shown):
                                   "asks about them again.".format(k, m)})
     options.append({"label": "Delete all {}".format(n), "scope": "all",
                     "detail": "Every worktree listed is deleted{}.".format(
-                        ", including the {} that lose something: their uncommitted files and unpushed commits are gone".format(m)
+                        ", including the {} that lose something: what their lines say would be lost is gone".format(m)
                         if m else "")})
     options.append({"label": "Keep all {}".format(n), "scope": "keep",
                     "detail": "They all stay. None of them is asked about again."})
-    # Option 1 when shown, else Delete all; Keep all when every one loses something (as a single card recommends Keep).
+    # Delete all when each loses nothing or only expendable scratch; else option 1 when shown; else Keep all.
+    if all(i["lossless"] or expendable(i) for i in shown):
+        return options, options[-2]["label"]
     return options, options[0]["label"] if k else options[-1]["label"]
 
 
@@ -4676,7 +4693,8 @@ def answered_batch(directory, cid):
 def remove_card(directory, agent, profile, cid):
     """pa-worktree remove --card <batch id> (R5, R6): each worktree the answer covers, through every check that
     pa-worktree remove <task> makes, read now and again right before each one. One that fails a check is skipped and
-    listed (and asked again when it changed); the others are removed. 0 when nothing was skipped or failed this run."""
+    listed (and asked again when it changed); the others are removed. 0 when nothing was skipped or failed this run
+    and no holder's branch went with it."""
     with worktree_lock(directory):
         if is_extra_card(directory, cid):
             return remove_extra_single(directory, agent, profile, cid)
@@ -4688,7 +4706,7 @@ def remove_card(directory, agent, profile, cid):
         rows = worktree_state(directory, agent, profile)
         entries = ledger_tasks(directory)
         covered = removed = 0
-        names, skipped, already, earlier = [], [], [], []
+        names, skipped, already, earlier, branch_lost = [], [], [], [], False
         for i in range(len(card["items"])):
             card = pa.read_json(path)
             item = card["items"][i]
@@ -4714,10 +4732,12 @@ def remove_card(directory, agent, profile, cid):
                 print("{}: skipped: {}".format(label, why))
             if item.get("kind") in EXTRA_KINDS:
                 try:
-                    print(remove_extra(directory, agent, profile, view, item))
+                    said, lost = remove_extra(directory, agent, profile, view, item)
                 except pa.Problem as e:
                     skip(str(e), True)
                     continue
+                print(said)
+                branch_lost = branch_lost or lost
                 update_item(directory, view, removed=pa.now(), skipped=None)
                 removed += 1
                 names.append(label)
@@ -4772,7 +4792,7 @@ def remove_card(directory, agent, profile, cid):
             line += "; skipped {}: {}; the next pa-worktree check --open-cards asks again about the ones that changed".format(
                 len(skipped), ", ".join(skipped))
         print(line)
-        return 1 if skipped else 0
+        return 1 if skipped or branch_lost else 0
 
 
 # ---- deleting clean worktrees on the person's standing permission ---------------------------------
@@ -6112,7 +6132,7 @@ DISK_FILE = "disk.json"
 DISK_PERCENT = 80.0  # a filesystem used more than this is warned about
 DF_LIMIT = 10  # seconds one df may take
 DISK_GROWTH = 10 * 1024 ** 3  # bytes above the lowest use since the last growth warning that are warned about
-WALK_LIMIT = 60  # seconds a size walk may take, in all
+WALK_LIMIT = 60  # seconds a size walk may take, in all (each job scratch item has its own)
 TEMP_MIN = 100 * 1024 ** 2  # a temp folder item this big or bigger is listed by the report
 GIB = 1024.0 ** 3
 
@@ -6530,6 +6550,8 @@ def shell_why(directory, profile, h, status, tasks):
     name = os.path.basename(h)
     if name.startswith("-"):
         return "its name starts with '-' (it would read as an option)", {}
+    if not main_name_ok(name, lambda *a: git(os.path.dirname(h), *a)):
+        return "its name is not a branch name git reads as itself", {}
     here = terminals_in(h)
     if here:
         return "a terminal is working in it: " + ", ".join(clean(a) for a in here), {}
@@ -6593,10 +6615,11 @@ def holder_kind(status):
 
 
 def shell_item(directory, profile, h, task, tids, state, status, why, unmerged, deadline):
-    """The item of a package-less holder. Deleting it deletes the branch named after it in each main checkout of its
-    workspace; that branch loses nothing when it is merged and pushed, on a remote, at a reviewed tip of the tasks'
-    merged change requests (whatever rule the removal checks follow) or on main by content (content_on_main).
-    snapshot.branches: every such branch's commit, so one that moved since the card stays at removal."""
+    """The item of a package-less holder. Deleting it keeps the branch named after it in each main checkout of its
+    workspace, so a branch it can read loses nothing; the line says it is merged and pushed, on a remote, at a reviewed
+    tip of the tasks' merged change requests, on main by content (content_on_main), or that it stays with its commits.
+    A branch it cannot read, or whose content it cannot compare, is unknown. snapshot.branches: every such branch's
+    commit, so one that moved since the card stays at removal, and the removal reads each one again after."""
     custom, parts = profile["worktree"], holder_glob(profile)
     own = [n for n in custom.get("own") or [] if isinstance(n, str)]
     try:
@@ -6606,7 +6629,7 @@ def shell_item(directory, profile, h, task, tids, state, status, why, unmerged, 
     size, _sk, part = walk_size([h], deadline)
     name, tips = os.path.basename(h), reviewed_tips(directory, tids)
     b = clean(name)
-    branches, shas, lost, unknown, whys = [], {}, [], [], []
+    branches, shas, unknown, whys = [], {}, [], []
     for repo in main_repos(h, parts):
         rn = clean(os.path.basename(repo))
         code, sha, err = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + name)
@@ -6627,17 +6650,19 @@ def shell_item(directory, profile, h, task, tids, state, status, why, unmerged, 
             said, w = "on a remote", "its branch {} is on a remote".format(b)
         else:
             known, ref = content_on_main(repo, sha, profile, "refs/heads/" + name)
+            commits = plural(ahead, "commit") if ahead is not None else "commits"
             if known:
                 said, w = "its changes are on " + clean(short_ref(ref)), on_main_text(ref)
-            elif known is None or ahead is None:
+            elif known is None:
                 said, w = "cannot tell", None
-                unknown.append("{}: {}".format(rn, ref if known is None else "cannot count its commits"))
+                unknown.append("{}: {}".format(rn, ref))
             else:
-                said, w = "{} only here".format(plural(ahead, "commit")), None
-                lost.append("{} on branch {} in {} whose changes are not on main".format(plural(ahead, "commit"), b, rn))
+                said, w = "stays with its " + commits, "the branch {} stays in {} with its {}".format(b, rn, commits)
         whys += [w] if w else []
         branches.append("branch {}: {} ({})".format(b, said, rn))
-    v = verdict(lost, unknown, whys or ["nothing is in it but the tool's own files, and no branch {}".format(b)])
+    if not shas and not unknown:
+        whys.append("nothing is in it but the tool's own files, and no branch {}".format(b))
+    v = verdict([], unknown, whys)
     line = "- {} package-less {} {} ({}{}): {}{}; task {}".format(
         clean(task), holder_kind(status), h, size_text(size), ", partial" if part else "",
         "other names: " + ", ".join(clean(n) for n in names) + "; " if names else "",
@@ -6662,17 +6687,36 @@ def file_count(path, deadline):
     return n, False
 
 
+def git_in(path, deadline):
+    """(the first git repository found under path, relative to it, or None; whether every folder was read before
+    deadline). A repository: an entry named .git in any letter case (folder, file or link), or a folder holding HEAD,
+    objects and refs (a bare or mirror clone), path itself included. Links are never followed."""
+    failed = []
+    for root, dirs, files in os.walk(path, onerror=failed.append):
+        if time.monotonic() > deadline:
+            return None, False
+        names = dirs + files
+        if any(n.lower() == ".git" for n in names) or ("HEAD" in files and "objects" in dirs and "refs" in dirs):
+            return os.path.relpath(root, path), True
+    return None, not failed
+
+
 def scratch_item(path, task, state, deadline):
-    """The item of a job scratch folder: it has no git, so deleting it loses every file in it."""
-    size, _sk, part = walk_size([path], deadline)
+    """The item of a job scratch folder: deleting it loses every file in it. A done or parked task's scratch with no
+    git repository in it, read whole, is expendable."""
+    size, unread, part = walk_size([path], deadline)
     n, part2 = file_count(path, deadline)
+    repo, whole = git_in(path, deadline)
     try:
         top = sorted(os.listdir(path))[:3]
     except OSError:
         top = []
+    spare = state in ("done", "parked") and not (part or part2 or unread or repo) and whole
     v = verdict(["every file in it: {}, {}{} ({})".format(plural(n, "file"), size_text(size), ", partial" if part or part2 else "",
-                                                          ", ".join(clean(x) for x in top))], [], [])
-    line = "- {} job scratch {} (no git); task {}".format(clean(task), clean(path), state_word(state))
+                                                          ", ".join(clean(x) for x in top))], [], [],
+                "job scratch of a finished task, with no git repository in it" if spare else None)
+    git_word = "a git repository at {}".format(clean(repo)) if repo else "no git" if whole else "git not checked"
+    line = "- {} job scratch {} ({}); task {}".format(clean(task), clean(path), git_word, state_word(state))
     return {"kind": "scratch", "path": path, "branch": None, "task": task, "job": os.path.basename(path)[len(task) + 1:],
             "main": False, "rule": "a", "tasks": [task], "lossless": False, "verdict": v, "md": None, "removed": None,
             "skipped": None, "withdrawn": None, "line": line, "snapshot": {}}
@@ -6735,7 +6779,8 @@ def extra_candidates(directory, agent, profile, space, open_cards, listing):
                 except OSError:
                     pass
             continue
-        items.append((path, task, lambda path=path, task=task, state=state: scratch_item(path, task, state, deadline)))
+        items.append((path, task, lambda path=path, task=task, state=state:
+                      scratch_item(path, task, state, time.monotonic() + WALK_LIMIT)))
     try:
         standing = holders_on(space) and bool(standing_delete_on(space))
     except pa.Problem:
@@ -6791,10 +6836,11 @@ def extra_candidates(directory, agent, profile, space, open_cards, listing):
 def extra_footer(items):
     lines = []
     if any(i.get("kind") == "scratch" for i in items):
-        lines.append("Job scratch has no git: deleting it removes every file in it; links in it go as links.")
+        lines.append("Deleting job scratch removes every file in it; links in it go as links.")
     if any(i.get("kind") == "holder" for i in items):
-        lines.append("A package-less holder goes by the profile's remove script, never forced; it also deletes the branch "
-                     "named after it where it is. On Delete its branch is read again: one that moved since this card stays.")
+        lines.append("A package-less holder goes by the profile's remove script, never forced; the branch named after it "
+                     "stays. On Delete its branch is read again: one that moved since this card keeps the holder, and one "
+                     "the remove script deleted is reported with the command to restore it.")
     return " ".join(lines)
 
 
@@ -6833,9 +6879,11 @@ def run_holder_remove(profile, h):
 
 
 def remove_extra(directory, agent, profile, view, item):
-    """Deletes one scratch or holder item on its answered Delete, after every check read again now: returns the line it
-    journaled, or raises pa.Problem (nothing deleted)."""
+    """Deletes one scratch or holder item on its answered Delete, after every check read again now: returns (the line it
+    journaled, whether the remove script deleted, moved or left unreadable a holder's branch), or raises pa.Problem
+    (nothing deleted)."""
     task, kind, cid = item.get("task"), item.get("kind"), view.get("batch") or view.get("id")
+    lost = False
     given = os.path.expanduser(str(view.get("worktree") or item.get("path") or ""))
     if kind == "scratch":
         why = scratch_why(directory, given, task)
@@ -6862,18 +6910,39 @@ def remove_extra(directory, agent, profile, view, item):
             if asked.get(repo) != u["sha"]:
                 raise pa.Problem("the holder {} stays: its branch {} in {} moved since the card ({} now)".format(
                     h, clean(os.path.basename(h)), repo, u["sha"][:12]))
+        repos = [r for r in main_repos(h, holder_glob(profile)) if isinstance(asked.get(r), str)]
+        tips = holder_tips(directory, profile, found[h][2])[0]
         code, out = run_holder_remove(profile, h)
         if code or os.path.lexists(h):
             raise RemoveFailed("the holder {} stays: {}".format(
                 h, "its remove script failed:\n" + tail(out, 15) if code else "the folder is still there after its remove script"))
         line = "removed the package-less {} {} of {} (card {})".format(holder_kind(status), h, clean(task), cid)
-        if unmerged:
-            line += "; its branch {} was taken on the person's answer ({})".format(clean(os.path.basename(h)), ", ".join(
-                "{} at {}".format(os.path.basename(r), u["sha"][:12]) for r, u in sorted(unmerged.items())))
+        name, b = os.path.basename(h), clean(os.path.basename(h))
+        for repo in repos:
+            was = asked[repo]
+            code, now, _err = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + name)
+            if not code and now == was:
+                line += "; its branch {} stays at {} ({})".format(b, clean(was[:12]), clean(os.path.basename(repo)))
+                continue
+            what = ("was deleted by the remove script" if code == 1 and not now else
+                    "was moved to {} by the remove script".format(clean(now[:12])) if not code and now else
+                    "cannot be read after removal")
+            # Commits at the card's tip that are merged and pushed are not lost, wherever the branch went. The tip comes
+            # from the card file, so it reaches git only as a full object id.
+            if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", was) and merged_and_pushed(repo, profile, was, tips):
+                if not code and now and merged_and_pushed(repo, profile, now, tips):
+                    line += "; its branch {} stays at {} ({})".format(b, clean(now[:12]), clean(os.path.basename(repo)))
+                else:
+                    line += "; its branch {} {}; its commits are merged and pushed".format(b, what)
+                continue
+            line += "; its branch {} at {} in {} {}; restore it with git -C {} branch {}-- {} {}".format(
+                b, clean(was), clean(repo), what, shlex.quote(clean(repo)), "" if what.startswith("was deleted") else "-f ",
+                shlex.quote(b), shlex.quote(clean(was)))
+            lost = True
     else:
         raise pa.Problem("not a scratch or holder item; nothing was removed")
     append_journal(directory, {"by": "agent" if by_an_agent() else "person", "trigger": "worktree", "task": task, "why": line})
-    return line
+    return line, lost
 
 
 def remove_extra_single(directory, agent, profile, cid):
@@ -6893,14 +6962,14 @@ def remove_extra_single(directory, agent, profile, cid):
         print("card {} answered {!r}: nothing is removed; it is not asked about again".format(pa.card_name(directory, cid), card.get("answer")))
         return 0
     try:
-        line = remove_extra(directory, agent, profile, card, card["item"])
+        line, lost = remove_extra(directory, agent, profile, card, card["item"])
     except pa.Problem as e:
         withdraw_answered(directory, path, card, card.get("task"), str(e))
         raise pa.Problem("{}; the card is withdrawn and the next pa-worktree check --open-cards asks again".format(e))
     card["worktreeRemoved"] = pa.now()
     pa.write_card(directory, path, card)
     print(line)
-    return 0
+    return 1 if lost else 0
 
 
 def standing_shells(directory, agent, profile, space, removed=()):

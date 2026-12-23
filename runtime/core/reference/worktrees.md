@@ -25,7 +25,8 @@ Answered Other: nothing is removed; act on their words, and if they ask for it t
 (`pa-decide <card-id> --withdraw`) so the next check asks again.
 
 A batch card lists each worktree on one line (task, job, branch, its commits and how many are merged and
-pushed, anything uncommitted, what deleting loses) under Nothing is lost or Deleting loses something, and
+pushed, anything uncommitted, what deleting loses) under Nothing is lost, Deleting these loses only job
+scratch of finished tasks, or Deleting loses something, and
 offers Delete the ones where nothing is lost (when some lose something), Delete all and Keep all; it is
 answered in the panel only. Answered Delete: run `pa-worktree remove --card <card-id>`. It removes each
 worktree the answer covers through the same checks, read again now, skips and lists any that changed, and
@@ -39,20 +40,24 @@ Every Delete/Keep card recommends one option by content, and its first line says
 Nothing would be lost: <why>.` or `Recommended: Keep. Deleting would lose <what>.` (on a batch card, the option
 it recommends; each item's line ends with what it would lose). A git worktree loses its uncommitted and
 untracked files, and on a detached HEAD the commits on no branch, tag or remote; its branch stays unless merged
-and pushed. A worktree whose removal deletes its branches, and a package-less holder, also lose each branch's
-commits that are neither merged, pushed, at a merged change request's recorded reviewed tip, nor on main by
-content: a branch whose changes are already on a local or remote main branch (a squash or rebase merge, read
-with `git merge-tree`, no fetch) loses nothing. Job scratch has no git: it loses every file in it. When it cannot
-tell (no main branch, a grafts or shallow file, git too old), the card says so and recommends Keep.
+and pushed. A worktree whose removal deletes its branches also loses each branch's commits that are neither
+merged, pushed, at a merged change request's recorded reviewed tip, nor on main by content: a branch whose
+changes are already on a local or remote main branch (a squash or rebase merge, read with `git merge-tree`, no
+fetch) loses nothing. Deleting a package-less holder keeps the branches named after it: the card says each one
+stays with its commits, and the removal reads each branch again and reports one the remove script deleted, with
+the command to restore it. Job scratch loses every file in it. A done or parked task's scratch with no git
+repository in it, whose walk finished, is recommended for Delete, while the card still lists its files as lost.
+A batch card recommends Delete all when each item loses nothing or only such scratch. When it cannot tell (no
+main branch, a grafts or shallow file, git too old), the card says so and recommends Keep.
 
 Kept job scratch (a done or parked task's `~/pa-scratch/<space>/<task-id>-<job>`) and each package-less holder
 (a holder of a package the task recorded, with no package left) go on the same Delete/Keep card, one item each,
 alone (`"kind": "scratch"` or `"holder"`); the person's answer deletes it, by `pa-worktree remove --card
 <card-id>`, which checks everything again first. An empty job folder is removed by the check itself. A holder
 whose only blocker is a branch that reads as unmerged is on the card, and goes only while that branch is still
-at the commit the card shows; Delete the ones where nothing is lost takes it only when that branch loses nothing
-(its content on main, on a remote, or a merged change request's reviewed tip). While the person's holders and
-standing permissions are on, `pa-worktree remove --standing` removes the clean ones; it never deletes scratch.
+at the commit the card shows; such a holder loses nothing, because its branch stays, so Delete the ones where
+nothing is lost takes it too. While the person's holders and standing permissions are on, `pa-worktree remove
+--standing` removes the clean ones; it never deletes scratch.
 `pa-worktree unmerged` lists the done tasks' branches that block a removal; once their change requests are
 looked up, `pa-worktree reviewed` records each one.
 

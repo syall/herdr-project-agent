@@ -566,8 +566,8 @@ class Holder(Cards, dh.ShellBase):
     def test_d4_holder_branch_not_on_main(self):
         self.shell("t-7-x", branch="unmerged")
         card = self.card()
-        self.assertRecommends(card, "Keep")
-        self.assertIn("Deleting would lose 1 commit on branch t-7-x in Pkg whose changes are not on main.", first(card))
+        self.assertRecommends(card, "Delete")
+        self.assertIn("Nothing would be lost: the branch t-7-x stays in Pkg with its 1 commit.", first(card))
 
     def test_r4_merged_holder_records_its_branch_sha(self):
         self.shell("t-7-x", branch="merged")
@@ -624,7 +624,7 @@ class Holder(Cards, dh.ShellBase):
         scratch = self.scratch("t-8-build")
         self.check()
         card = self.dec("d-wt-batch-1")
-        self.assertEqual(card["recommendation"], "Delete the 1 where nothing is lost")
+        self.assertEqual(card["recommendation"], "Delete all 2")
         item = next(i for i in card["items"] if i["kind"] == "holder")
         self.assertTrue(item["lossless"])
         self.assertTrue(pa_hooks.worktree_line(item).endswith("; nothing lost"), item)
@@ -667,23 +667,23 @@ class Scratch(Cards, dh.Hygiene):
         self.add_task("t-5", "done", None, [])
         self.scratch("t-5-a", files=("a.txt", "b.txt"))
         card = self.card()
-        self.assertRecommends(card, "Keep")
-        self.assertRegex(first(card), r"^Recommended: Keep\. Deleting would lose every file in it: 2 files, \d+\.\dG "
-                                      r"\(a\.txt, b\.txt\)\.$")
+        self.assertRecommends(card, "Delete")
+        self.assertRegex(first(card), r"^Recommended: Delete\. Deleting would lose every file in it: 2 files, \d+\.\dG "
+                                      r"\(a\.txt, b\.txt\), job scratch of a finished task, with no git repository in it\.$")
 
     def test_h10_only_a_link_or_only_an_empty_folder(self):
         self.add_task("t-5", "done", None, [])
         path = self.scratch("t-5-a", files=())
         os.symlink(self.tmp, os.path.join(path, "big"))
         card = self.card()
-        self.assertRecommends(card, "Keep")
+        self.assertRecommends(card, "Delete")
         self.assertIn("every file in it: 1 file, ", first(card))
         os.unlink(os.path.join(path, "big"))
         os.makedirs(os.path.join(path, "sub"))
         for f in self.files():
             os.unlink(self.path(f[:-5]))
         card = self.card()
-        self.assertRecommends(card, "Keep")
+        self.assertRecommends(card, "Delete")
         self.assertIn("every file in it: 1 file, ", first(card))
 
     def test_h1_scratch_names_with_escapes(self):
@@ -787,8 +787,8 @@ class OwnBranchHolder(Cards, dh.ShellBase):
     def test_r2_holder_branch_named_master(self):
         self.shell("master", tid="t-7", branch="unmerged")
         card = self.card()
-        self.assertRecommends(card, "Keep")
-        self.assertIn("1 commit on branch master in Pkg whose changes are not on main", first(card))
+        self.assertRecommends(card, "Delete")
+        self.assertIn("the branch master stays in Pkg with its 1 commit", first(card))
 
     def test_r2_holder_branch_named_main(self):
         self.shell("main", tid="t-7")
@@ -797,7 +797,9 @@ class OwnBranchHolder(Cards, dh.ShellBase):
         sh(m, "git", "config", "user.name", "t")
         self.commit(m, "w.txt", "w\n", "on no remote")
         sh(m, "git", "checkout", "-q", "--detach", "origin/main")
-        self.assertRecommends(self.card(), "Keep")
+        card = self.card()
+        self.assertRecommends(card, "Delete")
+        self.assertIn("the branch main stays in Pkg with its 1 commit", first(card))
 
     def timing_out(self, after):
         """pa_hooks.git whose reads of refs/heads/t-7-x time out after the first `after` of them."""
