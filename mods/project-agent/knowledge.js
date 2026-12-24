@@ -1,8 +1,8 @@
 // The Knowledge view. With no search shown: this space's questions as cards, newest asked first, from
-// `pa-know recent --json` run on the space's machine, each with the person's Delete, Update and Re-check. A search:
+// `pa-know recent --json` run on the space's machine, each with the person's Delete, Update, Re-check and Follow up. A search:
 // one over every space's questions and answers, answered cards, tasks and evidence files, on this Mac and on every
 // connected machine: `pa-know search --json --machines -- <words>` run here, one at a time.
-// The only write is the person's Delete (`pa-know delete`); Update and Re-check are notices to the Project Agent,
+// The only write is the person's Delete (`pa-know delete`); Update, Re-check and Follow up are notices to the Project Agent,
 // which records the answer itself. Times are shown in this panel's zone, with the date.
 
 import { div } from "gpui-kit";
@@ -56,9 +56,9 @@ export function parseRecent(stdout) {
 }
 
 // The person's words for an update, folded to one line and never cut: { words } or { error } (nothing is sent).
-export function updateWords(value) {
+export function updateWords(value, empty = "Type what you know first; nothing was sent.") {
   const words = String(value ?? "").replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ").trim();
-  if (!words) return { error: "Type what you know first; nothing was sent." };
+  if (!words) return { error: empty };
   const n = Array.from(words).length;
   if (n > UPDATE_MAX) return { error: `Your words are ${n} characters, over ${UPDATE_MAX.toLocaleString("en-US")}; shorten them. Nothing was sent.` };
   return { words };
@@ -80,11 +80,21 @@ export function preview(answer) {
 export const deleteNotice = (q) => `question ${q} deleted by the person`;
 export const updateNotice = (q, words) => `question ${q}: the person updates its answer, in their own words: "${words}"`;
 export const recheckNotice = (q) => `question ${q}: the person asks to re-check it`;
+export const followNotice = (q, words) => `question ${q}: the person asks a follow-up, in their own words: "${words}"`;
 export const deleteText = (q) => `Delete ${q}? Its question and every version of its answer leave the Knowledge page, search and the Project Agent's memory of it. A copy stays in this space's trash until the trash is emptied (pa-task purge). Evidence files from an investigation stay.`;
 
 const text = (v) => (typeof v === "string" ? v : "");
 const list = (v) => (Array.isArray(v) ? v : []);
 const qkey = (h) => `${text(h.space?.id)}@${h.machine ?? ""}/${text(h.id)}`;
+
+// The card's line for the question a hit follows (pa-know's follows: { id, title }), or null for any other value.
+export function followLine(f) {
+  if (!f || typeof f !== "object" || !QID.test(text(f.id))) return null;
+  const title = text(f.title).split(/\r\n|\r|\n/).map((l) => l.trim()).find(Boolean);
+  if (!title) return `Follow-up to ${f.id} (no longer recorded)`;
+  const chars = Array.from(title);
+  return `Follow-up to ${f.id}: “${chars.length > 160 ? `${chars.slice(0, 160).join("")}…` : title}”`;
+}
 
 export class KnowledgePane {
   // field(options): the panel's text fields (main.js: focus in one drops an armed Delete)
@@ -99,6 +109,7 @@ export class KnowledgePane {
     this.recent = {}; // space id -> { at, n, doc, error, busy, again }: its last recent load (at: Date.now() when it ended)
     this.open = new Set(); // qkey: answers shown whole
     this.editing = {}; // qkey -> { input, error }: an open Update field
+    this.following = {}; // qkey -> { input, error }: an open Follow up field
     this.sent = {}; // qkey -> the line shown after a notice was queued
     this.failed = {}; // qkey -> why its Delete failed
     this.armed = null; // the armed Delete: arm(qkey, space id)
@@ -181,6 +192,14 @@ export class KnowledgePane {
     this.notify(space, k, updateNotice(q, u.words), cx);
   }
 
+  sendFollow(space, q, k, cx) {
+    const f = this.following[k];
+    const u = updateWords(f?.input.value(), "Type your question first; nothing was sent.");
+    if (u.error) { if (f) f.error = u.error; cx.notify(); return; }
+    delete this.following[k];
+    this.notify(space, k, followNotice(q, u.words), cx);
+  }
+
   // ctx: { profile, space (the panel's), spaceOf(hit) -> the panel's space or null, onFile(space, task, file),
   // onTask(space, task, cx), onOpen(url, cx), onNotify(space, message, cx), blocks(t, text, selId) -> card text rows }
   render(t, ctx) {
@@ -248,6 +267,8 @@ export class KnowledgePane {
       .child(h_flex().gap(6).items_start().child(div().flex_1().min_w(0).text_color(t.foreground).child(sel(`${tid}-q`, head)))
         .child(this.copier.button(t, `${tid}-copy`, () => (answer ? `${head}\n${answer}` : head))))
       .child(div().text_size(11).text_color(t.dim).child(dates));
+    const follows = followLine(h.follows);
+    if (follows) card.child(div().text_size(11).text_color(t.muted).child(follows));
     const shown = whole ? answer : short; // several lines: drawn as a decision card's context (ctx.blocks)
     if (/[\r\n]/.test(shown)) card.child(ctx.blocks(t, shown, `${tid}-a`, t.foreground));
     else if (answer) card.child(div().text_color(t.foreground).child(sel(`${tid}-a`, shown)));
@@ -281,40 +302,48 @@ export class KnowledgePane {
     for (const l of made) link(l.label, (_e, cx) => ctx.onOpen(l.url, cx));
     for (const u of urls.filter((u) => u && text(u.url) && !/^https:\/\//.test(text(u.url)))) plain(text(u.id) && text(u.id) !== text(u.url) ? `${text(u.id)} ${text(u.url)}` : text(u.url)); // shown, never opened
     if (n) card.child(row);
-    if (own && space && ctx.space && space.id === ctx.space.id && QID.test(text(h.id))) this.actions(t, card, h, key, k, space);
+    const mine = Boolean(own && space && ctx.space && space.id === ctx.space.id);
+    if (space && QID.test(text(h.id)) && (mine || (!own && group === "questions"))) this.actions(t, card, h, key, k, space, mine);
     return card;
   }
 
-  // The person's buttons on a card of this panel's space: Delete (two clicks), Update (a field and Send), Re-check.
-  actions(t, card, h, key, k, space) {
-    const q = text(h.id), armed = armHolds(this.armed, space.id, true) && this.armed.id === k, editing = this.editing[k];
+  // The person's buttons on a question card: Follow up (a field and Send); on a recent card of this panel's space
+  // (mine) also Delete (two clicks), Update (a field and Send) and Re-check.
+  actions(t, card, h, key, k, space, mine) {
+    const q = text(h.id), armed = mine && armHolds(this.armed, space.id, true) && this.armed.id === k;
+    const editing = mine && this.editing[k], following = this.following[k];
     // A press on the armed Delete or its Cancel stops here: a press anywhere else in the panel disarms (main.js's root).
     const keep = (el) => el.on_mouse_down("left", (_e, cx) => cx.stop_propagation());
     const button = (id, label, onClick, color = t.muted) => div().id(id).flex_none().px(8).h(24).flex().items_center().rounded(6).border(1)
       .border_color(color === t.blocked ? t.blocked : t.border).text_size(11.5).text_color(color).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClick).child(label);
     const row = h_flex().gap(6).flex_wrap().pt(2)
-      .child(keep(button(`know-${key}-delete`, armed ? `Delete ${q}` : "Delete…", (_e, cx) => {
+      .when(mine, (e) => e.child(keep(button(`know-${key}-delete`, armed ? `Delete ${q}` : "Delete…", (_e, cx) => {
         cx.stop_propagation();
         // The arm is asked again at the click: one that ran out since this was drawn only arms again.
         if (armHolds(this.armed, space.id, true) && this.armed.id === k) this.remove(space, q, k, cx);
         else { this.armed = arm(k, space.id); cx.notify(); }
       }, armed ? t.blocked : t.muted)))
-      .when(armed, (e) => e.child(keep(button(`know-${key}-delete-cancel`, "Cancel", (_e, cx) => { cx.stop_propagation(); this.armed = null; cx.notify(); }))))
-      .when(!editing, (e) => e.child(button(`know-${key}-update`, "Update…", (_e, cx) => {
-        this.editing[k] = { input: this.field({ placeholder: "What you know, in your own words", value: "" }), error: null }; cx.notify();
-      })))
-      .child(h.state === "investigating"
-        ? div().id(`know-${key}-recheck`).flex_none().px(8).h(24).flex().items_center().text_size(11.5).text_color(t.dim).child("Re-check under way")
-        : button(`know-${key}-recheck`, "Re-check", (_e, cx) => this.notify(space, k, recheckNotice(q), cx)));
+        .when(armed, (e) => e.child(keep(button(`know-${key}-delete-cancel`, "Cancel", (_e, cx) => { cx.stop_propagation(); this.armed = null; cx.notify(); }))))
+        .when(!editing, (e) => e.child(button(`know-${key}-update`, "Update…", (_e, cx) => {
+          this.editing[k] = { input: this.field({ placeholder: "What you know, in your own words", value: "" }), error: null }; cx.notify();
+        })))
+        .child(h.state === "investigating"
+          ? div().id(`know-${key}-recheck`).flex_none().px(8).h(24).flex().items_center().text_size(11.5).text_color(t.dim).child("Re-check under way")
+          : button(`know-${key}-recheck`, "Re-check", (_e, cx) => this.notify(space, k, recheckNotice(q), cx))))
+      .when(!following, (e) => e.child(button(`know-${key}-follow`, "Follow up…", (_e, cx) => {
+        this.following[k] = { input: this.field({ placeholder: "Your follow-up question", value: "" }), error: null }; cx.notify();
+      })));
     card.child(row);
     if (armed) card.child(div().text_size(11.5).text_color(t.blocked).child(deleteText(q)));
-    if (editing) {
+    const entry = (f, send, cancel, onSend, onCancel) => {
       card.child(h_flex().gap(6).items_center()
-        .child(div().flex_1().min_w(0).child(Input.new(editing.input).h(26).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
-        .child(button(`know-${key}-send`, "Send", (_e, cx) => this.sendUpdate(space, q, k, cx), t.foreground))
-        .child(button(`know-${key}-update-cancel`, "Cancel", (_e, cx) => { delete this.editing[k]; cx.notify(); })));
-      if (editing.error) card.child(div().text_size(11.5).text_color(t.blocked).child(editing.error));
-    }
+        .child(div().flex_1().min_w(0).child(Input.new(f.input).h(26).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
+        .child(button(send, "Send", onSend, t.foreground))
+        .child(button(cancel, "Cancel", onCancel)));
+      if (f.error) card.child(div().text_size(11.5).text_color(t.blocked).child(f.error));
+    };
+    if (editing) entry(editing, `know-${key}-send`, `know-${key}-update-cancel`, (_e, cx) => this.sendUpdate(space, q, k, cx), (_e, cx) => { delete this.editing[k]; cx.notify(); });
+    if (following) entry(following, `know-${key}-follow-send`, `know-${key}-follow-cancel`, (_e, cx) => this.sendFollow(space, q, k, cx), (_e, cx) => { delete this.following[k]; cx.notify(); });
     if (this.sent[k]) card.child(div().text_size(11.5).text_color(t.dim).child(this.sent[k]));
     if (this.failed[k]) card.child(div().text_size(11.5).text_color(t.blocked).child(this.failed[k]));
   }

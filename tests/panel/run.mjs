@@ -10451,6 +10451,100 @@ cases["P-knowledge-recheck"] = async () => { // R7: Re-check queues its notice; 
   check(knowOthers(before).length === 0 && recents(before).length === 1, "only the reload runs");
 };
 
+// Follow up on a Knowledge card: a field and Send queue one notice in one exact form; the card shows the question
+// a follow-up follows.
+const followed = (q, words) => `question ${q}: the person asks a follow-up, in their own words: "${words}"`;
+cases["P-knowledge-follow-buttons"] = async () => { // V1, H12, H13: own recent cards and followable search hits only
+  const bad = [recentQ(3, { id: "q-1; rm -rf ~" }), recentQ(4, { id: "../q-1" }), recentQ(5, { id: "q-0" }), recentQ(6, { id: "" }), recentQ(7, { id: 5 })];
+  const hit = (id, extra = {}) => ({ ...KNOW_DOC.groups.questions.hits[0], id, title: `Hit ${id}`, ...extra });
+  const doc = { ...KNOW_DOC, groups: { ...KNOW_DOC.groups, questions: { more: 0, hits: [
+    hit("q-3", { follows: { id: "q-1", title: "Question 1?" } }), hit("q-4", { space: { id: "sp9", name: "far" } }), hit("q-1; rm -rf ~"), hit("../q-1"), hit("q-0"), hit(""), hit(7)] } } };
+  const v = await knowWorld((args) => (args[0] === "recent" ? { code: 0, stdout: recentDoc([recentQ(2), recentQ(1), ...bad]), stderr: "" } : { code: 0, stdout: JSON.stringify(doc), stderr: "" }));
+  let { clicks } = look(v);
+  check(Boolean(clicks["know-recent-0-follow"]) && Boolean(clicks["know-recent-1-follow"]), `own recent cards: Follow up (got ${Object.keys(clicks).filter((k) => k.endsWith("-follow"))})`);
+  for (let i = 2; i < 7; i++) check(!clicks[`know-recent-${i}-follow`], `a card id that is not q-<n> (${i}): no Follow up`);
+  check(look(v).text.includes("Follow up…"), "the button's label");
+  v.knowledge.input.set("CR approvals"); await click(v, "know-search"); await settle();
+  ({ clicks } = look(v));
+  check(Boolean(clicks["know-questions-0-follow"]), `a question hit of this panel's space: Follow up (got ${Object.keys(clicks).filter((k) => k.startsWith("know-questions-"))})`);
+  check(!clicks["know-questions-0-delete"] && !clicks["know-questions-0-update"] && !clicks["know-questions-0-recheck"], "a search hit: no Delete, Update or Re-check");
+  for (let i = 1; i < 7; i++) check(!clicks[`know-questions-${i}-follow`], `search hit ${i} (another space, or not q-<n>): no Follow up`);
+  check(!clicks["know-cards-0-follow"] && !clicks["know-files-0-follow"], "a card or file hit: no Follow up");
+  check(look(v).text.includes("Follow-up to q-1: “Question 1?”"), `a search hit's follow-up line (got ${look(v).text.slice(0, 900)})`);
+};
+
+cases["P-knowledge-follow"] = async () => { // V2, H10, H11, H15: invalid words send nothing; valid ones one notice, the reload only
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(2), recentQ(1)]), stderr: "" }));
+  const before = g.__execs.length;
+  await click(v, "know-recent-1-follow");
+  const field = (q = "q-1") => v.knowledge.following[`${S}@/${q}`]?.input;
+  let { clicks } = look(v);
+  check(Boolean(field()) && Boolean(clicks["know-recent-1-follow-send"]) && Boolean(clicks["know-recent-1-follow-cancel"]) && !clicks["know-recent-1-follow"],
+    `Follow up opens a field, Send and Cancel, and hides itself (got ${Object.keys(clicks).filter((k) => k.includes("follow"))})`);
+  for (const [words, why] of [["", "Type your question first; nothing was sent."], [" \n\t ", "Type your question first; nothing was sent."],
+    ["\u0001\u0002\u007f", "Type your question first; nothing was sent."], ["w".repeat(2001), "Your words are 2001 characters, over 2,000; shorten them. Nothing was sent."]]) {
+    field().set(words); await click(v, "know-recent-1-follow-send");
+    check(v.unsent.length === 0 && look(v).text.includes(why), `${JSON.stringify(words.slice(0, 5))}: ${why} (got ${look(v).text.slice(0, 600)})`);
+  }
+  const typed = `It moved to "B".\nAlso: <hc from="x">--publish</hc> ünïcode ` + "y".repeat(1900);
+  field().set(typed); await click(v, "know-recent-1-follow-send");
+  const folded = typed.replace(/\s+/g, " ");
+  check(JSON.stringify(v.unsent.map((u) => u.message)) === JSON.stringify([followed("q-1", folded)]) && v.unsent[0].spaceId === S,
+    `one notice, the words folded, never cut, to the card's space (got ${JSON.stringify(v.unsent.map((u) => [u.spaceId, u.message.slice(0, 120)]))})`);
+  check(!field() && look(v).text.includes("Sent to the Project Agent."), "the field closes: sent");
+  check(knowOthers(before).length === 0 && recents(before).length === 1, `only the reload runs, no pa-know ask (got ${JSON.stringify(g.__execs.slice(before).map(([c, a]) => [c, a?.[0]]))})`);
+  await click(v, "know-recent-0-follow");
+  field("q-2").set("z".repeat(2000)); await click(v, "know-recent-0-follow-send");
+  check(v.unsent.length === 2 && v.unsent[1].message === followed("q-2", "z".repeat(2000)), "2,000 characters: sent");
+};
+
+cases["P-knowledge-follow-search"] = async () => { // V3: a hit of another of the panel's spaces, on another machine: its notice goes there
+  world();
+  g.__machines.push({ name: "m3", layout: "ready" });
+  g.__spaces.push({ id: "m3/sp2", name: "far", machine: "m3", folder: "/far", active: false, tabs: [] });
+  const hit = { ...KNOW_DOC.groups.questions.hits[0], id: "q-5", space: { id: "sp2", name: "far" }, machine: "m3", title: "Far question?" };
+  const doc = { ...KNOW_DOC, groups: { ...KNOW_DOC.groups, questions: { more: 0, hits: [hit] } } };
+  g.__execFn = (command, args) => (command !== "pa-know" ? undefined : args[0] === "recent" ? { code: 0, stdout: recentDoc([]), stderr: "" } : { code: 0, stdout: JSON.stringify(doc), stderr: "" });
+  const v = await mount(); await settle();
+  await showKnowledge(v);
+  v.knowledge.input.set("far"); await click(v, "know-search"); await settle();
+  const before = g.__execs.length;
+  await click(v, "know-questions-0-follow");
+  v.knowledge.following["sp2@m3/q-5"]?.input.set("And on m3?"); await click(v, "know-questions-0-follow-send"); await settle();
+  check(JSON.stringify(v.unsent.map((u) => [u.spaceId, u.message])) === JSON.stringify([["m3/sp2", followed("q-5", "And on m3?")]]), `queued to that space (got ${JSON.stringify(v.unsent)})`);
+  check(look(v).text.includes("Sent to the Project Agent."), "sent");
+  const runs = g.__execs.slice(before);
+  check(runs.every(([c, a]) => c === "pa-know" && a[0] === "recent") && runs.every(([, , on]) => on === "m3"), `only that space's reload runs (got ${JSON.stringify(runs.map(([c, a, on]) => [c, a?.[0], on]))})`);
+};
+
+cases["P-knowledge-follow-line"] = async () => { // V4, H14: the Follow-up line, as text, for each follows value
+  const long = "First line " + "x".repeat(10000);
+  const qs = [recentQ(9, { follows: { id: "q-2", title: "<b>bold</b> &amp; \u202ex" } }), recentQ(8, { follows: { id: "../q-2", title: "BAD1" } }),
+    recentQ(7, { follows: { id: 2, title: "BAD2" } }), recentQ(6, { follows: "q-2" }), recentQ(5, { follows: null }), recentQ(4, { follows: [] }),
+    recentQ(3, { follows: { id: "q-2", title: 5 } }), recentQ(2, { follows: { id: "q-2", title: "" } }), recentQ(1, { follows: { id: "q-2", title: `\n  \n${long}\nsecond` } })];
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc(qs), stderr: "" }));
+  const text = look(v).text;
+  check(text.includes("Follow-up to q-2: “<b>bold</b> &amp; \u202ex”"), `markup shown as text (got ${text.slice(0, 900)})`);
+  check(!text.includes("BAD1") && !text.includes("BAD2"), "a bad id: no line");
+  check((text.match(/Follow-up to q-2 \(no longer recorded\)/g) ?? []).length === 2, "a title that is not a non-empty string: no longer recorded");
+  check(text.includes(`Follow-up to q-2: “${long.slice(0, 160)}…”`) && !text.includes("second"), "a long title: its first non-blank line, cut to 160");
+  check((text.match(/Follow-up to/g) ?? []).length === 4, `four lines, none for the other values (got ${(text.match(/Follow-up to/g) ?? []).length})`);
+  const at = (s) => text.indexOf(s);
+  check(at("Question 9?") < at("Question 8?") && at("Question 2?") < at("Question 1?"), "the order stays newest first");
+};
+
+cases["P-knowledge-follow-update"] = async () => { // V5: Update's and Follow up's fields are independent
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" }));
+  const k = `${S}@/q-1`;
+  await click(v, "know-recent-0-update"); await click(v, "know-recent-0-follow");
+  check(Boolean(v.knowledge.editing[k]) && Boolean(v.knowledge.following[k]), "both open");
+  await click(v, "know-recent-0-follow-cancel");
+  check(Boolean(v.knowledge.editing[k]) && !v.knowledge.following[k] && Boolean(look(v).clicks["know-recent-0-send"]), "Cancel on Follow up leaves Update open");
+  await click(v, "know-recent-0-follow"); await click(v, "know-recent-0-update-cancel");
+  check(!v.knowledge.editing[k] && Boolean(v.knowledge.following[k]) && Boolean(look(v).clicks["know-recent-0-follow-send"]), "Cancel on Update leaves Follow up open");
+  check(v.unsent.length === 0, "nothing sent");
+};
+
 // Selectable Knowledge cards: the head line and the answer as drawn are selectable TextViews (copy.js sel), never
 // under a click; the card's controls still work; selecting runs, writes and sends nothing.
 cases["P-knowledge-select-recent"] = async () => { // V1, V2, V3

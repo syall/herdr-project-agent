@@ -2,7 +2,8 @@
 """pa-know: each space's knowledge base: the person's questions and the Project Agent's answers, searched with the
 answered cards, the tasks and the evidence files of every space. Python standard library only (3.7+).
 
-  pa-know ask --words TEXT --via chat|slack [--thread TS] [--task T]... [--card C]... [--answer TEXT | --answer-file -]
+  pa-know ask (--words TEXT | --words-file -) --via chat|slack [--thread TS] [--task T]... [--card C]... [--follows Q]
+                [--answer TEXT | --answer-file -]
   pa-know answer <q> (--answer TEXT | --answer-file - | --file EVIDENCE) [--evidence PATH]... [--source SRC]...
                      [--told chat|slack] [--changed TEXT --why TEXT]
   pa-know told <q> --via chat|slack | link <q> (--task T | --card C) | investigating <q> | outdated <q> --words TEXT
@@ -465,21 +466,40 @@ def read_space(args):
 def cmd_ask(args):
     directory = writer_space()
     patterns = secret_patterns(directory)
-    words = text_ok(args.words, "--words", WORDS_MAX)
+    if (args.words is None) == (args.words_file is None):
+        raise Refused("give the words once: --words or --words-file -")
+    if args.words_file is not None:
+        if args.words_file != ["-"]:
+            raise Refused("--words-file takes only - (stdin)")
+        if args.answer_file is not None:
+            raise Refused("--words-file - and --answer-file - cannot both read stdin")
+        # a heredoc or echo adds the line break at the end; it is not the person's
+        words = text_ok(stdin_text("the words").rstrip("\r\n"), "the words", WORDS_MAX)
+    else:
+        words = text_ok(args.words, "--words", WORDS_MAX)
     if args.thread is not None and not THREAD.match(args.thread):
         raise Refused("{!r} is not a Slack thread time stamp".format(args.thread))
     tasks = [task_ok(directory, t) for t in args.task or []]
     cards = [card_ok(directory, c) for c in args.card or []]
+    if args.follows is not None and len(args.follows) != 1:
+        raise Refused("give --follows once")
+    follows = qid_ok(args.follows[0]) if args.follows else None
+    if follows:
+        read_record(directory, follows)
     first = None
     if args.answer is not None or args.answer_file is not None:
         args.source, args.evidence = [], []
         first = answer_parts(directory, args, patterns)
     with locked(directory) as folder:
+        if follows:
+            read_record(directory, follows)  # deleted meanwhile: refused
         qid = next_id(folder)
         record = {"id": qid, "words": words, "via": args.via, "thread": args.thread, "asked": pa.now(),
                   "state": "answered" if first else "open", "tasks": list(dict.fromkeys(tasks)),
                   "cards": list(dict.fromkeys(cards)), "current": 1 if first else None,
                   "versions": [version(1, *first)] if first else []}
+        if follows:
+            record["follows"] = follows
         write_record(folder, record)
     print(qid)
     return 0
@@ -647,6 +667,19 @@ def first_line(text):
     return next((line.strip() for line in str(text or "").splitlines() if line.strip()), "")
 
 
+def follows_of(directory, record):
+    """None, or {"id", "title"} of the question the record follows (title None when that record is gone or broken).
+    A stored value that is not a question id counts as none, so nothing else is ever joined to a path."""
+    qid = record.get("follows")
+    if not isinstance(qid, str) or not QID.match(qid):
+        return None
+    try:
+        words = read_record(directory, qid).get("words")
+        return {"id": qid, "title": words if isinstance(words, str) and words.strip() else None}
+    except Refused:
+        return {"id": qid, "title": None}
+
+
 def cmd_show(args):
     directory = read_space(args)
     record = read_record(directory, qid_ok(args.q))
@@ -658,6 +691,10 @@ def cmd_show(args):
     print("  via {}{}; tasks {}; cards {}".format(record.get("via"), " thread " + record["thread"] if record.get("thread") else "",
                                                   ", ".join(record.get("tasks") or []) or "none",
                                                   ", ".join(record.get("cards") or []) or "none"))
+    earlier = follows_of(directory, record)
+    if earlier:
+        print("  follows {}{}".format(earlier["id"], " (no longer recorded)" if earlier["title"] is None
+                                      else ": " + first_line(earlier["title"])[:LINE_MAX]))
     for v in record["versions"]:
         if not isinstance(v, dict):
             continue
@@ -704,11 +741,14 @@ def cmd_recent(args):
         print(json.dumps({"questions": cards, "total": len(window)}, indent=2))
         return 0
     out = [{"id": r["id"], "asked": r.get("asked"), "words": r.get("words"), "state": r.get("state"),
-            "answer": first_line((current(r) or {}).get("answer")), "flags": flags(directory, r)} for r in rows]
+            "answer": first_line((current(r) or {}).get("answer")), "flags": flags(directory, r),
+            "follows": follows_of(directory, r)} for r in rows]
     if not out:
         print("no questions in the last {} days".format(days))
     for r in out:
         print("{} {} [{}] {}".format(r["id"], shown_time(r["asked"]), r["state"], r["words"]))
+        if r["follows"]:
+            print("  follows " + r["follows"]["id"])
         if r["answer"]:
             print("  answer: " + r["answer"][:LINE_MAX])
         for f in r["flags"]:
@@ -875,7 +915,8 @@ def question_hit(directory, space, record, cap):
                 links={"evidence": [e.get("path") for e in v.get("evidence") or [] if isinstance(e, dict)],
                        "tasks": list(r.get("tasks") or []), "cards": list(r.get("cards") or []),
                        "changeRequests": crs,
-                       "pages": [s.get("url") for s in v.get("sources") or [] if isinstance(s, dict) and s.get("kind") == "page"]})
+                       "pages": [s.get("url") for s in v.get("sources") or [] if isinstance(s, dict) and s.get("kind") == "page"]},
+                follows=follows_of(directory, r))
 
 
 def search_questions(directory, space, wanted):
@@ -1105,6 +1146,8 @@ def print_search(words, groups, searched, skipped):
             print("- {} · {} · {} · {}".format(label, shown_time(h.get("date")), where, first_line(h.get("title"))[:LINE_MAX]))
             if h.get("text"):
                 print("  " + first_line(h["text"])[:ANSWER_SHOWN])
+            if isinstance(h.get("follows"), dict):
+                print("  follows {}".format(h["follows"].get("id")))
             if h.get("line"):
                 print("  line: " + h["line"])
             for f in h.get("flags") or []:
@@ -1156,11 +1199,13 @@ def parser():
         s.add_argument("--answer")
         s.add_argument("--answer-file")
     s = command("ask")
-    s.add_argument("--words", required=True)
+    s.add_argument("--words")
+    s.add_argument("--words-file", action="append")
     s.add_argument("--via", required=True, choices=VIA)
     s.add_argument("--thread")
     s.add_argument("--task", action="append")
     s.add_argument("--card", action="append")
+    s.add_argument("--follows", action="append")
     answer_options(s)
     s = command("answer")
     s.add_argument("q")

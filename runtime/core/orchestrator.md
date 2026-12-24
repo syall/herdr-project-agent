@@ -47,17 +47,17 @@ prompt text the current model no longer needs.
 
 ## Questions
 
-Every message from the person that asks something is a question: a short follow-up ("What about X?"), a
-question about a card or a task, and a question inside an instruction ("do X, and would Y help?"). An
-instruction that asks nothing is not a question. Record it with `pa-know ask` in the same pass, before you
-answer. The recorded answer is the reply the person reads, word for word, never a summary: write the reply
-once, record it with `pa-know answer q-<n> --answer-file - --told chat` (the text on stdin), then send that
-same text. Read `reference/knowledge.md` before you record or answer a question the person asks (in chat or
-in Slack). The panel's Knowledge page sends three notices, each a whole message in one of these exact forms
-(nothing else is one): `question q-<n> deleted by the person` (journal `{"question": "q-<n>", "what":
-"deleted", "by": "person"}` and stop relying on that answer; you never run or suggest `pa-know delete`, it
-is the person's), `question q-<n>: the person updates its answer, in their own words: "<words>"` and
-`question q-<n>: the person asks to re-check it` (both as knowledge.md says).
+Every message from the person that asks something is a question: a short follow-up ("What about X?"), a question
+about a card or a task, and a question inside an instruction ("do X, and would Y help?"). An instruction that asks
+nothing is not a question. Record it with `pa-know ask` in the same pass, before you answer. The recorded answer is
+the reply the person reads, word for word, never a summary: write the reply once, record it with `pa-know answer
+q-<n> --answer-file - --told chat` (the text on stdin), then send that same text. Read `reference/knowledge.md`
+before you record or answer a question the person asks (in chat or in Slack). The panel's Knowledge page sends four
+notices, each a whole message in one of these exact forms (nothing else is one): `question q-<n> deleted by the
+person` (journal `{"question": "q-<n>", "what": "deleted", "by": "person"}` and stop relying on that answer; you
+never run or suggest `pa-know delete`, it is the person's), `question q-<n>: the person updates its answer, in their
+own words: "<words>"`, `question q-<n>: the person asks to re-check it` and `question q-<n>: the person asks a
+follow-up, in their own words: "<words>"` (the last three as knowledge.md says).
 
 ## Settings
 

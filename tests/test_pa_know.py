@@ -1168,5 +1168,188 @@ class Delete(KnowBase):
         self.assertEqual(self.asked("after a second purge"), "q-4")
 
 
+# ---- follow-ups: ask --follows and the link shown ------------------------------------------------------------------
+
+class FollowsAsk(KnowBase):  # V6: R4, H1-H7
+    def setUp(self):
+        super().setUp()
+        self.asked()
+        self.ok("answer", "q-1", "--answer", "First.")
+        self.asked("Second")
+        self.asked("Third, to be deleted")
+        self.ok("delete", "q-3", "--space", "sp1")
+        os.symlink(os.path.join(self.know_dir, "q-1.json"), os.path.join(self.know_dir, "q-4.json"))
+        write(os.path.join(self.know_dir, "q-5.json"), "{broken")
+        dump({"id": "q-6", "words": "no versions"}, os.path.join(self.know_dir, "q-6.json"))
+
+    def refused(self, *argv):
+        before = snapshot(self.know_dir), snapshot(os.path.join(self.dir, "trash"))
+        code, out, err = self.know(*argv)
+        self.assertEqual(code, 1, "accepted: pa-know {} -> {}{}".format(argv, out, err))
+        self.assertEqual(len(err.strip().splitlines()), 1, err)
+        self.assertEqual((snapshot(self.know_dir), snapshot(os.path.join(self.dir, "trash"))), before, argv)
+        return err
+
+    def test_a_follow_up_stores_the_link(self):
+        self.assertEqual(self.asked("And what about three reviewers?", "--follows", "q-1"), "q-7")
+        self.assertEqual(self.record("q-7")["follows"], "q-1")
+        self.assertEqual(self.asked("A follow-up of an open one", "--follows", "q-2"), "q-8")
+        self.assertEqual(self.record("q-8")["follows"], "q-2")
+        self.assertNotIn("follows", self.record("q-1"))  # a question that follows none stores no field
+
+    def test_hostile_follows_are_refused_and_use_no_number(self):
+        ask = ["ask", "--words", "W", "--via", "chat"]
+        for word in ("q-0", "q-01", "Q-3", "q-3 ", "q-3\n", " q-3", "q-\uff13", "q-99999999",  # H1
+                     "../q-1", "knowledge/q-1", "q-1.json", os.path.join(self.know_dir, "q-1.json"),  # H2
+                     "",  # H3
+                     "q-9", "q-3", "q-4", "q-5", "q-6"):  # H4: missing, deleted, a symlink, broken, not a question
+            with self.subTest(word=word):
+                self.refused(*ask, "--follows", word)
+        for argv in (ask + ["--follows", "-q"], ["ask", "--via", "chat", "--follows", "--words", "W"],  # H3: option-like
+                     ask + ["--follows=--words"], ask + ["--follows", "q-1", "--follows", "q-2"]):  # H5: twice
+            with self.subTest(argv=argv):
+                self.refused(*argv)
+        self.assertIn("give --follows once", self.refused(*ask, "--follows", "q-1", "--follows", "q-1"))
+        self.assertIn("q-3", self.refused(*ask, "--follows", "q-3"))
+        self.refused("ask", "--words", "token ghp_" + "a" * 36, "--via", "chat", "--follows", "q-1")  # H7
+        self.assertEqual(self.asked("valid", "--follows", "q-1"), "q-7")  # no number was used
+
+    def test_a_record_deleted_meanwhile_is_refused_under_the_lock(self):
+        real = pa_know.read_record
+        calls = []
+
+        def read(directory, qid):
+            calls.append(qid)
+            if qid == "q-2" and calls.count("q-2") == 2:
+                os.remove(os.path.join(self.know_dir, "q-2.json"))
+            return real(directory, qid)
+        with mock.patch.object(pa_know, "read_record", read):
+            code, out, err = self.know("ask", "--words", "W", "--via", "chat", "--follows", "q-2")
+        self.assertEqual((code, out, calls.count("q-2")), (1, "", 2), err)
+        self.assertIn("no question q-2", err)
+        self.assertFalse(os.path.exists(os.path.join(self.know_dir, "q-7.json")))
+
+    def test_words_from_stdin_are_stored_as_written(self):
+        words = 'What about "three" reviewers, $(id) and `id`; rm -rf ~ <b>?\nSecond line'
+        out = self.ok("ask", "--words-file", "-", "--via", "chat", "--follows", "q-1", stdin=words + "\n")
+        self.assertEqual(out.strip(), "q-7")
+        self.assertEqual((self.record("q-7")["words"], self.record("q-7")["follows"]), (words, "q-1"))
+        self.assertEqual(self.ok("ask", "--words-file", "-", "--via", "chat", stdin="Plain\r\n\n").strip(), "q-8")
+        self.assertEqual(self.record("q-8")["words"], "Plain")
+
+    def test_hostile_words_file_uses_are_refused(self):
+        ask = ["ask", "--via", "chat", "--follows", "q-1"]
+        for argv, stdin in ((ask + ["--words-file", "words.txt"], "W"), (ask + ["--words-file", "/dev/stdin"], "W"),
+                            (ask + ["--words-file", ""], "W"), (ask + ["--words-file", "--"], "W"),
+                            (ask + ["--words-file=-x"], "W"),
+                            (ask + ["--words", "W", "--words-file", "-"], "W"),  # both
+                            (ask, "W"),  # neither
+                            (ask + ["--words-file", "-", "--words-file", "-"], "W"),  # twice
+                            (ask + ["--words-file", "-", "--answer-file", "-"], "W"),  # two texts on one stdin
+                            (ask + ["--words-file", "-"], ""), (ask + ["--words-file", "-"], " \n\n"),  # empty
+                            (ask + ["--words-file", "-"], b"\xff\xfe"), (ask + ["--words-file", "-"], "a\0b"),
+                            (ask + ["--words-file", "-"], "x" * (pa_know.WORDS_MAX + 1)),
+                            (ask + ["--words-file", "-"], "token ghp_" + "a" * 36)):
+            with self.subTest(argv=argv, stdin=stdin[:20]):
+                before = snapshot(self.know_dir)
+                code, out, err = self.know(*argv, stdin=stdin)
+                self.assertEqual((code, out), (1, ""), err)
+                self.assertEqual(len(err.strip().splitlines()), 1, err)
+                self.assertEqual(snapshot(self.know_dir), before)
+        self.assertEqual(self.asked("valid", "--follows", "q-1"), "q-7")  # no number was used
+
+    def test_a_worker_cannot_ask_a_follow_up(self):  # H6
+        self.term("t32", "a terminal of the space")
+        with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t32"}):
+            self.assertIn("workers do not run pa-know", self.refused("ask", "--words", "W", "--via", "chat", "--follows", "q-1"))
+
+
+class FollowsShown(KnowBase):  # V7: R5, H8, H9
+    def setUp(self):
+        super().setUp()
+        fixed_records(self.know_dir)
+        base = {"via": "chat", "thread": None, "state": "open", "tasks": [], "cards": [], "current": None, "versions": []}
+
+        def rec(n, words, **follows):
+            dump(dict(base, id="q-{}".format(n), words=words, asked="2026-12-23T{:02}:00:00Z".format(n), **follows),
+                 os.path.join(self.know_dir, "q-{}.json".format(n)))
+        rec(3, "Okapi follow 3", follows="q-1")
+        rec(4, "Okapi follow 4", follows="q-99")
+        for n, bad in zip(range(5, 10), ("../q-1", "q-0", 5, ["q-1"], {"id": "q-1"})):
+            rec(n, "Okapi follow {}".format(n), follows=bad)
+        rec(10, "Okapi self", follows="q-10")
+        rec(11, "Okapi later", follows="q-12")
+        rec(12, "Okapi twelve\nsecond line")
+        # a record outside knowledge/ that a path-joined "../q-1" would reach
+        dump(dict(base, id="q-1", words="OUTSIDE"), os.path.join(self.dir, "q-1.json"))
+
+    def follows(self, doc_hits):
+        return {h["id"]: h["follows"] for h in doc_hits}
+
+    def test_show_text_and_json(self):
+        lines = self.ok("show", "q-3").splitlines()
+        self.assertTrue(lines[1].startswith("  via chat"), lines)
+        self.assertEqual(lines[2], "  follows q-1: Okapi question one?")
+        self.assertIn("  follows q-99 (no longer recorded)", self.ok("show", "q-4").splitlines())
+        for n in range(5, 10):
+            with self.subTest(n=n):
+                self.assertFalse([l for l in self.ok("show", "q-{}".format(n)).splitlines() if l.startswith("  follows")])
+        self.assertIn("  follows q-10: Okapi self", self.ok("show", "q-10").splitlines())  # H9: shown as stored
+        self.assertIn("  follows q-12: Okapi twelve", self.ok("show", "q-11").splitlines())
+        doc = json.loads(self.ok("show", "q-3", "--json"))
+        self.assertEqual(doc, dict(self.record("q-3"), flags=[]))
+
+    def test_recent_and_search_json(self):
+        calls = []
+        real = pa_know.read_record
+
+        def read(directory, qid):
+            calls.append(qid)
+            return real(directory, qid)
+        with mock.patch.object(pa_know, "read_record", read):
+            recent = json.loads(self.ok("recent", "--json", "--space", "sp1", "--days", "3650"))["questions"]
+            found = json.loads(self.ok("search", "--json", "--space", "sp1", "--limit", "50", "--", "okapi"))["groups"]["questions"]["hits"]
+        self.assertTrue(all(pa_know.QID.match(q) for q in calls), calls)  # H8: no bad id reaches a path
+        for hits in (recent, found):
+            got = self.follows(hits)
+            with self.subTest(source="recent" if hits is recent else "search"):
+                self.assertEqual(got["q-3"], {"id": "q-1", "title": "Okapi question one?"})
+                self.assertEqual(got["q-4"], {"id": "q-99", "title": None})
+                for q in ("q-1", "q-2", "q-5", "q-6", "q-7", "q-8", "q-9", "q-12"):
+                    self.assertIsNone(got[q], q)
+                self.assertEqual(got["q-10"], {"id": "q-10", "title": "Okapi self"})
+                self.assertEqual(got["q-11"], {"id": "q-12", "title": "Okapi twelve\nsecond line"})
+        self.assertNotIn("OUTSIDE", json.dumps(recent) + json.dumps(found))
+
+    def test_a_deleted_earlier_question(self):
+        self.ok("delete", "q-1", "--space", "sp1")
+        self.assertIn("  follows q-1 (no longer recorded)", self.ok("show", "q-3").splitlines())
+        recent = json.loads(self.ok("recent", "--json", "--space", "sp1", "--days", "3650"))["questions"]
+        self.assertEqual(self.follows(recent)["q-3"], {"id": "q-1", "title": None})
+
+    def test_an_earlier_record_without_words(self):  # hand-made: words not text, or blank
+        base = {"via": "chat", "thread": None, "state": "open", "tasks": [], "cards": [], "current": None, "versions": []}
+        for n, bad in ((20, 7), (21, ["a"]), (22, None), (23, " \n\t")):
+            with self.subTest(words=bad):
+                dump(dict(base, id="q-{}".format(n), words=bad, asked="2026-12-23T01:00:00Z"),
+                     os.path.join(self.know_dir, "q-{}.json".format(n)))
+                dump(dict(base, id="q-{}".format(n + 10), words="Okapi after", asked="2026-12-23T02:00:00Z",
+                          follows="q-{}".format(n)), os.path.join(self.know_dir, "q-{}.json".format(n + 10)))
+                self.assertIn("  follows q-{} (no longer recorded)".format(n),
+                              self.ok("show", "q-{}".format(n + 10)).splitlines())
+                recent = json.loads(self.ok("recent", "--json", "--space", "sp1", "--days", "3650"))["questions"]
+                self.assertEqual(self.follows(recent)["q-{}".format(n + 10)], {"id": "q-{}".format(n), "title": None})
+
+    def test_recent_and_search_text(self):
+        lines = self.ok("recent", "--space", "sp1", "--days", "3650").splitlines()
+        at = next(i for i, l in enumerate(lines) if l.startswith("q-3 "))
+        self.assertEqual(lines[at + 1], "  follows q-1")
+        self.assertEqual(len([l for l in lines if l.startswith("  follows")]), 4)  # q-3, q-4, q-10, q-11
+        lines = self.ok("search", "--space", "sp1", "--limit", "50", "--", "okapi").splitlines()
+        at = next(i for i, l in enumerate(lines) if l.startswith("- q-3 "))
+        self.assertIn("  follows q-1", lines[at + 1:at + 4])
+        self.assertEqual(len([l for l in lines if l.startswith("  follows")]), 4)
+
+
 if __name__ == "__main__":
     unittest.main()
