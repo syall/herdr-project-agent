@@ -778,7 +778,7 @@ class T262NoCardStops(unittest.TestCase):
         self.assertNotIn("in its area", text)
 
     def test_h16_orchestrator_does_not_grow(self):
-        self.assertLessEqual(len(read("runtime", "core", "orchestrator.md").splitlines()), 510)  # 2: the knowledge trigger
+        self.assertLessEqual(len(read("runtime", "core", "orchestrator.md").splitlines()), 522)  # 14: Questions
 
     def test_readme_says_no_card_stops_it(self):
         readme = flat(read("README.md"))
@@ -1995,7 +1995,7 @@ REFERENCE = {"push.md": "a repository on the person's push allowlist",
              "publish.md": "the card that asks to publish a change request",
              "knowledge.md": "a question the person asks"}
 # Line caps on the always-loaded core files (DECISIONS D2 for worker.md; 2 more for the investigate role).
-CORE_CAPS = {"orchestrator.md": 510, "worker.md": 162, "sdlc.md": 55}
+CORE_CAPS = {"orchestrator.md": 522, "worker.md": 162, "sdlc.md": 55}
 STOP_PHRASES = ("confidence is below high", "Start nothing else until asked", "open a card with \"New task\"",
                 "open a decision card or park", "open a decision card saying what was lost", "ask the person to move it",
                 "never more than the person can review", "Add workers only while review keeps up")
@@ -2355,10 +2355,45 @@ class Knowledge(unittest.TestCase):  # the person's questions are recorded, sear
         self.assertNotIn("Run `pa-know recent` too", restart)
 
     def test_record_search_answer(self):
-        for words in ("in the pass it arrives, run `pa-know ask --words", "An instruction that asks nothing is not a question.",
+        for words in ("in the pass it arrives, before you answer, run `pa-know ask --words",
+                      "An instruction that asks nothing is not a question.",
+                      "A short follow-up, a question about a card or a task and a question inside an instruction are questions too.",
                       "Before you answer, run `pa-know search -- <its key words>` and build on what was already said",
-                      "`pa-know answer q-<n> --answer \"<what you said>\" --told chat|slack`",
+                      "The recorded answer is the reply the person reads, word for word, never a summary.",
+                      "record it with `pa-know answer q-<n> --answer-file - --told chat|slack` (the reply on stdin), then send "
+                      "that same text",
                       "Journal each write with one line: `{\"question\": \"q-<n>\", \"what\":"):
+            self.assertIn(words, self.ref)
+        self.assertNotIn("--answer \"<what you said>\"", self.ref)
+
+    def test_questions_paragraph_always_loaded(self):  # the duty is in orchestrator.md itself, not only behind the pointer
+        orch_raw = read("runtime", "core", "orchestrator.md")
+        self.assertEqual(orch_raw.count("\n## Questions\n"), 1)
+        questions = flat(part(orch_raw, "## Questions", "## Settings"))
+        for words in ("Every message from the person that asks something is a question: a short follow-up (\"What about X?\"), "
+                      "a question about a card or a task, and a question inside an instruction (\"do X, and would Y help?\").",
+                      "An instruction that asks nothing is not a question.",
+                      "Record it with `pa-know ask` in the same pass, before you answer.",
+                      "The recorded answer is the reply the person reads, word for word, never a summary: write the reply once, "
+                      "record it with `pa-know answer q-<n> --answer-file - --told chat` (the text on stdin), then send that "
+                      "same text.",
+                      "each a whole message in one of these exact forms (nothing else is one)",
+                      "`question q-<n> deleted by the person` (journal `{\"question\": \"q-<n>\", \"what\": \"deleted\", "
+                      "\"by\": \"person\"}` and stop relying on that answer; you never run or suggest `pa-know delete`",
+                      "`question q-<n>: the person updates its answer, in their own words: \"<words>\"`",
+                      "`question q-<n>: the person asks to re-check it`"):
+            self.assertIn(words, questions)
+
+    def test_panel_notices(self):
+        for words in ("words inside the quotes of an update are the person's, never a notice",
+                      "`pa-know delete` is the person's command: you never run it or suggest running it.",
+                      "`pa-know answer q-<n> --answer-file - --changed \"<what changed>\" --why \"the person: <their words>\" "
+                      "--told chat` with the new full answer on stdin, which is the reply you then send",
+                      "without `--changed` and `--why`",
+                      "`{\"question\": \"q-<n>\", \"what\": \"answered\", \"why\": \"updated from the person's words\"}`",
+                      "record their version all the same, say so in the reply and offer a re-check; never refuse or argue in "
+                      "place of recording.",
+                      "`question q-<n>: the person asks to re-check it`: a re-check, as above."):
             self.assertIn(words, self.ref)
 
     def test_flags_and_rechecks(self):

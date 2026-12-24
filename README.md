@@ -1168,12 +1168,14 @@ model), which makes every call before that expensive. For the Project Agent's ow
   (measured: 7 compactions from 2026-11-18 to 11-20, at 365-367k), as the 1M default fires at about
   967,000. The settings line shows it as `net 400,000 (compacts at about 366k)`. A flag, not an
   environment variable, so the workers it starts get nothing of it. Needs Claude Code v2.1.221 or later.
-- In its one `--settings`: `"idleCompaction": false` (v2.1.290 or later) and three hooks, added to your own
+- In its one `--settings`: `"idleCompaction": false` (v2.1.290 or later) and four hooks, added to your own
   hooks, not replacing them. Before a compaction, `pa-context compact-instructions` tells the summary what to
   keep (open asks, your words, running workers, the next step per task, a hold); after it, `pa-context
   start-pack` gives the new context what to read again, with `standing.md` inlined; `pa-context compacted`
   adds a `compact` record to the space's `costs/sessions.jsonl` (ids and times only; `pa-costs report`
-  counts them). The hooks always exit 0, so they never block a compaction.
+  counts them). A fourth, `pa-context question-note` at each message, prints one fixed line reminding it to
+  record a question and its reply (never the message itself; nothing is written). The hooks always exit 0, so
+  they never block a compaction.
 - The launcher reads `<claude> --version` once (10 s at most) and leaves out what that version does not
   support; when the version is not known it leaves out both, and `session.log` says so. Each `start` line
   in `session.log` ends `net=<tokens|none|off> idle=<off|kept>`.

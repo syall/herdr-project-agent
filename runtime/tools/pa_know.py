@@ -8,11 +8,13 @@ answered cards, the tasks and the evidence files of every space. Python standard
   pa-know told <q> --via chat|slack | link <q> (--task T | --card C) | investigating <q> | outdated <q> --words TEXT
   pa-know show <q> [--space ID] [--json] | recent [--space ID] [--days N] [--limit N] [--json]
   pa-know index [--space ID] | search [--space ID] [--machines] [--limit N] [--json] -- <words>...
+  pa-know delete <q> --space ID   (the person's command: the record moves to trash/q-<n>@<UTC stamp>/)
 
 Files, in the space's state folder: knowledge/q-<n>.json (one question with every version of its answer),
-knowledge/evidence.jsonl (generated from evidence/, safe to delete) and knowledge/.lock. This tool is the only writer
-of knowledge/ and writes nothing else. Every write is whole (temporary file, then rename) under the lock. Write
-subcommands act on the caller's space and refuse a worker (a task worktree as the folder, or a ledger worker's
+knowledge/evidence.jsonl (generated from evidence/, safe to delete), knowledge/.lock and knowledge/.highest (the
+highest number deleted, so no number is given twice). This tool is the only writer of knowledge/ and writes nothing
+else, but for delete's move of a record into trash/. Every write is whole (temporary file, then rename) under the
+lock. Write subcommands act on the caller's space and refuse a worker (a task worktree as the folder, or a ledger worker's
 terminal); --space is for reads. Every input is checked before anything is written; a
 refused input says why in one line and exits 1. A record file that is a symlink or not valid JSON is never written.
 Sources (file:, cr:, page:) are recorded, file: ones with their real path and sha256; no content is stored.
@@ -41,8 +43,11 @@ import pa  # noqa: E402
 KNOW = "knowledge"
 INDEX = "evidence.jsonl"
 LOCK = ".lock"
+HIGHEST = ".highest"
 QID = re.compile(r"q-[1-9][0-9]{0,6}\Z", re.ASCII)
 QFILE = re.compile(r"q-([1-9][0-9]{0,6})\.json\Z", re.ASCII)
+TRASH = "trash"
+TRASHED = re.compile(r"q-([1-9][0-9]{0,6})@", re.ASCII)
 VIA = ("chat", "slack")
 THREAD = re.compile(r"[0-9]{1,12}(\.[0-9]{1,9})?\Z", re.ASCII)
 WORDS_MAX, ANSWER_MAX, TEXT_MAX = 4000, 20000, 2000
@@ -363,9 +368,25 @@ def write_record(folder, record):
     pa.write_json(os.path.join(folder, record["id"] + ".json"), record)
 
 
+def highest_deleted(folder):
+    """The number in knowledge/.highest; 0 when it is missing or not a number."""
+    try:
+        fd = os.open(os.path.join(folder, HIGHEST), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            text = f.read(32).decode("ascii").strip()
+    except (OSError, ValueError):
+        return 0
+    return int(text) if text.isdigit() and len(text) <= 7 else 0
+
+
 def next_id(folder):
+    """The next q-<n>, past every record, every one in the trash and the highest deleted (it outlives a purge): a
+    number is never used twice."""
     numbers = [int(m.group(1)) for m in map(QFILE.match, os.listdir(folder)) if m]
-    n = max(numbers, default=0) + 1
+    trash = os.path.join(os.path.dirname(folder), TRASH)
+    if os.path.isdir(trash) and not os.path.islink(trash):
+        numbers += [int(m.group(1)) for m in map(TRASHED.match, os.listdir(trash)) if m]
+    n = max(numbers + [highest_deleted(folder)]) + 1
     if n > 9999999:
         raise Refused("this space has no question number left")
     return "q-{}".format(n)
@@ -549,6 +570,32 @@ def cmd_outdated(args):
     return 0
 
 
+def cmd_delete(args):
+    """The person's delete: the record, unchanged, moves to trash/q-<n>@<UTC stamp>/ of the named space. Refused in an
+    agent's shell, so neither the Project Agent nor a worker deletes the person's questions."""
+    if pa.in_agent():
+        raise Refused("pa-know delete is the person's command (the Knowledge page's Delete); an agent never runs it")
+    qid = qid_ok(args.q)
+    directory = space_ok(args.space)
+    read_record(directory, qid)
+    trash = os.path.join(directory, TRASH)
+    with locked(directory) as folder:
+        read_record(directory, qid)
+        if os.path.islink(trash) or (os.path.lexists(trash) and not os.path.isdir(trash)):
+            raise Refused("{} is not a folder; nothing is moved".format(trash))
+        name = "{}@{}".format(qid, re.sub(r"[-:]", "", pa.now()))
+        target = os.path.join(trash, name)
+        if os.path.lexists(target):
+            raise Refused("{} already exists; nothing is moved".format(target))
+        number = int(qid[2:])
+        if number > highest_deleted(folder):
+            pa.write_text(os.path.join(folder, HIGHEST), "{}\n".format(number))
+        os.makedirs(target)
+        os.rename(os.path.join(folder, qid + ".json"), os.path.join(target, qid + ".json"))
+    print("deleted {} (copy in {}/{})".format(qid, TRASH, name))
+    return 0
+
+
 # ---- reading records -----------------------------------------------------------------------------------------------
 
 def shown_time(stamp):
@@ -648,13 +695,16 @@ def cmd_recent(args):
     days = number_ok(args.days, "--days", 1, 3650) if args.days is not None else 14
     limit = number_ok(args.limit, "--limit", 1, 200) if args.limit is not None else 30
     since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    rows = sorted((r for r in records(directory) if str(r.get("asked") or "") >= since),
-                  key=lambda r: str(r.get("asked") or ""), reverse=True)[:limit]
+    window = sorted((r for r in records(directory) if str(r.get("asked") or "") >= since),
+                    key=lambda r: str(r.get("asked") or ""), reverse=True)
+    rows = window[:limit]
+    if args.json:
+        space = space_of(directory)
+        cards = [dict(question_hit(directory, space, r, None), via=r.get("via")) for r in rows]
+        print(json.dumps({"questions": cards, "total": len(window)}, indent=2))
+        return 0
     out = [{"id": r["id"], "asked": r.get("asked"), "words": r.get("words"), "state": r.get("state"),
             "answer": first_line((current(r) or {}).get("answer")), "flags": flags(directory, r)} for r in rows]
-    if args.json:
-        print(json.dumps({"questions": out}, indent=2))
-        return 0
     if not out:
         print("no questions in the last {} days".format(days))
     for r in out:
@@ -807,22 +857,33 @@ def space_name(directory):
     return agent.get("name") if isinstance(agent, dict) and isinstance(agent.get("name"), str) else None
 
 
+def space_of(directory):
+    """The space and machine fields of this machine's hits (another machine's are set by remote())."""
+    return {"space": {"id": os.path.basename(directory), "name": space_name(directory)}, "machine": None}
+
+
+def question_hit(directory, space, record, cap):
+    """The hit object of one question record: a search hit (cap: the answer's first characters) or a recent card
+    (cap None: the whole current answer)."""
+    r, v = record, current(record) or {}
+    answer = str(v.get("answer") or "")
+    crs = [{"id": s.get("id"), "url": s.get("url")} for s in v.get("sources") or [] if isinstance(s, dict) and s.get("kind") == "cr"]
+    return dict(space, kind="question", id=r["id"], title=r.get("words"), date=v.get("checked") or r.get("asked"),
+                asked=r.get("asked"), checked=v.get("checked"), state=r.get("state"),
+                versions=len(r["versions"]), text=answer if cap is None else answer[:cap],
+                flags=flags(directory, r),
+                links={"evidence": [e.get("path") for e in v.get("evidence") or [] if isinstance(e, dict)],
+                       "tasks": list(r.get("tasks") or []), "cards": list(r.get("cards") or []),
+                       "changeRequests": crs,
+                       "pages": [s.get("url") for s in v.get("sources") or [] if isinstance(s, dict) and s.get("kind") == "page"]})
+
+
 def search_questions(directory, space, wanted):
     hits = []
     for r in records(directory):
         hay = " ".join([str(r.get("words") or "")] + [str(v.get("answer") or "") for v in r["versions"] if isinstance(v, dict)])
-        if not matches(hay, wanted):
-            continue
-        v = current(r) or {}
-        crs = [{"id": s.get("id"), "url": s.get("url")} for s in v.get("sources") or [] if isinstance(s, dict) and s.get("kind") == "cr"]
-        hits.append(dict(space, kind="question", id=r["id"], title=r.get("words"), date=v.get("checked") or r.get("asked"),
-                         asked=r.get("asked"), checked=v.get("checked"), state=r.get("state"),
-                         versions=len(r["versions"]), text=str(v.get("answer") or "")[:ANSWER_SHOWN],
-                         flags=flags(directory, r),
-                         links={"evidence": [e.get("path") for e in v.get("evidence") or [] if isinstance(e, dict)],
-                                "tasks": list(r.get("tasks") or []), "cards": list(r.get("cards") or []),
-                                "changeRequests": crs,
-                                "pages": [s.get("url") for s in v.get("sources") or [] if isinstance(s, dict) and s.get("kind") == "page"]}))
+        if matches(hay, wanted):
+            hits.append(question_hit(directory, space, r, ANSWER_SHOWN))
     return hits
 
 
@@ -910,7 +971,7 @@ def search_here(directories, words, limit):
     """(groups, [{id, why}] of the spaces not searched)."""
     wanted, hits, skipped = needles(words), [], []
     for directory in directories:
-        space = {"space": {"id": os.path.basename(directory), "name": space_name(directory)}, "machine": None}
+        space = space_of(directory)
         try:
             lines = refresh(directory, os.path.basename(directory))
         except Refused as e:
@@ -1131,6 +1192,9 @@ def parser():
     s.add_argument("--limit")
     s.add_argument("--json", action="store_true")
     command("index").add_argument("--space")
+    s = command("delete")
+    s.add_argument("q")
+    s.add_argument("--space", required=True)
     s = command("search")
     s.add_argument("--space")
     s.add_argument("--machines", action="store_true")
@@ -1142,7 +1206,8 @@ def parser():
 
 
 COMMANDS = {"ask": cmd_ask, "answer": cmd_answer, "told": cmd_told, "link": cmd_link, "investigating": cmd_investigating,
-            "outdated": cmd_outdated, "show": cmd_show, "recent": cmd_recent, "index": cmd_index, "search": cmd_search}
+            "outdated": cmd_outdated, "show": cmd_show, "recent": cmd_recent, "index": cmd_index, "search": cmd_search,
+            "delete": cmd_delete}
 
 
 def main(argv=None):

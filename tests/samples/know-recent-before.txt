@@ -1,0 +1,6 @@
+q-2 2026-12-22 08:00Z [open] Okapi two, ünïcode
+q-1 2026-12-20 10:00Z [answered] Okapi question one?
+  answer: Okapi answer. xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  flag: may be out of date (evidence/t-1/FINDINGS.md changed)
+  flag: rests on CR-1, checked 2026-12-21 09:00Z
+  flag: rests on https://example.com/p, checked 2026-12-21 09:00Z

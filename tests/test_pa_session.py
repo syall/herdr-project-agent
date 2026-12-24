@@ -955,7 +955,7 @@ class PromptCache(Base):
         self.assertEqual(n, 1, argv)
         self.assertEqual(argv[-2], "--settings")
         js = json.loads(argv[-1])
-        self.assertEqual(sorted(js.pop("hooks")), ["PostCompact", "PreCompact", "SessionStart"])
+        self.assertEqual(sorted(js.pop("hooks")), ["PostCompact", "PreCompact", "SessionStart", "UserPromptSubmit"])
         return js or None
 
     def launch(self, p, resume=False):

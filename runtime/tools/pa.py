@@ -27,7 +27,7 @@ One file, selected by the name it is invoked as (symlinks in ~/.local/bin):
   pa-restart [--space ID] [--on M] [--now] [--fresh] [--why TEXT] [--wait S] [--dry-run]
                                                  restart the space's Project Agent in place (terminal, workers stay)
   pa-context set [--mode fresh|off] [--net N] ...   the Project Agent's context settings (t-041; the person's)
-  pa-context compact-instructions|start-pack|compacted   the Project Agent's compaction hooks (Claude Code runs them)
+  pa-context compact-instructions|start-pack|compacted|question-note   the Project Agent's session hooks (Claude Code runs them)
   pa-context fresh [--why TEXT] [--withdraw] [--dry-run]   a fresh context at its next clean point (t-041 J4)
   pa-context followup [--since T]   the fresh reset's follow-up report (t-041 R17; read-only)
   pa-restart --space ID --end-terminal [--anyway] [--dry-run]
@@ -1768,10 +1768,11 @@ def hook_command(space, sub):
 
 def context_hooks(space):
     """The "hooks" setting: PreCompact (manual and auto) prints what the summary keeps, SessionStart after a
-    compaction prints the start pack, PostCompact records it. None when a command cannot be built."""
+    compaction prints the start pack, PostCompact records it, UserPromptSubmit reminds it to record a question.
+    None when a command cannot be built."""
     out = {}
     for event, sub, matcher in (("PreCompact", "compact-instructions", None), ("SessionStart", "start-pack", "compact"),
-                                ("PostCompact", "compacted", None)):
+                                ("PostCompact", "compacted", None), ("UserPromptSubmit", "question-note", None)):
         command = hook_command(space, sub)
         if not command:
             return None
@@ -1797,7 +1798,18 @@ START_PACK_BODY = ("Your state is on disk. This is not a new space. Do as orches
                    "`standing.md`, the recent journal, the open decisions and `hc ls`; read the reports that came in; take "
                    "the next step the ledger's `next` sets, then run the pass as usual. If the last hold or resume line "
                    "in the journal is a hold, "
-                   "start nothing. Your standing notes follow, the person's words in quotes; they stand as said.")
+                   "start nothing. Record every question the person asks (orchestrator.md, Questions). Your standing "
+                   "notes follow, the person's words in quotes; they stand as said.")
+# UserPromptSubmit's stdout for a message that may be the person's (Claude Code adds it to the context).
+QUESTION_NOTE = ("If this message asks anything, record it now with pa-know ask before you answer, and record your "
+                 "reply word for word (orchestrator.md, Questions).")
+
+
+def question_note(value):
+    """The reminder for a hook input: the fixed line when its prompt is text that is not a tagged message (workers'
+    reports and tool notices start with <), else ''. The prompt itself is never printed or kept."""
+    prompt = value.get("prompt")
+    return QUESTION_NOTE if isinstance(prompt, str) and prompt.strip() and not prompt.strip().startswith("<") else ""
 
 
 def start_pack(directory, head):
@@ -1986,6 +1998,10 @@ def cmd_context(args):
     try:
         if args.action == "compact-instructions":
             sys.stdout.write(compact_instructions())
+        elif args.action == "question-note":
+            note = question_note(hook_input())
+            if note:
+                sys.stdout.write(note + "\n")
         elif args.action == "start-pack":
             directory = hook_directory(args.space) or os.path.join(ROOT, "spaces", "-")
             sys.stdout.write(start_pack(directory, "Your context was compacted.") + "\n")
@@ -7847,9 +7863,9 @@ def main():
         return cmd_restart(parser.parse_args())
     if kind == "pa-context":
         parser.description = ("set: the Project Agent's context settings (context.json; the person's command, applied at "
-                              "its next start). compact-instructions, start-pack, compacted: its compaction hooks (t-041). fresh: a "
+                              "its next start). compact-instructions, start-pack, compacted: its compaction hooks; question-note: its message hook. fresh: a "
                               "fresh context at its next clean point; followup: the reset's follow-up report (t-041 J4).")
-        parser.add_argument("action", choices=("set", "compact-instructions", "start-pack", "compacted", "fresh", "followup"))
+        parser.add_argument("action", choices=("set", "compact-instructions", "start-pack", "compacted", "question-note", "fresh", "followup"))
         parser.add_argument("--space", help="a space id (default: this terminal's)")
         parser.add_argument("--mode", choices=CONTEXT_MODES, help="fresh: the net and the hooks; off: none of them")
         parser.add_argument("--task-cap", help="tokens, like 150k (read by the fresh reset, t-041 J4)")

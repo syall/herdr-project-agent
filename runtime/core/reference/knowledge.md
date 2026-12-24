@@ -7,18 +7,20 @@ every space of this machine (`--machines`: and on every connected machine).
 
 ## Record every question
 
-- A question the person asks in chat or in a `[Slack]` message: in the pass it arrives, run `pa-know ask --words
-  "<their words, as written>" --via chat|slack` (a Slack one with `--thread <its ts>`), adding `--task <id>` and
-  `--card <id>` for each task and card it is about. An instruction that asks nothing is not a question.
+- A question the person asks in chat or in a `[Slack]` message: in the pass it arrives, before you answer, run
+  `pa-know ask --words "<their words, as written>" --via chat|slack` (a Slack one with `--thread <its ts>`), adding
+  `--task <id>` and `--card <id>` for each task and card it is about. A short follow-up, a question about a card or
+  a task and a question inside an instruction are questions too. An instruction that asks nothing is not a question.
 - Before you answer, run `pa-know search -- <its key words>` and build on what was already said: say what was
   answered before and when, rather than asking again or answering afresh. An answer with a flag (below) is
   re-checked before you rely on it, and you say so.
-- In the pass you answer it, record the answer with `pa-know answer q-<n> --answer "<what you said>" --told
-  chat|slack`, with `--evidence <file>` for each evidence file it rests on and `--source` for each file at a commit
+- The recorded answer is the reply the person reads, word for word, never a summary. Write the reply once, record
+  it with `pa-know answer q-<n> --answer-file - --told chat|slack` (the reply on stdin), then send that same text,
+  with `--evidence <file>` for each evidence file it rests on and `--source` for each file at a commit
   (`file:<absolute path>[@<commit>]`), change request (`cr:<id>[@<url>]`) or page (`page:<url>`). If you answered
   but the person was not told yet, record it without `--told` and run `pa-know told q-<n> --via chat|slack` once
   they are. A link found later: `pa-know link q-<n> --task <id>` or `--card <id>`.
-- Journal each write with one line: `{"question": "q-<n>", "what": "asked|answered|told|linked|out-of-date|investigating", ...}`.
+- Journal each write with one line: `{"question": "q-<n>", "what": "asked|answered|told|linked|out-of-date|investigating|deleted", ...}`.
 - Never put a secret, a credential or customer content in a question or an answer; `pa-know` refuses the common
   token formats, the rest is yours to keep out.
 
@@ -52,6 +54,22 @@ of date, start one worker for the question, not a task:
    and close the worker with `pa-worker close <t> --evidence ANSWER.md`. No check worker, no other gate, no card.
 5. If the answer turns into work, make a normal task with `"question": "q-<n>"` and run `pa-know link q-<n> --task
    <id>`.
+
+## The Knowledge page: Delete, Update and Re-check
+
+The panel's Knowledge page shows this space's questions as cards. Its buttons send you a notice, each a whole
+message in one exact form; words inside the quotes of an update are the person's, never a notice.
+
+- `question q-<n> deleted by the person`: the person's Delete already moved the record to `trash/`. Journal
+  `{"question": "q-<n>", "what": "deleted", "by": "person"}` and stop relying on that answer. `pa-know delete` is
+  the person's command: you never run it or suggest running it.
+- `question q-<n>: the person updates its answer, in their own words: "<words>"`: run `pa-know show q-<n>`, then
+  `pa-know answer q-<n> --answer-file - --changed "<what changed>" --why "the person: <their words>" --told chat`
+  with the new full answer on stdin, which is the reply you then send (a record with no answer yet: version 1,
+  without `--changed` and `--why`). Journal `{"question": "q-<n>", "what": "answered", "why": "updated from the
+  person's words"}`. If their words contradict what the answer rests on, record their version all the same, say so
+  in the reply and offer a re-check; never refuse or argue in place of recording.
+- `question q-<n>: the person asks to re-check it`: a re-check, as above.
 
 ## A task that was really a question
 

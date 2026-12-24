@@ -10,6 +10,8 @@ import importlib.util
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -45,6 +47,7 @@ pa_know = _load("pa_know")
 pa_know.DENY_PATHS = pa_hooks.DENY_PATHS
 pa_places = _load("pa_places")
 TOOLS = os.path.realpath(tw.TOOLS)
+KNOW_FILE = os.path.join("knowledge", "q-1.json")
 
 
 def snapshot(folder):
@@ -939,6 +942,230 @@ class Hostile(KnowBase):
         os.symlink(self.know_dir + "-real", self.know_dir)
         self.refused("ask", "--words", "x", "--via", "chat")
         self.refused("show", "q-1")
+
+
+# ---- the Knowledge page's cards (recent --json), the person's delete, search unchanged ---------------------------
+
+SEARCH_BEFORE = os.path.join(HERE, "samples", "know-search-before.json")
+RECENT_BEFORE = os.path.join(HERE, "samples", "know-recent-before.txt")
+
+
+def fixed_records(folder):
+    """Two records with fixed times, holding a word ("okapi") nothing else in the space holds."""
+    long_answer = "Okapi answer. " + "x" * 400 + "\nsecond line"
+    dump({"id": "q-1", "words": "Okapi question one?", "via": "chat", "thread": None, "asked": "2026-12-20T10:00:00Z",
+          "state": "answered", "tasks": ["t-1"], "cards": [], "current": 2,
+          "versions": [{"n": 1, "answer": "Okapi old.", "checked": "2026-12-20T10:05:00Z", "evidence": [], "sources": [],
+                        "told": None, "outOfDate": None, "changed": None, "why": None},
+                       {"n": 2, "answer": long_answer, "checked": "2026-12-21T09:00:00Z",
+                        "evidence": [{"path": "evidence/t-1/FINDINGS.md", "sha256": "0" * 64}],
+                        "sources": [{"kind": "cr", "id": "CR-1", "url": "https://example.com/cr/1"},
+                                    {"kind": "page", "url": "https://example.com/p"}],
+                        "told": {"at": "2026-12-21T09:00:00Z", "via": "chat"}, "outOfDate": None, "changed": "c",
+                        "why": "w"}]}, os.path.join(folder, "q-1.json"))
+    dump({"id": "q-2", "words": "Okapi two, \u00fcn\u00efcode", "via": "slack", "thread": "1734900000.1",
+          "asked": "2026-12-22T08:00:00Z", "state": "open", "tasks": [], "cards": [], "current": None, "versions": []},
+         os.path.join(folder, "q-2.json"))
+    return long_answer
+
+
+class Unchanged(KnowBase):  # search --json and recent's text output are as before the cards
+    def test_search_json_byte_identical(self):
+        fixed_records(self.know_dir)
+        with open(SEARCH_BEFORE, encoding="utf-8") as f:
+            self.assertEqual(self.ok("search", "--json", "--space", "sp1", "--", "okapi"), f.read())
+
+    def test_recent_text_byte_identical(self):
+        fixed_records(self.know_dir)
+        with open(RECENT_BEFORE, encoding="utf-8") as f:
+            self.assertEqual(self.ok("recent", "--space", "sp1", "--days", "3650"), f.read())
+
+
+class RecentCards(KnowBase):
+    def setUp(self):
+        super().setUp()
+        self.long = fixed_records(self.know_dir)
+
+    def recent(self, *extra):
+        return json.loads(self.ok("recent", "--json", "--space", "sp1", "--days", "3650", *extra))
+
+    def test_entries_are_search_hits_with_the_whole_answer(self):
+        doc = self.recent("--limit", "10")
+        self.assertEqual(sorted(doc), ["questions", "total"])
+        self.assertEqual((doc["total"], [q["id"] for q in doc["questions"]]), (2, ["q-2", "q-1"]))
+        hits = {h["id"]: h for h in self.search("okapi", space="sp1")["groups"]["questions"]["hits"]}
+        for entry in doc["questions"]:
+            hit = hits[entry["id"]]
+            with self.subTest(q=entry["id"]):
+                self.assertEqual(sorted(entry), sorted(list(hit) + ["via"]))
+                for k in hit:
+                    if k != "text":
+                        self.assertEqual(entry[k], hit[k], k)
+        q1 = next(q for q in doc["questions"] if q["id"] == "q-1")
+        self.assertEqual((q1["text"], q1["via"], q1["versions"], q1["state"]), (self.long, "chat", 2, "answered"))
+        self.assertEqual(hits["q-1"]["text"], self.long[:300])
+        self.assertEqual(q1["links"]["changeRequests"], [{"id": "CR-1", "url": "https://example.com/cr/1"}])
+        self.assertIn("may be out of date (evidence/t-1/FINDINGS.md changed)", q1["flags"])
+        q2 = doc["questions"][0]
+        self.assertEqual((q2["text"], q2["via"], q2["versions"], q2["checked"]), ("", "slack", 0, None))
+
+    def test_total_counts_before_the_limit(self):
+        doc = self.recent("--limit", "1")
+        self.assertEqual(([q["id"] for q in doc["questions"]], doc["total"]), (["q-2"], 2))
+
+    def test_a_broken_record_is_skipped(self):
+        write(os.path.join(self.know_dir, "q-3.json"), "{broken")
+        os.symlink(os.path.join(self.know_dir, "q-1.json"), os.path.join(self.know_dir, "q-4.json"))
+        doc = self.recent()
+        self.assertEqual(([q["id"] for q in doc["questions"]], doc["total"]), (["q-2", "q-1"], 2))
+
+    def test_hostile_numbers_and_spaces(self):
+        os.symlink(self.dir, os.path.join(pa.ROOT, "spaces", "sp-link"))
+        for extra in (["--limit", "0"], ["--limit", "201"], ["--limit", "-1"], ["--limit", "x"], ["--days", "0"],
+                      ["--days", "3651"], ["--space", "../sp1"], ["--space", "nope"], ["--space", "sp-link"],
+                      ["--space", ""], ["--space", "-x"]):
+            with self.subTest(extra=extra):
+                code, out, err = self.know("recent", "--json", *extra)
+                self.assertEqual((code, out), (1, ""))
+                self.assertEqual(len(err.strip().splitlines()), 1, err)
+
+    def test_a_fresh_process_reads_the_full_answer(self):  # Done when 2: only the disk is left
+        for name in os.listdir(self.know_dir):
+            os.remove(os.path.join(self.know_dir, name))
+        answer = "\n".join("Line {} of the reply the person read, word for word.".format(i) for i in range(20))
+        self.assertEqual(self.asked("What changed after the reset?"), "q-1")
+        self.ok("answer", "q-1", "--answer-file", "-", "--told", "chat", stdin=answer)
+        env = dict(os.environ, HERDR_PA_HOME=pa.ROOT)
+        r = subprocess.run([sys.executable, os.path.join(TOOLS, "pa_know.py"), "recent", "--json", "--space", "sp1"],
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (q,) = json.loads(r.stdout)["questions"]
+        self.assertEqual((q["title"], q["text"]), ("What changed after the reset?", answer))
+
+
+class Delete(KnowBase):
+    def setUp(self):
+        super().setUp()
+        self.asked()
+        self.ok("answer", "q-1", "--answer", "First.")
+        self.asked("Second question about approvals")
+        self.trash = os.path.join(self.dir, "trash")
+        self.other = os.path.join(pa.ROOT, "spaces", "sp2")
+        dump({"space": "sp2", "profile": "test"}, os.path.join(self.other, "agent.json"))
+        write(os.path.join(self.other, KNOW_FILE), raw(os.path.join(self.know_dir, "q-1.json")).decode())
+
+    def state(self):
+        return (snapshot(self.know_dir), snapshot(self.trash), snapshot(os.path.join(self.other, "knowledge")),
+                snapshot(os.path.join(self.other, "trash")))
+
+    def refused(self, *argv, env=None):
+        before = self.state()
+        with mock.patch.dict(os.environ, env or {}):
+            code, out, err = self.know(*argv)
+        self.assertEqual(code, 1, "accepted: pa-know {} -> {}{}".format(argv, out, err))
+        self.assertEqual(len(err.strip().splitlines()), 1, err)
+        self.assertEqual(self.state(), before, argv)
+        return err
+
+    def test_the_record_moves_whole_to_the_trash(self):
+        evidence = self.evidence("q-2", "ANSWER.md", "## Answer\n\nx\n")
+        kept = {n: raw(os.path.join(self.dir, n)) for n in ("ledger.json", "journal.jsonl")
+                if os.path.exists(os.path.join(self.dir, n))}
+        before = raw(os.path.join(self.know_dir, "q-2.json"))
+        out = self.ok("delete", "q-2", "--space", "sp1")
+        m = re.fullmatch(r"deleted q-2 \(copy in trash/(q-2@\d{8}T\d{6}Z)\)\n", out)
+        self.assertTrue(m, out)
+        self.assertEqual(os.listdir(self.trash), [m.group(1)])
+        self.assertEqual(os.listdir(os.path.join(self.trash, m.group(1))), ["q-2.json"])
+        self.assertEqual(raw(os.path.join(self.trash, m.group(1), "q-2.json")), before)
+        self.assertFalse(os.path.lexists(os.path.join(self.know_dir, "q-2.json")))
+        self.assertEqual(raw(evidence), b"## Answer\n\nx\n")
+        self.assertEqual({n: raw(os.path.join(self.dir, n)) for n in kept}, kept)
+        doc = json.loads(self.ok("recent", "--json", "--space", "sp1"))
+        self.assertEqual(([q["id"] for q in doc["questions"]], doc["total"]), (["q-1"], 1))
+        self.assertNotIn("q-2", [h["id"] for h in self.search("approvals", space="sp1")["groups"]["questions"]["hits"]])
+        self.assertEqual(self.asked("A third one"), "q-3")  # never the deleted number again
+        self.assertEqual(raw(os.path.join(self.other, KNOW_FILE)), raw(os.path.join(self.know_dir, "q-1.json")))
+
+    def test_the_named_space_only(self):
+        mine = raw(os.path.join(self.know_dir, "q-1.json"))
+        self.ok("delete", "q-1", "--space", "sp2")
+        self.assertEqual(raw(os.path.join(self.know_dir, "q-1.json")), mine)
+        self.assertFalse(os.path.lexists(os.path.join(self.other, KNOW_FILE)))
+        self.assertEqual(len(os.listdir(os.path.join(self.other, "trash"))), 1)
+        self.assertFalse(os.path.lexists(self.trash))
+
+    def test_a_second_delete_is_refused(self):
+        self.ok("delete", "q-1", "--space", "sp1")
+        self.refused("delete", "q-1", "--space", "sp1")
+
+    def test_hostile_ids(self):
+        for word in ("q-0", "q-07", "Q-7", "q-1 ", "q-1/../x", "../q-1", "q-12345678", "", "-q", "--help", "t-129", "q-9"):
+            with self.subTest(word=word):
+                self.refused("delete", word, "--space", "sp1")
+
+    def test_hostile_spaces(self):
+        os.symlink(self.dir, os.path.join(pa.ROOT, "spaces", "sp-link"))
+        self.refused("delete", "q-1")
+        for word in ("../sp1", "nope", "sp-link", "", "-x", "sp1/", "sp1/../sp1", self.dir):
+            with self.subTest(word=word):
+                self.refused("delete", "q-1", "--space", word)
+
+    def test_hostile_records(self):
+        outside = os.path.join(self.tmp, "outside.json")
+        write(outside, raw(os.path.join(self.know_dir, "q-1.json")).decode().replace('"q-1"', '"q-5"'))
+        os.symlink(outside, os.path.join(self.know_dir, "q-5.json"))
+        write(os.path.join(self.know_dir, "q-6.json"), "{broken")
+        write(os.path.join(self.know_dir, "q-7.json"), json.dumps({"id": "q-1", "versions": []}))
+        for q in ("q-5", "q-6", "q-7", "q-8"):
+            with self.subTest(q=q):
+                self.refused("delete", q, "--space", "sp1")
+        self.assertTrue(os.path.isfile(outside))
+
+    def test_hostile_trash(self):
+        home = os.path.join(self.tmp, "home-like")
+        os.makedirs(home)
+        os.symlink(home, self.trash)
+        self.refused("delete", "q-1", "--space", "sp1")
+        self.assertEqual(os.listdir(home), [])
+        os.remove(self.trash)
+        write(self.trash, "a file\n")
+        self.refused("delete", "q-1", "--space", "sp1")
+        os.remove(self.trash)
+        with mock.patch.object(pa, "now", lambda: "2026-12-23T10:00:00Z"):
+            os.makedirs(os.path.join(self.trash, "q-1@20261223T100000Z"))
+            self.refused("delete", "q-1", "--space", "sp1")
+            os.rmdir(os.path.join(self.trash, "q-1@20261223T100000Z"))
+            write(os.path.join(self.trash, "q-1@20261223T100000Z"), "x")
+            self.refused("delete", "q-1", "--space", "sp1")
+
+    def test_an_agent_shell_is_refused(self):
+        self.assertIn("CLAUDECODE", pa.AGENT_ENV)
+        for marker in pa.AGENT_ENV:
+            with self.subTest(marker=marker):
+                err = self.refused("delete", "q-1", "--space", "sp1", env={marker: "1"})
+                self.assertIn("the person's", err)
+
+    def test_trash_names_count_for_the_next_id(self):
+        self.ok("delete", "q-2", "--space", "sp1")
+        self.ok("delete", "q-1", "--space", "sp1")
+        os.makedirs(os.path.join(self.trash, "q-40@x"))  # any q-<n>@ name holds its number
+        os.makedirs(os.path.join(self.trash, "t-90@20261223T100000Z"))
+        self.assertEqual(self.asked("after both"), "q-41")
+
+    def test_a_purge_never_frees_a_number(self):
+        self.ok("delete", "q-2", "--space", "sp1")
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["pa-task", "purge", "--space", "sp1"]), contextlib.redirect_stdout(out):
+            pa.main()
+        self.assertIn("Permanently deleted 1 item(s)", out.getvalue())
+        self.assertEqual(os.listdir(self.trash), [])
+        self.assertEqual(self.asked("after the purge"), "q-3")
+        self.ok("delete", "q-3", "--space", "sp1")
+        self.ok("delete", "q-1", "--space", "sp1")  # a lower number never lowers the mark
+        for name in os.listdir(self.trash):
+            shutil.rmtree(os.path.join(self.trash, name))
+        self.assertEqual(self.asked("after a second purge"), "q-4")
 
 
 if __name__ == "__main__":

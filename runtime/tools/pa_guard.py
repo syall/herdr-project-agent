@@ -51,9 +51,9 @@ DENY_SPACE = refusal(". pa-space close and open are the person's: they choose wh
                      "Say in your report which space you would close or open.", False)
 DENY_PLACES = refusal(". pa-places add, block, unblock, drop and start are the Project Agent's: a worker never changes the "
                       "waiting list. Say in your report what is ready or what it waits for.", False)
-DENY_KNOW = refusal(". pa-know ask, answer, told, link, investigating and outdated are the Project Agent's: a worker never "
-                    "writes the person's questions or answers (pa-know search, show, recent and index stay open). Write your "
-                    "answer in your evidence folder and say in your report where it is.", False)
+DENY_KNOW = refusal(". pa-know ask, answer, told, link, investigating and outdated are the Project Agent's, and pa-know delete is "
+                    "the person's: a worker never writes or deletes the person's questions or answers (pa-know search, show, "
+                    "recent and index stay open). Write your answer in your evidence folder and say in your report where it is.", False)
 DENY_NAMED = refusal(" names the person's commands (pa-push-main, pa-push-allow, pa-worktree-allow, pa_push) or their grant "
                      "files (push-allow.json, worktree-allow.json or their backups) in a line that does more than read: only "
                      "plain readers may name them (cat, head, tail, grep, jq, wc, ls, diff, echo, cd; git log, show, diff, grep "
@@ -138,7 +138,7 @@ GIT_PLAIN = ("add", "commit", "log", "diff", "show", "status", "grep", "ls-files
              "checkout", "switch", "stash", "tag", "fetch", "rev-parse", "branch")  # with a rewritten word, git runs only these
 OPEN, COMMA, CLOSE = "\ue000", "\ue001", "\ue002"  # unquoted { , }, held apart from quoted ones while a word is read
 BRACE, UNBRACE = {"{": OPEN, ",": COMMA, "}": CLOSE}, {ord(OPEN): "{", ord(COMMA): ",", ord(CLOSE): "}"}
-WRITE_TEXT = {t: re.compile(r"(?<![\w-])pa[-_]{0}(\.py)?(\s+-\S*)*\s+({1})(?![\w-])|pa_{0}(?![\w-]|\.py(\s|$))\S.*?(?<![\w-])({1})(?![\w-])".format(t, w)) for t, w in (("places", "add|block|unblock|drop|start"), ("know", "ask|answer|told|link|investigating|outdated"))}  # normalized text, a runner's command too
+WRITE_TEXT = {t: re.compile(r"(?<![\w-])pa[-_]{0}(\.py)?(\s+-\S*)*\s+({1})(?![\w-])|pa_{0}(?![\w-]|\.py(\s|$))\S.*?(?<![\w-])({1})(?![\w-])".format(t, w)) for t, w in (("places", "add|block|unblock|drop|start"), ("know", "ask|answer|told|link|investigating|outdated|delete"))}  # normalized text, a runner's command too
 PROTECTED = ("gh", "pa-decide", "git-push", "git-send-pack", "git-http-push")  # with git push, what a rewritten word may not be near
 
 
@@ -436,7 +436,7 @@ def row_of(words, d7=True, publish=None):
             words, names, first, n, "restart") else DENY_SLACK if runs(words, names, first, n, "slack") else DENY_PHONE
     elif pa and tool_write(words, names, first, n, after, "places", ("add", "block", "unblock", "drop", "start")):
         row = DENY_PLACES
-    elif pa and tool_write(words, names, first, n, after, "know", ("ask", "answer", "told", "link", "investigating", "outdated")):
+    elif pa and tool_write(words, names, first, n, after, "know", ("ask", "answer", "told", "link", "investigating", "outdated", "delete")):
         row = DENY_KNOW
     elif pa and tool == "space" and any(w.lower() in ("close", "open") for w in words[first + 1:]):
         row = DENY_SPACE

@@ -1084,8 +1084,8 @@ D8_MODULE_ALLOWED = ["python3 -m pa_places next", "python3 -m pa_places show --j
 
 # The person's questions and answers are written by the Project Agent only (pa-know's write subcommands); workers search
 DKNOW = ("Refused by the Project Agent's guard: {}. pa-know ask, answer, told, link, investigating and outdated are the "
-         "Project Agent's: a worker never writes the person's questions or answers (pa-know search, show, recent and index "
-         "stay open). Write your answer in your evidence folder and say in your report where it is. There is no override.")
+         "Project Agent's, and pa-know delete is the person's: a worker never writes or deletes the person's questions or "
+         "answers (pa-know search, show, recent and index stay open). Write your answer in your evidence folder and say in your report where it is. There is no override.")
 DKNOW_FORMS = [
     ("pa-know ask --words x --via chat",), ("pa-know answer q-1 --answer x",), ("pa-know told q-1 --via chat",),
     ("pa-know link q-1 --task t-1",), ("pa-know investigating q-1",), ("pa-know outdated q-1 --words x",),
@@ -1094,6 +1094,10 @@ DKNOW_FORMS = [
     ("env X=1 pa-know link q-1 --card c3",), ("cd /tmp && pa-know ask --words x --via chat", "pa-know ask --words x --via chat"),
     ("sh -c 'pa-know told q-1 --via chat'", "pa-know told q-1 --via chat"),
     ("python3 -c '__import__(\"pa_know\").main()' answer q-1", 'python3 -c __import__("pa_know").main() answer q-1'),
+    ("pa-know delete q-1 --space sp1",), ("~/.local/bin/pa-know delete q-1 --space sp1",), ("PA-KNOW DELETE q-1 --space sp1",),
+    ("python3 runtime/tools/pa_know.py delete q-1 --space sp1",), ("python3 -m pa_know delete q-1 --space sp1",),
+    ("env CLAUDECODE= pa-know delete q-1 --space sp1",), ("cd /tmp && pa-know delete q-1 --space sp1", "pa-know delete q-1 --space sp1"),
+    ("sh -c 'pa-know delete q-1 --space sp1'", "pa-know delete q-1 --space sp1"),
 ]
 DKNOW_ALLOWED = ["pa-know search -- approvals", "pa-know search --json --machines -- x", "pa-know show q-1",
                  "pa-know show q-1 --json", "pa-know recent --days 7", "pa-know index", "pa-know search -- ask answer",
@@ -1110,8 +1114,11 @@ DKNOW_RUNNERS = [
     "ssh box python3 runtime/tools/pa_know.py answer q-1 --answer x", "ssh box python3 -m pa_know ask --words x",
     "ssh box python3 -c 'import pa_know; pa_know.main()' answer q-1", "timeout 5 ssh box pa-know ask --words x",
     "pa-run -- sh -c 'pa-know ask --words x --via chat'", "hc exec --on box -- PA-KNOW investigating q-1",
+    "pa-run -- pa-know delete q-1 --space sp1", "hc exec --on box -- pa-know delete q-1 --space sp1",
+    "ssh box pa-know delete q-1 --space sp1", "env CLAUDECODE= CLAUDE_CODE_ENTRYPOINT= pa-know delete q-1 --space sp1",
 ]
-DKNOW_RUNNERS_ALLOWED = ["pa-run -- pa-know search -- ask answer", "ssh box pa-know show q-1",
+DKNOW_RUNNERS_ALLOWED = ["pa-run -- pa-know search -- delete", "pa-know show q-1 --space sp1", "pa-know search -- delete q-1",
+                         "pa-run -- pa-know search -- ask answer", "ssh box pa-know show q-1",
                          "hc exec --on box -- pa-know recent --days 7", "pa-run -- python3 -m unittest tests.test_pa_know",
                          "tmux new-window 'pa-know index'", "watch pa-know search -- told"]
 
@@ -1132,6 +1139,12 @@ class KnowWrites(GuardTest):  # R14: workers never run the pa-know write subcomm
         for line in DKNOW_RUNNERS:
             with self.subTest(line=line):
                 self.assertIn(DKNOW.split("{}")[1], self.check(line) or "")
+
+    def test_delete_with_the_agent_markers_dropped_is_refused(self):  # by its own row or another; never let through
+        for line in ("env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT pa-know delete q-1 --space sp1",
+                     "unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT; pa-know delete q-1 --space sp1"):
+            with self.subTest(line=line):
+                self.assertIsNotNone(self.check(line))
 
     def test_reads_through_runners_allowed(self):
         for line in DKNOW_RUNNERS_ALLOWED:

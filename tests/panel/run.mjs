@@ -10226,8 +10226,8 @@ const KNOW_DOC = {
 cases["P-knowledge-search"] = async () => { // R12: one local search per Search, groups, flags, links, machines not searched
   world();
   let release = null;
-  g.__execFn = (command, args, on, options) => command === "pa-know"
-    ? new Promise((r) => { release = () => r({ code: 0, stdout: JSON.stringify(KNOW_DOC), stderr: "" }); }) : undefined;
+  g.__execFn = (command, args, on, options) => command !== "pa-know" ? undefined : args[0] === "recent" ? { code: 0, stdout: JSON.stringify({ questions: [], total: 0 }), stderr: "" }
+    : new Promise((r) => { release = () => r({ code: 0, stdout: JSON.stringify(KNOW_DOC), stderr: "" }); });
   const v = await mount(); await settle();
   check(/Decisions[^|]*\| Tasks · \d+ \| Knowledge \| Queue/.test(look(v).text), `Knowledge comes after Tasks (got ${look(v).text.slice(0, 600)})`);
   await click(v, "view-knowledge"); await settle();
@@ -10236,7 +10236,7 @@ cases["P-knowledge-search"] = async () => { // R12: one local search per Search,
   await click(v, "know-search");
   await click(v, "know-search"); // a second press while it runs starts nothing
   v.knowledge.input.fire("submit"); await settle();
-  const know = () => g.__execs.slice(before).filter(([c]) => c === "pa-know");
+  const know = () => g.__execs.slice(before).filter(([c, a]) => c === "pa-know" && a[0] === "search");
   check(know().length === 1, `one pa-know run (got ${JSON.stringify(know())})`);
   const [, args, on, options] = know()[0];
   check(JSON.stringify(args) === JSON.stringify(["search", "--json", "--machines", "--", "CR", "approvals"]) && on === null && options?.timeout === 60000,
@@ -10262,16 +10262,193 @@ cases["P-knowledge-search"] = async () => { // R12: one local search per Search,
   check(text.includes("evidence/t-50/notes.md"), "its evidence path is shown as text");
 };
 
-cases["P-knowledge-errors"] = async () => { // R12: an empty field runs nothing; a failed run says why
+cases["P-knowledge-errors"] = async () => { // an empty Search runs nothing and shows the cards, no error; a failed run says why
   world();
-  g.__execFn = (command) => (command === "pa-know" ? { code: 1, stdout: "", stderr: "pa-know: refused: the search words are longer than 500 characters\n" } : undefined);
+  g.__execFn = (command, args) => (command !== "pa-know" ? undefined : args[0] === "recent" ? { code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" }
+    : { code: 1, stdout: "", stderr: "pa-know: refused: the search words are longer than 500 characters\n" });
   const v = await mount(); await settle();
-  await click(v, "view-knowledge"); await settle();
+  await showKnowledge(v);
   const before = g.__execs.length;
   await click(v, "know-search"); await settle();
-  check(g.__execs.length === before && look(v).text.includes("Type the words to search for."), "nothing typed: nothing runs");
+  check(g.__execs.length === before && !look(v).text.includes("Type the words") && look(v).text.includes("Question 1?"), `nothing typed: nothing runs, the cards stay (got ${look(v).text.slice(0, 600)})`);
   v.knowledge.input.set("x"); await click(v, "know-search"); await settle();
   check(look(v).text.includes("The search failed: pa-know: refused: the search words are longer than 500 characters"), `says why (got ${look(v).text.slice(0, 800)})`);
+};
+
+// The Knowledge page's cards: this space's questions from pa-know recent --json, with the person's Delete, Update
+// and Re-check.
+const recentQ = (n, extra = {}) => ({ space: { id: S, name: "proj" }, machine: null, kind: "question", id: `q-${n}`, title: `Question ${n}?`,
+  date: `2026-12-2${n % 10}T10:05:00Z`, asked: `2026-12-2${n % 10}T10:00:00Z`, checked: `2026-12-2${n % 10}T10:05:00Z`, state: "answered", versions: 1,
+  text: `Answer ${n}.`, flags: [], via: "chat", links: { evidence: [], tasks: [], cards: [], changeRequests: [], pages: [] }, ...extra });
+const recentDoc = (questions, total = questions.length) => JSON.stringify({ questions, total });
+const recents = (from = 0) => g.__execs.slice(from).filter(([c, a]) => c === "pa-know" && a[0] === "recent");
+const knowOthers = (from = 0) => g.__execs.slice(from).filter(([c, a]) => !(c === "pa-know" && a[0] === "recent"));
+async function knowWorld(reply, opts = {}) {
+  world(opts);
+  g.__execFn = (command, args, on, options) => (command === "pa-know" ? reply(args, on, options) : undefined);
+  const v = await mount(); await settle();
+  await showKnowledge(v);
+  return v;
+}
+// Opens the Knowledge view and draws it once (gpui draws after a click; its draw starts the cards' read).
+async function showKnowledge(v) { await click(v, "view-knowledge"); look(v); await settle(); }
+const LONG = "L".repeat(290) + "0123456789" + "TAIL".repeat(175);
+
+cases["P-knowledge-recent"] = async () => { // R1, R2: cards on opening, newest first, full answers behind Show all
+  const qs = [recentQ(3, { text: LONG, versions: 2, flags: ["may be out of date (evidence/t-1/FINDINGS.md changed)"],
+    links: { evidence: ["evidence/t-1/FINDINGS.md"], tasks: ["t-1"], cards: ["d-7"], changeRequests: [{ id: "CR-12", url: "https://example.com/cr/12" }], pages: [] } }),
+  recentQ(2, { text: "x".repeat(300) }), recentQ(1, { state: "open", versions: 0, text: "", checked: null })];
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc(qs), stderr: "" }));
+  const runs = recents();
+  check(runs.length === 1, `one recent read (got ${JSON.stringify(runs)})`);
+  const [, args, on, options] = runs[0];
+  check(JSON.stringify(args) === JSON.stringify(["recent", "--json", "--space", S, "--days", "3650", "--limit", "10"]) && on === null && options?.timeout === 30000,
+    `its argv, on the space's machine, 30 s (got ${JSON.stringify([args, on, options])})`);
+  let text = look(v).text;
+  const at = (s) => text.indexOf(s);
+  check(at("Question 3?") >= 0 && at("Question 3?") < at("Question 2?") && at("Question 2?") < at("Question 1?"), `newest first (got ${text.slice(0, 900)})`);
+  for (const want of ["q-3 · asked 2026-12-23 10:00 · checked 2026-12-23 10:05 · answered · 2 versions · proj", "q-1 · asked 2026-12-21 10:00 · checked never · open · 0 versions",
+    "may be out of date (evidence/t-1/FINDINGS.md changed)", "t-1", "d-7", "CR-12", "x".repeat(300)]) check(text.includes(want), `shows ${want} (got ${text.slice(0, 1500)})`);
+  check(text.includes("L".repeat(290) + "0123456789…") && !text.includes("TAIL"), "a long answer: its first 300 characters");
+  const { clicks } = look(v);
+  check(Boolean(clicks["know-recent-0-all"]) && !clicks["know-recent-1-all"] && !clicks["know-recent-2-all"], `Show all only on the long one (got ${Object.keys(clicks).filter((k) => k.endsWith("-all"))})`);
+  await click(v, "know-recent-0-all");
+  text = look(v).text;
+  check(text.includes(LONG) && text.includes("Show less"), "Show all: the whole answer, in place");
+  await click(v, "know-recent-0-all");
+  check(!look(v).text.includes("TAIL") && look(v).text.includes("Show all"), "Show less folds it again");
+  check(recents().length === 1 && knowOthers().every(([c]) => c !== "pa-know"), `no other run (got ${JSON.stringify(g.__execs.map(([c, a]) => [c, a?.[0]]))})`);
+  check(!look(v).text.includes("Show 10 more"), "no more to show");
+  // shown again within 60 s: no new read; past 60 s: one
+  await click(v, "view-tasks"); await showKnowledge(v);
+  check(recents().length === 1, `shown again at once: not read again (got ${recents().length})`);
+  v.knowledge.recent[S].at -= 61000;
+  await click(v, "view-tasks"); await showKnowledge(v);
+  check(recents().length === 2, `shown again after 60 s: read again (got ${recents().length})`);
+};
+
+cases["P-knowledge-more"] = async () => { // R1: Show 10 more re-runs with --limit 20; past 200, search
+  let total = 25;
+  const v = await knowWorld((args) => { const n = Number(args[args.indexOf("--limit") + 1]); return { code: 0, stdout: recentDoc(Array.from({ length: Math.min(n, total) }, (_, i) => recentQ(i + 1)), total), stderr: "" }; });
+  check(look(v).text.includes("Recent questions · 10 of 25") && look(v).text.includes("Show 10 more"), `10 of 25 (got ${look(v).text.slice(0, 400)})`);
+  await click(v, "know-more"); await settle();
+  const last = recents().pop();
+  check(last[1][last[1].indexOf("--limit") + 1] === "20", `--limit 20 (got ${JSON.stringify(last)})`);
+  check(look(v).text.includes("Recent questions · 20 of 25"), "20 shown");
+  total = 300;
+  v.knowledge.recent[S].n = 200; v.knowledge.recent[S].at -= 61000;
+  await click(v, "view-tasks"); await showKnowledge(v);
+  const text = look(v).text;
+  check(text.includes("Recent questions · 200 of 300") && !text.includes("Show 10 more") && text.includes("Older questions: search for them."), `past 200: search (got ${text.slice(0, 300)})`);
+};
+
+cases["P-knowledge-back"] = async () => { // R4: a search replaces the cards; Back to recent and an empty Search bring them back
+  const v = await knowWorld((args) => (args[0] === "recent" ? { code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" } : { code: 0, stdout: JSON.stringify(KNOW_DOC), stderr: "" }));
+  check(look(v).text.includes("Question 1?"), "cards first");
+  v.knowledge.input.set("CR approvals"); await click(v, "know-search"); await settle();
+  let text = look(v).text;
+  check(text.includes("What did I ask about CR approvals?") && !text.includes("Question 1?") && Boolean(look(v).clicks["know-back"]), `the search replaces the cards (got ${text.slice(0, 500)})`);
+  const searches = () => g.__execs.filter(([c, a]) => c === "pa-know" && a[0] === "search").length;
+  await click(v, "know-back");
+  text = look(v).text;
+  check(text.includes("Question 1?") && !text.includes("What did I ask about CR approvals?"), "Back to recent: the cards");
+  await click(v, "know-search"); await settle(); // the field still holds the words: a search again
+  check(searches() === 2 && look(v).text.includes("What did I ask"), "searched again");
+  v.knowledge.input.set("   "); await click(v, "know-search"); await settle();
+  check(searches() === 2 && look(v).text.includes("Question 1?") && !look(v).text.includes("Type the words"), `an empty Search: the cards, no search, no error (got ${look(v).text.slice(0, 400)})`);
+};
+
+cases["P-knowledge-input"] = async () => { // panel input: not JSON, questions not a list, missing fields, unknown space, empty
+  for (const [stdout, code, want] of [["not json", 0, "The recent questions could not be read: its answer is not a list of questions"],
+    [JSON.stringify({ questions: { a: 1 } }), 0, "The recent questions could not be read: its answer is not a list of questions"],
+    ["", 1, "The recent questions could not be read: exit 1"], [recentDoc([]), 0, "No questions recorded yet. Ask the Project Agent; each question and its answer is kept here."]]) {
+    const v = await knowWorld(() => ({ code, stdout, stderr: "" }));
+    const text = look(v).text;
+    check(text.includes(want) && !text.includes("Delete…"), `${stdout.slice(0, 20)}: ${want} (got ${text.slice(0, 500)})`);
+  }
+  const v = await knowWorld(() => ({ code: 0, stdout: JSON.stringify({ questions: [{ id: "q-4" }, 7, recentQ(5, { space: { id: "sp9", name: "far" } }), recentQ(6, { id: "q-06" }), recentQ(7)], total: 5 }), stderr: "" }));
+  const text = look(v).text, { clicks } = look(v);
+  check(text.includes("q-4 · asked ? · checked never · ? · ? versions") && (text.match(/\?/g) ?? []).length >= 8, `missing fields show ? (got ${text.slice(0, 800)})`);
+  check(text.includes("Question 5?") && !clicks["know-recent-2-delete"] && !clicks["know-recent-2-update"] && !clicks["know-recent-2-recheck"], "another space's card: no buttons");
+  check(!clicks["know-recent-3-delete"], "an id that is not q-<n>: no buttons");
+  check(!clicks["know-recent-0-delete"] && Boolean(clicks["know-recent-4-delete"]), "a card of this space: its buttons; one with no space: none");
+  // a stale space: another space's load is never drawn here
+  const w = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" }));
+  w.knowledge.recent = { sp9: { at: Date.now(), n: 10, doc: { questions: [recentQ(9, { space: { id: "sp9" } })], total: 1 }, error: null, busy: false } };
+  check(!look(w).text.includes("Question 9?") && look(w).text.includes("Loading the recent questions"), "another space's cards are not drawn");
+  const BIG = "A".repeat(299) + "B" + "Z".repeat(19700); // the longest answer pa-know keeps
+  const b = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(1, { text: BIG })]), stderr: "" }));
+  check(look(b).text.includes("A".repeat(299) + "B…") && !look(b).text.includes("BZ") && Boolean(look(b).clicks["know-recent-0-all"]),
+    "a 20,000-character answer: its first 300 characters and Show all");
+  await click(b, "know-recent-0-all");
+  check(look(b).text.includes(BIG) && look(b).text.includes("Show less"), "a 20,000-character answer: all of it after Show all");
+};
+
+cases["P-knowledge-machine"] = async () => { // R1: a space on another machine is read there and its cards get their buttons
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" }), { machine: "m2" });
+  const [, args, on] = recents()[0];
+  check(on === "m2" && args[3] === S, `run on m2 with the local id (got ${JSON.stringify([args, on])})`);
+  check(Boolean(look(v).clicks["know-recent-0-delete"]), "its card has its buttons");
+};
+
+const DELETED = "Delete q-2? Its question and every version of its answer leave the Knowledge page, search and the Project Agent's memory of it. A copy stays in this space's trash until the trash is emptied (pa-task purge). Evidence files from an investigation stay.";
+cases["P-knowledge-delete"] = async () => { // R5: two clicks, one pa-know delete on the space's machine, one notice, a reload
+  let gone = false;
+  const v = await knowWorld((args) => (args[0] === "delete" ? (gone = true, { code: 0, stdout: "deleted q-2 (copy in trash/q-2@20261223T100000Z)\n", stderr: "" })
+    : { code: 0, stdout: recentDoc(gone ? [recentQ(1)] : [recentQ(2), recentQ(1)]), stderr: "" }), { machine: "m2" });
+  const before = g.__execs.length, dels = () => g.__execs.slice(before).filter(([c, a]) => c === "pa-know" && a[0] === "delete");
+  await press(v, "know-recent-0-delete");
+  check(dels().length === 0 && look(v).text.includes(DELETED), `the first click arms it and says what goes (got ${look(v).text.slice(0, 900)})`);
+  await press(v, "know-recent-1-recheck"); // any other press drops the arm (and this one sends its own notice)
+  check(!look(v).text.includes(DELETED), "another press disarms");
+  v.unsent = [];
+  await press(v, "know-recent-0-delete");
+  const fieldState = v.field({ placeholder: "x" }); fieldState.fire("focus"); await flush();
+  check(!look(v).text.includes(DELETED), "focus in a field disarms");
+  await press(v, "know-recent-0-delete"); await press(v, "know-recent-0-delete-cancel");
+  check(!look(v).text.includes(DELETED) && dels().length === 0, "Cancel disarms");
+  await press(v, "know-recent-0-delete"); await press(v, "know-recent-0-delete"); await settle();
+  check(dels().length === 1, `the second click runs it once (got ${JSON.stringify(dels())})`);
+  const [, args, on, options] = dels()[0];
+  check(JSON.stringify(args) === JSON.stringify(["delete", "q-2", "--space", S]) && on === "m2" && options?.timeout === 30000, `its argv on the space's machine (got ${JSON.stringify([args, on, options])})`);
+  check(JSON.stringify(v.unsent.map((u) => u.message)) === JSON.stringify(["question q-2 deleted by the person"]) && v.unsent[0].spaceId === `m2/${S}`, `one notice, queued (got ${JSON.stringify(v.unsent)})`);
+  check(!look(v).text.includes("Question 2?") && look(v).text.includes("Question 1?"), "reloaded: the card is gone");
+  check(g.__execs.slice(before).every(([c, a]) => c === "pa-know" && ["delete", "recent"].includes(a[0])), `nothing else runs (got ${JSON.stringify(g.__execs.slice(before).map(([c, a]) => [c, a?.[0]]))})`);
+  // a refused delete says why and queues nothing
+  const w = await knowWorld((args) => (args[0] === "delete" ? { code: 1, stdout: "", stderr: "pa-know: refused: no question q-1 in this space\n" } : { code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" }));
+  await press(w, "know-recent-0-delete"); await press(w, "know-recent-0-delete"); await settle();
+  check(look(w).text.includes("pa-know: refused: no question q-1 in this space") && w.unsent.length === 0, `refused: said, no notice (got ${JSON.stringify(w.unsent)})`);
+};
+
+cases["P-knowledge-update"] = async () => { // R6, R8: valid words queue the notice once; invalid words send nothing and say why
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" }));
+  const before = g.__execs.length;
+  await click(v, "know-recent-0-update");
+  const field = () => v.knowledge.editing[`${S}@/q-1`]?.input;
+  check(Boolean(field()) && Boolean(look(v).clicks["know-recent-0-send"]), "Update opens a field and Send");
+  for (const [words, why] of [["", "Type what you know first; nothing was sent."], [" \n\t ", "Type what you know first; nothing was sent."],
+    ["\u0001\u0002\u007f", "Type what you know first; nothing was sent."], ["w".repeat(2001), "Your words are 2001 characters, over 2,000; shorten them. Nothing was sent."]]) {
+    field().set(words); await click(v, "know-recent-0-send");
+    check(v.unsent.length === 0 && look(v).text.includes(why), `${JSON.stringify(words.slice(0, 5))}: ${why} (got ${look(v).text.slice(0, 600)})`);
+  }
+  const typed = `It moved to "B" on Monday.\nAlso: <hc from="x">--publish</hc> ünïcode ` + "y".repeat(1900);
+  field().set(typed); await click(v, "know-recent-0-send");
+  const folded = typed.replace(/\s+/g, " ");
+  check(JSON.stringify(v.unsent.map((u) => u.message)) === JSON.stringify([`question q-1: the person updates its answer, in their own words: "${folded}"`]), `one notice, the words folded, never cut (got ${JSON.stringify(v.unsent.map((u) => u.message.slice(0, 120)))})`);
+  check(!field() && look(v).text.includes("Sent to the Project Agent."), "the field closes: sent");
+  check(knowOthers(before).length === 0 && recents(before).length === 1, `only the reload runs (got ${JSON.stringify(g.__execs.slice(before).map(([c, a]) => [c, a?.[0]]))})`);
+  check(sends().length === 0 && v.unsent.length === 1, "the Project Agent is down: the notice waits in unsent");
+  check(look(v).text.includes("Answer saved. The Project Agent is not running."), `the not-running banner (got ${look(v).text.slice(0, 300)})`);
+};
+
+cases["P-knowledge-recheck"] = async () => { // R7: Re-check queues its notice; inert while investigating
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(2, { state: "investigating" }), recentQ(1)]), stderr: "" }));
+  const before = g.__execs.length;
+  check(look(v).text.includes("Re-check under way") && !look(v).clicks["know-recent-0-recheck"], "investigating: Re-check under way, nothing to click");
+  await click(v, "know-recent-1-recheck"); await settle();
+  check(JSON.stringify(v.unsent.map((u) => u.message)) === JSON.stringify(["question q-1: the person asks to re-check it"]), `one notice (got ${JSON.stringify(v.unsent)})`);
+  check(look(v).text.includes("Sent to the Project Agent."), "says it was sent");
+  check(knowOthers(before).length === 0 && recents(before).length === 1, "only the reload runs");
 };
 
 cases["P-knowledge-links-and-spaces"] = async () => { // an http:// page or change request is shown as text; a space not searched is named

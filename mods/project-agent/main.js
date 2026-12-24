@@ -29,7 +29,7 @@ import { Keeper, idleShell } from "./keeper.js";
 import { WorkerPane } from "./worker.js";
 import { PushCards, isPush, shownOnly, PUSH, pushOptions, runsLabel, RUN_TIMEOUT, GRACE } from "./push.js";
 import { CostsPane } from "./costs.js";
-import { KnowledgePane, spaceFor } from "./knowledge.js"; // the Knowledge view: one read-only search of every space
+import { KnowledgePane, spaceFor } from "./knowledge.js"; // the Knowledge view: this space's question cards and one search of every space
 import { Copier, sel } from "./copy.js";
 import { cardBlocks, cardLinks } from "./cardtext.js";
 import { tick, cadence, holdReason, setSchedule, requestPass, PRESETS, MIN_MINUTES } from "./timer.js";
@@ -202,7 +202,7 @@ export default class ProjectAgent extends View {
     this.profiles = {}; // space id -> { at, busy, done, profile }: its profile, read once per session (a full load's counts)
     this.asleep = false; // not on screen: only the open-card count is read
     this.view = null; // "decisions" | "tasks" | "knowledge" | "queue" | "rules" | "costs"; null: decisions when any is open
-    this.knowledge = new KnowledgePane();
+    this.knowledge = new KnowledgePane((options) => this.field(options));
     this.viewShown = null; // the view the last render drew (this.view, or the one picked for null)
     this.rules = new RulesPane((options) => this.field(options));
     this.rules.host = this.host;
@@ -1475,9 +1475,9 @@ export default class ProjectAgent extends View {
   }
 
   // Drops every armed Delete: the task's and the Rules view's.
-  disarm() { this.armed = null; this.rules.armed = null; }
+  disarm() { this.armed = null; this.rules.armed = null; this.knowledge.armed = null; }
   // A panel text field (t-028): focus in it drops an armed Delete, whether or not the Input stops the press.
-  field(options) { return fieldState(options, (_e, cx) => { if (this.armed || this.rules.armed) { this.disarm(); cx.notify(); } }); }
+  field(options) { return fieldState(options, (_e, cx) => { if (this.armed || this.rules.armed || this.knowledge.armed) { this.disarm(); cx.notify(); } }); }
 
   // Opens a link on this computer (wherever the space lives).
   openLink(url, cx) {
@@ -1620,7 +1620,7 @@ export default class ProjectAgent extends View {
             // The × opens the delete dialog: the person's way to close any worker (the agent closes finished ones itself).
             // It stops the press, so it drops an armed Delete itself (the root never sees this press).
             trailing: div().id(`worker-x-${task.id}-${i}`).flex_none().px(3).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.blocked))
-              .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); if (this.armed || this.rules.armed) { this.disarm(); cx.notify(); } })
+              .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); if (this.armed || this.rules.armed || this.knowledge.armed) { this.disarm(); cx.notify(); } })
               .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "project-agent", kind: "dialog", width: 540, height: 400, props: { deleteWorker: { space: space.id, machine: space.machine ?? null, address, name: w.name ?? label } } }); })
               .child("×") });
         }))))
@@ -1829,7 +1829,7 @@ export default class ProjectAgent extends View {
     if (space?.id !== this.space && space && !this.inFlight(space.id)) this.reload(cx);
     // A press anywhere in the panel but the armed Delete and its Cancel (they stop it) disarms the Delete.
     const root = v_flex().id("project-agent").size_full().min_h(0).bg(t.chrome).text_color(t.foreground)
-      .on_mouse_down("left", (_e, cx) => { if (this.armed || this.rules.armed) { this.disarm(); cx.notify(); } });
+      .on_mouse_down("left", (_e, cx) => { if (this.armed || this.rules.armed || this.knowledge.armed) { this.disarm(); cx.notify(); } });
     const head = (title, right) => h_flex().h(34).px(12).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
       .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().child(title)).when(Boolean(right), (el) => el.child(right));
     const note = (text) => div().p(12).text_size(12).text_color(t.dim).child(text);
@@ -1913,6 +1913,7 @@ export default class ProjectAgent extends View {
     const places = this.placesOf(space, data); // t-083 J2: the Places section and the task rows' badges
     const onMachine = (address) => (space.machine ? `${space.machine}/${address}` : address); // t-084: a worker's terminal address, as the task rows'
     this.viewShown = view;
+    if (view === "knowledge") this.knowledge.want(space, cx); // its cards: read on show when none or older than 60 s
     const tab = (id, label) => div().id(`view-${id}`).px(9).h(24).flex().items_center().rounded(6).text_size(12).cursor_pointer()
       .bg(view === id ? t.selected : t.chrome).text_color(view === id ? t.foreground : t.muted).hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => { this.view = id; this.disarm(); if (id !== "decisions") this.push.leave(space.id); if (id === "rules") this.rules.wantAllow(space, cx); if (id === "costs") this.costsShown(space, cx, true); if (id === "tasks") this.machinesWant(space, cx); cx.notify(); }).child(label);
@@ -2017,8 +2018,9 @@ export default class ProjectAgent extends View {
         statusOf: (a) => terminals().find((x) => x.address === onMachine(a) && x.state === "live")?.status ?? null, onTask: (task, cx) => this.costs.openTask(space, task, cx), // t-154: the worker dot; a task link (Costs's "project-agent.show")
         evidence: data.evidence, onFile: (task, file) => this.showEvidence(space, task, file), // t-084: worker and evidence links
         mergedOpen: (path) => this.mergedOpen.has(`${space.id}\0${path}`), onMerged: (path, cx) => { const k = `${space.id}\0${path}`; this.mergedOpen.has(k) ? this.mergedOpen.delete(k) : this.mergedOpen.add(k); cx.notify(); } }))) // t-145
-      .when(view === "knowledge", (el) => el.child(this.knowledge.render(t, { profile: data.profile, spaceOf: (h) => spaceFor(spaces(), h),
-        onFile: (s, task, file) => this.showEvidence(s, task, file), onTask: (s, task, cx) => this.costs.openTask(s, task, cx), onOpen: (url, cx) => this.openLink(url, cx) })))
+      .when(view === "knowledge", (el) => el.child(this.knowledge.render(t, { profile: data.profile, space, spaceOf: (h) => spaceFor(spaces(), h),
+        onFile: (s, task, file) => this.showEvidence(s, task, file), onTask: (s, task, cx) => this.costs.openTask(s, task, cx), onOpen: (url, cx) => this.openLink(url, cx),
+        onNotify: (s, message, cx) => { this.unsent.push({ spaceId: s.id, message }); this.resend(cx); } }))) // the cards' notices: the unsent path card answers take
       .when(view === "costs", (el) => el.when(Boolean(costsContext), (e) => e.child(costsContext)).child(this.costs.render(t, space, (shared("project-agent.costs") ?? {})[space.id] ?? null))) // t-145: the context rows on top
       .when(view === "schedule", (el) => el.child(v_flex().id("pa-schedule").flex_1().min_h(0).overflow_y_scrollbar().child(this.scheduleBar(t, space, data)))) // t-145
       .when(view === "rules", (el) => el.child(this.rules.render(t, space, (id, what, cx) => this.ruleDecided(space, id, what, cx))))

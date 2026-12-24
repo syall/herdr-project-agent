@@ -470,7 +470,7 @@ class Guard(unittest.TestCase):
 # ---- t-041 J3: settings and net (R5, R12, R13; AC5.1, AC5.2, AC9.1 second half, AC12.1, AC13.1) -------------------
 
 V300, V250, V200 = (2, 1, 300), (2, 1, 250), (2, 1, 200)
-EVENTS = ("PreCompact", "SessionStart", "PostCompact")
+EVENTS = ("PreCompact", "SessionStart", "PostCompact", "UserPromptSubmit")
 
 
 class J3Base(Base):
@@ -611,7 +611,8 @@ class Launch(J3Base):
             self.assertNotIn("matcher", hooks["PreCompact"][0])  # manual and auto
             self.assertEqual(hooks["SessionStart"][0]["matcher"], "compact")
             self.assertNotIn("matcher", hooks["PostCompact"][0])
-            for event, sub in zip(EVENTS, ("compact-instructions", "start-pack", "compacted")):
+            self.assertNotIn("matcher", hooks["UserPromptSubmit"][0])  # every message
+            for event, sub in zip(EVENTS, ("compact-instructions", "start-pack", "compacted", "question-note")):
                 (entry,) = hooks[event]
                 (h,) = entry["hooks"]
                 self.assertEqual(h["type"], "command")
@@ -670,7 +671,8 @@ class Launch(J3Base):
                    HOME=os.path.join(TMP, "home"))
         stdin = {"PreCompact": {"session_id": SID, "hook_event_name": "PreCompact", "trigger": "auto", "custom_instructions": None},
                  "SessionStart": {"session_id": SID, "hook_event_name": "SessionStart", "source": "compact"},
-                 "PostCompact": {"session_id": SID, "hook_event_name": "PostCompact", "trigger": "auto", "compact_summary": "S"}}
+                 "PostCompact": {"session_id": SID, "hook_event_name": "PostCompact", "trigger": "auto", "compact_summary": "S"},
+                 "UserPromptSubmit": {"session_id": SID, "hook_event_name": "UserPromptSubmit", "prompt": "What about it?"}}
         out = {}
         for event in EVENTS:
             r = pa.subprocess.run(hooks[event][0]["hooks"][0]["command"], shell=True, env=env, input=json.dumps(stdin[event]).encode(),
@@ -679,6 +681,7 @@ class Launch(J3Base):
             out[event] = r.stdout.decode()
         self.assertIn("the next step per task", out["PreCompact"])
         self.assertIn(SEED, out["SessionStart"])
+        self.assertEqual(out["UserPromptSubmit"], pa.QUESTION_NOTE + "\n")
         self.assertEqual([(r["ev"], r["trigger"], r["session"]) for r in self.records()], [("compact", "auto", SID)])
 
     def test_l7_session_log_says_what_the_start_asked_for(self):
@@ -808,6 +811,64 @@ class Settings(J3Base):
         for bad in ("400 k", "4e5", "", "k", "1.5k", "-1"):
             with self.assertRaises(pa.Problem):
                 pa.parse_amount(bad)
+
+
+class QuestionNote(J3Base):  # the UserPromptSubmit reminder: a fixed line, never the prompt, nothing written
+    def files(self):
+        """Every file under the temp homes, but the interpreter's own bytecode cache (macOS's Python keeps one in
+        ~/Library/Caches the first time it starts with a new HOME)."""
+        out = {}
+        cache = os.path.join(TMP, "home", "Library", "Caches")
+        for d, _dirs, names in os.walk(TMP):
+            if d == cache or d.startswith(cache + os.sep):
+                continue
+            for n in names:
+                p = os.path.join(d, n)
+                out[p] = os.lstat(p).st_mtime_ns
+        for d, dirs, _names in os.walk(TOOLS):
+            out.update((os.path.join(d, x), 0) for x in dirs)
+        return out
+
+    def note(self, data):
+        command = pa.hook_command("sp1", "question-note")
+        env = dict(os.environ, HERDR_PA_HOME=pa.ROOT, HERDR_APP_HOME=pa.APP, CLAUDE_CONFIG_DIR=os.path.join(TMP, "claude"),
+                   HOME=os.path.join(TMP, "home"))
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        before, t0 = self.files(), pa.time.monotonic()
+        r = pa.subprocess.run(command, shell=True, env=env, input=data, stdout=pa.subprocess.PIPE, stderr=pa.subprocess.PIPE,
+                              timeout=30)
+        took = pa.time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.files(), before)
+        self.assertLess(took, pa.HOOK_TIMEOUT / 2)
+        return r.stdout.decode("utf-8")
+
+    def test_q1_a_message_from_the_person_gets_the_line_only(self):
+        self.assertIn("pa-know ask", pa.QUESTION_NOTE)
+        self.assertIn("word for word", pa.QUESTION_NOTE)
+        for prompt in ("What about the profile on my other machine?", "do X, and would Y help?", "  ok  ",
+                       "\u00fcn\u00efcode? token xoxb-1234567890-abcdef", "a" * 5000):
+            with self.subTest(prompt=prompt[:30]):
+                out = self.note(json.dumps({"session_id": SID, "hook_event_name": "UserPromptSubmit", "prompt": prompt}).encode())
+                self.assertEqual(out, pa.QUESTION_NOTE + "\n")
+
+    def test_q2_nothing_for_anything_else(self):
+        big = b'{"prompt": "' + b"a" * (1 << 20) + b'"}'
+        tagged = json.dumps({"prompt": '<hc from="t1">report</hc>'}).encode()
+        spaced = json.dumps({"prompt": "  \n <task-notification>x</task-notification>"}).encode()
+        for data in (b"not json", b"", b"{}", b'{"prompt": 5}', b'{"prompt": ["a"]}', b'{"prompt": null}', b"[1]",
+                     b'{"prompt": "   "}', tagged, spaced, big, b'\xff\xfe{"prompt": "x"}', b'{"prompt": "\xff"}'):
+            with self.subTest(data=data[:40]):
+                self.assertEqual(self.note(data), "")
+
+    def test_q3_cli_exits_0(self):
+        code, out, err = self.cli("question-note", "--space", "sp1", stdin=json.dumps({"prompt": "Why?"}))
+        self.assertEqual((code, out), (0, pa.QUESTION_NOTE + "\n"), err)
+        code, out, err = self.cli("question-note", "--space", "sp1", stdin=json.dumps({"prompt": "<x>"}))
+        self.assertEqual((code, out), (0, ""), err)
+
+    def test_q4_start_pack_says_record_every_question(self):
+        self.assertIn("Record every question the person asks (orchestrator.md, Questions).", pa.START_PACK_BODY)
 
 
 class Hooks(J3Base):
