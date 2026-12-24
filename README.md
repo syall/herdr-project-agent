@@ -1227,8 +1227,10 @@ no request is taken (`pa-restart --fresh` still gives a new conversation at once
 
 ## Checks
 
-`pa-core-check` fails if `runtime/core`, `runtime/tools` or the mod names a profile's tools. Each
-profile lists its own terms in `profile.json` (`"coreCheck": ["..."]`), so this repo holds no such list.
+`pa-core-check` fails if `runtime/core`, `runtime/tools` or the mod names a profile's tools;
+`pa-core-check --repo <checkout>` also scans every file git tracks in the checkout, in every folder and at
+the top level (untracked files are not scanned); `install.sh` runs it that way when it installs from a git checkout.
+Each profile lists its own terms in `profile.json` (`"coreCheck": ["..."]`), so this repo holds no such list.
 `herdr-app check mods/project-agent` loads the mod once.
 `tests/run-all.sh` runs this repo's tests (a Python 3.7 parse check, the unit tests in
 `tests/test_*.py`, a keeper harness, a panel render harness and a store harness under Node (the last two

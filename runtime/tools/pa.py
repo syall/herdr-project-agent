@@ -22,7 +22,7 @@ One file, selected by the name it is invoked as (symlinks in ~/.local/bin):
   pa-card-order [--space ID] [<card> ...]        the Project Agent's order of open cards; alone: list them in it
   pa-card-new [--space ID]                       a new card's id (c<n>, numbered now): write decisions/<it>.json
   pa-sync --on MACHINE [--dry-run]               copy core/, tools/ and profiles/ to another Herdr machine
-  pa-core-check                                  fail if the generic core names a profile's tools
+  pa-core-check [--repo DIR]                     fail if the generic core (and DIR's tracked files) names a profile's tools
   pa-stamp [--commit C] [--dirty]                write installed.json: hashes of the installed tools, core, mods
   pa-restart [--space ID] [--on M] [--now] [--fresh] [--why TEXT] [--wait S] [--dry-run]
                                                  restart the space's Project Agent in place (terminal, workers stay)
@@ -7662,10 +7662,11 @@ def cmd_sync(args):
         len(files), args.on, len(here)))
 
 
-def cmd_core_check(_args):
+def cmd_core_check(args):
     """The generic layer must not name any profile's tools. Each profile lists its own terms
     (profile.json "coreCheck"), so the word list never lives in the generic layer itself; an
-    optional core-check.json beside the profiles adds more."""
+    optional core-check.json beside the profiles adds more. --repo adds every file git tracks in a
+    checkout (its tests, docs and top-level files are not installed)."""
     terms = list((read_json(os.path.join(ROOT, "core-check.json"), {}) or {}).get("forbidden", []))
     base = os.path.join(ROOT, "profiles")
     for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
@@ -7678,26 +7679,34 @@ def cmd_core_check(_args):
     roots = [os.path.join(ROOT, "core"), os.path.join(ROOT, "tools")]
     if os.path.isdir(os.path.join(APP, "mods")):  # a machine with only the core has no app folder
         roots.append(os.path.join(APP, "mods", "project-agent"))
-    hits, files = [], 0
+    hits, paths = [], []
     for root in roots:
         if not os.path.isdir(root):
             hits.append(root + ": missing")
             continue
         for folder, _dirs, names in os.walk(root):
-            for name in names:
-                if ".bak-" in name or not name.endswith((".md", ".json", ".js", ".py", ".sh")):
-                    continue
-                files += 1
-                path = os.path.join(folder, name)
-                with open(path, errors="replace") as f:
-                    for n, line in enumerate(f, 1):
-                        m = pattern.search(line)
-                        if m:
-                            hits.append("{}:{}: {!r}".format(path, n, m.group(1)))
+            paths += [os.path.join(folder, n) for n in names if ".bak-" not in n and not n.endswith(".pyc")]
+    installed = len(paths)
+    if args.repo is not None:
+        if not args.repo:  # git -C '' would scan the current folder
+            raise Problem("--repo '' is not a git checkout")
+        r = subprocess.run(["git", "-C", args.repo, "ls-files", "-z"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode:
+            raise Problem("{} is not a git checkout: {}".format(args.repo, r.stderr.decode(errors="replace").strip()))
+        # a tracked file deleted in the work tree, or a submodule, has nothing to read
+        tracked = [os.path.join(args.repo, n) for n in os.fsdecode(r.stdout).split("\0") if n]
+        paths += [p for p in tracked if os.path.isfile(p)]
+    for path in paths:
+        with open(path, errors="replace") as f:
+            for n, line in enumerate(f, 1):
+                m = pattern.search(line)
+                if m:
+                    hits.append("{}:{}: {!r}".format(path, n, m.group(1)))
     if hits:
         print("\n".join(hits), file=sys.stderr)
         raise Problem("{} profile-specific term(s) in the generic layer".format(len(hits)))
-    print("core check: {} files in {} folders, 0 profile-specific terms".format(files, len(roots)))
+    repo = " and {} tracked files of {}".format(len(paths) - installed, args.repo) if args.repo else ""
+    print("core check: {} files in {} folders{}, 0 profile-specific terms".format(installed, len(roots), repo))
 
 
 def main():
@@ -7836,6 +7845,7 @@ def main():
         parser.add_argument("--dry-run", action="store_true")
         return cmd_sync(parser.parse_args())
     if kind == "pa-core-check":
+        parser.add_argument("--repo", help="a git checkout of the core: also scan every file it tracks")
         return cmd_core_check(parser.parse_args())
     if kind == "pa-restart":
         parser.description = "restart this space's Project Agent in place (t-037): same terminal, same workers"

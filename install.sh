@@ -37,7 +37,12 @@ for n in pa-reviews; do ln -sfn "$PA/tools/pa_reviews.py" "$HOME/.local/bin/$n";
 for n in pa-phone; do ln -sfn "$PA/tools/pa_phone.py" "$HOME/.local/bin/$n"; done
 for n in pa-slack-live pa-slack-say; do ln -sfn "$PA/tools/pa_slack_live.py" "$HOME/.local/bin/$n"; done
 for n in pa-push-main pa-push-allow; do ln -sfn "$PA/tools/pa_push.py" "$HOME/.local/bin/$n"; done
-"$HOME/.local/bin/pa-core-check"
+# Every file the checkout tracks is scanned here, as most are not installed; a copy that is not a checkout checks the core.
+if [ -e "$here/.git" ]; then
+  "$HOME/.local/bin/pa-core-check" --repo "$here"
+else
+  "$HOME/.local/bin/pa-core-check"
+fi
 # Last: installed.json, the hashes of what is installed now, and the commit it came from (t-037).
 # A launcher compares what it loaded with it ("older code" in pa-peers and pa-doctor).
 if commit=$(git -C "$here" rev-parse HEAD 2>/dev/null); then

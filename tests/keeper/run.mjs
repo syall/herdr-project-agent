@@ -1213,7 +1213,7 @@ function rcNew() {
 const rcTick = async (r, adv = 0) => { g.__now += adv; r.tick(cx); await flush(); await flush(); };
 const rcTicks = async (r, ms, every = 10000) => { for (let t = 0; t < ms; t += every) await rcTick(r, every); };
 const dials = (name) => (g.__dials ?? []).filter((d) => name === undefined || d.req.params?.machine === name);
-const WORDS = /(^|[^A-Za-z])(login|ssh|wssh|mwinit)([^A-Za-z]|$)/i;
+const WORDS = /(^|[^A-Za-z])(login|ssh|wssh|authinit)([^A-Za-z]|$)/i;
 
 cases["RC-1"] = async () => { // needs_login since 40 s: exactly one machine.connect for it on the tick
   rcWorld([mach("m", "needs_login", { since_ms: T0 - 40000 })], () => ({ state: "needs_login" }));
@@ -1317,8 +1317,8 @@ cases["RC-7"] = async () => { // a temporary machine is never dialed or noticed
   check(dials().length === 0 && g.__notes.length === 0, `nothing (got ${dials().length} calls, ${JSON.stringify(g.__notes)})`);
 };
 
-cases["RC-8"] = async () => { // the argv never has login, ssh, wssh or mwinit; the name only inside the JSON argument
-  const odd = "a'b; rm -rf ~ $(x) `y`\n login ssh mwinit", dash = "-x";
+cases["RC-8"] = async () => { // the argv never has login, ssh, wssh or authinit; the name only inside the JSON argument
+  const odd = "a'b; rm -rf ~ $(x) `y`\n login ssh authinit", dash = "-x";
   rcWorld([mach("m", "needs_login"), mach(odd, "unreachable"), mach(dash, "unreachable")], () => ({ state: "needs_login" }));
   const r = rcNew();
   await rcTick(r); await rcTick(r, 300000); await rcTicks(r, 200000);
@@ -1327,10 +1327,10 @@ cases["RC-8"] = async () => { // the argv never has login, ssh, wssh or mwinit; 
   check(scripts.size === 1, "one fixed script text for every machine");
   for (const d of dials()) {
     check(d.args.length === 4 && d.args[0] === "-c" && d.args[2] === "sh", `sh -c <script> sh <json> (got ${JSON.stringify(d.args)})`);
-    check(!d.args.slice(0, 3).some((a) => WORDS.test(a) || a.includes(d.req.params.machine)), `no login/ssh/mwinit word, no name outside the JSON (got ${JSON.stringify(d.args.slice(0, 3))})`);
+    check(!d.args.slice(0, 3).some((a) => WORDS.test(a) || a.includes(d.req.params.machine)), `no login/ssh/authinit word, no name outside the JSON (got ${JSON.stringify(d.args.slice(0, 3))})`);
     check(JSON.parse(d.args[3]).method === "machine.connect", "only machine.connect");
   }
-  for (const [command] of g.__execs) check(!WORDS.test(command) && !["ssh", "wssh", "mwinit"].includes(String(command).split("/").pop()), `exec command ${command}`);
+  for (const [command] of g.__execs) check(!WORDS.test(command) && !["ssh", "wssh", "authinit"].includes(String(command).split("/").pop()), `exec command ${command}`);
   for (const a of g.__hcs) check(!a.includes("login") && !a.some((x) => WORDS.test(x)), `hc argv ${JSON.stringify(a)}`);
 };
 
