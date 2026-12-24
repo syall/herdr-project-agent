@@ -220,7 +220,8 @@ class R12Rows(Base):
 
     def test_r12_a_linked_row_has_open_channel_and_start_thread_only(self):
         tail = self.row_tail("Proj")
-        els = actions(tail)
+        self.assertEqual(tail[0]["accessory"]["action_id"], "home-fold")  # the row's Hide/Show of its cards
+        els = actions(tail[1:])
         self.assertEqual([e["action_id"] for e in els], ["home-chan", "home-start"])
         self.assertEqual(els[1]["value"], "-:" + SPACE)
         self.assertEqual(els[1]["text"]["text"], "Start thread")
@@ -228,7 +229,7 @@ class R12Rows(Base):
 
     def test_r15_only_the_machine_has_refresh(self):
         blocks = self.lst.home_view()
-        refresh = [b for b in blocks if "accessory" in b]
+        refresh = [b for b in blocks if "accessory" in b and b["accessory"]["action_id"] != "home-fold"]
         self.assertEqual([b["accessory"]["value"] for b in refresh], ["-:needs"])
         self.assertTrue(refresh[0]["block_id"].startswith("m"))
 

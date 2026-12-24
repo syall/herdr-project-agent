@@ -201,6 +201,9 @@ LIVE_STATES = ("idle", "working")  # what Home shows for a running agent, where 
 WORKER_KEYS, WORKERS_MAX = ("working", "blocked"), 999  # a space's workers' counts on Home and in a roster
 NO_AGENT = "no-agent"  # Home's status of a space the Herdr app has with no registry entry (never in a roster)
 SPACE_ID = re.compile(r"sp[0-9a-f]{8,64}", re.ASCII)
+# a Home row's Show/Hide value: the state it sets
+FOLD = re.compile(r"(?P<space>{}):(?P<to>show|hide)".format(SPACE_ID.pattern), re.ASCII)
+FOLDED_KEPT = 200  # space ids whose cards Home hides (the oldest dropped)
 CHANNEL_NAME_MAX = 74  # Slack's 80, with room for the "-" and 4 hex digits of a retry
 WAITING_KEPT = 50  # messages kept for agents that are not running or are blocked
 NAME_MAX = 80  # characters of an agent or space name on Home and in a roster
@@ -489,6 +492,12 @@ def read_gui(now):
                       and (now - GUI_PAST) * 1000 <= e["at"] <= (now + GUI_AHEAD) * 1000 and "spaces" in e})
 
 
+def folded_with(folded, space, hide):
+    """folded with space hidden (added last, at most FOLDED_KEPT kept) or shown (removed)."""
+    rest = [s for s in folded if s != space]
+    return (rest + [space])[-FOLDED_KEPT:] if hide else rest
+
+
 def read_state():
     try:
         s = read_private(path("state.json"))
@@ -539,10 +548,13 @@ def read_state():
     made = {k: v for k, v in s["made"].items() if isinstance(k, str) and SPACE_ID.fullmatch(k) and isinstance(v, str)
             and CHANNEL_ID.fullmatch(v) and v != dm} if isinstance(s.get("made"), dict) else {}
     menus = [t for t in s["menus"] if parse_ts(t) is not None][-THREADS_KEPT:] if isinstance(s.get("menus"), list) else []
+    folded = list(dict.fromkeys(x for x in s["folded"] if isinstance(x, str) and SPACE_ID.fullmatch(x)))[-FOLDED_KEPT:] \
+        if isinstance(s.get("folded"), list) else []
     state = {"dm": dm, "highWater": high, "seen": seen, "cards": cards,
              "threads": dict(list(threads.items())[-THREADS_KEPT:]), "home": s.get("home") is True, "lines": lines,
              "waiting": waiting, "tasks": tasks, "made": made, "menus": menus,
-             "posts": dict(list(posts.items())[-POSTS_KEPT:]), "handed": dict(list(handed.items())[-HANDED_KEPT:])}
+             "posts": dict(list(posts.items())[-POSTS_KEPT:]), "handed": dict(list(handed.items())[-HANDED_KEPT:]),
+             "folded": folded}
     if is_app_id(s.get("app")):
         state["app"] = s["app"]
     return state
@@ -2175,7 +2187,8 @@ class Listener:
         offline machine's too), then a row for each open space of the
         machine's registry, whatever its status, under the Herdr app's name of the space when its terminal carries
         one, with ✋ when its agent is blocked (💤 and "machine offline" on an offline machine) and its status line
-        only while it is live; right under a row, its status line and buttons, then that space's open cards, in its agent's order (card_rank). Few buttons (a phone shows
+        only while it is live; right under a row, its status line and buttons, then that space's open cards, in its agent's order (card_rank),
+        unless the state's folded list holds the space (a row with cards has its Hide/Show button). Few buttons (a phone shows
         each on its own line): a row's Open channel where it has one, and Start thread where its machine's code knows
         it (a roster with a code), else a line saying how to write to it in the DM (on a row with no Project Agent,
         only the publishing machine's own); a card's options, Other… and Open thread (its
@@ -2270,11 +2283,15 @@ class Listener:
             # sections, not context: only a section's expand promises its whole text is shown
             return [{"type": "section", "expand": True, "text": {"type": "mrkdwn", "text": p}} for p in split_text(escape(text))]
 
-        def titled(text, value, what, bid=None):
+        def titled(text, value, what, bid=None, accessory=None):
             b = {"type": "section", "block_id": bid or block_id(), "expand": True, "text": {"type": "mrkdwn", "text": text}}
             if value:
                 b["accessory"] = button("home-refresh", "\U0001f504 Refresh " + what, value)
+            elif accessory:
+                b["accessory"] = accessory
             return b
+        folded = set(self.state.get("folded") or ())
+        shown_folds = []  # (a shown space's row title, its card units): its Hide counts the units the budget keeps
         # units: (kept first: 0 a blocked row or a card, 1 another row, 2 a count; index in fixed; blocks; drawn
         # position in its section; what: agent, card, tail (a row's status and Message, shown only with its row) or note)
         fixed, units, tails = [], [], {}
@@ -2303,7 +2320,14 @@ class Listener:
                     word += " \u00b7 " + worker_words(workers["working"], "working")
                 value = "{}:{}".format(token, a["space"]) if rows and isinstance(a.get("space"), str) \
                     and SPACE_ID.fullmatch(a["space"]) else None
-                unit = [{"type": "divider"}, titled(agent_text(a, word), None, "space")]  # the machine's Refresh reads every row
+                mine_cards = [c for c in card_list if id(c) not in placed and (
+                    c.get("space") == a.get("space") if c.get("space") else c["agent"] == a["name"])]
+                space = a.get("space") if isinstance(a.get("space"), str) and SPACE_ID.fullmatch(a["space"]) else None
+                hide = space in folded
+                fold = button("home-fold", "{} {} card{}".format("Show" if hide else "Hide", len(mine_cards), "s" * (
+                    len(mine_cards) != 1)), "{}:{}".format(space, "show" if hide else "hide")) if space and mine_cards else None
+                # no Refresh on a row: the machine's Refresh reads every row
+                unit = [{"type": "divider"}, titled(agent_text(a, word), None, "space", accessory=fold)]
                 url = channel_link(a.get("channel"), team, self.home_native) if status != NO_AGENT else None
                 elements = [button("home-chan", "Open channel", url=url)] if url else []
                 if value and new and status != NO_AGENT:
@@ -2319,11 +2343,14 @@ class Listener:
                 if tail:
                     units.append((rank, i, tail, (j, 1), "tail"))
                     tails[id(units[-1])] = id(units[-2])
-                mine_cards = [c for c in card_list if id(c) not in placed and (
-                    c.get("space") == a.get("space") if c.get("space") else c["agent"] == a["name"])]
+                mine_units = []
                 for k, c in enumerate(sorted(mine_cards, key=card_rank)):
                     placed.add(id(c))
-                    units.append((0, i, card_unit(token, c, live, new), (j, k + 2), "card"))
+                    if not hide:
+                        units.append((0, i, card_unit(token, c, live, new), (j, k + 2), "card"))
+                        mine_units.append(units[-1])
+                if fold and not hide:
+                    shown_folds.append((unit[1], mine_units))
             j = len(agent_list)
             for k, c in enumerate(c for c in card_list if id(c) not in placed):
                 units.append((0, i, card_unit(token, c, live, new), (j, k), "card"))
@@ -2353,6 +2380,12 @@ class Listener:
         kept = [u for u in kept if u[4] != "tail" or tails[id(u)] in ids]
         cut_agents = len([u for u in order if u[4] == "agent" and id(u) not in ids])
         cut_cards = len([u for u in order if u[4] == "card" and id(u) not in ids])
+        for title, mine_units in shown_folds:  # only shortens a block, so the budget above still holds
+            n = len([u for u in mine_units if id(u) in ids])
+            if n:
+                title["accessory"]["text"]["text"] = "Hide {} card{}".format(n, "s" * (n != 1))
+            else:
+                del title["accessory"]
         blocks = list(top)
         for i, head in enumerate(fixed):
             blocks += head
@@ -3842,14 +3875,19 @@ class Listener:
 
     def home_check(self, p, a, aid, value, sent=None):
         """A Home button, after click_check's member checks: ("home", kind, agent, card id, sha12, index, trigger_id,
-        where, seen12) with kind msg (an older view's Message box), other, opt, card-post, start or refresh; agent is
-        a space id (or, from a view drawn before, a registry name; a section's Refresh: needs); where is {"to": "dm"
-        or "channel"} for msg (a card's: and "card"), {"machine"} for refresh; seen12: the push facts' seen a push
-        card's option value carries, else None. Dropped unless the view is the Home tab, the value fits its grammar
-        and names this machine (a Refresh: any machine); told when the click is older than CARD_AGE."""
+        where, seen12) with kind msg (an older view's Message box), other, opt, card-post, start, refresh or fold;
+        agent is a space id (or, from a view drawn before, a registry name; a section's Refresh: needs); where is
+        {"to": "dm" or "channel"} for msg (a card's: and "card"), {"machine"} for refresh, {"hide"} for fold; seen12:
+        the push facts' seen a push card's option value carries, else None. Dropped unless the view is the Home tab,
+        the value fits its grammar and names this machine (a Refresh or a fold: any machine); told when the click is
+        older than CARD_AGE (a fold: never)."""
         view = p.get("view") if isinstance(p.get("view"), dict) else {}
         if view.get("type") != "home":
             return ("drop", "view")
+        if aid == "home-fold":  # every machine records it, however late: the value is the state it sets
+            v = FOLD.fullmatch(value)
+            return ("drop", "action") if v is None else ("home", "fold", v.group("space"), None, None, None,
+                                                         p.get("trigger_id"), {"hide": v.group("to") == "hide"})
         if aid == "home-refresh":
             v = HOME_AGENT.fullmatch(value)
             if v is None:
@@ -4116,6 +4154,12 @@ class Listener:
         _h, kind, name, cid, sha12, index, _trigger = got[:7]
         if kind == "refresh":
             return self.refresh(got[7]["machine"])
+        if kind == "fold":  # a display choice: no card, no post, no agent; the space may be another machine's
+            self.state["folded"] = folded_with(self.state.get("folded") or [], name, got[7]["hide"])
+            self.save_state()
+            if self.primary():
+                self.home_due(force=True)
+            return None
         row, why = self.home_row(name)
         if row is None:
             return self.reply("Not done: {}.".format(why))
@@ -4742,7 +4786,7 @@ link <agent> #channel  the same, the channel picked from Slack's # list
 unlink <agent>  its messages come to this DM again
 new  a menu of the running agents: pick one to start a new thread with it
 New thread (the + / ⚡ menu in Slack's message box): the same picker in a small form
-the app's Home tab shows every open space and, under it, its cards, with buttons
+the app's Home tab shows every open space and, under it, its cards, with buttons; a space's Hide/Show folds its cards
 A new card is posted here in full, with a button per option and Other…; card, cards, show me and a card's
 Post card on Home post it again; one click answers it. Only its newest message has live buttons. A reply in a
 message's thread goes to the agent the message is from, with it quoted, and the agent answers in that thread (a

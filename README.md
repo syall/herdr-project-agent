@@ -615,7 +615,10 @@ Then one row of buttons: each option (the recommended one highlighted),
 Other…, and **Open thread** (Slack's own link to the card's message, asked once; when Slack gives none, **Post card**
 posts the card again). A push or merge card's buttons are bound to the facts shown: when the check reads other facts
 now, the click runs nothing and the card is shown again. The app never posts your words: you type them in the DM,
-a channel or a thread, and the 📤 goes on your own message. The machine's Refresh reads the statuses and rosters again
+a channel or a thread, and the 📤 goes on your own message. A row with open cards has **Hide <n> cards** beside
+its name: that space's cards leave Home and the row reads **Show <n> cards** until you click it (each machine keeps
+the choice in its `state.json`, across restarts; the machine's `need you` still counts them).
+The machine's Refresh reads the statuses and rosters again
 and publishes at once (another machine's row: that
 machine writes its roster, seen within seconds); it never messages or wakes an agent. Opening the tab reads the
 statuses again too. A Home button is acted on by the machine that holds the space, under the same checks as a card

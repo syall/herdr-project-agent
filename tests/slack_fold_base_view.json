@@ -1,0 +1,245 @@
+[
+ {
+  "accessory": {
+   "action_id": "home-refresh",
+   "text": {
+    "text": "🔄 Refresh machine",
+    "type": "plain_text"
+   },
+   "type": "button",
+   "value": "-:needs"
+  },
+  "block_id": "m0",
+  "expand": true,
+  "text": {
+   "text": "*box.example · ✋ 3 need you*",
+   "type": "mrkdwn"
+  },
+  "type": "section"
+ },
+ {
+  "type": "divider"
+ },
+ {
+  "block_id": "h1",
+  "expand": true,
+  "text": {
+   "text": ":robot_face: *Proj* · idle",
+   "type": "mrkdwn"
+  },
+  "type": "section"
+ },
+ {
+  "block_id": "h2",
+  "elements": [
+   {
+    "action_id": "home-chan",
+    "text": {
+     "text": "Open channel",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "url": "slack://channel?team=T0TEAM01&id=C0CHAN0001"
+   },
+   {
+    "action_id": "home-start",
+    "text": {
+     "text": "Start thread",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp1aaaaaaaaaaaa"
+   }
+  ],
+  "type": "actions"
+ },
+ {
+  "type": "divider"
+ },
+ {
+  "block_id": "h3",
+  "expand": true,
+  "text": {
+   "text": "c1 · Proj · 2026-12-17 10:00Z\nWhich one?\n• Alpha: a\n• Beta: b",
+   "type": "mrkdwn"
+  },
+  "type": "section"
+ },
+ {
+  "block_id": "h4",
+  "elements": [
+   {
+    "action_id": "home-opt-0",
+    "text": {
+     "text": "Alpha",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp1aaaaaaaaaaaa:d-1:fee4f828172c"
+   },
+   {
+    "action_id": "home-opt-1",
+    "text": {
+     "text": "Beta",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp1aaaaaaaaaaaa:d-1:fee4f828172c"
+   },
+   {
+    "action_id": "home-other",
+    "text": {
+     "text": "Other…",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp1aaaaaaaaaaaa:d-1:fee4f828172c"
+   },
+   {
+    "action_id": "home-card-open",
+    "text": {
+     "text": "Open thread",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "url": "https://acme.slack.com/archives/C0CHAN0001/p1797500004303000"
+   }
+  ],
+  "type": "actions"
+ },
+ {
+  "type": "divider"
+ },
+ {
+  "block_id": "h5",
+  "expand": true,
+  "text": {
+   "text": "c2 · Proj · 2026-12-17 11:00Z\nWhich one?\n• Alpha: a\n• Beta: b",
+   "type": "mrkdwn"
+  },
+  "type": "section"
+ },
+ {
+  "block_id": "h6",
+  "elements": [
+   {
+    "action_id": "home-opt-0",
+    "text": {
+     "text": "Alpha",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp1aaaaaaaaaaaa:d-2:d7920b80baa0"
+   },
+   {
+    "action_id": "home-opt-1",
+    "text": {
+     "text": "Beta",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp1aaaaaaaaaaaa:d-2:d7920b80baa0"
+   },
+   {
+    "action_id": "home-other",
+    "text": {
+     "text": "Other…",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp1aaaaaaaaaaaa:d-2:d7920b80baa0"
+   },
+   {
+    "action_id": "home-card-open",
+    "text": {
+     "text": "Open thread",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "url": "https://acme.slack.com/archives/C0CHAN0001/p1797500005404000"
+   }
+  ],
+  "type": "actions"
+ },
+ {
+  "type": "divider"
+ },
+ {
+  "block_id": "h7",
+  "expand": true,
+  "text": {
+   "text": ":robot_face: *Other* · idle",
+   "type": "mrkdwn"
+  },
+  "type": "section"
+ },
+ {
+  "block_id": "h8",
+  "elements": [
+   {
+    "action_id": "home-start",
+    "text": {
+     "text": "Start thread",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp2bbbbbbbbbbbb"
+   }
+  ],
+  "type": "actions"
+ },
+ {
+  "type": "divider"
+ },
+ {
+  "block_id": "h9",
+  "expand": true,
+  "text": {
+   "text": "c1 · Other · 2026-12-17 10:00Z\nWhich one?\n• Alpha: a\n• Beta: b",
+   "type": "mrkdwn"
+  },
+  "type": "section"
+ },
+ {
+  "block_id": "h10",
+  "elements": [
+   {
+    "action_id": "home-opt-0",
+    "text": {
+     "text": "Alpha",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp2bbbbbbbbbbbb:e-1:f7d3c4551c55"
+   },
+   {
+    "action_id": "home-opt-1",
+    "text": {
+     "text": "Beta",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp2bbbbbbbbbbbb:e-1:f7d3c4551c55"
+   },
+   {
+    "action_id": "home-other",
+    "text": {
+     "text": "Other…",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp2bbbbbbbbbbbb:e-1:f7d3c4551c55"
+   },
+   {
+    "action_id": "home-card-post",
+    "text": {
+     "text": "Post card",
+     "type": "plain_text"
+    },
+    "type": "button",
+    "value": "-:sp2bbbbbbbbbbbb:e-1:f7d3c4551c55"
+   }
+  ],
+  "type": "actions"
+ }
+]

@@ -1004,7 +1004,9 @@ class HomeLayout(HomeBase):
             blocks[k + 1]["type"] == "section" and " \u00b7 Proj \u00b7 " in blocks[k + 1]["text"]["text"])), len(blocks))
         part = blocks[start - 1:end]
         title = part[1]
-        self.assertNotIn("accessory", title)  # no Refresh space: the machine's Refresh does the same
+        # no Refresh space (the machine's Refresh does the same); the Hide of its cards
+        self.assertEqual((title["accessory"]["action_id"], title["accessory"]["value"], title["accessory"]["text"]["text"]),
+                         ("home-fold", SPACE + ":hide", "Hide 5 cards"))
         self.assertTrue(title["text"]["text"].endswith("*Proj* \u00b7 idle"), title["text"]["text"])
         kinds = [("card" if b["type"] == "section" and " \u00b7 Proj \u00b7 " in b["text"]["text"] else b["type"]) for b in part]
         self.assertEqual(kinds[:4], ["divider", "section", "section", "actions"], kinds)
