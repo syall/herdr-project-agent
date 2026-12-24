@@ -1708,13 +1708,13 @@ export default class ProjectAgent extends View {
   // Card text as rows (cardtext.js): a break is a gap, an item or numbered item has its mark in a fixed column with
   // its text wrapping under itself, depth indents. `selId`: each row selectable as `<selId>-<i>`; null inside a
   // clickable row (an option), where text is never selectable.
-  blocks(t, text, selId) {
+  blocks(t, text, selId, color = t.muted) {
     const shown = (b, i) => (selId ? sel(`${selId}-${i}`, b.text) : b.text);
     return v_flex().gap(2).children(cardBlocks(text).map((b, i) => b.kind === "break" ? div().h(6)
-      : b.kind === "item" || b.kind === "num" ? h_flex().items_start().text_size(12).text_color(t.muted).when(b.depth > 0, (d) => d.pl(12 * b.depth))
+      : b.kind === "item" || b.kind === "num" ? h_flex().items_start().text_size(12).text_color(color).when(b.depth > 0, (d) => d.pl(12 * b.depth))
         .child(div().flex_none().w(b.kind === "num" ? 24 : 14).child(b.kind === "num" ? `${b.mark}.` : BULLETS[b.depth]))
         .child(div().flex_1().min_w(0).child(shown(b, i)))
-      : div().text_size(12).text_color(t.muted).when(b.depth > 0, (d) => d.pl(12 * b.depth)).child(shown(b, i))));
+      : div().text_size(12).text_color(color).when(b.depth > 0, (d) => d.pl(12 * b.depth)).child(shown(b, i))));
   }
 
   card(t, entry, space) {
@@ -2020,7 +2020,8 @@ export default class ProjectAgent extends View {
         mergedOpen: (path) => this.mergedOpen.has(`${space.id}\0${path}`), onMerged: (path, cx) => { const k = `${space.id}\0${path}`; this.mergedOpen.has(k) ? this.mergedOpen.delete(k) : this.mergedOpen.add(k); cx.notify(); } }))) // t-145
       .when(view === "knowledge", (el) => el.child(this.knowledge.render(t, { profile: data.profile, space, spaceOf: (h) => spaceFor(spaces(), h),
         onFile: (s, task, file) => this.showEvidence(s, task, file), onTask: (s, task, cx) => this.costs.openTask(s, task, cx), onOpen: (url, cx) => this.openLink(url, cx),
-        onNotify: (s, message, cx) => { this.unsent.push({ spaceId: s.id, message }); this.resend(cx); } }))) // the cards' notices: the unsent path card answers take
+        onNotify: (s, message, cx) => { this.unsent.push({ spaceId: s.id, message }); this.resend(cx); }, // the cards' notices: the unsent path card answers take
+        blocks: (t, text, selId, color) => this.blocks(t, text, selId, color) })))
       .when(view === "costs", (el) => el.when(Boolean(costsContext), (e) => e.child(costsContext)).child(this.costs.render(t, space, (shared("project-agent.costs") ?? {})[space.id] ?? null))) // t-145: the context rows on top
       .when(view === "schedule", (el) => el.child(v_flex().id("pa-schedule").flex_1().min_h(0).overflow_y_scrollbar().child(this.scheduleBar(t, space, data)))) // t-145
       .when(view === "rules", (el) => el.child(this.rules.render(t, space, (id, what, cx) => this.ruleDecided(space, id, what, cx))))

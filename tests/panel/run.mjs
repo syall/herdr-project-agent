@@ -10602,6 +10602,81 @@ cases["P-knowledge-question-entry"] = async () => { // a q-<n> question entry is
   check(text.includes("Question: CR approvals") && text.includes("q-3"), `drawn with its id and title (got ${text.slice(0, 1200)})`);
 };
 
+// A Knowledge card's answer of several lines is drawn as decision cards draw their context (cardtext.js rows):
+// a paragraph break is a gap, `- ` items nest by two spaces, `1. ` items keep their number. Collapsed: at most 6
+// lines of text.
+const FORMATTED = "Two steps.\n\n- one\n  - two\n1. first\n2. second\n3. third\n\nLast paragraph.";
+function knowRows(tree, want, what) {
+  const parentOf = (el) => { let found = null; const walk = (x) => { for (const k of x?.kids ?? []) { if (k === el) found = x; else if (typeof k === "object") walk(k); } }; walk(tree); return found; };
+  for (const [text, depth, mark] of want) {
+    const f = stubs.findText(tree, text);
+    check(f.length === 1, `${what}: one row for ${text} (got ${f.length})`);
+    if (!mark) { check(!f[0].style?.pl, `${what}: ${text} is a plain line`); continue; }
+    const item = parentOf(f[0]);
+    check(item?.kind === "h_flex" && JSON.stringify(item.style?.pl ?? null) === JSON.stringify(depth ? [12 * depth] : null), `${what}: ${text} an item at depth ${depth} (got ${item?.kind} ${JSON.stringify(item?.style)})`);
+    check(item.kids[0].kids.includes(mark), `${what}: ${text} has its mark ${mark} (got ${JSON.stringify(item.kids[0])})`);
+  }
+}
+const knowGaps = (tree) => { let n = 0; const walk = (x) => { if (x?.kind === "div" && JSON.stringify(x.style?.h) === "[6]" && !(x.kids ?? []).length) n++; for (const k of x?.kids ?? []) if (typeof k === "object") walk(k); }; walk(tree); return n; };
+
+cases["P-knowledge-format-recent"] = async () => { // formatted, collapsed to a short preview, selectable, Copy whole
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(3, { text: FORMATTED }), recentQ(2, { text: "Steps:\n- a\n- b" }), recentQ(1)]), stderr: "" }));
+  let tree = v.render(cx);
+  safeViews(tree, "collapsed formatted card");
+  knowRows(tree, [["Two steps.", 0, null], ["one", 0, "•"], ["two", 1, "◦"], ["first", 0, "1."], ["second", 0, "2."], ["third…", 0, "3."]], "collapsed");
+  check(!look(v).text.includes("Last paragraph.") && Boolean(look(v).clicks["know-recent-0-all"]), "collapsed: 6 lines, the rest behind Show all");
+  check(knowGaps(tree) === 1, `collapsed: one paragraph gap (got ${knowGaps(tree)})`);
+  knowRows(tree, [["Steps:", 0, null], ["a", 0, "•"], ["b", 0, "•"]], "a short formatted answer");
+  check(!look(v).clicks["know-recent-1-all"], "a short formatted answer is whole, no Show all");
+  check(tvText(tree).includes("Answer 1."), "a one-line answer drawn as before");
+  const ids = textViews(tree).map((x) => x.id);
+  check(ids.filter((k) => k.startsWith("know-recent-q-3-a-")).length === 6 &&new Set(ids).size === ids.length, `each answer row selectable, ids unique (got ${JSON.stringify(ids)})`);
+  await click(v, "know-recent-0-all");
+  tree = v.render(cx);
+  safeViews(tree, "expanded formatted card");
+  knowRows(tree, [["second", 0, "2."], ["Last paragraph.", 0, null]], "expanded");
+  check(knowGaps(tree) === 2 && look(v).text.includes("Show less"), `expanded: both paragraph gaps and Show less (got ${knowGaps(tree)})`);
+  await click(v, "know-recent-0-all");
+  check(!look(v).text.includes("Last paragraph."), "Show less folds it again");
+  clipReset();
+  await press(v, "know-recent-q-3-copy"); await settle();
+  check(lastClip() === `Question 3?\n${FORMATTED}`, `Copy: the head and the whole answer as plain text (got ${JSON.stringify(lastClip())})`);
+};
+
+cases["P-knowledge-format-search"] = async () => { // a search hit's answer is drawn formatted too
+  world();
+  const doc = { ...KNOW_DOC, groups: { ...KNOW_DOC.groups, questions: { more: 0, hits: [{ ...KNOW_DOC.groups.questions.hits[0], text: FORMATTED }] } } };
+  g.__execFn = (command, args) => (command !== "pa-know" ? undefined : args[0] === "recent" ? { code: 0, stdout: recentDoc([]), stderr: "" }
+    : { code: 0, stdout: JSON.stringify(doc), stderr: "" });
+  const v = await mount(); await settle();
+  await showKnowledge(v);
+  v.knowledge.input.set("CR approvals"); await click(v, "know-search"); await settle();
+  await click(v, "know-questions-0-all");
+  const tree = v.render(cx);
+  safeViews(tree, "formatted search hit");
+  knowRows(tree, [["Two steps.", 0, null], ["one", 0, "•"], ["two", 1, "◦"], ["first", 0, "1."], ["second", 0, "2."], ["Last paragraph.", 0, null]], "search hit");
+  clipReset(); await press(v, `know-questions-${S}@/q-3-copy`); await settle();
+  check(lastClip() === `What did I ask about CR approvals?\n${FORMATTED}`, `Copy: the whole answer (got ${JSON.stringify(lastClip())})`);
+};
+
+// Blank lines do not use up the preview's 6 lines; a lone carriage return breaks a line as in cardBlocks; formatted
+// and one-line answers have the same text colour.
+cases["P-knowledge-format-edges"] = async () => {
+  const blanks = "a\n\n\n\n\n\nb", seven = "p1\n\np2\np3\np4\np5\np6\n\np7";
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(4, { text: blanks }), recentQ(3, { text: seven }), recentQ(2, { text: "- x\r- y\r- z" }), recentQ(1)]), stderr: "" }));
+  const tree = v.render(cx);
+  safeViews(tree, "edge answers");
+  knowRows(tree, [["a", 0, null], ["b", 0, null]], "blank lines");
+  check(!look(v).clicks["know-recent-0-all"], "blank lines: two lines of text, whole, no Show all");
+  knowRows(tree, [["p6…", 0, null]], "seven lines with blanks");
+  check(!tvText(tree).includes("p7") && Boolean(look(v).clicks["know-recent-1-all"]), "seven lines with blanks: six shown, Show all");
+  check(textViews(tree).filter((x) => x.id.startsWith("know-recent-q-2-a-")).length === 3, `a carriage-return-only answer: three rows (got ${JSON.stringify(textViews(tree).map((x) => x.id))})`);
+  const parentOf = (el) => { let found = null; const walk = (x) => { for (const k of x?.kids ?? []) { if (k === el) found = x; else if (typeof k === "object") walk(k); } }; walk(tree); return found; };
+  const colour = (el) => { for (let x = el; x; x = parentOf(x)) if (x.style?.text_color) return JSON.stringify(x.style.text_color); return null; };
+  const one = colour(stubs.findText(tree, "Answer 1.")[0]), row = colour(stubs.findText(tree, "p6…")[0]);
+  check(one !== null && row === one, `formatted rows in the one-line answer's colour (got ${row}, want ${one})`);
+};
+
 // --list prints the names that would run and runs none. An unknown name or option exits 2.
 const refuse = (why) => { fs.rmSync(dst, { recursive: true, force: true }); console.error(`run.mjs: ${why}`); process.exit(2); };
 const pick = [];

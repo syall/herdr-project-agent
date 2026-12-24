@@ -15,7 +15,7 @@ import { Copier, sel } from "./copy.js";
 
 export const SEARCH_TIMEOUT = 60000;
 export const RECENT_TIMEOUT = 30000, RECENT_FRESH = 60000, RECENT_STEP = 10, RECENT_MAX = 200;
-export const ANSWER_SHOWN = 300, UPDATE_MAX = 2000;
+export const ANSWER_SHOWN = 300, PREVIEW_LINES = 6, UPDATE_MAX = 2000;
 export const NO_QUESTIONS = "No questions recorded yet. Ask the Project Agent; each question and its answer is kept here.";
 const GROUPS = [["questions", "Questions"], ["cards", "Cards"], ["tasks", "Tasks"], ["files", "Evidence files"]];
 const QID = /^q-[1-9][0-9]{0,6}$/;
@@ -62,6 +62,19 @@ export function updateWords(value) {
   const n = Array.from(words).length;
   if (n > UPDATE_MAX) return { error: `Your words are ${n} characters, over ${UPDATE_MAX.toLocaleString("en-US")}; shorten them. Nothing was sent.` };
   return { words };
+}
+
+// A collapsed answer: its first ANSWER_SHOWN characters, and of those its first PREVIEW_LINES lines of text; the
+// whole answer when that is all of it. Line breaks and blank lines as cardtext.js cardBlocks reads them.
+export function preview(answer) {
+  const cut = Array.from(answer).slice(0, ANSWER_SHOWN).join("");
+  let lines = 0, end = cut.length;
+  for (const m of cut.matchAll(/[^\r\n]*(?:\r\n|\r|\n|$)/g)) {
+    if (/[^ \t\r\n]/.test(m[0]) && ++lines > PREVIEW_LINES) { end = m.index; break; }
+    if (!m[0]) break;
+  }
+  const shown = cut.slice(0, end);
+  return shown === answer ? answer : `${shown.replace(/\s+$/, "")}…`;
 }
 
 export const deleteNotice = (q) => `question ${q} deleted by the person`;
@@ -169,7 +182,7 @@ export class KnowledgePane {
   }
 
   // ctx: { profile, space (the panel's), spaceOf(hit) -> the panel's space or null, onFile(space, task, file),
-  // onTask(space, task, cx), onOpen(url, cx), onNotify(space, message, cx) }
+  // onTask(space, task, cx), onOpen(url, cx), onNotify(space, message, cx), blocks(t, text, selId) -> card text rows }
   render(t, ctx) {
     this.ctx = ctx;
     const box = v_flex().id("pa-knowledge").flex_1().min_h(0).p(8).gap(8).overflow_y_scrollbar();
@@ -226,17 +239,19 @@ export class KnowledgePane {
     const dates = question
       ? `${text(h.id) || "?"} · asked ${localTime(h.asked)}${h.checked || own ? ` · checked ${h.checked ? localTime(h.checked) : "never"}` : ""} · ${text(h.state) || "?"} · ${versions} · ${where || "?"}`
       : `${localTime(h.date)} · ${where}`;
-    const k = qkey(h), answer = Array.from(text(h.text)), whole = answer.length <= ANSWER_SHOWN || this.open.has(k);
+    const k = qkey(h), answer = text(h.text), short = preview(answer), whole = short === answer || this.open.has(k);
     // Head and answer are selectable (copy.js sel): the card has no click handler. Their ids and Copy's name the hit,
     // not its place in the list, so a reload that shifts the list leaves text and "Copied" with their own card.
     // Search hits come from every space and machine, so their ids carry both (qkey).
     const tid = `know-${group}-${own ? text(h.id) : k}`;
     const card = v_flex().id(`know-${key}`).gap(3).px(9).py(7).rounded(8).border(1).border_color(t.border).bg(t.background).text_size(12)
       .child(h_flex().gap(6).items_start().child(div().flex_1().min_w(0).text_color(t.foreground).child(sel(`${tid}-q`, head)))
-        .child(this.copier.button(t, `${tid}-copy`, () => (answer.length ? `${head}\n${answer.join("")}` : head))))
+        .child(this.copier.button(t, `${tid}-copy`, () => (answer ? `${head}\n${answer}` : head))))
       .child(div().text_size(11).text_color(t.dim).child(dates));
-    if (answer.length) card.child(div().text_color(t.foreground).child(sel(`${tid}-a`, whole ? answer.join("") : `${answer.slice(0, ANSWER_SHOWN).join("")}…`)));
-    if (answer.length > ANSWER_SHOWN) {
+    const shown = whole ? answer : short; // several lines: drawn as a decision card's context (ctx.blocks)
+    if (/[\r\n]/.test(shown)) card.child(ctx.blocks(t, shown, `${tid}-a`, t.foreground));
+    else if (answer) card.child(div().text_color(t.foreground).child(sel(`${tid}-a`, shown)));
+    if (short !== answer) {
       card.child(div().id(`know-${key}-all`).text_size(11.5).text_color(t.accent).cursor_pointer().hover((x) => x.text_color(t.foreground))
         .on_click((_e, cx) => { if (this.open.has(k)) this.open.delete(k); else this.open.add(k); cx.notify(); }).child(this.open.has(k) ? "Show less" : "Show all"));
     }
