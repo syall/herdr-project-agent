@@ -11,6 +11,7 @@ import { run } from "./host.js";
 import { zone } from "./zone.js";
 import { taskLinks, localId } from "./store.js";
 import { arm, armHolds } from "./rules.js";
+import { Copier, sel } from "./copy.js";
 
 export const SEARCH_TIMEOUT = 60000;
 export const RECENT_TIMEOUT = 30000, RECENT_FRESH = 60000, RECENT_STEP = 10, RECENT_MAX = 200;
@@ -88,6 +89,7 @@ export class KnowledgePane {
     this.sent = {}; // qkey -> the line shown after a notice was queued
     this.failed = {}; // qkey -> why its Delete failed
     this.armed = null; // the armed Delete: arm(qkey, space id)
+    this.copier = new Copier(); // each card's Copy: its head line and its whole answer
   }
 
   search(cx) {
@@ -191,7 +193,7 @@ export class KnowledgePane {
       const g = this.result.groups[key], hits = list(g.hits);
       if (!hits.length) continue;
       box.child(div().px(4).text_size(11.5).font_semibold().text_color(t.muted).child(`${label} · ${hits.length}${g.more > 0 ? ` (${g.more} more)` : ""}`));
-      hits.forEach((h, i) => box.child(this.hit(t, h, `${key}-${i}`, ctx)));
+      hits.forEach((h, i) => box.child(this.hit(t, h, `${key}-${i}`, ctx, false, key)));
     }
     for (const m of list(this.result.machines).filter((m) => m && m.searched === false)) {
       box.child(note(`Not searched: ${text(m.name) || "other machines"}: ${text(m.why)}`, t.working));
@@ -207,7 +209,7 @@ export class KnowledgePane {
     const qs = r.doc.questions;
     if (!qs.length) return box.child(note(NO_QUESTIONS));
     box.child(div().px(4).text_size(11.5).font_semibold().text_color(t.muted).child(`Recent questions · ${qs.length}${r.doc.total > qs.length ? ` of ${r.doc.total}` : ""}`));
-    qs.forEach((h, i) => box.child(this.hit(t, h, `recent-${i}`, ctx, true)));
+    qs.forEach((h, i) => box.child(this.hit(t, h, `recent-${i}`, ctx, true, "recent")));
     if (r.doc.total > qs.length) {
       if (r.n < RECENT_MAX) box.child(link("know-more", "Show 10 more", (_e, cx) => this.load(space, Math.min(RECENT_MAX, r.n + RECENT_STEP), cx)));
       else box.child(note("Older questions: search for them."));
@@ -215,7 +217,7 @@ export class KnowledgePane {
     return box;
   }
 
-  hit(t, h, key, ctx, own = false) {
+  hit(t, h, key, ctx, own, group) {
     const space = ctx.spaceOf(h), links = h.links && typeof h.links === "object" ? h.links : {};
     const where = `${text(h.space?.name) || text(h.space?.id)}${h.machine ? ` on ${h.machine}` : ""}`;
     const question = h.kind === "question" || own;
@@ -224,12 +226,16 @@ export class KnowledgePane {
     const dates = question
       ? `${text(h.id) || "?"} · asked ${localTime(h.asked)}${h.checked || own ? ` · checked ${h.checked ? localTime(h.checked) : "never"}` : ""} · ${text(h.state) || "?"} · ${versions} · ${where || "?"}`
       : `${localTime(h.date)} · ${where}`;
-    const k = qkey(h);
+    const k = qkey(h), answer = Array.from(text(h.text)), whole = answer.length <= ANSWER_SHOWN || this.open.has(k);
+    // Head and answer are selectable (copy.js sel): the card has no click handler. Their ids and Copy's name the hit,
+    // not its place in the list, so a reload that shifts the list leaves text and "Copied" with their own card.
+    // Search hits come from every space and machine, so their ids carry both (qkey).
+    const tid = `know-${group}-${own ? text(h.id) : k}`;
     const card = v_flex().id(`know-${key}`).gap(3).px(9).py(7).rounded(8).border(1).border_color(t.border).bg(t.background).text_size(12)
-      .child(div().text_color(t.foreground).child(head))
+      .child(h_flex().gap(6).items_start().child(div().flex_1().min_w(0).text_color(t.foreground).child(sel(`${tid}-q`, head)))
+        .child(this.copier.button(t, `${tid}-copy`, () => (answer.length ? `${head}\n${answer.join("")}` : head))))
       .child(div().text_size(11).text_color(t.dim).child(dates));
-    const answer = Array.from(text(h.text)), whole = answer.length <= ANSWER_SHOWN || this.open.has(k);
-    if (answer.length) card.child(div().text_color(t.foreground).child(whole ? answer.join("") : `${answer.slice(0, ANSWER_SHOWN).join("")}…`));
+    if (answer.length) card.child(div().text_color(t.foreground).child(sel(`${tid}-a`, whole ? answer.join("") : `${answer.slice(0, ANSWER_SHOWN).join("")}…`)));
     if (answer.length > ANSWER_SHOWN) {
       card.child(div().id(`know-${key}-all`).text_size(11.5).text_color(t.accent).cursor_pointer().hover((x) => x.text_color(t.foreground))
         .on_click((_e, cx) => { if (this.open.has(k)) this.open.delete(k); else this.open.add(k); cx.notify(); }).child(this.open.has(k) ? "Show less" : "Show all"));

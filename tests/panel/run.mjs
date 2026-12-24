@@ -10451,6 +10451,128 @@ cases["P-knowledge-recheck"] = async () => { // R7: Re-check queues its notice; 
   check(knowOthers(before).length === 0 && recents(before).length === 1, "only the reload runs");
 };
 
+// Selectable Knowledge cards: the head line and the answer as drawn are selectable TextViews (copy.js sel), never
+// under a click; the card's controls still work; selecting runs, writes and sends nothing.
+cases["P-knowledge-select-recent"] = async () => { // V1, V2, V3
+  const odd = `${LONG} <b>&amp;</b> "q"`;
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(3, { text: odd }), recentQ(2), recentQ(1, { text: "" })]), stderr: "" }));
+  const before = sideEffects(), unsent = v.unsent.length;
+  let tree = v.render(cx);
+  const all = safeViews(tree, "knowledge cards");
+  const texts = tvText(tree);
+  for (const want of ["Question 3?", "Question 2?", "Question 1?", "Answer 2.", `${odd.slice(0, 300)}…`]) check(texts.includes(want), `"${want.slice(0, 40)}" is selectable (have ${JSON.stringify(texts.map((x) => x.slice(0, 40)))})`);
+  check(new Set(all.map((x) => x.id)).size === all.length, `ids unique (got ${JSON.stringify(all.map((x) => x.id))})`);
+  check(JSON.stringify(textViews(v.render(cx)).map((x) => x.id)) === JSON.stringify(all.map((x) => x.id)), "ids are the same on the next render");
+  const q = textViews(tree).find((x) => x.text === "Question 3?");
+  check(q?.id === "know-recent-q-3-q", `the id names its question (got ${q?.id})`);
+  await click(v, "know-recent-0-all");
+  tree = v.render(cx);
+  safeViews(tree, "expanded card");
+  const whole = textViews(tree).find((x) => x.text === odd);
+  check(Boolean(whole) && whole.html === `<span>${LONG} &lt;b&gt;&amp;amp;&lt;/b&gt; &quot;q&quot;</span>`, `Show all: the whole answer is selectable, escaped (got ${JSON.stringify(whole?.html?.slice(-60))})`);
+  check(whole?.id === "know-recent-q-3-a", `under its question's answer id (got ${whole?.id})`);
+  check(sideEffects() === before && v.unsent.length === unsent && sends().length === 0, "selecting and Show all run, write and send nothing");
+  await click(v, "know-recent-1-recheck"); await settle();
+  check(v.unsent.length === unsent + 1, "Re-check still queues its notice");
+  await press(v, "know-recent-1-delete");
+  check(look(v).text.includes("Delete q-2?"), "Delete still arms");
+};
+
+cases["P-knowledge-select-search"] = async () => { // V1: search hits' heads and texts are selectable; their links still open
+  world();
+  g.__execFn = (command, args) => (command !== "pa-know" ? undefined : args[0] === "recent" ? { code: 0, stdout: recentDoc([]), stderr: "" }
+    : { code: 0, stdout: JSON.stringify(KNOW_DOC), stderr: "" });
+  const v = await mount(); await settle();
+  await showKnowledge(v);
+  v.knowledge.input.set("CR approvals"); await click(v, "know-search"); await settle();
+  const tree = v.render(cx), texts = tvText(tree);
+  safeViews(tree, "search results");
+  for (const want of ["What did I ask about CR approvals?", "Two reviewers approve a CR.", "c9 · Approve the CR approvals change?", "Approve", "t-1/FINDINGS.md · FINDINGS.md", "findings"])
+    check(texts.includes(want), `"${want}" is selectable (have ${JSON.stringify(texts)})`);
+  const ids = Object.keys(look(v).clicks).filter((k) => k.startsWith("know-questions-0-l"));
+  look(v).clicks[ids[0]]({}, cx); await flush();
+  check(g.__shared["my-files.root"]?.file === "FINDINGS.md", "an evidence link still opens in Files");
+};
+
+// Copy on a Knowledge card: its head line and its whole answer, as plain text; nothing else.
+const copyLabel = (v, id) => { const route = pathTo(v.render(cx), id); return route ? route[route.length - 1].kids.join("") : null; };
+cases["P-knowledge-copy-recent"] = async () => { // V1, V3: the whole answer, also when collapsed; no notice, run or write
+  const odd = `${LONG} <b>&amp;</b> "q"`;
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(3, { text: odd }), recentQ(2), recentQ(1, { text: "" })]), stderr: "" }));
+  const { clicks } = look(v);
+  check([3, 2, 1].every((n) => Boolean(clicks[`know-recent-q-${n}-copy`])), `a Copy on each card (got ${Object.keys(clicks)})`);
+  check(!look(v).text.includes("TAIL"), "the long answer is drawn collapsed");
+  clipReset();
+  const before = sideEffects(), unsent = v.unsent.length;
+  await press(v, "know-recent-q-3-copy"); await settle();
+  check((g.__clipboard ?? []).length === 1 && lastClip() === `Question 3?\n${odd}`, `head and the whole answer (got ${JSON.stringify(g.__clipboard)})`);
+  check(!look(v).text.includes("TAIL") && !v.knowledge.open.size, "the card stays collapsed");
+  await press(v, "know-recent-q-2-copy"); await settle();
+  check(lastClip() === "Question 2?\nAnswer 2.", `a short answer (got ${JSON.stringify(lastClip())})`);
+  await press(v, "know-recent-q-1-copy"); await settle();
+  check(lastClip() === "Question 1?", `no answer: the head alone (got ${JSON.stringify(lastClip())})`);
+  check(sideEffects() === before && v.unsent.length === unsent && sends().length === 0, "no run, write or notice");
+  check(copyLabel(v, "know-recent-q-3-copy") === "Copied", `says Copied (got ${copyLabel(v, "know-recent-q-3-copy")})`);
+};
+
+cases["P-knowledge-copy-search"] = async () => { // V1: search results: a question, a card and a file hit, each its own text
+  world();
+  g.__execFn = (command, args) => (command !== "pa-know" ? undefined : args[0] === "recent" ? { code: 0, stdout: recentDoc([]), stderr: "" }
+    : { code: 0, stdout: JSON.stringify(KNOW_DOC), stderr: "" });
+  const v = await mount(); await settle();
+  await showKnowledge(v);
+  v.knowledge.input.set("CR approvals"); await click(v, "know-search"); await settle();
+  for (const [id, want] of [[`know-questions-${S}@/q-3-copy`, "What did I ask about CR approvals?\nTwo reviewers approve a CR."],
+    ["know-cards-sp2@m2/d-9-copy", "c9 · Approve the CR approvals change?\nApprove"], [`know-files-${S}@/t-1/FINDINGS.md-copy`, "t-1/FINDINGS.md · FINDINGS.md\nfindings"]]) {
+    clipReset(); await press(v, id); await settle();
+    check(lastClip() === want, `${id} copies ${JSON.stringify(want)} (got ${JSON.stringify(g.__clipboard)})`);
+  }
+};
+
+cases["P-knowledge-copy-failed"] = async () => { // V2: a clipboard failure shows on that card only
+  const v = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(2), recentQ(1)]), stderr: "" }));
+  clipReset();
+  const bad = { ...cx, stop_propagation() {}, write_to_clipboard() { throw new Error("no clipboard"); } };
+  look(v).clicks["know-recent-q-2-copy"]({}, bad); await settle();
+  check(copyLabel(v, "know-recent-q-2-copy") === "Copy failed", `that card says Copy failed (got ${copyLabel(v, "know-recent-q-2-copy")})`);
+  check(copyLabel(v, "know-recent-q-1-copy") === "Copy", `the other card says Copy (got ${copyLabel(v, "know-recent-q-1-copy")})`);
+  check(!(g.__clipboard ?? []).length && !g.__rejected.length, "nothing written, nothing threw");
+};
+
+cases["P-knowledge-same-id-spaces"] = async () => { // search: q-3 of two spaces and of another machine: their ids differ, each copies its own
+  world();
+  const q3 = (space, machine, title) => ({ ...KNOW_DOC.groups.questions.hits[0], space: { id: space, name: space }, machine, title, text: `${title} answer` });
+  const doc = { ...KNOW_DOC, groups: { ...KNOW_DOC.groups, questions: { more: 0, hits: [q3(S, null, "Here"), q3("sp2", null, "There"), q3(S, "m2", "Far")] } } };
+  g.__execFn = (command, args) => (command !== "pa-know" ? undefined : args[0] === "recent" ? { code: 0, stdout: recentDoc([]), stderr: "" }
+    : { code: 0, stdout: JSON.stringify(doc), stderr: "" });
+  const v = await mount(); await settle();
+  await showKnowledge(v);
+  v.knowledge.input.set("CR approvals"); await click(v, "know-search"); await settle();
+  const ids = textViews(v.render(cx)).map((x) => x.id);
+  check(new Set(ids).size === ids.length, `ids unique (got ${JSON.stringify(ids)})`);
+  for (const [id, want] of [[`know-questions-${S}@/q-3-copy`, "Here"], ["know-questions-sp2@/q-3-copy", "There"], [`know-questions-${S}@m2/q-3-copy`, "Far"]]) {
+    clipReset(); await press(v, id); await settle();
+    check(lastClip() === `${want}\n${want} answer`, `${id} copies its own (got ${JSON.stringify(g.__clipboard)})`);
+  }
+};
+
+cases["P-knowledge-reload-keeps"] = async () => { // a reload with a new question on top: each card keeps its own text and Copy mark
+  let doc = recentDoc([recentQ(2), recentQ(1)]);
+  const v = await knowWorld(() => ({ code: 0, stdout: doc, stderr: "" }));
+  clipReset();
+  await press(v, "know-recent-q-2-copy"); await settle();
+  check(copyLabel(v, "know-recent-q-2-copy") === "Copied", `q-2 says Copied (got ${copyLabel(v, "know-recent-q-2-copy")})`);
+  doc = recentDoc([recentQ(3), recentQ(2), recentQ(1)]);
+  await click(v, "know-recent-1-recheck"); await settle(); // the reload after a notice
+  check(look(v).text.includes("Question 3?"), "reloaded with q-3 on top");
+  const byId = Object.fromEntries(textViews(v.render(cx)).map((x) => [x.id, x.text]));
+  for (const n of [3, 2, 1]) {
+    check(byId[`know-recent-q-${n}-q`] === `Question ${n}?` && byId[`know-recent-q-${n}-a`] === `Answer ${n}.`, `q-${n} keeps its text (got ${JSON.stringify(byId)})`);
+  }
+  check(copyLabel(v, "know-recent-q-2-copy") === "Copied" && copyLabel(v, "know-recent-q-3-copy") === "Copy" && copyLabel(v, "know-recent-q-1-copy") === "Copy",
+    `the mark stays on q-2 (got q-3 ${copyLabel(v, "know-recent-q-3-copy")}, q-2 ${copyLabel(v, "know-recent-q-2-copy")}, q-1 ${copyLabel(v, "know-recent-q-1-copy")})`);
+};
+
 cases["P-knowledge-links-and-spaces"] = async () => { // an http:// page or change request is shown as text; a space not searched is named
   world();
   const doc = { groups: { questions: { more: 0, hits: [{ kind: "question", id: "q-4", space: { id: S, name: "proj" }, machine: null, title: "Plain links?",
