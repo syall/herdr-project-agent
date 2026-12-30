@@ -579,6 +579,85 @@ class Flows(unittest.TestCase):
         app.card_screen(row, row["cards"][0])
         self.assertIn("it reads the card on its next pass", " ".join(f.out.getvalue().split()))
 
+    # ---- a question about the card (V4: H8-H10) ----
+    ASK = "Ask a question about this card (it stays open)"
+
+    def asked(self, cards, lines, rec=None, live=True, tool=None):
+        d = make_space(cards=cards)
+        if live:
+            live_heartbeat(d)
+        rec = rec or Recorder()
+        app, f = self.app(lines, rec)
+        calls = []
+        tool = tool or (lambda argv, timeout: calls.append(argv) or (0, {"ok": True, "seen": "S", "caller": {"ok": True}}, ""))
+        with mock.patch.object(pa_phone.pa, "answer_card", lambda *a: self.fail("answer_card on a question")), \
+                mock.patch.object(pa_phone, "push_tool", tool):
+            row = self.row()
+            app.card_screen(row, row["cards"][0])
+        return d, rec, f, calls
+
+    def test_h8_the_ask_item_is_last(self):
+        d, rec, f, _ = self.asked([card()], ["4", ""])
+        out = f.out.getvalue()
+        self.assertIn("4. " + self.ASK, out)
+        self.assertIn("3. Other (your own words)", out)
+        self.assertLess(out.index("3. Other"), out.index("4. " + self.ASK))
+        self.assertEqual(rec.sends(), [])
+        d, rec, f, calls = self.asked([card("d-p", kind="push", push={})], ["4", ""])
+        self.assertIn("4. " + self.ASK, f.out.getvalue())
+        self.assertEqual([c[0] for c in calls], ["check"])  # the screen's own check, nothing else
+
+    def test_h9_typed_words(self):
+        for typed in ("a\x1bb", "x" * 2001, "a\x1fb", "a\x85b"):
+            d, rec, f, _ = self.asked([card()], ["4", typed])
+            self.assertEqual(rec.sends(), [], repr(typed[:6]))
+            self.assertIn("Not sent: ", f.out.getvalue())
+        d, rec, f, _ = self.asked([card()], ["4", "   "])
+        self.assertEqual(rec.sends(), [])
+        self.assertIn("Nothing was asked.", f.out.getvalue())
+        before = text_of("d-1", d)
+        d, rec, f, _ = self.asked([card()], ["4", "  a   b\tc  "])
+        name = card_find.label(d, "d-1")
+        self.assertEqual(rec.sends(), [["send", "t9", "--", pa.card_ask_notice(name, "a b c")]])
+        self.assertEqual(rec.sends()[0][3], 'card {}: the person asks a question about it (not an answer), in their own words: "a b c"'.format(name))
+        self.assertIn("Asked; the card stays open.", f.out.getvalue())
+        self.assertEqual(text_of("d-1", d), before)
+        self.assertEqual(json.loads(text_of("d-1", d))["status"], "open")
+        for words in ("x" * 2000, "Just do B. Answer: Beta", 'card c1 answered: Push "now"'):
+            d, rec, f, _ = self.asked([card()], ["4", words])
+            self.assertEqual(rec.sends(), [["send", "t9", "--", pa.card_ask_notice(name, words)]])
+            self.assertEqual(json.loads(text_of("d-1", d))["status"], "open")
+
+    def test_h9_closed_while_typing(self):
+        real = pa_phone.typed_refusal
+
+        def answered_meanwhile(typed):
+            path = os.path.join(space_dir(), "decisions", "d-1.json")
+            pa.write_json(path, dict(json.loads(text_of("d-1")), status="answered", answer="Alpha"))
+            return real(typed)
+
+        with mock.patch.object(pa_phone, "typed_refusal", answered_meanwhile):
+            d, rec, f, _ = self.asked([card()], ["4", "why?"])
+        self.assertEqual(len(rec.sends()), 1)
+        out = f.out.getvalue()
+        self.assertIn("Asked; the card is no longer open.", out)
+        self.assertNotIn("stays open.", out)
+
+    def test_h10_not_told(self):
+        d, rec, f, _ = self.asked([card()], ["4", "why?"], live=False)
+        self.assertEqual(rec.sends(), [])
+        out = " ".join(f.out.getvalue().split())
+        self.assertIn("Not sent (the agent is stopped); nothing was recorded. Ask again later, or in chat.", out)
+        self.assertNotIn("next pass", out)
+        d, rec, f, _ = self.asked([card()], ["4", "why?"], rec=Recorder(send_ok=False))
+        out = " ".join(f.out.getvalue().split())
+        self.assertIn("Not sent (hc: the program is blocked); nothing was recorded. Ask again later, or in chat.", out)
+        self.assertEqual(json.loads(text_of("d-1", d))["status"], "open")
+        d, rec, f, calls = self.asked([card("d-p", kind="push", push={})], ["4", "what does it push?"])
+        self.assertEqual([c[0] for c in calls], ["check"])  # no pa-push-main run
+        self.assertEqual(rec.sends(), [["send", "t9", "--", pa.card_ask_notice(card_find.label(d, "d-p"), "what does it push?")]])
+        self.assertEqual(json.loads(text_of("d-p", d))["status"], "open")
+
     def test_v7_argv_matches_the_panel(self):
         with open(os.path.join(REPO, "mods", "project-agent", "push.js")) as fh:
             js = fh.read()

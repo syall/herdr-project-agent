@@ -18,6 +18,7 @@ One file, selected by the name it is invoked as (symlinks in ~/.local/bin):
   pa-decide <card> --answer LABEL|Other --quote TEXT   record a decision the person made in conversation
   pa-decide <card> --withdraw --why TEXT         close a card the conversation made moot (or answered Other)
   pa-decide <card> --ran                         record Done: the person ran the card's copy with ! in this tab
+  pa-decide <card> --context-file -              replace an open card's context with stdin (after the person's question)
                                                  (<card>: its number c12, C12 or 12, or its id)
   pa-card-order [--space ID] [<card> ...]        the Project Agent's order of open cards; alone: list them in it
   pa-card-new [--space ID]                       a new card's id (c<n>, numbered now): write decisions/<it>.json
@@ -7185,6 +7186,12 @@ def panel_notice(name, card):
     return "card {} answered: {}".format(name, words_cut(card.get("answer"), 400))
 
 
+def card_ask_notice(name, words):
+    """The notice for the person's question about an open card (the panel's cardAskNotice, the same string): never an
+    answer. `words` are already folded to one line, and are not cut or escaped."""
+    return 'card {}: the person asks a question about it (not an answer), in their own words: "{}"'.format(name, words)
+
+
 PHONE_BY = "person, in the panel (pa-phone)"
 
 
@@ -7537,6 +7544,65 @@ def decide_card(directory, path, args):
         print(after)
 
 
+CONTEXT_MAX = 4000  # characters of a card's context written by pa-decide --context-file
+
+
+def context_from_stdin():
+    data = sys.stdin.buffer.read(CONTEXT_MAX * 4 + 4097)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Problem("the context (stdin) is not UTF-8; nothing was written")
+    text = text.rstrip("\r\n")  # a heredoc's or echo's last line break is not part of the text
+    if not text.strip():
+        raise Problem("the context (stdin) is empty; nothing was written")
+    if len(text) > CONTEXT_MAX:
+        raise Problem("the context is {} characters, over {}; nothing was written".format(len(text), CONTEXT_MAX))
+    return text
+
+
+def card_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def cmd_decide_context(args):
+    """pa-decide <card> --context-file -: the open card's `context` replaced by stdin, every other key kept. Only an
+    open card in decisions/ that is not a push card or a tool's card (a kind); the file is read again just before the
+    write and must be unchanged. Not journaled (the Project Agent journals it)."""
+    directory, _agent = space_for_command(args.space)
+    refuse_ledger_worker(read_json_safe(os.path.join(directory, "ledger.json")) or {}, "pa-decide")
+    cid = card_by_word(directory, args.card)
+    if not isinstance(cid, str) or not CARD_ID.match(cid):
+        raise Problem("{!r} is not a card id or number; nothing was written".format(str(args.card)[:80]))
+    path = os.path.join(directory, "decisions", cid + ".json")
+    if os.path.islink(path) or os.path.islink(os.path.dirname(path)):
+        raise Problem("decisions/{}.json is a symbolic link; nothing was written".format(cid))
+    if not os.path.isfile(path):
+        archived = os.path.lexists(os.path.join(directory, ARCHIVE, cid + ".json"))
+        raise Problem("{} is {}; nothing was written".format(cid, "only in {} (closed)".format(ARCHIVE) if archived
+                                                             else "not a decision card"))
+    text = context_from_stdin()
+    before = card_text(path)
+    try:
+        card = json.loads(before)
+    except ValueError:
+        card = None
+    name = card_name(directory, cid)
+    if not isinstance(card, dict):
+        raise Problem("{} cannot be read as a card; nothing was written".format(name))
+    if card.get("status") != "open":
+        raise Problem("{} is not open (it is {}); nothing was written".format(name, card.get("status")))
+    if is_push(card):
+        raise Problem("{} is a push card (or a queue card that pushes): its facts are the tool's; nothing was written".format(name))
+    if "kind" in card:
+        raise Problem("{} is a tool's card (kind {}): its text is the tool's; nothing was written".format(name, card.get("kind")))
+    if os.path.islink(path) or card_text(path) != before:
+        raise Problem("{} changed while it was read (answered meanwhile?); nothing was written".format(name))
+    put_card(directory, cid, dict(card, context=text))
+    print("{} context updated.".format(name))
+
+
 # ---- pa-slack-watch: the Slack conversation ids the person gave, per space ----------------------------------------
 # ~/.config/herdr-pa/slack-watch.json, mode 600: {"version": 1, "spaces": {"<space id>": [{"id", "label", "added",
 # "quote"}]}}. Written only by `pa-slack-watch add`, with the id exactly as the person gave it; never looked up.
@@ -7821,8 +7887,16 @@ def main():
         parser.add_argument("--why", help="why it no longer applies (with --withdraw)")
         parser.add_argument("--ran", action="store_true",
                             help="Done: the person ran the action card's copy with ! in this tab (read from the transcript)")
+        parser.add_argument("--context-file", action="append",
+                            help="- only: the open card's new context from stdin (it changes nothing else)")
         parser.add_argument("--space")
         args = parser.parse_args()
+        if args.context_file is not None:
+            if args.context_file != ["-"]:
+                raise Problem("--context-file takes only - (stdin), once; nothing was written")
+            if args.ran or args.withdraw or any(x is not None for x in (args.answer, args.quote, args.why)):
+                raise Problem("--context-file takes no --answer, --quote, --withdraw, --why or --ran; nothing was written")
+            return cmd_decide_context(args)
         if args.ran and (args.answer is not None or args.quote is not None or args.withdraw or args.why is not None):
             raise Problem("--ran takes no --answer, --quote, --withdraw or --why")
         if not args.ran and not args.withdraw and not args.answer:

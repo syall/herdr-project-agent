@@ -17,7 +17,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { spaces, panes, agents, terminals, machines, theme, run, props, home, notify, shared, setShared, closeOverlay, openOverlay, window, layout } from "herdr";
 import { Host, gaveUp, read as hostRead, run as hostRun, watch, refusalLine, QUIET_MS } from "./host.js";
-import { loadCardIndex, cardOrder, cardLabel } from "./store.js"; // card numbers and the Project Agent's card order (cards.json)
+import { loadCardIndex, cardOrder, cardLabel, CARD_ID, cardAskNotice } from "./store.js"; // card numbers and the Project Agent's card order (cards.json)
 import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadSettings, writeSettings, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, readCard, mergeCards, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, oneLine, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
 import { RulesPane, arm, armHolds, fieldState, noticeText as rulesNotice, mergeNotices as mergeRuleNotices } from "./rules.js"; // arm, armHolds: the two-click Delete (ARM_WAIT, 10 s)
 import { queueRows, queueLabel, renderQueue, at as atZone } from "./queue.js"; // t-055: the Queue view (read only)
@@ -29,7 +29,7 @@ import { Keeper, idleShell } from "./keeper.js";
 import { WorkerPane } from "./worker.js";
 import { PushCards, isPush, shownOnly, PUSH, pushOptions, runsLabel, RUN_TIMEOUT, GRACE } from "./push.js";
 import { CostsPane } from "./costs.js";
-import { KnowledgePane, spaceFor } from "./knowledge.js"; // the Knowledge view: this space's question cards and one search of every space
+import { KnowledgePane, spaceFor, updateWords } from "./knowledge.js"; // the Knowledge view: this space's question cards and one search of every space
 import { Copier, sel } from "./copy.js";
 import { cardBlocks, cardLinks } from "./cardtext.js";
 import { tick, cadence, holdReason, setSchedule, requestPass, PRESETS, MIN_MINUTES } from "./timer.js";
@@ -227,6 +227,8 @@ export default class ProjectAgent extends View {
     this.taskError = {}; // task id -> why the last change failed
     this.notes = {}; // noteKey(space id, card id) -> InputState (the optional note)
     this.choice = {}; // card id -> the option picked, not yet submitted
+    this.asking = {}; // noteKey -> { input, error }: an open "Ask about this card" field; kept while its card is listed
+    this.asked = {}; // noteKey -> true: a question about the card was queued from here
     this.cardScroll = ScrollHandle.new(); // the Decisions list, to bring one card into view
     this.spotlight = null; // card id reached from its task: drawn with an accent border
     this.busy = {}; // card id -> answering now
@@ -408,6 +410,11 @@ export default class ProjectAgent extends View {
   syncNotes(space, cards, release) {
     const open = new Set((cards ?? []).filter((c) => c.card?.status === "open").map((c) => noteKey(space.id, c.id)));
     if (release) for (const k of Object.keys(this.notes)) if (k.startsWith(noteKey(space.id, "")) && !open.has(k)) { this.notes[k].release?.(); delete this.notes[k]; }
+    if (release) {
+      const listed = new Set((cards ?? []).map((c) => noteKey(space.id, c.id)));
+      for (const k of Object.keys(this.asking)) if (k.startsWith(noteKey(space.id, "")) && !listed.has(k)) { this.asking[k].input.release?.(); delete this.asking[k]; }
+      for (const k of Object.keys(this.asked)) if (k.startsWith(noteKey(space.id, "")) && !listed.has(k)) delete this.asked[k];
+    }
     // change: Submit for Other follows the typed words (t-046); the placeholder cannot change once made (the hint says it).
     for (const k of open) if (!this.notes[k]) { this.notes[k] = this.field({ placeholder: NOTE }); this.notes[k].on?.("change", (_e, cx) => cx.notify()); }
     return open.size;
@@ -1085,6 +1092,20 @@ export default class ProjectAgent extends View {
     });
   }
 
+  // The person's question about a card: one notice to its space's Project Agent. It answers nothing: the card, its
+  // picked option and note stay as they are.
+  ask(space, entry, cx) {
+    const k = noteKey(space.id, entry.id), f = this.asking[k];
+    const u = updateWords(f?.input.value(), "Type your question first; nothing was sent.");
+    if (u.error) { if (f) f.error = u.error; cx.notify(); return; }
+    f?.input.release?.();
+    delete this.asking[k];
+    this.asked[k] = true;
+    this.unsent.push({ spaceId: space.id, message: cardAskNotice(cardLabel(entry, this.data?.cardIndex), u.words) });
+    this.resend(cx);
+    cx.notify();
+  }
+
   // t-045. The mark that locks a card for this copy: its own (saving, saved, unsure), else another copy's shared one
   // under ANSWERING_TTL old (state "elsewhere"); null when the card may be answered.
   mark(space, entry) {
@@ -1753,6 +1774,10 @@ export default class ProjectAgent extends View {
     const earlier = earlierLine(c);
     const evidence = Boolean(c.task) && Boolean(this.data?.evidence?.has(c.task)) ? cardEvidence(c, this.data?.evidence?.get(c.task)) ?? `${c.task} evidence` : null;
     const pushLines = []; // filled by the push block below, in this render; read by Copy at its click
+    const k = noteKey(space.id, entry.id), asking = this.asking[k];
+    const canAsk = open && !pushAnswered && !busy && !m && CARD_ID.test(entry.id) && !asking;
+    const small = (id, label, onClick, color = t.muted) => div().id(id).flex_none().px(10).h(28).flex().items_center().rounded(7).border(1).border_color(t.border)
+      .text_size(12).text_color(color).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClick).child(label);
     return v_flex().id(`card-${entry.id}`).flex_none().p(10).gap(7).rounded(7).border(1).border_color(this.spotlight === entry.id ? t.accent : open ? t.input : t.border).bg(t.surface)
       .child(h_flex().gap(7).items_center()
         .child(div().flex_none().text_size(11.5).text_color(t.dim).child(cardLabel(entry, this.data?.cardIndex)))
@@ -1803,7 +1828,19 @@ export default class ProjectAgent extends View {
             .child(running && runsLabel(c, running) ? (running === PUSH ? "Pushing…" : "Merging and pushing…") : busy ? "Saving…" : picked ? `Submit answer: ${picked}` : "Submit answer"))
           .child(div().flex_1().min_w(0).text_size(10.5).text_color(t.dim).child(push && runsLabel(c, picked) && !ready && !busy ? `${picked === PUSH ? "Push" : "This answer"} needs a check that passed, under 2 minutes old, that says this panel may push.`
             : picked === OTHER ? (!words ? OTHER_EMPTY : words.length > OTHER_MAX ? OTHER_TOO_LONG : OTHER_HINT)
-            : picked ? "Add a note above if you want; it is sent with the answer." : "Pick an option, add a note if you want, then submit."))))
+            : picked ? "Add a note above if you want; it is sent with the answer." : "Pick an option, add a note if you want, then submit."))
+          .when(canAsk, (r) => r.child(small(`ask-${entry.id}`, "Ask about this card…", (_e, cx) => {
+            delete this.asked[k];
+            this.asking[k] = { input: this.field({ placeholder: "Your question; the card stays open", value: "" }), error: null };
+            cx.notify();
+          })))))
+      // Drawn until Send or Cancel, also once the card closed, so the typed words are not lost.
+      .when(Boolean(asking), (el) => el.child(h_flex().gap(6).items_center()
+        .child(div().flex_1().min_w(0).child(Input.new(asking.input).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
+        .child(small(`ask-send-${entry.id}`, "Send", (_e, cx) => this.ask(space, entry, cx), t.foreground))
+        .child(small(`ask-cancel-${entry.id}`, "Cancel", (_e, cx) => { this.asking[k]?.input.release?.(); delete this.asking[k]; cx.notify(); })))
+        .when(Boolean(asking.error), (e) => e.child(div().text_size(11.5).text_color(t.blocked).child(asking.error))))
+      .when(Boolean(this.asked[k]), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(open && !pushAnswered && !m ? "Asked. The card stays open; your question is not an answer." : "Asked. The card is no longer open; your question is not an answer.")))
       // Closed from the conversation: say so, with the words that decided it (or why it was withdrawn).
       .when(!open && Boolean(c.answeredBy), (el) => el.child(div().text_size(11).text_color(t.dim).child(sel(`sel-by-${entry.id}`, c.status === "withdrawn" ? "Closed by the Project Agent as no longer needed" : `Answered by the ${c.answeredBy}`))))
       .when(!open && Boolean(c.note), (el) => el.child(div().text_size(12).text_color(t.muted).child(sel(`sel-note-${entry.id}`, noteLine(c)))))
@@ -1895,7 +1932,8 @@ export default class ProjectAgent extends View {
     const passesOn = Boolean(data.schedule) && cadence(data.schedule) > 0 && !data.schedule.paused; // t-145: the pass number only then
     const openCards = this.cards.filter((c) => !c.card || (c.card.status === "open" && !this.mark(space, c))); // one answered here is not counted (t-045)
     // A push card pushed from here stays with the open ones, answered, until the person leaves it (push.js kept).
-    const kept = (c) => Boolean(c.card) && c.card.status !== "open" && this.push.kept(space.id, c.id);
+    // So is a card closed while its Ask field is open, until Send or Cancel.
+    const kept = (c) => Boolean(c.card) && c.card.status !== "open" && (this.push.kept(space.id, c.id) || Boolean(this.asking[noteKey(space.id, c.id)]));
     const listed = this.openInOrder(data).concat(this.cards.filter((c) => c.card && c.card.status !== "open" && kept(c)));
     const answered = this.cards.filter((c) => c.card && c.card.status !== "open" && !kept(c));
     // Another mod asked to show a task (shared "project-agent.show": { space, task, at, copy? }): once. t-160: one naming a

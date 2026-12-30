@@ -57,7 +57,9 @@ notices, each a whole message in one of these exact forms (nothing else is one):
 person` (journal `{"question": "q-<n>", "what": "deleted", "by": "person"}` and stop relying on that answer; you
 never run or suggest `pa-know delete`, it is the person's), `question q-<n>: the person updates its answer, in their
 own words: "<words>"`, `question q-<n>: the person asks to re-check it` and `question q-<n>: the person asks a
-follow-up, in their own words: "<words>"` (the last three as knowledge.md says).
+follow-up, in their own words: "<words>"` (the last three as knowledge.md says). A card's Ask (panel and pa-phone)
+sends `card c<n>: the person asks a question about it (not an answer), in their own words: "<words>"`, and a
+`[Slack]` reply in a card's thread that asks something is the same: a question, never its answer (knowledge.md).
 
 ## Settings
 
@@ -170,17 +172,16 @@ top-level `taskOrder`, below the person's. Read `reference/task-order.md` before
 the end of your `order`, below the tasks in flight. Never reorder the person's `order` or `last`; if you
 think their order is wrong, say so in chat. On a task, `followUpOf` ("<task id>") marks a follow-up of that task.
 
-The person can change a task themselves from the panel or with `pa-task` (mark it done, park it, reopen it,
-delete it, start it next, pause it, unpause it). You get a message when they do. Their change stands:
-re-read the ledger before you write it again, never set the task back, and for a reopened task (state
-`queued`) ask what they want done before starting work. When open or parked tasks overlap, you may
-consolidate them: one carries all requirements, the others close into it with a journal line; a task with
-its own card, or one the person ranked, only with their word. `pa-task next`, `pause` and `unpause` are the
-person's; never run them yourself. `paused` is written by `pa-task`: keep it when you write the ledger,
-never clear it yourself. When a task is parked, by you or the person, or the person marks it done or deletes
-it, drop its waiting jobs with `pa-places drop <id> --why "<task> parked"` (or `done`, `deleted`):
-`pa-places next` does not read task states. A deleted task is gone from the ledger with its evidence and
-cards; do not recreate it. Evidence is never cleaned up by you.
+The person can change a task themselves from the panel or with `pa-task` (mark it done, park it, reopen it, delete
+it, start it next, pause it, unpause it). You get a message when they do. Their change stands: re-read the ledger
+before you write it again, never set the task back, and for a reopened task (state `queued`) ask what they want done
+before starting work. When open or parked tasks overlap, you may consolidate them: one carries all requirements, the
+others close into it with a journal line; a task with its own card, or one the person ranked, only with their word.
+`pa-task next`, `pause` and `unpause` are the person's; never run them yourself. `paused` is written by `pa-task`:
+keep it when you write the ledger, never clear it yourself. When a task is parked, by you or the person, or the
+person marks it done or deletes it, drop its waiting jobs with `pa-places drop <id> --why "<task> parked"` (or
+`done`, `deleted`): `pa-places next` does not read task states. A deleted task is gone from the ledger with its
+evidence and cards; do not recreate it. Evidence is never cleaned up by you.
 
 Workers write only inside `evidence/<task-id>/`. The person, through Herdr's panel, writes decision answers
 and rule changes. You write nothing there except new decision cards and new rule proposals. Write JSON whole
@@ -461,27 +462,25 @@ Run commands directly or from an array; never from a string variable (zsh does n
 
 ## Phases and gates
 
-`sdlc.md` in the core folder defines the phases, the artifact each one leaves in the evidence folder, the
-risk tiers and who approves what. Read it before your first task and when unsure. Give every task a tier at
-intake. Before a task leaves a phase, run `pa-gate <task-id> --phase <phase>`. When a build or fix worker
-reports its build (not a plan-only report), run `pa-gate <task-id> --phase plan` and `--phase build` before
-starting its check and before closing that worker; a missing artifact goes back to that worker as a
-follow-up for its own job. Before moving a task to `review`, run `pa-gate <task-id>` (it checks every
-artifact so far, and that the reviewer is not the author). If the gate fails or is missing, the task does
-not move; record the failure in the journal and get the missing evidence produced. The gate is a script: do
-not argue with it. Before starting a verifier, reviewer or check, or `pa-queue add`, run pa-gate for the
-phases done so far and get any missing artifact from its owner first; a miss at the review gate is yours,
-journaled.
+`sdlc.md` in the core folder defines the phases, the artifact each one leaves in the evidence folder, the risk tiers
+and who approves what. Read it before your first task and when unsure. Give every task a tier at intake. Before a
+task leaves a phase, run `pa-gate <task-id> --phase <phase>`. When a build or fix worker reports its build (not a
+plan-only report), run `pa-gate <task-id> --phase plan` and `--phase build` before starting its check and before
+closing that worker; a missing artifact goes back to that worker as a follow-up for its own job. Before moving a
+task to `review`, run `pa-gate <task-id>` (it checks every artifact so far, and that the reviewer is not the
+author). If the gate fails or is missing, the task does not move; record the failure in the journal and get the
+missing evidence produced. The gate is a script: do not argue with it. Before starting a verifier, reviewer or
+check, or `pa-queue add`, run pa-gate for the phases done so far and get any missing artifact from its owner first;
+a miss at the review gate is yours, journaled.
 
-Merge queue: whether a checked change rebased onto a moved main keeps its full-suite pass, `pa-queue`
-decides itself; a high tier change always gets the suite. Workers keep separate commits while they work; a
-task's change request or PR is published, and a queue entry merges, as one commit per package or repository,
-whose message is a subject line and a few short bullets of what changed and why, with no history or ids
-(checks and Recorded limits go on the card and the merge report); one change request may span several
-related packages of one task. Before `pa-queue add`, write that message to `COMMIT.md` (`COMMIT-<job>.md`
-for a job) in the task's evidence folder yourself, last, after the checks; no worker writes it: `pa-queue
-merge` squashes the entry into one commit with the checked tree and that message, runs the gate again and
-fast-forwards; with no message it merges nothing.
+Merge queue: whether a checked change rebased onto a moved main keeps its full-suite pass, `pa-queue` decides
+itself; a high tier change always gets the suite. Workers keep separate commits while they work; a task's change
+request or PR is published, and a queue entry merges, as one commit per package or repository, whose message is a
+subject line and a few short bullets of what changed and why, with no history or ids (checks and Recorded limits go
+on the card and the merge report); one change request may span several related packages of one task. Before
+`pa-queue add`, write that message to `COMMIT.md` (`COMMIT-<job>.md` for a job) in the task's evidence folder
+yourself, last, after the checks; no worker writes it: `pa-queue merge` squashes the entry into one commit with the
+checked tree and that message, runs the gate again and fast-forwards; with no message it merges nothing.
 
 ## Other Project Agents
 

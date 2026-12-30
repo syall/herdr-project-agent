@@ -17,8 +17,9 @@ again with its buttons. A `[Slack]` message marked `(sent <time>, ts <ts>)` is t
 thread with `pa-slack-say --space <id> --thread <ts>`. A `[Slack]` message marked `(reply in thread <ts> to: "...")`
 answers the quoted message:
 answer it with `pa-slack-say --space <id> --thread <ts>`, so your reply lands in that thread (a message the person
-types in that thread or an @mention of the app in the channel reaches you the same way; `About card <id>:` means the person wrote under that
-card). A `[Slack] (edit at <time> of your message ts <ts>, …; reply in thread <thread>; it was: "…")` message is the
+types in that thread or an @mention of the app in the channel reaches you the same way; a reply in a card message's
+thread quotes the card (`to: "c<n> · …"`): a question there is about that card (knowledge.md, A question about a
+card)). A `[Slack] (edit at <time> of your message ts <ts>, …; reply in thread <thread>; it was: "…")` message is the
 person's edit of a message they sent you: read the new text as their words now, answer with `pa-slack-say --space <id>
 --thread <thread>`; it is never a card's answer. A `[Slack reaction]` line names the person's emoji (added or removed)
 on your message, with its ts, its thread and a short quote: read it freely, no fixed meaning; answer it, when it needs

@@ -33,6 +33,7 @@ import pa_push  # noqa: E402
 
 ID = pa.CARD_ID  # space, card and terminal ids
 TEXT_MAX = 2000  # characters of a typed message or Other answer
+ASK_ITEM = "Ask a question about this card (it stays open)"
 TRANSCRIPT_TAIL = 2 * 1024 * 1024  # bytes of a transcript read from its end
 SEND_TIMEOUT = 90  # seconds for hc send (it waits up to 60 s for a draft)
 CHECK_TIMEOUT, RUN_TIMEOUT = 60, 600  # seconds for pa-push-main check and run (the panel's)
@@ -821,10 +822,12 @@ class App:
                 body.append("(an option without a label, not offered: {})".format(json.dumps(o)[:200]))
             elif label.strip().lower() != pa.OTHER.lower():
                 options.append((label, detail))
-        items = ["{}{}".format(l, ": " + str(d) if d else "") for l, d in options] + ["Other (your own words)"]
+        items = ["{}{}".format(l, ": " + str(d) if d else "") for l, d in options] + ["Other (your own words)", ASK_ITEM]
         got = choose(self.term, body, items)
         if got in ("b", "r"):
             return
+        if got == len(options) + 1:
+            return self.ask_card(row, entry)
         other = got == len(options)
         label = pa.OTHER if other else options[got][0]
         words = self.other_words() if other else None
@@ -864,6 +867,32 @@ class App:
         self.term.say(words)
         return words
 
+    def ask_card(self, row, entry):
+        """The person's question about the card: one line sent to the agent as card_ask_notice. It answers nothing and
+        writes nothing; the card stays open."""
+        self.term.say("Type your question on one line, then Enter. An empty line cancels.")
+        typed = self.term.read()
+        if not typed.strip():
+            self.term.say("Nothing was asked.")
+            return
+        why = typed_refusal(typed.replace("\t", " "))  # a tab is folded as a space; every other control is refused
+        words = re.sub(r"\s+", " ", typed).strip()
+        if why:
+            self.term.say("Not sent: " + why + ".")
+            return
+        notice = pa.card_ask_notice(pa.card_name(row["directory"], entry["id"]), words)
+        row = self.refresh(row)
+        if row["status"] in ("stopped", "unknown", "unreadable") or not row["terminal"]:
+            ok, said = False, "the agent is {}".format(row["status"])
+        else:
+            ok, said = send(row["terminal"], notice)
+        if not ok:
+            self.term.say("Not sent ({}); nothing was recorded. Ask again later, or in chat.".format(said))
+            return
+        now = pa.read_json_safe(os.path.join(row["directory"], "decisions", entry["id"] + ".json"))
+        open_now = isinstance(now, dict) and now.get("status") == "open"
+        self.term.say("Asked; the card stays open." if open_now else "Asked; the card is no longer open.")
+
     def tell(self, row, notice):
         row = self.refresh(row)
         if row["status"] in ("stopped", "unknown", "unreadable") or not row["terminal"]:
@@ -879,10 +908,12 @@ class App:
         checked = time.monotonic()
         options = push_options(c)
         items = ["{}{}".format(o["label"], ": " + str(o.get("detail")) if o.get("detail") else "") for o in options] \
-            + ["Other (your own words; nothing is pushed)"]
+            + ["Other (your own words; nothing is pushed)", ASK_ITEM]
         got = choose(self.term, self.card_body(entry)[:2] + check_lines(check, said), items)
         if got in ("b", "r"):
             return
+        if got == len(options) + 1:
+            return self.ask_card(row, entry)
         label = pa.OTHER if got == len(options) else options[got]["label"]
         runs = runs_label(c, label)
         if runs and not check_ready(check):

@@ -900,10 +900,16 @@ class Disk(tw.Base):
         self.warn()
         self.use.update(used=45 * G)
         self.assertEqual(self.warn(), [])
+        # The low point's time has whole seconds, so the fixture's files may be older than it: the grown file's
+        # time is set from the recorded one, not from the clock.
+        since = min(pa_hooks.stamp_time(e["at"])[0].timestamp() for e in load(self.state)["fs"].values())
+        grown = os.path.join(self.dir, "evidence", "t-1", "big.bin")
+        write(grown, "x" * 4096)
+        os.utime(grown, (since + 1, since + 1))
         self.use.update(used=55 * G)
         lines = self.warn()
         self.assertEqual(len(lines), 1, lines)
-        self.assertRegex(lines[0], r"^disk \S+: grew 10\.0G since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ; most in ")
+        self.assertRegex(lines[0], r"^disk \S+: grew 10\.0G since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ; most in space S ")
         self.use.update(used=56 * G)
         self.assertEqual(self.warn(), [])
 

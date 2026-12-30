@@ -132,7 +132,7 @@ export async function loadQueue(space, cx) {
 
 // Card numbers and the Project Agent's card order: the space's cards.json (pa.py writes it; the panel only reads).
 // cardIndex is pa.card_index_of and cardOrder pa.card_order (tests/samples/card-order-cases.json holds their cases).
-const CARD_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
+export const CARD_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
 const STAMP = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z$/;
 const numberOk = (v) => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 999999999;
 const plain = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -175,6 +175,8 @@ export function cardOrder(entries, index) {
 }
 // c93 for a card with a number, else its id.
 export const cardLabel = (entry, index) => { const n = index?.numbers?.get(entry.id); return n ? `c${n}` : entry.id; };
+// The person's question about an open card (pa.py card_ask_notice gives the same string): never an answer.
+export const cardAskNotice = (name, words) => `card ${name}: the person asks a question about it (not an answer), in their own words: "${words}"`;
 
 // Worker places (places.js, t-083 J2): the Project Agent's waiting.json (pa-places is its only writer) and the person's
 // start-order.json (this panel is its only writer, writeStartOrder). One keyed, capped read each; a give-up returns

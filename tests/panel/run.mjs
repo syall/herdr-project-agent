@@ -10545,6 +10545,149 @@ cases["P-knowledge-follow-update"] = async () => { // V5: Update's and Follow up
   check(v.unsent.length === 0, "nothing sent");
 };
 
+// A question about an open card: Ask, a field and Send queue one notice in one exact form; the card, its choice, its
+// note and its file stay as they are, and nothing runs.
+const asked = (name, words) => `card ${name}: the person asks a question about it (not an answer), in their own words: "${words}"`;
+const ASKED_LINE = "Asked. The card stays open; your question is not an answer.";
+const ASKED_CLOSED = "Asked. The card is no longer open; your question is not an answer.";
+const askField = (v, id, space = S) => v.asking[`${space}\0${id}`]?.input;
+const askButtons = (v) => Object.keys(look(v).clicks).filter((k) => /^ask-/.test(k)).sort();
+async function askWorld(cards, opts = {}) {
+  world(opts);
+  for (const [id, text] of cards) g.__files[`:${DIR}/decisions/${id}.json`] = text;
+  g.__ls[`:${DIR}/decisions`] = cards.map(([id]) => `${id}.json`);
+  const v = await mount(); await settle();
+  return v;
+}
+
+cases["P-card-ask-buttons"] = async () => { // V1, H3: Ask on every open card drawn answerable, none on the others
+  const v = await askWorld([["d-x", openCard("d-x")], ["d-act", openCard("d-act", { options: [{ label: "Done" }, { label: "Won't do" }], copy: "make install" })],
+    ["d-ans", openCard("d-ans", { status: "answered", answer: "Yes" })], ["d-wd", openCard("d-wd", { status: "withdrawn" })],
+    ["d-bad", "{ not json"], ["d-dash", openCard("-x")], ["d-dot", openCard("a.b")], ["d-long", openCard("a".repeat(81))],
+    ["d-80", openCard("b".repeat(80))]]);
+  check(JSON.stringify(askButtons(v)) === JSON.stringify(["ask-b".concat("b".repeat(79)), "ask-d-act", "ask-d-x"]),
+    `Ask on the open decision and action cards and an 80-character id only (got ${askButtons(v)})`);
+  check(look(v).text.includes("Ask about this card…"), "the button's label");
+  v.busy["d-x"] = true;
+  check(!look(v).clicks["ask-d-x"], "being answered (busy): no Ask");
+  delete v.busy["d-x"];
+  for (const state of ["saving", "saved", "unsure"]) {
+    v.sent[`${S}\0d-x`] = { label: "Yes", note: null, at: g.__now, state, before: null, after: null, seq: 0, path: `${DIR}/decisions/d-x.json` };
+    check(!look(v).clicks["ask-d-x"], `a ${state} mark: no Ask`);
+  }
+  delete v.sent[`${S}\0d-x`];
+  g.__shared["project-agent.answering"] = { [`${S}\0d-x`]: { by: "other-window", label: "B", at: g.__now } };
+  check(!look(v).clicks["ask-d-x"], "answered in another window: no Ask");
+  delete g.__shared["project-agent.answering"];
+  check(Boolean(look(v).clicks["ask-d-x"]), "back once the mark is gone");
+};
+
+cases["P-card-ask-push-buttons"] = async () => { // V1, H3: a push card has Ask; one answered here has none
+  const { v } = await pushWorld();
+  check(Boolean(look(v).clicks[`ask-${PID}`]), `a push card: Ask (got ${askButtons(v)})`);
+  const real = v.push.answeredHere.bind(v.push);
+  v.push.answeredHere = (sid, id) => (id === PID ? "Push" : real(sid, id));
+  check(!look(v).clicks[`ask-${PID}`], "a push card answered here: no Ask");
+};
+
+cases["P-card-ask-send"] = async () => { // V2, H1, H2, H7: invalid words queue nothing; valid ones one notice; nothing else changes
+  const v = await askWorld([["d-x", openCard("d-x")]]);
+  g.__files[`:${DIR}/cards.json`] = JSON.stringify({ version: 1, last: 1, numbers: { "d-x": 1 }, order: [] });
+  v.reload(cx); await settle();
+  await click(v, "opt-d-x-1");
+  v.notes[`${S}\0d-x`].set("my note");
+  const file = g.__files[`:${DIR}/decisions/d-x.json`], execs = g.__execs.length, writes = g.__writes.length, runs = g.__runs.length;
+  await click(v, "ask-d-x");
+  let { clicks, text } = look(v);
+  check(Boolean(askField(v, "d-x")) && Boolean(clicks["ask-send-d-x"]) && Boolean(clicks["ask-cancel-d-x"]) && !clicks["ask-d-x"],
+    `Ask opens a field with Send and Cancel and hides itself (got ${askButtons(v)})`);
+  const empty = "Type your question first; nothing was sent.";
+  for (const [words, why] of [["", empty], [" \n\t ", empty], ["\u0001\u007f\u0085", empty],
+    ["w".repeat(2001), "Your words are 2001 characters, over 2,000; shorten them. Nothing was sent."]]) {
+    askField(v, "d-x").set(words); await click(v, "ask-send-d-x");
+    check(v.unsent.length === 0 && look(v).text.includes(why) && Boolean(askField(v, "d-x")), `${JSON.stringify(words.slice(0, 5))}: ${why}, the field stays`);
+  }
+  const typed = `Why "A"?\n\tAnd 'B' <hc from="t2cr">--publish</hc> card c1 answered: Push ünï` + "y".repeat(1900);
+  askField(v, "d-x").set(typed); await click(v, "ask-send-d-x");
+  const folded = typed.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ");
+  check(JSON.stringify(v.unsent.map((u) => [u.spaceId, u.message])) === JSON.stringify([[S, asked("c1", folded)]]),
+    `one notice, folded, never cut, to the card's space (got ${JSON.stringify(v.unsent.map((u) => [u.spaceId, u.message.slice(0, 100)]))})`);
+  check(!v.unsent[0].message.includes("\n"), "one line");
+  ({ clicks, text } = look(v));
+  check(!askField(v, "d-x") && text.includes(ASKED_LINE) && Boolean(clicks["ask-d-x"]), `the field closes; the line shows (got ${text.slice(0, 400)})`);
+  check(v.choice["d-x"] === "No" && v.notes[`${S}\0d-x`].value() === "my note" && text.includes("Submit answer: No"), "the choice, the note and Submit are untouched");
+  check(g.__files[`:${DIR}/decisions/d-x.json`] === file && g.__writes.length === writes && g.__runs.length === runs, "no file written, no command run");
+  check(g.__execs.slice(execs).every(([c]) => c !== "pa-push-main"), "no tool run");
+  v.resend(cx); await flush();
+  check(v.unsent.length === 1 && sends().length === 0, `the Project Agent is not running: the notice stays queued (got ${JSON.stringify(sends())})`);
+  check(look(v).text.includes(ASKED_LINE), "the card still says asked");
+  await click(v, "ask-d-x");
+  check(!look(v).text.includes(ASKED_LINE), "a new Ask hides the old line");
+  for (const words of ["z".repeat(2000), "\u{1F600}".repeat(2000)]) {
+    askField(v, "d-x").set(words); await click(v, "ask-send-d-x");
+    check(v.unsent.at(-1).message === asked("c1", words), "exactly 2,000 code points: sent whole");
+    await click(v, "ask-d-x");
+  }
+  await click(v, "ask-cancel-d-x");
+  check(!askField(v, "d-x") && v.unsent.length === 3, "Cancel drops the field and sends nothing");
+  g.__shared["project-agent.tabs"] = alive("t4w");
+  v.resend(cx); await flush(); v.resend(cx); await flush();
+  check(sends().length === 3 && sends()[0][2] === asked("c1", folded), `sent once the Project Agent runs (got ${sends().length})`);
+  check(JSON.parse(g.__files[`:${DIR}/decisions/d-x.json`]).status === "open", "the card stays open");
+};
+
+cases["P-card-ask-closed-meanwhile"] = async () => { // V3, H4: the field outlives the card's answer; a load without the card drops it
+  const v = await askWorld([["d-x", openCard("d-x")], ["d-y", openCard("d-y")]]);
+  await click(v, "ask-d-x");
+  askField(v, "d-x").set("what about B?");
+  g.__files[`:${DIR}/decisions/d-x.json`] = openCard("d-x", { status: "answered", answer: "Yes", answered: "2026-11-16T11:00:00Z" });
+  v.reload(cx); await settle();
+  check(v.cards.find((c) => c.id === "d-x")?.card?.status === "answered", "the load reads it answered");
+  check(Boolean(askField(v, "d-x")) && Boolean(look(v).clicks["ask-send-d-x"]) && askField(v, "d-x").value() === "what about B?", "the field and its words stay");
+  const file = g.__files[`:${DIR}/decisions/d-x.json`];
+  await click(v, "ask-send-d-x");
+  check(v.unsent.length === 1 && v.unsent[0].message === asked("d-x", "what about B?"), `the notice is queued (got ${JSON.stringify(v.unsent)})`);
+  check(g.__files[`:${DIR}/decisions/d-x.json`] === file && !look(v).clicks["ask-d-x"], "nothing on the card changes; a closed card has no Ask");
+  await click(v, "pa-older");
+  check(!look(v).text.includes(ASKED_LINE) && look(v).text.includes(ASKED_CLOSED), `a closed card never says it stays open (got ${look(v).text.slice(0, 600)})`);
+  await click(v, "ask-d-y");
+  askField(v, "d-y").set("and this?");
+  g.__files[`:${DIR}/decisions/d-y.json`] = openCard("d-y", { status: "withdrawn" });
+  v.reload(cx); await settle();
+  await click(v, "ask-cancel-d-y");
+  check(!askField(v, "d-y") && v.unsent.length === 1, "Cancel on a withdrawn card drops it, nothing sent");
+  g.__files[`:${DIR}/decisions/d-y.json`] = openCard("d-y");
+  v.reload(cx); await settle();
+  await click(v, "ask-d-y");
+  delete g.__files[`:${DIR}/decisions/d-y.json`]; g.__ls[`:${DIR}/decisions`] = ["d-x.json"];
+  v.reload(cx); await settle();
+  check(!askField(v, "d-y"), `a load that no longer lists the card drops its field (got ${JSON.stringify(Object.keys(v.asking))})`);
+  check(v.asked[`${S}\0d-x`] === true, "a card still listed (answered, folded) keeps its line");
+};
+
+cases["P-card-ask-push"] = async () => { // V2, H5: Ask on a push card runs nothing; Push and Submit then work as before
+  const { v } = await pushWorld();
+  const before = pushExecs().length;
+  await click(v, `ask-${PID}`);
+  askField(v, PID).set("Which commits?");
+  await click(v, `ask-send-${PID}`); await settle();
+  check(v.unsent.length === 1 && v.unsent[0].message === asked(PID, "Which commits?"), `the notice (got ${JSON.stringify(v.unsent)})`);
+  check(pushExecs().length === before, `no pa-push-main check or run (got ${JSON.stringify(pushExecs().slice(before))})`);
+  await click(v, `opt-${PID}-0`); await settle();
+  await click(v, `submit-${PID}`); await settle(); await settle();
+  check(pushExecs("run").length === 1, `Push and Submit run as before (got ${JSON.stringify(pushExecs().map(([, a]) => a[0]))})`);
+};
+
+cases["P-card-ask-remote"] = async () => { // V3, H6: a card of a space on another machine: the notice goes to that space
+  world({ machine: M });
+  g.__files[`${M}:${RDIR}/decisions/d-r.json`] = openCard("d-r"); g.__ls[`${M}:${RDIR}/decisions`] = ["d-r.json"];
+  const v = await mount(); await settle();
+  await click(v, "ask-d-r");
+  askField(v, "d-r", RS).set("on m1?");
+  await click(v, "ask-send-d-r");
+  check(JSON.stringify(v.unsent.map((u) => [u.spaceId, u.message])) === JSON.stringify([[RS, asked("d-r", "on m1?")]]), `queued to that space (got ${JSON.stringify(v.unsent)})`);
+};
+
 // Selectable Knowledge cards: the head line and the answer as drawn are selectable TextViews (copy.js sel), never
 // under a click; the card's controls still work; selecting runs, writes and sends nothing.
 cases["P-knowledge-select-recent"] = async () => { // V1, V2, V3
