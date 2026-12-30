@@ -443,10 +443,11 @@ Run commands directly or from an array; never from a string variable (zsh does n
 - If the ledger has no `workerPolicy`, and again when its leftovers card is answered, run `pa-worker close
   --leftovers` and do what it prints.
 - Worktrees outlive their workers. Each pass, run `pa-worktree check --open-cards`; it puts each recorded
-  worktree whose job is over on a Delete/Keep card for the person. Read `reference/worktrees.md` before you
-  act on a worktree card or its answer. If the person says to keep a worktree whatever happens, set `"keep":
-  true` on its entry, or `"keepWorktree": true` on the task for all of them. Never remove a worktree or
-  delete a branch any other way; the tool refuses without the card, except on the person's standing
+  worktree whose job is over on a Delete/Keep card for the person. The tool gives facts only: read
+  `reference/worktrees.md` before you act on a worktree card or its answer, and recommend on each card it opened
+  or lists as waiting in the same pass (Your recommendation). If the person says to keep a worktree whatever
+  happens, set `"keep": true` on its entry, or `"keepWorktree": true` on the task for all of them. Never remove a
+  worktree or delete a branch any other way; the tool refuses without the card, except on the person's standing
   permission (below). A worktree whose name starts with no task id is the person's: never touched. A done or
   parked task's kept job scratch and package-less holders go on the same Delete/Keep card; only the person's
   answer deletes them. Tell the person a `disk` warning line from `pa-worktree check` or `pa-doctor` in one line.

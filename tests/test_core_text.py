@@ -194,7 +194,8 @@ class Orchestrator(unittest.TestCase):
             "the job they gave or the guessed one, and nothing else; the ones they leave are not listed again. A "
             "worktree whose name starts with no task id is the person's: it is only counted, never on a card, never "
             "touched.", workers)
-        self.assertTrue(workers.rstrip().endswith("never on a card, never touched."), "the unrecorded paragraph ends it")
+        self.assertTrue(workers.split("## Your recommendation")[0].rstrip().endswith("never on a card, never touched."),
+                        "the unrecorded paragraph ends the cards' part, before Your recommendation")
         self.assertIn("A worktree whose name starts with no task id is the person's: never touched.", flat(self.raw))
 
     def test_r5_first_pass_leftovers(self):  # AC5.4, as changed by the person on card d-031; the answer steps are the tool's
@@ -1220,8 +1221,9 @@ T046_T6_LEFTOVERS = "a note or an Other answer closes nothing and withdraws it: 
 LEFTOVERS_NEXT = "Answered Close all listed: run pa-worker close --card {}"
 WORKTREES_BULLET = (
     "- Worktrees outlive their workers. Each pass, run `pa-worktree check --open-cards`; it puts each recorded worktree "
-    "whose job is over on a Delete/Keep card for the person. Read `reference/worktrees.md` before you act on a worktree "
-    "card or its answer. If the person says to keep a worktree whatever happens, set `\"keep\": true` on its entry, or "
+    "whose job is over on a Delete/Keep card for the person. The tool gives facts only: read `reference/worktrees.md` "
+    "before you act on a worktree card or its answer, and recommend on each card it opened or lists as waiting in the "
+    "same pass (Your recommendation). If the person says to keep a worktree whatever happens, set `\"keep\": true` on its entry, or "
     "`\"keepWorktree\": true` on the task for all of them. Never remove a worktree or delete a branch any other way; the "
     "tool refuses without the card, except on the person's standing permission (below). A worktree whose name starts "
     "with no task id is the person's: never touched. A done or parked task's kept job scratch and package-less holders "

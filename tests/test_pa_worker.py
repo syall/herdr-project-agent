@@ -1636,7 +1636,9 @@ class Describe(Base):
         self.assertFalse(card["changes"]["truncated"])
         self.assertEqual(card["question"], 'Delete the finished worktree of t-003 "Title of t-003"?')
         lines = card["context"].split("\n")
-        self.assertEqual(lines[:5], ["Recommended: Keep. Deleting would lose 1 uncommitted or untracked file (README).",
+        self.assertEqual(lines[:2], [pa.PENDING, ""])
+        lines = lines[2:]
+        self.assertEqual(lines[:5], ["Deleting would lose 1 uncommitted or untracked file (README).",
                                      't-003 "Title of t-003" is done.', "",
                                      "- Folder: {}".format(os.path.realpath(self.wt)), "- Branch t-003-x: 3 commits, 1 of 3 merged into main, 2 pushed"])
         self.assertEqual(lines[5], "  - {} c3 trims a".format(c3))
@@ -1652,7 +1654,7 @@ class Describe(Base):
         # review round 1, I1: what pa-worktree remove compares later
         self.assertEqual(snap["heads"], {os.path.realpath(self.wt): sh(self.wt, "git", "rev-parse", "HEAD")})
         self.assertEqual(snap["uncommittedFiles"], {os.path.realpath(self.wt): ["README"]})
-        self.assertEqual(card["recommendation"], "Keep")
+        self.assertEqual((card["recommendation"], "Keep" in [o["label"] for o in card["options"]]), (None, True))
         md = self.md()
         for text in ("c1 adds a", "c2 adds b", "c3 trims a", "a.txt", "README", "t-003-x"):
             self.assertIn(text, md)
@@ -1674,7 +1676,7 @@ class Describe(Base):
         self.assertEqual([(c["sha"], c["merged"]) for c in repo["commits"]], [(c2, False), (c1, True)])
         card = load(self.path("d-wt-t-003"))
         self.assertNotIn("squash", card["options"][0]["detail"])
-        self.assertEqual(card["context"].split("\n")[0], "Recommended: Delete. Nothing would be lost: nothing is uncommitted "
+        self.assertEqual(card["context"].split("\n")[2], "Nothing would be lost: nothing is uncommitted "
                                                          "and the branch t-003-x stays with its commits.")
 
     def test_d4_limits(self):
@@ -1862,7 +1864,7 @@ class Describe(Base):
         self.profile_kind(repos=[a])
         card = self.open_card(worktree=kind)
         self.assertNotIn("squash", card["options"][0]["detail"])
-        self.assertEqual(card["context"].split("\n")[0], "Recommended: Keep. Deleting would lose 2 uncommitted or untracked "
+        self.assertEqual(card["context"].split("\n")[2], "Deleting would lose 2 uncommitted or untracked "
                                                          "files; 1 commit on branch feat in A whose changes are not on main.")
 
     def test_d15_a_total_time_bound(self):  # M6
@@ -2481,7 +2483,7 @@ class JobCards(Base):
         self.assertIsNone(self.card())
         code, out, err = self.check("--open-cards")
         self.assertEqual(code, 0, err)
-        self.assertIn("t-003: opened card d-wt-t-003-billing (recommends Delete)", out)
+        self.assertIn("t-003: opened card d-wt-t-003-billing (no recommendation yet: pa-decide d-wt-t-003-billing --recommend <option> --because-file -)", out)
         self.assertIn("t-003: tasks still t-003 in-progress; asked once every task using it is done or parked; job main not over yet "
                       "(no commits since its fork)", out)
         card = self.card()
@@ -2489,13 +2491,15 @@ class JobCards(Base):
                          (self.cid("d-wt-t-003-billing"), "t-003", "billing", False, "b", os.path.realpath(self.bill)))
         self.assertEqual(card["question"], 'Delete the finished worktree of t-003 "Title of t-003", job billing?')
         lines = card["context"].split("\n")
-        self.assertEqual(lines[:2], ["Recommended: Delete. Nothing would be lost: nothing is uncommitted and the branch "
+        self.assertEqual(lines[:2], [pa.PENDING, ""])
+        lines = lines[2:]
+        self.assertEqual(lines[:2], ["Nothing would be lost: nothing is uncommitted and the branch "
                                      "t-003-billing stays with its commits.", 't-003 "Title of t-003" is in-progress.'])
         self.assertEqual(lines[4], "- Job: billing")
         self.assertEqual(lines[5], "- Task still in-progress; this job's commits are all merged")
         md = self.md_file("d-wt-t-003-billing")
         self.assertEqual(lines[-1], "Details: " + md)
-        self.assertEqual((card["recommendation"], card["status"], card["evidence"]), ("Delete", "open", [md]))
+        self.assertEqual((card["recommendation"], card["status"], card["evidence"]), (None, "open", [md]))
         self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", "t-003", md)))
         self.assertEqual(os.listdir(os.path.join(self.dir, "evidence", "t-003")), [md])
         self.assertIsNone(self.card("d-wt-t-003"), "the main worktree has no commits: not offered")
@@ -2626,7 +2630,7 @@ class JobCards(Base):
         self.merged_commit(self.wt)
         code, out, err = self.check("--open-cards")
         self.assertEqual(code, 0, err)
-        self.assertIn("t-003: opened card d-wt-t-003 (recommends Delete)", out)
+        self.assertIn("t-003: opened card d-wt-t-003 (no recommendation yet: pa-decide d-wt-t-003 --recommend <option> --because-file -)", out)
         card = self.card("d-wt-t-003")
         self.assertEqual((card["job"], card["main"], card["rule"]), ("main", True, "b"))
         self.assertEqual(card["question"], 'Delete the finished worktree of t-003 "Title of t-003", job main?')
@@ -3086,7 +3090,7 @@ class JobCards(Base):
         self.assertLess(lines.index("  - kept if deleted: all 1 commits merged or pushed"), lines.index("  - LOST if deleted: 2 of 2 commits neither merged nor on a remote"))
         self.assertIn("Deleting removes the folder. Its branches (A:feat, B:feat) are deleted too; 2 commits (B) are neither merged nor on a "
                       "remote and would be LOST; the 2 uncommitted files are DISCARDED.", lines)
-        self.assertEqual(card["recommendation"], "Keep")
+        self.assertEqual((card["recommendation"], "Keep" in [o["label"] for o in card["options"]]), (None, True))
         self.assertIn("would be LOST", self.md_text("t-003", self.md_file("d-wt-t-003")))
         # every commit merged (locally): kept, Delete recommended although the script counts 1 commit on no remote
         kind = self.kind_profile(["A"])
@@ -3094,21 +3098,22 @@ class JobCards(Base):
         self.assertIn("  - kept if deleted: all 1 commits merged or pushed", card["context"].split("\n"))
         self.assertIn("Deleting removes the folder. Its branches (A:feat, B:feat) are deleted too; none of their commits would be lost.",
                       card["context"].split("\n"))
-        self.assertEqual(card["recommendation"], "Delete")
+        self.assertEqual((card["recommendation"], "Delete" in [o["label"] for o in card["options"]]), (None, True))
         # a package that cannot be read: unknown, Keep
         os.makedirs(os.path.join(kind, "src", "Broken"))
         kind = self.kind_profile(["A", "Broken"])
         card, _ = self.kind_card(kind)
         lines = card["context"].split("\n")
-        self.assertTrue(any(l.startswith("  - unknown if deleted: ") and l.endswith("; Keep is recommended") for l in lines), lines)
+        self.assertTrue(any(l.startswith("  - unknown if deleted: ") for l in lines), lines)
+        self.assertNotIn("recommended", card["context"])
         self.assertIn("Deleting removes the folder. Its branches (A:feat, B:feat) are deleted too; whether every commit is merged or pushed "
                       "is unknown.", lines)
-        self.assertEqual(card["recommendation"], "Keep")
+        self.assertEqual((card["recommendation"], "Keep" in [o["label"] for o in card["options"]]), (None, True))
         # rule (b) on a worktree whose delete takes its branches: offered only with every package's commits merged
         shutil.rmtree(os.path.join(kind, "src", "Broken"))
         kind = self.kind_profile(["A"])
         card, out = self.kind_card(kind, state="in-progress")
-        self.assertEqual((card["rule"], card["recommendation"]), ("b", "Delete"))
+        self.assertEqual((card["rule"], card["recommendation"]), ("b", None))
         kind = self.kind_profile(["A", "B"])
         card, out = self.kind_card(kind, state="in-progress")
         self.assertIsNone(card)
@@ -3227,7 +3232,7 @@ class CardPerWorktree(Base):
         code, out, err = self.check("--open-cards")
         self.assertEqual(code, 0, err)
         self.assertNotIn("t-046: card d-wt-t-046 answered", out)
-        self.assertIn("t-046: opened card d-wt-t-046-j2 (recommends Delete)", out)
+        self.assertIn("t-046: opened card d-wt-t-046-j2 (no recommendation yet: pa-decide d-wt-t-046-j2 --recommend <option> --because-file -)", out)
         self.assertIn("t-046: tasks still t-046 in-progress; asked once every task using it is done or parked; job main not over yet "
                       "(no commits since its fork)", out)
         self.assertEqual(self.card("d-wt-t-046-j2")["worktree"], os.path.realpath(core))
@@ -3265,7 +3270,7 @@ class CardPerWorktree(Base):
         code, _, err = self.remove("t-003")
         self.assertEqual(code, 2, err)
         self.assertTrue(os.path.isdir(path), "an answer given before the folder was made again never removes it")
-        self.assertIn("t-003: opened card d-wt-t-003-j1 (recommends Delete)", self.check("--open-cards")[1])
+        self.assertIn("t-003: opened card d-wt-t-003-j1 (no recommendation yet: pa-decide d-wt-t-003-j1 --recommend <option> --because-file -)", self.check("--open-cards")[1])
         self.assertEqual(self.card("d-wt-t-003-j1")["worktree"], os.path.realpath(path))
         self.assertEqual(raw(self.dec("d-wt-t-003")), before)
 
@@ -3318,7 +3323,7 @@ class CardPerWorktree(Base):
         md1 = self.evidence("t-003", "WORKTREE.md", "old one\n")
         md2 = self.evidence("t-003", "WORKTREE-main.md", "old two\n")
         out = self.check("--open-cards")[1]
-        self.assertIn("t-003: opened card d-wt-t-003-main-2 (recommends Delete)", out)
+        self.assertIn("t-003: opened card d-wt-t-003-main-2 (no recommendation yet: pa-decide d-wt-t-003-main-2 --recommend <option> --because-file -)", out)
         card = self.card("d-wt-t-003-main-2")
         self.assertEqual((card["worktree"], card["evidence"]), (os.path.realpath(path), [self.md_file("d-wt-t-003-main-2")]))
         self.assertTrue(os.path.isfile(os.path.join(self.dir, "evidence", "t-003", self.md_file("d-wt-t-003-main-2"))))
@@ -3339,7 +3344,7 @@ class CardPerWorktree(Base):
         self.add_task("t-003", "done", path, [])
         self.old_card("d-wt-t-003", "t-003", os.path.realpath(path), rule="a", status="withdrawn", answer=None,
                       previousAnswer="Delete", previousAnswered=self.ANSWERED)
-        self.assertIn("t-003: opened card d-wt-t-003 (recommends Delete)", self.check("--open-cards")[1])
+        self.assertIn("t-003: opened card d-wt-t-003 (no recommendation yet: pa-decide d-wt-t-003 --recommend <option> --because-file -)", self.check("--open-cards")[1])
         card = self.card("d-wt-t-003")
         self.assertEqual((card["status"], card["worktree"], card["previousAnswer"]), ("open", os.path.realpath(path), "Delete"))
 
@@ -3357,7 +3362,7 @@ class CardPerWorktree(Base):
         self.assertEqual(raw(self.dec("d-wt-t-004-x")), before, "without --open-cards nothing is written")
         code, out, err = self.check("--open-cards")
         self.assertEqual(code, 0, err)
-        self.assertIn("t-003: opened card d-wt-t-003 (recommends Delete)", out)
+        self.assertIn("t-003: opened card d-wt-t-003 (no recommendation yet: pa-decide d-wt-t-003 --recommend <option> --because-file -)", out)
         self.assertIn("t-004: withdrew card d-wt-t-004-x: its worktree's card is now t-003's", out)
         self.assertEqual(self.card("d-wt-t-004-x")["status"], "withdrawn")
         self.assertEqual(self.card("d-wt-t-003")["status"], "open", "the owner's own card stays")

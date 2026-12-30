@@ -24,7 +24,11 @@ EXPENDABLE = "job scratch of a finished task, with no git repository in it"
 
 
 def first(card):
-    return card["context"].split("\n")[0]
+    """The facts line: the line after the waiting line (pa.PENDING) and its blank line."""
+    lines = card["context"].split("\n")
+    if lines[:2] != [pa.PENDING, ""]:
+        raise AssertionError("the card does not start with the waiting line: {!r}".format(card["context"][:200]))
+    return lines[2]
 
 
 class HolderShapes(dh.ShellBase):
@@ -69,8 +73,8 @@ class Holders(HolderShapes):
         h = self.shell("t-7-x")
         tip = self.squashed()
         card = self.card()
-        self.assertEqual(card["recommendation"], "Delete")
-        self.assertEqual(first(card), "Recommended: Delete. Nothing would be lost: the branch t-7-x stays in Pkg with its "
+        self.assertEqual((card["recommendation"], "Delete" in [o["label"] for o in card["options"]]), (None, True))
+        self.assertEqual(first(card), "Nothing would be lost: the branch t-7-x stays in Pkg with its "
                                       "3 commits.")
         self.assertIn("branch t-7-x: stays with its 3 commits (Pkg)", card["context"])
         self.assertTrue(card["item"]["lossless"])
@@ -89,7 +93,7 @@ class Holders(HolderShapes):
         self.on_branch("t-7-x", [("a.txt", "a\n"), ("b.txt", "b\n")])
         self.on_main([("a.txt", "a\n"), ("b.txt", "b\n"), ("a.txt", "A\n")])
         card = self.card()
-        self.assertEqual(card["recommendation"], "Delete")
+        self.assertEqual((card["recommendation"], "Delete" in [o["label"] for o in card["options"]]), (None, True))
         self.assertIn("branch t-7-x: stays with its 2 commits (Pkg)", card["context"])
 
     def test_t3_superseded_draft_names_its_8_commits_and_never_on_main(self):
@@ -97,14 +101,14 @@ class Holders(HolderShapes):
         self.on_branch("t-7-x", [("f.txt", "".join("{}\n".format(j) for j in range(i + 1))) for i in range(8)])
         self.on_main([("f.txt", "".join("line {}\n".format(j) for j in range(40)))])
         card = self.card()
-        self.assertEqual(card["recommendation"], "Delete")
+        self.assertEqual((card["recommendation"], "Delete" in [o["label"] for o in card["options"]]), (None, True))
         self.assertIn("stays with its 8 commits", card["context"])
         self.assertNotIn("its changes are on", card["context"])
 
     def test_r1_one_commit_reads_singular(self):
         self.shell("t-7-x", branch="unmerged")
         card = self.card()
-        self.assertEqual(first(card), "Recommended: Delete. Nothing would be lost: the branch t-7-x stays in Pkg with its "
+        self.assertEqual(first(card), "Nothing would be lost: the branch t-7-x stays in Pkg with its "
                                       "1 commit.")
 
     def test_r1_count_unread_still_stays(self):
@@ -117,14 +121,14 @@ class Holders(HolderShapes):
             return real(path, *args, **kw)
         with mock.patch.object(pa_hooks, "git", fake):
             card = self.card()
-        self.assertEqual(card["recommendation"], "Delete")
+        self.assertEqual((card["recommendation"], "Delete" in [o["label"] for o in card["options"]]), (None, True))
         self.assertIn("branch t-7-x: stays with its commits (Pkg)", card["context"])
         self.assertIn("the branch t-7-x stays in Pkg with its commits.", first(card))
 
     def test_r5_every_branch_absent_keeps_todays_text(self):
         self.shell("t-7-x")
         card = self.card()
-        self.assertEqual(first(card), "Recommended: Delete. Nothing would be lost: nothing is in it but the tool's own "
+        self.assertEqual(first(card), "Nothing would be lost: nothing is in it but the tool's own "
                                       "files, and no branch t-7-x.")
 
     def test_r2_t5_rev_parse_fails_on_the_card_is_unknown(self):
@@ -139,15 +143,15 @@ class Holders(HolderShapes):
             return real(path, *args, **kw)
         with mock.patch.object(pa_hooks, "git", fake):
             card = self.card()
-        self.assertEqual(card["recommendation"], "Keep")
-        self.assertTrue(first(card).startswith("Recommended: Keep. Cannot tell what would be lost"), first(card))
+        self.assertEqual((card["recommendation"], "Keep" in [o["label"] for o in card["options"]]), (None, True))
+        self.assertTrue(first(card).startswith("Cannot tell what would be lost"), first(card))
         self.assertFalse(card["item"]["lossless"])
 
     def test_r2_steering_file_is_unknown(self):
         self.shell("t-7-x", branch="unmerged")
         write(os.path.join(self.main, ".git", "info", "grafts"), "")
         card = self.card()
-        self.assertEqual(card["recommendation"], "Keep")
+        self.assertEqual((card["recommendation"], "Keep" in [o["label"] for o in card["options"]]), (None, True))
         self.assertIn("Cannot tell what would be lost", first(card))
 
     def test_t5_h1_hostile_holder_names_never_reach_git_as_a_revision(self):
@@ -164,7 +168,7 @@ class Holders(HolderShapes):
             code, out, err = self.check()
         self.assertEqual(code, 0, out + err)
         cards = [self.dec(c) for c in self.shell_cards() + self.single("d-wt-batch-")]
-        self.assertEqual([c["recommendation"] for c in cards if c["recommendation"] == "Delete"], [], out)
+        self.assertEqual([c["recommendation"] for c in cards], [None] * len(cards), out)
         for name in names:
             for args in seen:
                 hits = [w for w in args if isinstance(w, str) and name in w]
@@ -335,8 +339,8 @@ class Scratch(dh.Hygiene):
         self.add_task("t-5", "done", None, [])
         self.scratch("t-5-a", files=("a.txt", "b.txt"))
         card = self.card()
-        self.assertEqual(card["recommendation"], "Delete")
-        self.assertRegex(first(card), r"^Recommended: Delete\. Deleting would lose every file in it: 2 files, \d+\.\dG "
+        self.assertEqual((card["recommendation"], "Delete" in [o["label"] for o in card["options"]]), (None, True))
+        self.assertRegex(first(card), r"^Deleting would lose every file in it: 2 files, \d+\.\dG "
                                       r"\(a\.txt, b\.txt\), " + re.escape(EXPENDABLE) + r"\.$")
         self.assertFalse(card["item"]["lossless"])
         self.assertEqual(card["item"]["verdict"]["expendable"], EXPENDABLE)
@@ -385,22 +389,22 @@ class Scratch(dh.Hygiene):
                     make(where)
                     item = pa_hooks.scratch_item(path, tid, "done", time.monotonic() + 30)
                     self.assertIsNone(item["verdict"].get("expendable"), (label, depth))
-                    self.assertEqual(pa_hooks.recommended(item["verdict"]), "Keep")
+                    self.assertFalse(item["verdict"]["lossless"], (label, depth))
 
     def test_t7_h3_mirror_clone_at_the_root_is_not_expendable(self):
         self.add_task("t-5", "done", None, [])
         path = self.scratch("t-5-a", files=("HEAD", "config"))
         os.makedirs(os.path.join(path, "objects"))
         os.makedirs(os.path.join(path, "refs"))
-        self.assertEqual(self.card()["recommendation"], "Keep")
+        self.assertIsNone(self.card()["recommendation"])
 
     def test_t7_h3_a_real_clone_inside_is_keep(self):
         self.add_task("t-5", "done", None, [])
         path = self.scratch("t-5-a")
         sh(path, "git", "init", "-q", os.path.join(path, "sub", "deep", "clone"))
         card = self.card()
-        self.assertEqual(card["recommendation"], "Keep")
-        self.assertTrue(first(card).startswith("Recommended: Keep. Deleting would lose every file in it"), first(card))
+        self.assertEqual((card["recommendation"], "Keep" in [o["label"] for o in card["options"]]), (None, True))
+        self.assertTrue(first(card).startswith("Deleting would lose every file in it"), first(card))
 
     def test_t7_h3_link_to_an_outside_repo_stays_expendable_and_only_the_link_goes(self):
         outside = os.path.join(self.tmp, "outside")
@@ -411,7 +415,7 @@ class Scratch(dh.Hygiene):
         path = self.scratch("t-5-a")
         os.symlink(outside, os.path.join(path, "repo"))
         card = self.card()
-        self.assertEqual(card["recommendation"], "Delete")
+        self.assertEqual((card["recommendation"], "Delete" in [o["label"] for o in card["options"]]), (None, True))
         self.answer(card["id"], "Delete")
         code, out, err = self.run_cmd("pa-worktree", "remove", "--card", card["id"], "--space", dh.SPACE)
         self.assertEqual(code, 0, out + err)
@@ -448,7 +452,7 @@ class Scratch(dh.Hygiene):
         write(os.path.join(locked, "x.txt"), "x")
         os.chmod(locked, 0)
         self.addCleanup(os.chmod, locked, 0o755)
-        self.assertEqual(self.card()["recommendation"], "Keep")
+        self.assertIsNone(self.card()["recommendation"])
 
     def test_h6_only_an_empty_subfolder_or_only_a_link_is_expendable(self):
         self.add_task("t-5", "done", None, [])
@@ -511,9 +515,9 @@ class Batch(dh.ShellBase):
         self.scratch("t-5-a")
         code, out, err = self.check()
         card = self.dec("d-wt-batch-1")
-        self.assertEqual(card["recommendation"], "Delete all 3", card["context"])
+        self.assertEqual((card["recommendation"], "Delete all 3" in [o["label"] for o in card["options"]]), (None, True))
         lines = card["context"].split("\n")
-        self.assertEqual(lines[0], "Recommended: Delete all 3. Only job scratch of finished tasks would be lost.")
+        self.assertEqual(lines[:3], [pa.PENDING, "", "Only job scratch of finished tasks would be lost."])
         self.assertLess(lines.index("Nothing is lost if you delete these (2):"),
                         lines.index("Deleting these loses only job scratch of finished tasks (1):"))
         self.assertNotIn("Deleting these loses something", card["context"])
@@ -526,7 +530,7 @@ class Batch(dh.ShellBase):
         self.scratch("t-5-b")
         self.check()
         card = self.dec("d-wt-batch-1")
-        self.assertEqual(card["recommendation"], "Delete all 2")
+        self.assertEqual((card["recommendation"], "Delete all 2" in [o["label"] for o in card["options"]]), (None, True))
         self.assertEqual([o["label"] for o in card["options"]], ["Delete all 2", "Keep all 2"])
         self.assertNotIn("commits", card["options"][0]["detail"])
 
@@ -547,8 +551,8 @@ class Batch(dh.ShellBase):
         heads = ["Nothing is lost if you delete these (2):", "Deleting these loses only job scratch of finished tasks (1):",
                  "Deleting these loses something (1):"]
         self.assertEqual([lines.index(h) for h in heads], sorted(lines.index(h) for h in heads))
-        self.assertEqual(card["recommendation"], "Delete the 2 where nothing is lost")
-        self.assertEqual(lines[0], "Recommended: Delete the 2 where nothing is lost. The 2 others would lose what their lines "
+        self.assertEqual((card["recommendation"], "Delete the 2 where nothing is lost" in [o["label"] for o in card["options"]]), (None, True))
+        self.assertEqual(lines[2], "The 2 others would lose what their lines "
                                    "say.")
         self.assertEqual(card["options"][1]["detail"], "Every worktree listed is deleted, including the 2 that lose something: "
                                                        "what their lines say would be lost is gone.")
@@ -578,15 +582,12 @@ class Batch(dh.ShellBase):
 
 
 class Words(unittest.TestCase):
-    def test_r9_recommended(self):
+    def test_r9_verdict(self):
         v = pa_hooks.verdict
-        self.assertEqual(pa_hooks.recommended(v([], [], [])), "Delete")
-        self.assertEqual(pa_hooks.recommended(v(["x"], [], [])), "Keep")
-        self.assertEqual(pa_hooks.recommended(v(["x"], [], [], expendable="e")), "Delete")
-        self.assertEqual(pa_hooks.recommended(v(["x"], ["u"], [], expendable="e")), "Keep")
+        self.assertFalse(hasattr(pa_hooks, "recommended"))
         self.assertIsNone(v([], [], [])["expendable"])
         self.assertFalse(v(["x"], [], [], expendable="e")["lossless"])
-        self.assertEqual(pa_hooks.verdict_line(v(["x"], [], [], expendable="e")), "Recommended: Delete. Deleting would lose x, e.")
+        self.assertEqual(pa_hooks.verdict_line(v(["x"], [], [], expendable="e")), "Deleting would lose x, e.")
 
 
 class CoreText(unittest.TestCase):
@@ -601,9 +602,9 @@ class CoreText(unittest.TestCase):
         self.assertNotIn("and a package-less holder, also lose", t)
         self.assertIn("Deleting a package-less holder keeps the branches named after it", t)
         self.assertIn("reads each branch again and reports one the remove script deleted, with the command to restore it", t)
-        self.assertIn("A done or parked task's scratch with no git repository in it, whose walk finished, is recommended "
-                      "for Delete, while the card still lists its files as lost.", t)
-        self.assertIn("A batch card recommends Delete all when each item loses nothing or only such scratch.", t)
+        self.assertIn("A done or parked task's scratch with no git repository in it, whose walk finished, is grouped as "
+                      "losing only job scratch of a finished task, while the card still lists its files as lost.", t)
+        self.assertNotIn("A batch card recommends", t)
         self.assertIn("goes only while that branch is still at the commit the card shows", t)
         self.assertIn("so Delete the ones where nothing is lost takes it too", t)
         self.assertNotIn("takes it only when that branch loses nothing", t)

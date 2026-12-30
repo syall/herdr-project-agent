@@ -22,15 +22,22 @@ MERGED_AT = "2026-12-01T00:00:00Z"
 
 
 def first(card):
-    return card["context"].split("\n")[0]
+    """The facts line: the line after the waiting line (pa.PENDING) and its blank line."""
+    lines = card["context"].split("\n")
+    if lines[:2] != [pa.PENDING, ""]:
+        raise AssertionError("the card does not start with the waiting line: {!r}".format(card["context"][:200]))
+    return lines[2]
 
 
 class Cards:
     def assertRecommends(self, card, word):
-        """The card recommends `word`, one of its own options, and its first line starts with it."""
-        self.assertEqual(card["recommendation"], word, card["context"])
+        """`word` (what the tool recommended before the Project Agent did) is one of the card's options; the card has
+        no recommendation and starts with the waiting line."""
+        self.assertIsNone(card["recommendation"], card["context"])
+        self.assertNotIn("recommendedBy", card)
         self.assertIn(word, [o["label"] for o in card["options"]])
-        self.assertTrue(first(card).startswith("Recommended: {}.".format(word)), first(card))
+        self.assertNotIn("Recommended:", card["context"])
+        first(card)
         self.assertNotIn("Nothing is lost if you delete it", card["context"])
         self.assertNotIn("Deleting loses something: see below", card["context"])
 
@@ -69,7 +76,7 @@ class Plain(Cards, wb.Batch):
         self.commit(self.wt, "a.txt", "a\n", "work")
         card = self.card()
         self.assertRecommends(card, "Delete")
-        self.assertEqual(first(card), "Recommended: Delete. Nothing would be lost: nothing is uncommitted and the branch "
+        self.assertEqual(first(card), "Nothing would be lost: nothing is uncommitted and the branch "
                                       "t-003-x stays with its commits.")
 
     def test_d6_detached_head_with_a_commit_on_no_ref(self):
@@ -77,7 +84,7 @@ class Plain(Cards, wb.Batch):
         self.commit(self.wt, "a.txt", "a\n", "work on no branch")
         card = self.card()
         self.assertRecommends(card, "Keep")
-        self.assertEqual(first(card), "Recommended: Keep. Deleting would lose 1 commit on no branch (detached HEAD).")
+        self.assertEqual(first(card), "Deleting would lose 1 commit on no branch (detached HEAD).")
 
     def test_r2_2_detached_head_on_a_branch_commit_loses_nothing(self):
         sh(self.wt, "git", "checkout", "-q", "--detach")
@@ -87,18 +94,18 @@ class Plain(Cards, wb.Batch):
         write(os.path.join(self.wt, "README"), "edited\n")
         card = self.card()
         self.assertRecommends(card, "Keep")
-        self.assertEqual(first(card), "Recommended: Keep. Deleting would lose 1 uncommitted or untracked file (README).")
+        self.assertEqual(first(card), "Deleting would lose 1 uncommitted or untracked file (README).")
 
     def test_d8_untracked_file(self):
         write(os.path.join(self.wt, "new.txt"), "x\n")
         card = self.card()
         self.assertRecommends(card, "Keep")
-        self.assertEqual(first(card), "Recommended: Keep. Deleting would lose 1 uncommitted or untracked file (new.txt).")
+        self.assertEqual(first(card), "Deleting would lose 1 uncommitted or untracked file (new.txt).")
 
     def test_r9_more_than_three_files_are_counted(self):
         for n in "abcde":
             write(os.path.join(self.wt, n + ".txt"), "x\n")
-        self.assertEqual(first(self.card()), "Recommended: Keep. Deleting would lose 5 uncommitted or untracked files "
+        self.assertEqual(first(self.card()), "Deleting would lose 5 uncommitted or untracked files "
                                              "(a.txt, b.txt, c.txt, +2 more).")
 
     def test_h11_untracked_names_with_arrows_quotes_and_spaces(self):
@@ -113,14 +120,14 @@ class Plain(Cards, wb.Batch):
         line = first(card)
         self.assertIn("x\\ny\\x1b[31m|.txt", line)
         self.assertNotIn("\x1b", card["context"])
-        self.assertEqual(card["context"].split("\n")[1], 't-003 "Title of t-003" is done.')
+        self.assertEqual(card["context"].split("\n")[3], 't-003 "Title of t-003" is done.')
 
     def test_r9_line_is_cut_at_400_with_the_word_first(self):
         for c in "lmn":
             write(os.path.join(self.wt, c * 200 + ".txt"), "x\n")
         line = first(self.card())
         self.assertLessEqual(len(line), 400)
-        self.assertTrue(line.endswith("…") and line.startswith("Recommended: Keep."), line)
+        self.assertTrue(line.endswith("…") and line.startswith("Deleting would lose"), line)
 
     def test_d14_batch_mixed(self):
         c = self.commit(self.wt, "a.txt", "a\n", "work")
@@ -130,9 +137,9 @@ class Plain(Cards, wb.Batch):
         other = self.done("t-004")
         write(os.path.join(other, "README"), "edited\n")
         card = self.card("d-wt-batch-1")
-        self.assertEqual(card["recommendation"], "Delete the 1 where nothing is lost")
+        self.assertEqual((card["recommendation"], "Delete the 1 where nothing is lost" in [o["label"] for o in card["options"]]), (None, True))
         lines = card["context"].split("\n")
-        self.assertEqual(lines[0], "Recommended: Delete the 1 where nothing is lost. The other would lose what its line "
+        self.assertEqual(lines[2], "The other would lose what its line "
                                    "says.")
         t3 = next(l for l in lines if l.startswith("- t-003 "))
         t4 = next(l for l in lines if l.startswith("- t-004 "))
@@ -143,8 +150,8 @@ class Plain(Cards, wb.Batch):
     def test_r9_batch_all_lossless(self):
         self.done("t-004")
         card = self.card("d-wt-batch-1")
-        self.assertEqual(card["recommendation"], "Delete all 2")
-        self.assertEqual(first(card), "Recommended: Delete all 2. Nothing would be lost.")
+        self.assertEqual((card["recommendation"], "Delete all 2" in [o["label"] for o in card["options"]]), (None, True))
+        self.assertEqual(first(card), "Nothing would be lost.")
 
 
     def test_r2_plain_repo_error_on_a_detached_head(self):
@@ -156,7 +163,7 @@ class Plain(Cards, wb.Batch):
         facts = {"main": False, "branch": "HEAD", "uncommitted": 0, "unpushed": 2, "head": "a" * 40, "ref": None}
         v = pa_hooks.card_verdict(desc, facts)
         self.assertFalse(v["lossless"], v)
-        self.assertEqual(pa_hooks.verdict_line(v), "Recommended: Keep. Cannot tell what would be lost: x: git timed out.")
+        self.assertEqual(pa_hooks.verdict_line(v), "Cannot tell what would be lost: x: git timed out.")
 
     def test_r2_plain_detached_description_times_out(self):
         sh(self.wt, "git", "checkout", "-q", "--detach")
@@ -167,7 +174,7 @@ class Plain(Cards, wb.Batch):
             desc = pa_hooks.describe_safely(row, facts, None)
         v = pa_hooks.card_verdict(desc, facts)
         self.assertFalse(v["lossless"], v)
-        self.assertTrue(pa_hooks.verdict_line(v).startswith("Recommended: Keep. Cannot tell what would be lost"), v)
+        self.assertTrue(pa_hooks.verdict_line(v).startswith("Cannot tell what would be lost"), v)
 
     def test_r2_plain_status_fails(self):
         self.commit(self.wt, "a.txt", "a\n", "work")
@@ -251,7 +258,7 @@ class Profile(Cards, wb.Batch):
         self.package("A", "squash")
         card = self.card()
         self.assertRecommends(card, "Delete")
-        self.assertRegex(first(card), r"^Recommended: Delete\. Nothing would be lost: its changes are already on "
+        self.assertRegex(first(card), r"^Nothing would be lost: its changes are already on "
                                       r"(main|origin/main) \(a squash or rebase merge\)\.$")
         repo = card["changes"]["repos"][0]
         self.assertEqual([c["merged"] for c in repo["commits"]], [False, False, False])  # by ids it reads unmerged
@@ -260,7 +267,7 @@ class Profile(Cards, wb.Batch):
         self.package("A", "lost")
         card = self.card()
         self.assertRecommends(card, "Keep")
-        self.assertEqual(first(card), "Recommended: Keep. Deleting would lose 1 commit on branch feat in A whose changes "
+        self.assertEqual(first(card), "Deleting would lose 1 commit on branch feat in A whose changes "
                                       "are not on main.")
 
     def test_r3_two_repositories_one_squashed_one_lost(self):
@@ -275,7 +282,7 @@ class Profile(Cards, wb.Batch):
         self.package("A", "lost", main="dev")
         card = self.card()
         self.assertRecommends(card, "Keep")
-        self.assertTrue(first(card).startswith("Recommended: Keep. Cannot tell what would be lost: "), first(card))
+        self.assertTrue(first(card).startswith("Cannot tell what would be lost: "), first(card))
 
     def test_d11_h4_shallow_file(self):
         self.package("A", "squash")
@@ -297,7 +304,7 @@ class Profile(Cards, wb.Batch):
         tip = self.package("A", "tip")
         card = self.card(changeRequest={"id": "CR-1", "reviewedTip": tip, "merged": MERGED_AT})
         self.assertRecommends(card, "Delete")
-        self.assertEqual(first(card), "Recommended: Delete. Nothing would be lost: it is the last revision of a merged "
+        self.assertEqual(first(card), "Nothing would be lost: it is the last revision of a merged "
                                       "change request.")
 
     def test_h9_reviewed_tip_not_counted_unless_full_and_merged_at_a_utc_time(self):
@@ -334,7 +341,7 @@ class Profile(Cards, wb.Batch):
         code, out, err = self.check()
         self.assertEqual(code, 0, out + err)
         card = self.dec("d-wt-t-003")
-        self.assertTrue(card is None or card["recommendation"] == "Keep", card)
+        self.assertTrue(card is None or not first(card).startswith("Nothing would be lost"), card)
 
     def test_r2_profile_status_fails_on_a_squashed_repo(self):
         self.package("A", "squash")
@@ -558,7 +565,7 @@ class Holder(Cards, dh.ShellBase):
         self.shell("t-7-x", branch="squash")
         card = self.card()
         self.assertRecommends(card, "Delete")
-        self.assertRegex(first(card), r"^Recommended: Delete\. Nothing would be lost: its changes are already on "
+        self.assertRegex(first(card), r"^Nothing would be lost: its changes are already on "
                                       r"(origin/main|main) \(a squash or rebase merge\)\.$")
         self.assertTrue(card["item"]["lossless"])
         self.assertEqual(card["snapshot"]["branches"], {os.path.realpath(self.main): self.tip("t-7-x")})
@@ -586,7 +593,7 @@ class Holder(Cards, dh.ShellBase):
         sh(self.main, "git", "fetch", "-q", "origin")
         card = self.card()
         self.assertRecommends(card, "Delete")
-        self.assertEqual(first(card), "Recommended: Delete. Nothing would be lost: its branch t-7-x is on a remote.")
+        self.assertEqual(first(card), "Nothing would be lost: its branch t-7-x is on a remote.")
 
     def test_d11_shallow_main_checkout(self):
         self.shell("t-7-x", branch="squash")
@@ -624,7 +631,7 @@ class Holder(Cards, dh.ShellBase):
         scratch = self.scratch("t-8-build")
         self.check()
         card = self.dec("d-wt-batch-1")
-        self.assertEqual(card["recommendation"], "Delete all 2")
+        self.assertEqual((card["recommendation"], "Delete all 2" in [o["label"] for o in card["options"]]), (None, True))
         item = next(i for i in card["items"] if i["kind"] == "holder")
         self.assertTrue(item["lossless"])
         self.assertTrue(pa_hooks.worktree_line(item).endswith("; nothing lost"), item)
@@ -668,7 +675,7 @@ class Scratch(Cards, dh.Hygiene):
         self.scratch("t-5-a", files=("a.txt", "b.txt"))
         card = self.card()
         self.assertRecommends(card, "Delete")
-        self.assertRegex(first(card), r"^Recommended: Delete\. Deleting would lose every file in it: 2 files, \d+\.\dG "
+        self.assertRegex(first(card), r"^Deleting would lose every file in it: 2 files, \d+\.\dG "
                                       r"\(a\.txt, b\.txt\), job scratch of a finished task, with no git repository in it\.$")
 
     def test_h10_only_a_link_or_only_an_empty_folder(self):
@@ -700,8 +707,8 @@ class Scratch(Cards, dh.Hygiene):
         self.scratch("t-5-a", files=("a.txt", "b.txt"))
         code, out, err = self.check()
         card = self.dec("d-wt-batch-1")
-        self.assertEqual(card["recommendation"], "Keep all 2")
-        self.assertEqual(first(card), "Recommended: Keep all 2. Each would lose what its line says.")
+        self.assertEqual((card["recommendation"], "Keep all 2" in [o["label"] for o in card["options"]]), (None, True))
+        self.assertEqual(first(card), "Each would lose what its line says.")
         line = next(l for l in card["context"].split("\n") if l.startswith("- t-5 "))
         self.assertRegex(line, r"; would lose every file in it: 2 files, \d+\.\dG \(a\.txt, b\.txt\)$")
 
@@ -710,10 +717,10 @@ class Verdict(unittest.TestCase):
     """verdict_line and verdict_tail on their own (R9, R10)."""
 
     def test_r10_one_verdict_one_word(self):
-        cases = [({"lossless": True, "lost": [], "unknown": [], "why": ["a", "b"]}, "Recommended: Delete. Nothing would be lost: a; b."),
-                 ({"lossless": False, "lost": ["x"], "unknown": [], "why": []}, "Recommended: Keep. Deleting would lose x."),
+        cases = [({"lossless": True, "lost": [], "unknown": [], "why": ["a", "b"]}, "Nothing would be lost: a; b."),
+                 ({"lossless": False, "lost": ["x"], "unknown": [], "why": []}, "Deleting would lose x."),
                  ({"lossless": False, "lost": ["x"], "unknown": ["u"], "why": []},
-                  "Recommended: Keep. Cannot tell what would be lost: u. Deleting would also lose x.")]
+                  "Cannot tell what would be lost: u. Deleting would also lose x.")]
         for v, line in cases:
             self.assertEqual(pa_hooks.verdict_line(v), line)
         self.assertEqual(pa_hooks.verdict_tail(cases[0][0]), "; nothing lost")
@@ -722,7 +729,7 @@ class Verdict(unittest.TestCase):
 
     def test_h1_line_is_cleaned(self):
         v = {"lossless": False, "lost": ["a\nb\x1b"], "unknown": [], "why": []}
-        self.assertEqual(pa_hooks.verdict_line(v), "Recommended: Keep. Deleting would lose a\\nb\\x1b.")
+        self.assertEqual(pa_hooks.verdict_line(v), "Deleting would lose a\\nb\\x1b.")
 
 
 # ---- the judged branch is never its own main; a failed description is never lossless --------------------------
@@ -772,7 +779,7 @@ class OwnBranch(Cards, wb.Batch):
     def test_r2_profile_branch_named_master(self):
         card = self.profile_kind("master", "main")
         self.assertRecommends(card, "Keep")
-        self.assertEqual(first(card), "Recommended: Keep. Deleting would lose 1 commit on branch master in A whose changes "
+        self.assertEqual(first(card), "Deleting would lose 1 commit on branch master in A whose changes "
                                       "are not on main.")
 
 
@@ -876,13 +883,13 @@ class OwnRefUnknown(Cards, unittest.TestCase):
         for branch, main, mains in self.CASES:
             repo = self.repo(branch, main)
             r, line = self.judged(repo, {"mainBranches": mains}, (0, "refs/heads/" + branch, ""))
-            self.assertTrue(line.startswith("Recommended: Keep. Deleting would lose 1 commit"), (branch, line))
+            self.assertTrue(line.startswith("Deleting would lose 1 commit"), (branch, line))
             for answer in self.ANSWERS:
                 r, line = self.judged(repo, {"mainBranches": mains}, answer)
                 self.assertIsNone((r.get("onMain") or {}).get("ref"), (branch, answer, r))
                 self.assertTrue(r["error"], (branch, answer, r))
                 self.assertEqual(pa_hooks.repo_loss(r)[0], "unknown", (branch, answer, r))
-                self.assertTrue(line.startswith("Recommended: Keep."), (branch, answer, line))
+                self.assertTrue(line.startswith("Cannot tell what would be lost"), (branch, answer, line))
                 self.assertNotIn("Nothing would be lost", line, (branch, answer))
 
     def test_r3_content_on_main_needs_the_judged_ref(self):
@@ -907,7 +914,7 @@ class BatchWords(unittest.TestCase):
                  {"lossless": False, "verdict": pa_hooks.verdict(["x"], [], []), "task": "t-2", "line": "- b"}]
         with mock.patch.object(pa_hooks, "worktree_line", lambda i, t: i["line"]):
             _shown, context = pa_hooks.worktrees_card_text(items, 2)
-        self.assertIn("The other would lose what its line says.", context.split("\n")[0])
+        self.assertIn("The other would lose what its line says.", context.split("\n")[2])
 
 
 if __name__ == "__main__":

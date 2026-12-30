@@ -36,19 +36,20 @@ say "keep tNN" for each one to keep first, and set `"keep": true` on its entry. 
 asked about again. While it is open, a worktree that joins or leaves the set withdraws it, and the check
 opens one card for all of them again. No card counts the files git ignores.
 
-Every Delete/Keep card recommends one option by content, and its first line says it: `Recommended: Delete.
-Nothing would be lost: <why>.` or `Recommended: Keep. Deleting would lose <what>.` (on a batch card, the option
-it recommends; each item's line ends with what it would lose). A git worktree loses its uncommitted and
-untracked files, and on a detached HEAD the commits on no branch, tag or remote; its branch stays unless merged
-and pushed. A worktree whose removal deletes its branches also loses each branch's commits that are neither
-merged, pushed, at a merged change request's recorded reviewed tip, nor on main by content: a branch whose
-changes are already on a local or remote main branch (a squash or rebase merge, read with `git merge-tree`, no
-fetch) loses nothing. Deleting a package-less holder keeps the branches named after it: the card says each one
-stays with its commits, and the removal reads each branch again and reports one the remove script deleted, with
-the command to restore it. Job scratch loses every file in it. A done or parked task's scratch with no git
-repository in it, whose walk finished, is recommended for Delete, while the card still lists its files as lost.
-A batch card recommends Delete all when each item loses nothing or only such scratch. When it cannot tell (no
-main branch, a grafts or shallow file, git too old), the card says so and recommends Keep.
+The tool writes every Delete/Keep card with facts only and no recommendation: its first line is `Recommendation:
+not given yet. The Project Agent checks what is still needed first.`, then what deleting would lose: `Nothing
+would be lost: <why>.`, `Deleting would lose <what>.` or `Cannot tell what would be lost: <why>.` (on a batch
+card, a summary; each item's line ends with what it would lose). You add the recommendation (Your
+recommendation, below). A git worktree loses its uncommitted and untracked files, and on a detached HEAD the
+commits on no branch, tag or remote; its branch stays unless merged and pushed. A worktree whose removal deletes
+its branches also loses each branch's commits that are neither merged, pushed, at a merged change request's
+recorded reviewed tip, nor on main by content: a branch whose changes are already on a local or remote main
+branch (a squash or rebase merge, read with `git merge-tree`, no fetch) loses nothing. Deleting a package-less
+holder keeps the branches named after it: the card says each one stays with its commits, and the removal reads
+each branch again and reports one the remove script deleted, with the command to restore it. Job scratch loses
+every file in it. A done or parked task's scratch with no git repository in it, whose walk finished, is grouped
+as losing only job scratch of a finished task, while the card still lists its files as lost. When it cannot tell
+(no main branch, a grafts or shallow file, git too old), the card says so.
 
 Kept job scratch (a done or parked task's `~/pa-scratch/<space>/<task-id>-<job>`) and each package-less holder
 (a holder of a package the task recorded, with no package left) go on the same Delete/Keep card, one item each,
@@ -66,3 +67,36 @@ with the task each seems to belong to. It is answered by recording or by leaving
 deleting: for each one the person records, add a `worktrees` entry to that task with the job they gave or
 the guessed one, and nothing else; the ones they leave are not listed again. A worktree whose name starts
 with no task id is the person's: it is only counted, never on a card, never touched.
+
+## Your recommendation
+
+Each Delete/Keep card the check opens, or lists as `waits for your recommendation`, gets your own
+recommendation in the same pass, made fresh for that card. The tool's facts are what you start from, not the
+answer. Before you recommend, check for each item on the card:
+1. the card's facts and its evidence file (commits, merged, pushed, files, what deleting would lose);
+2. the task: its state, its last journal lines and what comes next (a next job or fix round, a change request
+   not yet merged, a follow-up it named, scratch a report kept: "scratch kept: <path>");
+3. every other task not done (in progress, queued, needs-decision, parked, follow-ups): whether its `after`,
+   handoff, spec, plan or evidence names this task, its worktree, branch, scratch or evidence, or it builds on
+   the branch;
+4. open cards that name the task, its worktree, branch or change request (a publish or push card still open);
+5. workers: any live or kept worker of any task in it or expected to resume in it;
+6. what is not in git: the untracked and ignored files the card does not count (`git status --short
+   --ignored` in each repository, or a list of the scratch folder), and whether any is needed;
+7. the person's words: a keep instruction, an earlier answer the card carries (`previousAnswer`).
+
+Recommend Keep when anything still needs it, or when a check could not be made (say which). Recommend Delete
+(or a batch delete option) when nothing does. When the facts say deleting would lose something, recommend
+Delete only if you name what would be lost and why it is not needed. Then run, with your reasons on stdin:
+`pa-decide c<n> --recommend "<option label, exactly>" --because-file -`, and `pa-doctor --card c<n>`. Journal
+`{"card": "c<n>", "what": "recommended", "recommendation": "<label>", "why": "<one line>"}`.
+
+The reasons say in plain words what you checked, what you found and why, as writing.md says: short lines,
+`- ` items, another task named in words beside its id (`t-290, the Slack retry fix, builds on this branch`).
+On a batch card, say per item what you found. A recommendation is set once: if what you found changes, withdraw
+the card (`pa-decide c<n> --withdraw --why "<reason>"`) and the next check asks again with none. The card's
+whole context stays within the tool's cap (2000 characters, 6000 on a batch card): when your reasons would pass
+it, pa-decide refuses and says how many characters they may have. An open Delete/Keep card you have not
+recommended on that does not start with the waiting line or carries a recommendation (a `d-wt-` card counts
+too) is withdrawn by the check and asked again; tell the person in one line. Your recommendation never answers
+the card: only the person's answer deletes.

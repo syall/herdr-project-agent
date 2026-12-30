@@ -75,7 +75,7 @@ class ScratchCheck(Hygiene):
         self.assertIn("would lose every file in it: 1 file", card["context"])
         self.assertIn(os.path.realpath(path), card["context"])
         self.assertIn("done", card["context"])
-        self.assertTrue(card["context"].startswith("Recommended: Delete. Deleting would lose every file in it: "))
+        self.assertTrue(card["context"].startswith(pa.PENDING + "\n\nDeleting would lose every file in it: "))
         self.assertTrue(os.path.isdir(path))
 
     def test_r5_2_scratch_joins_a_worktree_on_one_batch_card(self):
@@ -361,7 +361,7 @@ class ShellFind(ShellBase):
         card = self.dec(cids[0])
         self.assertEqual(card["kind"], "holder")
         self.assertEqual(os.path.realpath(card["worktree"]), os.path.realpath(h))
-        self.assertEqual(card["recommendation"], "Delete")
+        self.assertEqual((card["recommendation"], "Delete" in [o["label"] for o in card["options"]]), (None, True))
         self.assertIn("branch t-7-x: absent", card["context"])
         self.assertIn("test workspace worktree", card["context"])
 
@@ -431,9 +431,9 @@ class ShellFind(ShellBase):
         self.shell("t-7-x", branch="squash")
         code, out, err = self.check()
         card = self.dec(self.shell_cards()[0])
-        self.assertIn("(a squash or rebase merge)", card["context"].split("\n")[0])
+        self.assertIn("(a squash or rebase merge)", card["context"].split("\n")[2])
         self.assertNotIn("looks unmerged", card["context"])
-        self.assertEqual(card["recommendation"], "Delete")
+        self.assertEqual((card["recommendation"], "Delete" in [o["label"] for o in card["options"]]), (None, True))
         self.assertEqual(card["snapshot"]["branches"], {os.path.realpath(self.main): self.tip("t-7-x")})
 
     def test_r7_5_shell_that_gets_a_package_leaves_the_card(self):

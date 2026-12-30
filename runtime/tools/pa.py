@@ -19,6 +19,7 @@ One file, selected by the name it is invoked as (symlinks in ~/.local/bin):
   pa-decide <card> --withdraw --why TEXT         close a card the conversation made moot (or answered Other)
   pa-decide <card> --ran                         record Done: the person ran the card's copy with ! in this tab
   pa-decide <card> --context-file -              replace an open card's context with stdin (after the person's question)
+  pa-decide <card> --recommend LABEL --because-file -   your recommendation on a Delete/Keep card; reasons from stdin
                                                  (<card>: its number c12, C12 or 12, or its id)
   pa-card-order [--space ID] [<card> ...]        the Project Agent's order of open cards; alone: list them in it
   pa-card-new [--space ID]                       a new card's id (c<n>, numbered now): write decisions/<it>.json
@@ -61,6 +62,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import uuid
 
 HOME = os.path.expanduser("~")
@@ -7547,17 +7549,19 @@ def decide_card(directory, path, args):
 CONTEXT_MAX = 4000  # characters of a card's context written by pa-decide --context-file
 
 
-def context_from_stdin():
-    data = sys.stdin.buffer.read(CONTEXT_MAX * 4 + 4097)
+def stdin_text(what, limit):
+    """The UTF-8 text on stdin, its trailing line breaks dropped (a heredoc's or echo's last one is not part of it):
+    not blank and at most `limit` characters. `what` names it in the refusals."""
+    data = sys.stdin.buffer.read(limit * 4 + 4097)
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        raise Problem("the context (stdin) is not UTF-8; nothing was written")
-    text = text.rstrip("\r\n")  # a heredoc's or echo's last line break is not part of the text
+        raise Problem("{} (stdin): not UTF-8; nothing was written".format(what))
+    text = text.rstrip("\r\n")
     if not text.strip():
-        raise Problem("the context (stdin) is empty; nothing was written")
-    if len(text) > CONTEXT_MAX:
-        raise Problem("the context is {} characters, over {}; nothing was written".format(len(text), CONTEXT_MAX))
+        raise Problem("{} (stdin): empty; nothing was written".format(what))
+    if len(text) > limit:
+        raise Problem("{}: {} characters, over {}; nothing was written".format(what, len(text), limit))
     return text
 
 
@@ -7566,10 +7570,10 @@ def card_text(path):
         return f.read()
 
 
-def cmd_decide_context(args):
-    """pa-decide <card> --context-file -: the open card's `context` replaced by stdin, every other key kept. Only an
-    open card in decisions/ that is not a push card or a tool's card (a kind); the file is read again just before the
-    write and must be unchanged. Not journaled (the Project Agent journals it)."""
+def open_card_for_edit(args, read_text):
+    """(directory, id, path, text before, card, name, stdin text) of the open card in decisions/ that pa-decide <card>
+    --context-file or --recommend changes: refused for a worker, a word that is not a card, a link, a card only in
+    the archive or missing, one that is not JSON or not open. read_text() reads stdin, once the card file is found."""
     directory, _agent = space_for_command(args.space)
     refuse_ledger_worker(read_json_safe(os.path.join(directory, "ledger.json")) or {}, "pa-decide")
     cid = card_by_word(directory, args.card)
@@ -7582,7 +7586,7 @@ def cmd_decide_context(args):
         archived = os.path.lexists(os.path.join(directory, ARCHIVE, cid + ".json"))
         raise Problem("{} is {}; nothing was written".format(cid, "only in {} (closed)".format(ARCHIVE) if archived
                                                              else "not a decision card"))
-    text = context_from_stdin()
+    text = read_text()
     before = card_text(path)
     try:
         card = json.loads(before)
@@ -7593,14 +7597,99 @@ def cmd_decide_context(args):
         raise Problem("{} cannot be read as a card; nothing was written".format(name))
     if card.get("status") != "open":
         raise Problem("{} is not open (it is {}); nothing was written".format(name, card.get("status")))
-    if is_push(card):
-        raise Problem("{} is a push card (or a queue card that pushes): its facts are the tool's; nothing was written".format(name))
-    if "kind" in card:
-        raise Problem("{} is a tool's card (kind {}): its text is the tool's; nothing was written".format(name, card.get("kind")))
+    return directory, cid, path, before, card, name, text
+
+
+def put_if_unchanged(directory, cid, path, before, name, card):
     if os.path.islink(path) or card_text(path) != before:
         raise Problem("{} changed while it was read (answered meanwhile?); nothing was written".format(name))
-    put_card(directory, cid, dict(card, context=text))
+    put_card(directory, cid, card)
+
+
+def cmd_decide_context(args):
+    """pa-decide <card> --context-file -: the open card's `context` replaced by stdin, every other key kept. Only an
+    open card in decisions/ that is not a push card or a tool's card (a kind, or a Delete/Keep card's name); the file
+    is read again just before the write and must be unchanged. Not journaled (the Project Agent journals it)."""
+    directory, cid, path, before, card, name, text = open_card_for_edit(
+        args, lambda: stdin_text("the context", CONTEXT_MAX))
+    if is_push(card):
+        raise Problem("{} is a push card (or a queue card that pushes): its facts are the tool's; nothing was written".format(name))
+    kind = card.get("kind") if "kind" in card else delete_keep_kind(cid, card)
+    if "kind" in card or kind:
+        raise Problem("{} is a tool's card (kind {}): its text is the tool's; nothing was written".format(name, kind))
+    put_if_unchanged(directory, cid, path, before, name, dict(card, context=text))
     print("{} context updated.".format(name))
+
+
+PENDING = "Recommendation: not given yet. The Project Agent checks what is still needed first."
+BECAUSE_MAX = 1200  # characters of the reasons read from stdin with --recommend
+RECOMMEND_KINDS = ("worktree", "worktrees", "scratch", "holder")  # the Delete/Keep cards, written with no recommendation
+TOOL_CONTEXT_MAX = 2000  # characters of a Delete/Keep card's context, a hard cap; a batch card's is BATCH_CONTEXT_MAX
+BATCH_CONTEXT_MAX = 6000  # characters of a batch card's context (48 item lines fit)
+NEW_CARD = re.compile(r"c[1-9][0-9]{0,8}")  # an id new_card_id gives
+CARD_PREFIX = {"worktrees": "d-wt-batch-", "scratch": "d-wt-scratch-", "holder": "d-wt-shell-"}  # + <n>: named before kinds
+UNRECORDED_CARD = "d-wt-unrecorded-"
+
+
+def delete_keep_kind(cid, card):
+    """The kind of Delete/Keep card (RECOMMEND_KINDS) card `cid` is, else None: a c<n> card by its `kind`; a d-wt card,
+    named so before cards had a kind, by its name (d-wt-<task>[-<job>] a worktree's). pa-worktree check and pa-decide
+    both use it."""
+    if not isinstance(cid, str) or not isinstance(card, dict):
+        return None
+    if NEW_CARD.fullmatch(cid):
+        return card.get("kind") if card.get("kind") in RECOMMEND_KINDS else None
+    if not cid.startswith("d-wt-") or cid.startswith(UNRECORDED_CARD):
+        return None
+    return next((kind for kind, prefix in CARD_PREFIX.items() if cid.startswith(prefix) and cid[len(prefix):].isdigit()),
+                "worktree")
+
+
+def waits_for_recommendation(card):
+    """Whether a Delete/Keep card is as the tool writes it: no recommendation and the PENDING first line."""
+    context = card.get("context") if isinstance(card.get("context"), str) else ""
+    return card.get("recommendation") is None and "recommendedBy" not in card and context.partition("\n")[0] == PENDING
+
+
+def because_from_stdin():
+    text = stdin_text("the reasons", BECAUSE_MAX)
+    bad = next((ch for ch in text if ch != "\n" and unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")), None)
+    if bad is not None:
+        raise Problem("the reasons hold the control character U+{:04X}; only line breaks may be in them. "
+                      "Nothing was written".format(ord(bad)))
+    return text
+
+
+def cmd_decide_recommend(args):
+    """<card> --recommend LABEL --because-file -: the Project Agent's recommendation on an open Delete/Keep card the
+    tool wrote with none. Sets `recommendation` and `recommendedBy`, and puts `I recommend LABEL.` and the reasons
+    (stdin) in place of the PENDING first line; every other key and line stays, and the whole context stays within
+    the cap the tool keeps for the card's kind, so readers that cut a long context keep the facts. Once set it
+    stays: the card is withdrawn to ask again. The file is read again just before the write and must be unchanged."""
+    directory, cid, path, before, card, name, text = open_card_for_edit(args, because_from_stdin)
+    kind = delete_keep_kind(cid, card)
+    if kind is None:
+        raise Problem("{} is not a Delete/Keep card (kind {!r}); --recommend is only for those. Nothing was written".format(
+            name, card.get("kind")))
+    if card.get("recommendation") is not None:
+        raise Problem("{} already recommends {!r}; to change it, withdraw the card and the next check asks again. "
+                      "Nothing was written".format(name, card.get("recommendation")))
+    context = card.get("context") if isinstance(card.get("context"), str) else ""
+    first, _sep, rest = context.partition("\n")
+    if first != PENDING:
+        raise Problem("{}'s context does not start with the waiting line; nothing was written".format(name))
+    labels = [o.get("label") for o in card.get("options") or [] if isinstance(o, dict)]
+    if args.recommend not in labels:
+        raise Problem("{!r} is not one of {}'s options ({}); give a label exactly. Nothing was written".format(
+            args.recommend, name, ", ".join(repr(x) for x in labels)))
+    new = "I recommend {}.\n{}\n{}".format(args.recommend, text, rest)
+    cap = BATCH_CONTEXT_MAX if kind == "worktrees" else TOOL_CONTEXT_MAX
+    if len(new) > cap:
+        raise Problem("{}'s context would be {} characters, over {}, the tool's cap for the card; give the reasons in "
+                      "at most {} characters. Nothing was written".format(name, len(new), cap, max(0, cap - len(new) + len(text))))
+    put_if_unchanged(directory, cid, path, before, name,
+                     dict(card, recommendation=args.recommend, recommendedBy="project-agent", context=new))
+    print("{} recommends {}.".format(name, args.recommend))
 
 
 # ---- pa-slack-watch: the Slack conversation ids the person gave, per space ----------------------------------------
@@ -7889,8 +7978,20 @@ def main():
                             help="Done: the person ran the action card's copy with ! in this tab (read from the transcript)")
         parser.add_argument("--context-file", action="append",
                             help="- only: the open card's new context from stdin (it changes nothing else)")
+        parser.add_argument("--recommend", help="Delete/Keep cards: the option label you recommend, exactly")
+        parser.add_argument("--because-file", action="append", help="- only: your reasons for --recommend, from stdin")
         parser.add_argument("--space")
         args = parser.parse_args()
+        if args.recommend is not None or args.because_file is not None:
+            if args.recommend is None:
+                raise Problem("--because-file goes with --recommend LABEL; nothing was written")
+            if args.because_file != ["-"]:
+                raise Problem("--recommend needs --because-file - (stdin), once; nothing was written")
+            if args.ran or args.withdraw or args.context_file is not None or \
+                    any(x is not None for x in (args.answer, args.quote, args.why)):
+                raise Problem("--recommend takes no --answer, --quote, --withdraw, --why, --ran or --context-file; "
+                              "nothing was written")
+            return cmd_decide_recommend(args)
         if args.context_file is not None:
             if args.context_file != ["-"]:
                 raise Problem("--context-file takes only - (stdin), once; nothing was written")

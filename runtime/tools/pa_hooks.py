@@ -2754,7 +2754,7 @@ CARD_FILES = 10  # changed files shown per repository
 CARD_UNCOMMITTED = 10  # uncommitted files shown per repository
 SUBJECT = 72  # characters of a commit subject
 PATH = 80  # characters of a file path (cut from the left)
-CONTEXT_MAX = 2000  # characters of the card's context, a hard cap
+CONTEXT_MAX = pa.TOOL_CONTEXT_MAX
 MD_COMMITS, MD_FILES = 200, 500  # what WORKTREE.md lists per repository
 DESCRIBE_REPOS = 20  # repositories described at all (each costs about 8 git calls)
 NO_REPOS = "this kind of worktree lists no repositories; counts only"
@@ -3087,7 +3087,7 @@ def branch_loss(desc, facts, tips=()):
         state, said = out["states"][i] = repo_loss(r, tips)
         if state == "unknown":
             unknown = True
-            out["lines"][i] = "  unknown if deleted: {}; Keep is recommended".format(said)
+            out["lines"][i] = "  unknown if deleted: {}".format(said)
         elif state == "lost":
             out["lost"] += said
             out["lostIn"].append(r["name"])
@@ -3111,7 +3111,7 @@ def files_text(n, names):
 
 
 def verdict(lost, unknown, why, expendable=None):
-    """The one per-item verdict every deletion card's recommendation, lossless, line and grouping come from.
+    """The one per-item verdict every deletion card's lossless, line and grouping come from.
     expendable: why what it loses may go (a finished task's job scratch); such an item is never lossless."""
     return {"lossless": not lost and not unknown, "lost": lost, "unknown": unknown, "why": list(dict.fromkeys(why)),
             "expendable": expendable}
@@ -3176,12 +3176,8 @@ def card_verdict(desc, facts, tips=()):
     return verdict(lost, unknown, why)
 
 
-def recommended(v):
-    return "Delete" if v["lossless"] or (v.get("expendable") and not v["unknown"]) else "Keep"
-
-
 def verdict_line(v):
-    """A single card's first line: the recommendation, then what deleting would lose, or why nothing would be."""
+    """A single card's facts line: what deleting would lose, or why nothing would be."""
     if v["lossless"]:
         rest = "Nothing would be lost{}.".format(": " + "; ".join(v["why"]) if v["why"] else "")
     elif v["unknown"]:
@@ -3189,8 +3185,7 @@ def verdict_line(v):
             "; ".join(v["lost"])) if v["lost"] else "")
     else:
         rest = "Deleting would lose {}{}.".format("; ".join(v["lost"]), ", " + v["expendable"] if v.get("expendable") else "")
-    head = "Recommended: {}. ".format(recommended(v))
-    return head + cut(clean(rest), VERDICT_LINE - len(head))
+    return cut(clean(rest), VERDICT_LINE)
 
 
 def verdict_tail(v):
@@ -3220,14 +3215,14 @@ def deleting_text(facts, loss=None):
 
 
 def card_context(desc, row, facts, extra=(), md_file="WORKTREE.md", tips=()):
-    """The card's context in the card text convention, at most CONTEXT_MAX characters (spec 4.5): the recommendation
-    and what deleting would lose (verdict_line), what the task is, the worktree as items, what deleting does. extra:
+    """The card's context in the card text convention, at most CONTEXT_MAX characters (spec 4.5): the waiting line
+    (pa.PENDING), what deleting would lose (verdict_line), what the task is, the worktree as items, what deleting does. extra:
     items after the folder (the job, rule (b)); md_file: the evidence file with the full lists (files, fork commits,
     workers); tips: the tasks' reviewed tips."""
     loss = branch_loss(desc, facts, tips)
     kind = desc.get("kind") or facts.get("kind") or "git worktree"
     states = "; ".join('{} "{}" is {}'.format(t["id"], cut(t["title"], 60), t["state"]) for t in desc["tasks"])
-    lines = [verdict_line(card_verdict(desc, facts, tips)), states + ".", "",
+    lines = [pa.PENDING, "", verdict_line(card_verdict(desc, facts, tips)), states + ".", "",
              "- Folder: {}{}".format(row["path"], "" if kind == "git worktree" else " ({})".format(kind))]
     lines += ["- " + x for x in extra]
     if desc.get("error"):
@@ -3342,7 +3337,7 @@ def card_owner(row):
 # folder or another branch is not this worktree's, and the worktree gets its own card under an id no other card holds.
 
 
-NEW_ID = re.compile(r"c[1-9][0-9]{0,8}")
+NEW_ID = pa.NEW_CARD
 
 
 def is_new_id(cid):
@@ -3358,11 +3353,9 @@ def tree_card_id(cid):
 
 
 def tree_card(cid, card):
-    """Whether card `cid` is a one-worktree card (single, scratch or holder) naming a worktree: a c<n> card by its
-    kind, an older d-wt card by its name."""
-    return (tree_card_id(cid) and isinstance(card, dict) and isinstance(card.get("worktree"), str)
-            and bool(card["worktree"].strip())
-            and (not is_new_id(cid) or card.get("kind") in ("worktree",) + EXTRA_KINDS))
+    """Whether card `cid` is a one-worktree card (single, scratch or holder) naming a worktree."""
+    return (pa.delete_keep_kind(cid, card) in ("worktree",) + EXTRA_KINDS and isinstance(card.get("worktree"), str)
+            and bool(card["worktree"].strip()))
 
 
 def card_listing(directory):
@@ -3504,6 +3497,50 @@ def withdraw_stale(directory, rows, entries, open_cards, listing=None):
                 withdraw_card(directory, pa.card_file(directory, cid), card, task, why)
             else:
                 print("{}: card {} is open, but {}; --open-cards withdraws it".format(task, pa.card_name(directory, cid), why))
+
+
+TOOL_RECOMMENDED = "its recommendation was the tool's; asked again for the Project Agent's"
+
+
+def open_delete_cards(directory, listing):
+    """[(id, kind, card)] of the open Delete/Keep cards in decisions/ among card_listing's ids (regular files, not
+    links)."""
+    out = []
+    for cid in sorted(listing):
+        path = os.path.join(directory, "decisions", cid + ".json")
+        card = None if os.path.islink(path) else pa.read_json_safe(path)
+        kind = pa.delete_keep_kind(cid, card)
+        if kind and card.get("status") == "open":
+            out.append((cid, kind, card))
+    return out
+
+
+def withdraw_tool_recommended(directory, open_cards, listing):
+    """pa-worktree check, before its loop: an open Delete/Keep card whose recommendation the tool set (no
+    `recommendedBy`) is withdrawn with --open-cards, so the same pass asks again with none; else said. Returns the
+    ids withdrawn that are not c<n>: such a card is asked again under a new c<n> id, with a kind."""
+    named = set()
+    for cid, kind, card in open_delete_cards(directory, listing):
+        if card.get("recommendation") is None or "recommendedBy" in card:
+            continue
+        if not open_cards:
+            print("card {} is open, but {}; --open-cards withdraws it and asks again".format(pa.card_name(directory, cid), TOOL_RECOMMENDED))
+        elif kind == "worktrees":
+            withdraw_batch(directory, cid, card, TOOL_RECOMMENDED)
+        else:
+            withdraw_card(directory, pa.card_file(directory, cid), card, card.get("task"), TOOL_RECOMMENDED)
+        if open_cards and not is_new_id(cid):
+            named.add(cid)
+    return named
+
+
+def say_waiting(directory, listing):
+    """pa-worktree check, last: each open Delete/Keep card that waits for the Project Agent's recommendation."""
+    for cid, _kind, card in open_delete_cards(directory, listing):
+        if pa.waits_for_recommendation(card):
+            name = pa.card_name(directory, cid)
+            print("card {} waits for your recommendation: pa-decide {} --recommend <option> --because-file - "
+                  "(worktrees.md, Your recommendation)".format(name, name))
 
 
 def refuse_others(directory, row, task, entry, listing=None):
@@ -3710,8 +3747,8 @@ def card_snapshot(facts, desc):
                                  if r.get("head") and r["uncommittedTotal"] == len(r["uncommitted"])}}
 
 
-def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=None, cid=None):
-    """Writes the Delete/Keep card of one worktree and its evidence file; returns the recommendation. `cid`: the id of
+def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=None, cid=None, listing=None):
+    """Writes the Delete/Keep card of one worktree, with no recommendation, and its evidence file. `cid`: the id of
     the worktree's own withdrawn card, asked again under it; else a new id no other card holds (new_card_id, t-073)."""
     task, job, main = owner
     named, extra = card_extra(row, owner, rule)
@@ -3720,8 +3757,10 @@ def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=N
     if desc is None:
         desc = describe_safely(row, facts, profile)
     tips = reviewed_tips(directory, row.get("counted") or row["tasks"])
-    word = recommended(card_verdict(desc, facts, tips))
+    lossless = card_verdict(desc, facts, tips)["lossless"]
     cid = cid or pa.new_card_id(directory)
+    if listing is not None:
+        listing.add(cid)
     md_file = md_for(task, cid)
     evidence = []
     try:
@@ -3740,13 +3779,17 @@ def open_worktree_card(directory, row, facts, profile, owner, rule, gone, desc=N
         "evidence": evidence,
         "changes": card_changes(desc),
         "options": [{"label": "Delete", "detail": "The folder goes{}.".format(
-                     "; with it, everything listed above that is not saved elsewhere" if word == "Keep" else "")},
+                     "" if lossless else "; with it, everything listed above that is not saved elsewhere")},
                     {"label": "Keep", "detail": "Leave the worktree. It will not be asked about again."}],
-        "recommendation": word, "status": "open", "answer": None, "note": None,
+        "recommendation": None, "status": "open", "answer": None, "note": None,
         "snapshot": card_snapshot(facts, desc),
         "created": pa.now(), "answered": None}))
-    print("{}: opened card {} (recommends {})".format(task, pa.card_name(directory, cid), word))
+    print("{}: opened card {} ({})".format(task, pa.card_name(directory, cid), no_recommendation(directory, cid)))
     print(pa.reference_line("worktrees.md"))
+
+
+def no_recommendation(directory, cid):
+    return "no recommendation yet: pa-decide {} --recommend <option> --because-file -".format(pa.card_name(directory, cid))
 
 
 CARRIED = ("previousAnswer", "previousNote", "previousAnswered")
@@ -3769,9 +3812,9 @@ def remove_command(task, job, main):
 # a single card does: card_for sees it through item_view, with a single card's keys, so check and remove read it the
 # same way. pa-worktree remove --card <id> removes each covered item through the single card's checks (remove_one).
 
-BATCH = "d-wt-batch-"
+BATCH = pa.CARD_PREFIX["worktrees"]
 BATCH_MAX = 60  # worktrees on one card, at most; the rest wait for the next card
-BATCH_CONTEXT_MAX = 6000  # characters of a batch card's context (t-168 Q1: 48 lines fit; a single card keeps CONTEXT_MAX)
+BATCH_CONTEXT_MAX = pa.BATCH_CONTEXT_MAX
 BATCH_LINE = 200  # characters of one worktree's line on it
 HELD_LINE = 400  # characters of one of the person's earlier answers shown under it (the item's `held` keeps them all)
 WORKTREE_LOCK = ".worktree.lock"
@@ -3955,7 +3998,7 @@ def worktrees_card_text(items, total, titles=None):
                 "Each would lose what its line says." if not kept else
                 "The other would lose what its line says." if others == 1 else
                 "The {} others would lose what their lines say.".format(others))
-        lines = ["Recommended: {}. {}".format(batch_options(shown)[1], said), "{} worktrees whose tasks are finished.".format(n)]
+        lines = [pa.PENDING, "", said, "{} worktrees whose tasks are finished.".format(n)]
         for head, group in (("Nothing is lost if you delete these ({}):", kept),
                             ("Deleting these loses only job scratch of finished tasks ({}):", spare),
                             ("Deleting these loses something ({}):", lossy)):
@@ -3995,10 +4038,7 @@ def batch_options(shown):
                         if m else "")})
     options.append({"label": "Keep all {}".format(n), "scope": "keep",
                     "detail": "They all stay. None of them is asked about again."})
-    # Delete all when each loses nothing or only expendable scratch; else option 1 when shown; else Keep all.
-    if all(i["lossless"] or expendable(i) for i in shown):
-        return options, options[-2]["label"]
-    return options, options[0]["label"] if k else options[-1]["label"]
+    return options
 
 
 def open_worktrees_card(directory, candidates, profile, old=None, listing=None):
@@ -4021,14 +4061,14 @@ def open_worktrees_card(directory, candidates, profile, old=None, listing=None):
             pa.write_text(os.path.join(directory, "evidence", item["task"], item["md"]), text_)
         except OSError:
             pass
-    options, recommendation = batch_options(shown)
+    options = batch_options(shown)
     n = len(shown)
     path = pa.card_file(directory, cid)
     # The person's standing words on any worktree on it, from the store, whichever card they were given on (round 5).
     carry = held_carry(holds, [c["row"] for c in ordered[:n]]) or carried(old)
     pa.write_card(directory, path, dict(carry, **{
         "id": cid, "kind": "worktrees", "task": None, "question": "Delete {} worktrees whose jobs are over?".format(n),
-        "context": context, "options": options, "recommendation": recommendation, "status": "open", "answer": None,
+        "context": context, "options": options, "recommendation": None, "status": "open", "answer": None,
         "note": None, "items": shown, "more": len(ordered) - n, "created": pa.now(), "answered": None}))
     for c in ordered[:n]:
         if c.get("single"):
@@ -4095,7 +4135,7 @@ def finish_candidates(directory, candidates, leaving, profile, open_cards, listi
             open_extra_card(directory, c, listing)
         else:
             open_worktree_card(directory, c["row"], c["row"]["facts"], profile, c["owner"], c["rule"], c["gone"], c.get("desc"),
-                               cid=c.get("again"))
+                               cid=c.get("again"), listing=listing)
         return
     if not open_cards:
         for c in candidates:
@@ -4109,7 +4149,7 @@ def finish_candidates(directory, candidates, leaving, profile, open_cards, listi
 # Found only under the scanned `worktrees` folders, listed once on a card d-wt-unrecorded-<n>, never deleted.
 
 UNRECORDED_CAP = 20  # worktrees described and listed on one card; the rest go on the next one
-UNRECORDED = "d-wt-unrecorded-"
+UNRECORDED = pa.UNRECORDED_CARD
 
 
 def scan_folders(agent, rows):
@@ -4416,6 +4456,7 @@ def cmd_worktree(args):
     entries = ledger_tasks(directory)
     listing = card_listing(directory)  # both card folders, listed once per run (t-131)
     if args.action == "check":
+        renamed = withdraw_tool_recommended(directory, args.open_cards, listing)
         candidates, leaving = [], {}  # t-168: every candidate goes on one card after the loop; why an open item left it
         for row in rows.values():
             owner = card_owner(row)
@@ -4427,7 +4468,8 @@ def cmd_worktree(args):
             if card and card.get("status") == "withdrawn":
                 # asked again under its id once its job is over or every task is done or parked; a batch item under the
                 # worktree's own withdrawn single card, if it has one
-                again = own_withdrawn_single(directory, row, task, entries.get(task), listing) if card.get("batch") else cid
+                again = own_withdrawn_single(directory, row, task, entries.get(task), listing) if card.get("batch") \
+                    else None if cid in renamed else cid
                 card = None
             fates = [w["fate"] for w in row["workers"]]
             still = tasks_still(row)
@@ -4523,6 +4565,7 @@ def cmd_worktree(args):
         if not rows:
             print("No task in the ledger has a worktree.")
         check_unrecorded(directory, agent, profile, rows, args.open_cards)
+        say_waiting(directory, listing)
         return
     if args.action == "reviewed":
         return cmd_reviewed(directory, profile, args)
@@ -6363,7 +6406,7 @@ def disk_report():
 # and d-wt-shell-<n>. Only the person's Delete answer deletes them, after every check read again.
 
 EXTRA_KINDS = ("scratch", "holder")
-EXTRA_PREFIX = {"scratch": "d-wt-scratch-", "holder": "d-wt-shell-"}  # the names of cards made before c<n> ids
+EXTRA_PREFIX = {k: pa.CARD_PREFIX[k] for k in EXTRA_KINDS}  # the names of cards made before c<n> ids
 
 
 def is_extra_id(cid):
@@ -6852,7 +6895,7 @@ def open_extra_card(directory, cand, listing=None):
     if listing is not None:
         listing.add(cid)
     what = "job scratch" if kind == "scratch" else "package-less " + item.get("holderKind", "holder")
-    context = "\n".join([verdict_line(item["verdict"]), worktree_line(item), "", extra_footer([item])])
+    context = "\n".join([pa.PENDING, "", verdict_line(item["verdict"]), worktree_line(item), "", extra_footer([item])])
     pa.write_card(directory, pa.card_file(directory, cid), {
         "id": cid, "kind": kind, "task": task, "worktree": item["path"], "branch": None, "job": item["job"], "main": False,
         "question": "Delete the {} {} of {} \"{}\"?".format(what, item["path"], clean(task),
@@ -6860,9 +6903,9 @@ def open_extra_card(directory, cand, listing=None):
         "context": context, "evidence": [],
         "options": [{"label": "Delete", "detail": "The folder goes{}.".format("" if item["lossless"] else "; with it, everything listed above")},
                     {"label": "Keep", "detail": "Leave it. It will not be asked about again."}],
-        "recommendation": recommended(item["verdict"]), "status": "open", "answer": None, "note": None,
+        "recommendation": None, "status": "open", "answer": None, "note": None,
         "snapshot": item["snapshot"], "item": item, "created": pa.now(), "answered": None})
-    print("{}: opened card {} (recommends {})".format(task, pa.card_name(directory, cid), recommended(item["verdict"])))
+    print("{}: opened card {} ({})".format(task, pa.card_name(directory, cid), no_recommendation(directory, cid)))
     print(pa.reference_line("worktrees.md"))
 
 

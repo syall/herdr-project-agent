@@ -203,7 +203,7 @@ class CheckSide(Batch):
         card = self.dec("d-wt-batch-1")
         self.assertEqual([(o["label"], o["scope"]) for o in card["options"]],
                          [("Delete the 2 where nothing is lost", "lossless"), ("Delete all 3", "all"), ("Keep all 3", "keep")])
-        self.assertEqual(card["recommendation"], "Delete the 2 where nothing is lost")
+        self.assertEqual((card["recommendation"], "Delete the 2 where nothing is lost" in [o["label"] for o in card["options"]]), (None, True))
         self.assertIn("including the 1 that lose something", card["options"][1]["detail"])
         self.assertEqual(card["question"], "Delete 3 worktrees whose jobs are over?")
         os.unlink(self.path("d-wt-batch-1"))
@@ -211,7 +211,7 @@ class CheckSide(Batch):
         self.check()
         card = self.dec("d-wt-batch-1")  # its file is gone, so its id is free again
         self.assertEqual([o["label"] for o in card["options"]], ["Delete all 3", "Keep all 3"])
-        self.assertEqual(card["recommendation"], "Delete all 3")
+        self.assertEqual((card["recommendation"], "Delete all 3" in [o["label"] for o in card["options"]]), (None, True))
 
     def test_v3_3_keep_all_is_not_asked_again(self):
         self.three()
