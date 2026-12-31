@@ -3,7 +3,8 @@
 Each space keeps the person's questions and your answers in `knowledge/` in its state folder, one record per
 question (`q-<n>`) with every version of its answer. `pa-know` is its only writer; you run its writes, workers never
 do. Answered cards, tasks and evidence files are not copied there: `pa-know search` reads them where they are, in
-every space of this machine (`--machines`: and on every connected machine).
+every space of this machine (`--machines`: and on every connected machine). It ranks by match (any of the words
+counts) from an index in `knowledge/search.db`; `pa-know index` re-checks every evidence file of your space.
 
 ## Record every question
 

@@ -12,9 +12,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -607,7 +610,7 @@ class Search(KnowBase):
         for i in range(3):
             self.asked("CR approvals {}".format(i))
         g = json.loads(self.ok("search", "--json", "--limit", "2", "--", "approvals"))["groups"]["questions"]
-        self.assertEqual((len(g["hits"]), g["more"]), (2, 2))
+        self.assertEqual((len(g["hits"]), g["more"]), (2, 1))  # q-4, open and just asked, is left out
 
     def test_trailing_s_and_plain_text(self):
         self.assertEqual(self.search("approval")["groups"]["questions"]["hits"][0]["id"], "q-1")
@@ -640,14 +643,15 @@ class Search(KnowBase):
         with mock.patch.object(pa_know.subprocess, "run", fake):
             doc = json.loads(self.ok("search", "--json", "--machines", "--", "approvals; rm -rf x"[:9]))
         hits = doc["groups"]["questions"]["hits"]
-        self.assertEqual([(h["id"], h["machine"]) for h in hits], [("q-5", "m2"), ("q-1", None)])
+        self.assertEqual([(h["id"], h["machine"]) for h in hits], [("q-1", None), ("q-5", "m2")])  # this machine's first
         why = {m["name"]: (m["searched"], m.get("why")) for m in doc["machines"]}
         self.assertEqual(why["m2"], (True, None))
         self.assertEqual(why["m3"][0], False)
         self.assertIn("offline", why["m3"][1])
         self.assertIn("pa-sync --on m4", why["m4"][1])
-        self.assertEqual(why["m5"], (False, "timed out"))
+        self.assertEqual(why["m5"], (False, "did not answer within 40 s (timed out)"))
         remote_call = next(c for c in calls if "--on" in c and c[c.index("--on") + 1] == "m2")
+        self.assertEqual(remote_call[remote_call.index("--timeout") + 1], "40")
         q64 = remote_call[remote_call.index("--q64") + 1]
         self.assertEqual(json.loads(base64.urlsafe_b64decode(q64 + "=" * (-len(q64) % 4))), ["approvals"])
         self.assertEqual(remote_call[remote_call.index("--") + 1:remote_call.index("--") + 3], ["sh", "-c"])
@@ -685,8 +689,18 @@ class Search(KnowBase):
         self.assertTrue(all(t is not None and t <= 1.5 for t in timeouts), timeouts)
         self.assertEqual([h["id"] for h in doc["groups"]["questions"]["hits"]], ["q-1"])  # the local hits are kept
         self.assertEqual({m["name"]: m.get("why") for m in doc["machines"] if m["name"]},
-                         {"m2": "timed out", "m3": "timed out", "m4": "timed out"})
+                         {m: "did not answer within 1.5 s (timed out)" for m in ("m2", "m3", "m4")})
         self.assertLess(pa_know.SEARCH_BUDGET, 60)  # the panel's run has 60 s
+
+    def test_a_timed_out_machine_names_hc_exec_s_limit(self):
+        def fake(argv, **kw):
+            if argv[:3] == ["hc", "machine", "ls"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"machines": [{"name": "m2", "state": "connected"}]}), "")
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        with mock.patch.object(pa_know.subprocess, "run", fake):
+            doc = json.loads(self.ok("search", "--json", "--machines", "--", "approvals"))
+        self.assertEqual({m["name"]: m.get("why") for m in doc["machines"] if m["name"]},
+                         {"m2": "did not answer within 40 s (timed out)"})
 
     def test_q64(self):
         q = base64.urlsafe_b64encode(json.dumps(["zebrafish"]).encode()).decode().rstrip("=")
@@ -696,10 +710,36 @@ class Search(KnowBase):
 
 # ---- Done when 8: the evidence index ------------------------------------------------------------------------------
 
-class Index(KnowBase):
+class Index(KnowBase):  # evidence.jsonl, kept when this SQLite has no FTS5
+    def setUp(self):
+        super().setUp()
+        fts = mock.patch.object(pa_know, "_FTS", False)
+        fts.start()
+        self.addCleanup(fts.stop)
+
     def lines(self):
         with open(os.path.join(self.know_dir, "evidence.jsonl")) as f:
             return {(l["task"], l["file"]): l for l in map(json.loads, f)}
+
+    def break_index(self, text):
+        write(os.path.join(self.know_dir, "evidence.jsonl"), text)
+
+
+class IndexDb(Index):  # the same lines, from search.db
+    def setUp(self):
+        KnowBase.setUp(self)
+
+    def lines(self):
+        conn = sqlite3.connect(os.path.join(self.know_dir, "search.db"))
+        try:
+            rows = conn.execute("SELECT task, file, size, mtime_ns, what FROM files").fetchall()
+        finally:
+            conn.close()
+        return {(t, f): {"space": os.path.basename(self.dir), "task": t, "file": f, "size": s,
+                         "mtime": pa.iso_time(m // 10 ** 9), "what": w} for t, f, s, m, w in rows}
+
+    def break_index(self, text):
+        write(os.path.join(self.know_dir, "search.db"), text)
 
     def test_lines_and_what(self):
         ev = lambda name, text: self.evidence("t-2", name, text)
@@ -758,7 +798,7 @@ class Index(KnowBase):
         self.ok("index")
         for text in ("{not json\n", '{"task": "t-1"}\n', "[1]\n"):
             with self.subTest(text=text):
-                write(os.path.join(self.know_dir, "evidence.jsonl"), text)
+                self.break_index(text)
                 self.ok("index")
                 self.assertIn(("t-1", "FINDINGS.md"), self.lines())
 
@@ -935,7 +975,8 @@ class Hostile(KnowBase):
         self.ok("answer", "q-1", "--answer", "x", "--changed", "c", "--why", "w", "--told", "chat")
         self.ok("search", "--", "x")
         self.assertEqual({n: raw(os.path.join(self.dir, n)) for n in before}, before)
-        self.assertEqual(sorted(os.listdir(self.know_dir)), [".lock", "evidence.jsonl", "q-1.json"])
+        self.assertEqual(sorted(n for n in os.listdir(self.know_dir) if n not in ("search.db-wal", "search.db-shm")),
+                         [".lock", "q-1.json", "search.db"])  # macOS's SQLite keeps the WAL files
 
     def test_a_symlinked_knowledge_folder(self):
         os.rename(self.know_dir, self.know_dir + "-real")
@@ -1349,6 +1390,345 @@ class FollowsShown(KnowBase):  # V7: R5, H8, H9
         at = next(i for i, l in enumerate(lines) if l.startswith("- q-3 "))
         self.assertIn("  follows q-1", lines[at + 1:at + 4])
         self.assertEqual(len([l for l in lines if l.startswith("  follows")]), 4)
+
+
+# ---- the search index (search.db): ranked, any word, incremental, hostile files and words ------------------------
+
+OLD = time.time() - 10 * 86400
+
+
+def age(path, when=OLD):
+    """Sets the mtime of path and of everything under it to when."""
+    for d, dirs, files in os.walk(path, topdown=False):
+        for n in files:
+            if not os.path.islink(os.path.join(d, n)):
+                os.utime(os.path.join(d, n), (when, when))
+        os.utime(d, (when, when))
+
+
+def ids(doc, kind):
+    return [h["id"] for h in doc["groups"][kind]["hits"]]
+
+
+class IndexBase(KnowBase):
+    db = property(lambda self: os.path.join(self.know_dir, "search.db"))
+
+    def file_ids(self, *words):
+        return ids(self.search(*words), "files")
+
+
+class IndexSearch(IndexBase):  # V1, V4, V6
+    def test_kinds_found_and_not(self):
+        self.asked("What about the okapi pen?")
+        self.ok("answer", "q-1", "--answer", "In the zoo.")
+        dump({"id": "d-1", "status": "answered", "question": "Feed the okapi?", "answer": "Yes", "answered": "2026-12-02T00:00:00Z"},
+             os.path.join(self.dir, "decisions", "d-1.json"))
+        dump({"id": "d-2", "status": "open", "question": "Okapi open card?"}, os.path.join(self.dir, "decisions", "d-2.json"))
+        self.add_task("t-9", "done", goal="the okapi goal")
+        self.evidence("t-9", "notes.md", "# Notes\n\nan okapi line\n")
+        self.evidence("t-9", "okapi-path.md", "# Plain\n")
+        self.evidence("t-9", "run-2.out", "okapi in a run output\n")
+        self.evidence("t-9", "data.json", '{\n"okapi": 1}\n')  # its `what` is "{"; its body is not searched
+        doc = self.search("okapi")
+        self.assertEqual(ids(doc, "questions"), ["q-1"])
+        self.assertEqual(ids(doc, "cards"), ["d-1"])
+        self.assertEqual(ids(doc, "tasks"), ["t-9"])
+        self.assertEqual(sorted(ids(doc, "files")), ["t-9/notes.md", "t-9/okapi-path.md"])
+        self.assertEqual(doc["groups"]["files"]["hits"][ids(doc, "files").index("t-9/notes.md")]["line"], "an okapi line")
+        self.assertEqual(self.file_ids("plain"), ["t-9/okapi-path.md"])  # its `what`
+
+    def test_ranked_by_match_not_date(self):
+        a = self.evidence("t-2", "a.md", "# A\n\nkiwi mango\n")
+        b = self.evidence("t-2", "b.md", "# B\n\nkiwi\n")
+        os.utime(a, (OLD, OLD))
+        self.assertEqual(self.file_ids("kiwi", "mango"), ["t-2/a.md", "t-2/b.md"])
+
+    def test_any_word_of_a_long_query(self):
+        self.evidence("t-2", "p.md", "# P\n\npersimmon\n")
+        words = "what did we decide about the persimmon thing last week in that meeting".split()
+        self.assertEqual(self.file_ids(*words), ["t-2/p.md"])
+
+    def test_more_counts_every_match(self):
+        for i in range(15):
+            self.evidence("t-2", "l{}.md".format(i), "# L\n\nlychee\n")
+        g = self.search("lychee")["groups"]["files"]
+        self.assertEqual((len(g["hits"]), g["more"]), (10, 5))
+
+    def test_a_stemmed_match_shows_its_line(self):
+        self.evidence("t-2", "s.md", "# S\n\nnothing here\nthey connected the hosts\n")
+        found = self.search("connection")["groups"]["files"]["hits"]
+        self.assertEqual([(h["id"], h["line"]) for h in found if h["id"] == "t-2/s.md"],
+                         [("t-2/s.md", "they connected the hosts")])
+
+    def test_over_rank_max_matches_the_newest_are_ranked(self):
+        for i in range(1, 6):
+            self.evidence("t-2", "y{}.md".format(i), "# Y\n\nyuzu\n")
+        with mock.patch.object(pa_know, "RANK_MAX", 3):
+            g = self.search("yuzu")["groups"]["files"]
+        self.assertEqual(([h["id"] for h in g["hits"]], g["more"]), (["t-2/y5.md", "t-2/y4.md", "t-2/y3.md"], 2))
+
+    def test_the_question_just_recorded_is_left_out(self):
+        self.asked("Where is the tamarind?")
+        self.assertEqual(ids(self.search("tamarind"), "questions"), [])
+        record = self.record()
+        record["asked"] = pa.iso_time(time.time() - 31 * 60)
+        dump(record, os.path.join(self.know_dir, "q-1.json"))
+        self.assertEqual(ids(self.search("tamarind"), "questions"), ["q-1"])
+        self.asked("Where is the tamarind now?")
+        self.ok("answer", "q-2", "--answer", "Here.")
+        self.assertEqual(sorted(ids(self.search("tamarind"), "questions")), ["q-1", "q-2"])
+        other = os.path.join(pa.ROOT, "spaces", "sp2")
+        dump({"space": "sp2", "profile": "test", "name": "Other"}, os.path.join(other, "agent.json"))
+        dump({"id": "q-1", "words": "tamarind elsewhere", "via": "chat", "thread": None, "asked": pa.now(), "state": "open",
+              "tasks": [], "cards": [], "current": None, "versions": []}, os.path.join(other, "knowledge", "q-1.json"))
+        found = self.search("tamarind")["groups"]["questions"]["hits"]
+        self.assertIn(("sp2", "q-1"), [(h["space"]["id"], h["id"]) for h in found])
+
+
+class IndexIncremental(IndexBase):  # V2, V3
+    def test_a_warm_search_lists_and_reads_nothing_unchanged(self):
+        for i in range(5):
+            self.evidence("t-{}".format(i + 2), "sub/f.md", "# F\n\nbody\n")
+        age(os.path.join(self.dir, "evidence"))
+        self.search("nothinghere")
+        with mock.patch.object(os, "scandir", wraps=os.scandir) as scans, \
+                mock.patch.object(pa_know, "read_head", wraps=pa_know.read_head) as reads:
+            self.search("nothinghere")
+        self.assertEqual((scans.call_count, reads.call_count), (0, 0))
+
+    def test_each_change_is_seen_by_the_next_search(self):
+        self.evidence("t-3", "gone.md", "# G\n\nguava\n")
+        self.evidence("t-3", "deep/old-name.md", "# O\n\nfeijoa\n")
+        self.evidence("t-4", "x.md", "# X\n\nsapote\n")
+        self.assertEqual(self.file_ids("reviewers"), ["t-1/FINDINGS.md"])
+        self.evidence("t-1", "new.md", "# N\n\nkumquat\n")
+        write(os.path.join(self.dir, "evidence", "t-1", "FINDINGS.md"), "# Findings\n\ndurian\n")
+        os.unlink(os.path.join(self.dir, "evidence", "t-3", "gone.md"))
+        os.rename(os.path.join(self.dir, "evidence", "t-3", "deep", "old-name.md"),
+                  os.path.join(self.dir, "evidence", "t-3", "deep", "new-name.md"))
+        shutil.rmtree(os.path.join(self.dir, "evidence", "t-4"))
+        self.assertEqual(self.file_ids("kumquat"), ["t-1/new.md"])
+        self.assertEqual(self.file_ids("durian"), ["t-1/FINDINGS.md"])
+        self.assertEqual(self.file_ids("reviewers"), [])
+        self.assertEqual(self.file_ids("guava"), [])
+        self.assertEqual(self.file_ids("sapote"), [])
+        self.assertEqual(self.file_ids("feijoa"), ["t-3/deep/new-name.md"])
+        shutil.rmtree(os.path.join(self.dir, "evidence"))
+        self.assertEqual(self.file_ids("feijoa"), [])
+
+    def test_an_old_file_edited_in_place_is_seen_by_index(self):
+        path = self.evidence("t-3", "old.md", "# O\n\nquince\n")
+        age(os.path.join(self.dir, "evidence"))
+        self.assertEqual(self.file_ids("quince"), ["t-3/old.md"])
+        folder = os.stat(os.path.dirname(path)).st_mtime
+        write(path, "# O\n\nloquat\n")
+        os.utime(path, (OLD + 60, OLD + 60))
+        os.utime(os.path.dirname(path), (folder, folder))
+        self.assertEqual(self.file_ids("loquat"), [])  # the limit: no folder changed, nothing recent
+        self.ok("index")
+        self.assertEqual(self.file_ids("loquat"), ["t-3/old.md"])
+
+    def test_out_of_budget_is_partial_then_finished(self):
+        with mock.patch.object(pa_know, "REFRESH_BUDGET", 0):
+            doc = self.search("reviewers")
+            self.assertIn("partly searched: space sp1: its index is still being built", self.ok("search", "--", "x"))
+        self.assertEqual([(s["id"], s.get("partial")) for s in doc["spaces"]], [("sp1", True)])
+        self.assertEqual(ids(doc, "files"), [])
+        doc = self.search("reviewers")
+        self.assertEqual((ids(doc, "files"), doc["spaces"]), (["t-1/FINDINGS.md"], []))
+
+    def out_of_budget_after(self, stop_rel, *words):
+        """A search whose budget runs out right after evidence/<stop_rel> is listed."""
+        real_time, real_list = pa_know.time, pa_know.list_folder
+        late = []
+        fake = types.SimpleNamespace(**{n: getattr(real_time, n) for n in dir(real_time) if not n.startswith("__")})
+        fake.monotonic = lambda: real_time.monotonic() + (10 ** 6 if late else 0)
+
+        def listing(conn, directory, rel, *rest):
+            out = real_list(conn, directory, rel, *rest)
+            if rel == stop_rel:
+                late.append(rel)
+            return out
+        with mock.patch.object(pa_know, "time", fake), mock.patch.object(pa_know, "list_folder", listing):
+            return self.search(*words)
+
+    def test_out_of_budget_after_a_listing_keeps_its_subfolders(self):
+        self.evidence("t-2", "sub/deep/a.md", "# A\n\nzebra\n")
+        for stop in ("", "t-2", "t-2/sub"):
+            with self.subTest(stop=stop):
+                pa_know.drop_index(self.know_dir)
+                first = self.out_of_budget_after(stop, "zebra")
+                self.assertEqual([(s["id"], s.get("partial")) for s in first["spaces"]], [("sp1", True)])
+                doc = self.search("zebra")
+                self.assertEqual((ids(doc, "files"), doc["spaces"]), (["t-2/sub/deep/a.md"], []))
+
+    def test_index_lets_writes_in_between(self):
+        for i in range(8):
+            self.evidence("t-{}".format(i + 2), "f.md", "# F\n\nrambutan\n")
+        real_list, listing = pa_know.list_folder, threading.Event()
+
+        def slow(*a):
+            listing.set()
+            time.sleep(0.3)
+            return real_list(*a)
+        got, out = threading.Event(), []
+
+        def write_now():
+            with pa_know.locked(self.dir):
+                got.set()
+        with mock.patch.object(pa_know, "list_folder", slow), mock.patch.object(pa_know, "INDEX_BATCH", 0.2, create=True):
+            run = threading.Thread(target=lambda: out.append(self.know("index")))
+            run.start()
+            self.assertTrue(listing.wait(5))
+            writer = threading.Thread(target=write_now)
+            writer.start()
+            waited = got.wait(1.5)
+            run.join(30)
+            writer.join(30)
+        self.assertTrue(waited, "a write waited for the whole index run")
+        self.assertEqual(out[0][:2], (0, "9 evidence files indexed in {}\n".format(self.db)))
+        self.assertEqual(len(self.file_ids("rambutan")), 8)
+
+    def test_index_prints_the_count_and_path(self):
+        self.assertEqual(self.ok("index"), "1 evidence files indexed in {}\n".format(self.db))
+
+
+class IndexHostile(IndexBase):  # V5, V8, V9
+    def test_hostile_words(self):
+        self.evidence("t-2", "w.md", "# W\n\nnihon 日本語 plus ünïcode plus t-290 here\n")
+        for word in ('"quoted"', 'a"b', "*", "x*", "^x", "title:x", "(x", "NEAR(a b)", "a AND", "OR", "NOT x", "-x",
+                     "--all", ".*", "[a]", "\\d", "'", ";", "_", "\u00b2", "\U0001F600", "a" * 500, "AND OR NOT"):
+            with self.subTest(word=word):
+                code, out, err = self.know("search", "--json", "--", word)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(ids(json.loads(out), "files"), [])
+        self.assertEqual(self.file_ids("日本語"), ["t-2/w.md"])
+        self.assertEqual(self.file_ids("unicode"), ["t-2/w.md"])
+        self.assertEqual(self.file_ids("u\u0308nicode"), ["t-2/w.md"])
+        self.assertEqual(self.file_ids("t-290"), ["t-2/w.md"])
+        self.assertEqual(self.file_ids("290-t"), [])  # a word is one phrase
+
+    def test_a_broken_index_is_rebuilt(self):
+        outside = self.source_file("outside.db", "keep me\n")
+
+        def garbage():
+            write(self.db, "\x00\x01 not a database " * 50)
+
+        def empty():
+            write(self.db, "")
+
+        def schema():
+            os.unlink(self.db)
+            conn = sqlite3.connect(self.db)
+            conn.execute("CREATE TABLE info(k, v)")
+            conn.execute("INSERT INTO info VALUES ('schema', '0')")
+            conn.commit()
+            conn.close()
+
+        def patterns():
+            conn = sqlite3.connect(self.db)
+            conn.execute("UPDATE info SET v = 'other' WHERE k = 'patterns'")
+            conn.commit()
+            conn.close()
+
+        def link():
+            os.unlink(self.db)
+            os.symlink(outside, self.db)
+
+        def wal_link():
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.db + "-wal")
+            os.symlink(outside, self.db + "-wal")
+        for breaker in (garbage, empty, schema, patterns, link, wal_link):
+            with self.subTest(breaker=breaker.__name__):
+                self.search("reviewers")
+                breaker()
+                self.assertEqual(self.file_ids("reviewers"), ["t-1/FINDINGS.md"])
+                self.assertFalse(os.path.islink(self.db) or os.path.islink(self.db + "-wal"))
+                self.assertEqual(raw(outside), b"keep me\n")
+
+    def test_a_database_locked_by_another_connection_is_rebuilt(self):
+        self.search("reviewers")
+        holder = sqlite3.connect(self.db, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            self.evidence("t-2", "n.md", "# N\n\nmedlar\n")
+            self.assertEqual(self.file_ids("medlar"), ["t-2/n.md"])
+        finally:
+            holder.close()
+
+    def test_a_held_lock_gives_a_partial_search_within_the_budget(self):
+        self.search("reviewers")
+        fd = os.open(os.path.join(self.know_dir, ".lock"), os.O_WRONLY)
+        self.addCleanup(os.close, fd)
+        pa_know.fcntl.flock(fd, pa_know.fcntl.LOCK_EX)
+        t0 = time.monotonic()
+        with mock.patch.object(pa_know, "REFRESH_BUDGET", 0.5):
+            doc = self.search("reviewers")
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertEqual(ids(doc, "files"), ["t-1/FINDINGS.md"])
+        self.assertEqual([(s["id"], s.get("partial"), s["why"]) for s in doc["spaces"]],
+                         [("sp1", True, "another pa-know is updating its index")])
+
+    def test_secrets_are_not_indexed(self):
+        for name in (".env", "credentials", ".SSH/id_ed25519", "SLACK-LIVE/tokens.md", "keys/.env.local"):
+            self.evidence("t-2", name, "# S\n\nzzsecretword\n")
+        outside = self.source_file("outside.md", "# O\n\nzzsecretword\n")
+        os.symlink(outside, os.path.join(self.dir, "evidence", "t-2", "link.md"))
+        slack, gh, key = "xoxb-1234567890-abcdefgh", "ghp_" + "a1" * 18, "AKIA" + "ABCDEFGHIJKLMNOP"
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+        self.evidence("t-3", "t.md", "# T\n\nokra {} {} {}\n-----BEGIN RSA PRIVATE KEY-----\n{}\n"
+                                     "-----END RSA PRIVATE KEY-----\n".format(slack, gh, key, body))
+        self.assertEqual(self.file_ids("zzsecretword"), [])
+        for word in (slack, gh, key, body, "abcdefgh"):
+            with self.subTest(word=word):
+                self.assertEqual(self.file_ids(word), [])
+        hit = self.search("okra")["groups"]["files"]["hits"][0]
+        self.assertEqual(hit["line"], "okra [credential left out] [credential left out] [credential left out]")
+        self.assertEqual(stat_mode(self.db), 0o600)
+
+
+def stat_mode(path):
+    return os.stat(path).st_mode & 0o777
+
+
+class IndexFallback(IndexBase):  # V7
+    def test_without_fts5_it_is_todays_scan(self):
+        self.evidence("t-2", "a.md", "# A\n\nalpha\n")
+        self.evidence("t-2", "b.md", "# B\n\nalpha beta\n")
+        with mock.patch.object(pa_know, "_FTS", False):
+            self.assertEqual(self.file_ids("alpha", "beta"), ["t-2/b.md"])  # every word
+            self.ok("index")
+        self.assertTrue(os.path.isfile(os.path.join(self.know_dir, "evidence.jsonl")))
+        self.assertFalse(os.path.lexists(self.db))
+
+    def test_fts5_missing_is_found_once(self):
+        with mock.patch.object(pa_know, "_FTS", None), mock.patch.object(pa_know, "sqlite3", None):
+            self.assertFalse(pa_know.fts_ok())
+        with mock.patch.object(pa_know, "_FTS", None):
+            self.assertTrue(pa_know.fts_ok())
+
+    def test_an_index_that_cannot_be_made_is_scanned(self):
+        os.makedirs(self.db)  # a folder in its place: it cannot be removed or opened
+        self.assertEqual(self.file_ids("reviewers"), ["t-1/FINDINGS.md"])
+
+
+class RemoteSpaces(IndexBase):  # V10
+    def test_remote_spaces_are_kept_with_their_machine(self):
+        remote_doc = {"groups": {k: {"hits": [], "more": 0} for k in pa_know.KINDS},
+                      "spaces": [{"id": "spr", "why": "its index is still being built", "partial": True}]}
+
+        def fake(argv, **kw):
+            if argv[:3] == ["hc", "machine", "ls"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"machines": [{"name": "m2", "state": "connected"}]}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(remote_doc), "")
+        with mock.patch.object(pa_know.subprocess, "run", fake):
+            doc = json.loads(self.ok("search", "--json", "--machines", "--", "x"))
+            text = self.ok("search", "--machines", "--", "x")
+        self.assertIn({"id": "spr", "why": "its index is still being built", "partial": True, "machine": "m2"}, doc["spaces"])
+        self.assertIn("partly searched: space spr on m2: its index is still being built", text)
+        self.assertLess(pa_know.REFRESH_BUDGET, pa_know.REMOTE_TIMEOUT)
+        self.assertLess(pa_know.SEARCH_BUDGET, 60)
 
 
 if __name__ == "__main__":

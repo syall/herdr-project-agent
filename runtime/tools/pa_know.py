@@ -12,7 +12,8 @@ answered cards, the tasks and the evidence files of every space. Python standard
   pa-know delete <q> --space ID   (the person's command: the record moves to trash/q-<n>@<UTC stamp>/)
 
 Files, in the space's state folder: knowledge/q-<n>.json (one question with every version of its answer),
-knowledge/evidence.jsonl (generated from evidence/, safe to delete), knowledge/.lock and knowledge/.highest (the
+knowledge/search.db (the search index; knowledge/evidence.jsonl where SQLite has no FTS5: both generated, safe to
+delete), knowledge/.lock and knowledge/.highest (the
 highest number deleted, so no number is given twice). This tool is the only writer of knowledge/ and writes nothing
 else, but for delete's move of a record into trash/. Every write is whole (temporary file, then rename) under the
 lock. Write subcommands act on the caller's space and refuse a worker (a task worktree as the folder, or a ledger worker's
@@ -24,6 +25,7 @@ Times are UTC.
 import argparse
 import base64
 import binascii
+import collections
 import concurrent.futures
 import contextlib
 import datetime
@@ -36,7 +38,12 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
+try:
+    import sqlite3
+except ImportError:  # a Python built without it: today's scan
+    sqlite3 = None
 
 sys.dont_write_bytecode = True  # keep tools/ free of caches
 import pa  # noqa: E402
@@ -70,8 +77,19 @@ KNOWN = {"intent.md": "intent", "spec.md": "spec", "plan.md": "plan", "FINDINGS.
          "build.log": "build log"}
 KINDS = ("questions", "cards", "tasks", "files")
 REMOTE = '"$HOME/.local/bin/pa-know" "$@"'  # the whole shell text run on another machine: the words are only its arguments
-REMOTE_TIMEOUT = 30
-SEARCH_BUDGET = 45  # seconds for a search with --machines, start to answer: under the panel's 60 s
+REMOTE_TIMEOUT = 40  # hc exec's limit: over the remote search's REFRESH_BUDGET
+SEARCH_BUDGET = 50  # seconds for a search with --machines, start to answer: under the panel's 60 s
+INDEX_DB = "search.db"
+SCHEMA = "1"
+REFRESH_BUDGET = 15  # seconds a search spends bringing indexes up to date
+INDEX_BATCH = 1  # seconds pa-know index holds knowledge/.lock at a time: a write waits about this long, not the whole run
+RECENT = 3 * 86400  # a file or folder modified this recently has its files stat'ed by every search
+RANK_MAX = 20000  # matches of one kind ranked by bm25, at most
+JUST_ASKED = 30 * 60
+BUSY_SECONDS = 2
+LEFT_OUT = "[credential left out]"
+TOKENIZE = "porter unicode61 remove_diacritics 2"
+PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S)
 
 
 DENY_PATHS = None  # the guard's secret path patterns (pa_hooks.DENY_PATHS), read on first use
@@ -777,8 +795,8 @@ def read_head(path, limit):
         return f.read(limit)
 
 
-def describe(path, name, size):
-    """The one-line `what` of an evidence file."""
+def describe(path, name, size, data=None):
+    """The one-line `what` of an evidence file (data: its first BODY_MAX bytes, when already read)."""
     if name in KNOWN:
         return KNOWN[name]
     m = re.match(r"handoff-(.+)\.md\Z", name)
@@ -787,7 +805,7 @@ def describe(path, name, size):
     if re.match(r"run-.+\.out\Z", name):
         return "test run output"
     if size < BODY_MAX:
-        data = read_head(path, BODY_MAX)
+        data = read_head(path, BODY_MAX) if data is None else data
         if data is not None and b"\0" not in data[:SNIFF]:
             lines = [l.strip() for l in data.decode("utf-8", "replace").splitlines() if l.strip()]
             heading = next((l.lstrip("#").strip() for l in lines if l.startswith("#") and l.lstrip("#").strip()), None)
@@ -870,7 +888,29 @@ def refresh(directory, space, index_path=None):
 
 
 def cmd_index(args):
+    """Brings the space's index fully up to date: every folder listed, every file stat'ed."""
     directory = read_space(args)
+    if fts_ok():
+        folder = know_folder(directory)
+        patterns = secret_patterns(directory)
+        listed, done = set(), False
+        try:
+            while not done:
+                with lock_until(folder, None):
+                    conn = open_index(folder, patterns_sig(patterns), True)
+                    try:
+                        if not listed:
+                            sync_records(conn, directory)
+                        done = sync_files(conn, directory, patterns, time.monotonic() + INDEX_BATCH, True, listed)
+                        n = conn.execute("SELECT count(*) FROM files").fetchone()[0]
+                    finally:
+                        conn.close()
+                if not done:
+                    time.sleep(0.1)  # a write waiting for the lock takes it now
+            print("{} evidence files indexed in {}".format(n, os.path.join(directory, KNOW, INDEX_DB)))
+            return 0
+        except (sqlite3.Error, IndexUnusable, OSError):
+            pass
     lines = refresh(directory, os.path.basename(directory))
     print("{} evidence files indexed in {}".format(len(lines), os.path.join(directory, KNOW, INDEX)))
     return 0
@@ -928,64 +968,108 @@ def search_questions(directory, space, wanted):
     return hits
 
 
-def search_cards(directory, space, wanted):
-    hits, seen = [], set()
-    numbers = pa.card_index(directory)["numbers"]
+def card_hit(space, cid, card, numbers):
+    task = card.get("task") if isinstance(card.get("task"), str) else None
+    return dict(space, kind="card", id=cid, number=numbers.get(cid), title=first_line(card.get("question")),
+                date=card.get("answered"),
+                text=" / ".join(str(x) for x in (card.get("answer"), card.get("note")) if x)[:ANSWER_SHOWN],
+                links={"tasks": [task] if task else [],
+                       "evidence": ["evidence/{}/{}".format(task, e) for e in card.get("evidence") or []
+                                    if task and isinstance(e, str)],
+                       "urls": [l for l in card.get("links") or [] if isinstance(l, dict)]})
+
+
+def card_files(directory):
+    """{card id: [paths]} of every card file, decisions/ first, then the archive."""
+    out = {}
     for sub in ("decisions", pa.ARCHIVE):
         folder = os.path.join(directory, sub)
         if os.path.islink(folder) or not os.path.isdir(folder):
             continue
         for name in sorted(os.listdir(folder)):
             path, cid = os.path.join(folder, name), name[:-5]
-            if not name.endswith(".json") or cid in seen or os.path.islink(path) or not os.path.isfile(path):
-                continue
-            card = pa.read_json_safe(path)
-            if not isinstance(card, dict) or card.get("status") != "answered":
-                continue
-            seen.add(cid)
-            fields = [card.get(k) for k in ("question", "context", "answer", "note")]
-            if not matches(" ".join(str(f) for f in fields if f), wanted):
-                continue
-            task = card.get("task") if isinstance(card.get("task"), str) else None
-            hits.append(dict(space, kind="card", id=cid, number=numbers.get(cid), title=first_line(card.get("question")),
-                             date=card.get("answered"),
-                             text=" / ".join(str(x) for x in (card.get("answer"), card.get("note")) if x)[:ANSWER_SHOWN],
-                             links={"tasks": [task] if task else [],
-                                    "evidence": ["evidence/{}/{}".format(task, e) for e in card.get("evidence") or []
-                                                 if task and isinstance(e, str)],
-                                    "urls": [l for l in card.get("links") or [] if isinstance(l, dict)]}))
+            if name.endswith(".json") and not os.path.islink(path) and os.path.isfile(path):
+                out.setdefault(cid, []).append(path)
+    return out
+
+
+def answered_card(paths):
+    """The first of a card's files that is an answered card, or None."""
+    for path in paths:
+        card = pa.read_json_safe(path)
+        if isinstance(card, dict) and card.get("status") == "answered":
+            return card
+    return None
+
+
+def card_text(card):
+    return " ".join(str(f) for f in (card.get(k) for k in ("question", "context", "answer", "note")) if f)
+
+
+def search_cards(directory, space, wanted):
+    hits = []
+    numbers = pa.card_index(directory)["numbers"]
+    for cid, paths in card_files(directory).items():
+        card = answered_card(paths)
+        if card is not None and matches(card_text(card), wanted):
+            hits.append(card_hit(space, cid, card, numbers))
     return hits
+
+
+def task_text(t):
+    return " ".join(str(t.get(k) or "") for k in ("id", "title", "goal"))
+
+
+def task_hit(space, t):
+    cr = t.get("changeRequest") if isinstance(t.get("changeRequest"), dict) else None
+    return dict(space, kind="task", id=t.get("id"), title=t.get("title"), goal=t.get("goal"), date=t.get("updated"),
+                text=str(t.get("state") or ""),
+                links={"tasks": [t.get("id")], "evidence": [t.get("evidence")] if isinstance(t.get("evidence"), str) else [],
+                       "changeRequests": [{"id": cr.get("id"), "url": cr.get("url")}] if cr else [],
+                       "urls": [l for l in t.get("links") or [] if isinstance(l, dict)]})
 
 
 def search_tasks(directory, space, wanted):
-    hits = []
-    for t in pa.all_tasks(directory):
-        if not matches(" ".join(str(t.get(k) or "") for k in ("id", "title", "goal")), wanted):
-            continue
-        cr = t.get("changeRequest") if isinstance(t.get("changeRequest"), dict) else None
-        hits.append(dict(space, kind="task", id=t.get("id"), title=t.get("title"), goal=t.get("goal"), date=t.get("updated"),
-                         text=str(t.get("state") or ""),
-                         links={"tasks": [t.get("id")], "evidence": [t.get("evidence")] if isinstance(t.get("evidence"), str) else [],
-                                "changeRequests": [{"id": cr.get("id"), "url": cr.get("url")}] if cr else [],
-                                "urls": [l for l in t.get("links") or [] if isinstance(l, dict)]}))
-    return hits
+    return [task_hit(space, t) for t in pa.all_tasks(directory) if matches(task_text(t), wanted)]
+
+
+def redact(text):
+    """text with every credential of a well-known format replaced by LEFT_OUT."""
+    text = PRIVATE_KEY.sub(LEFT_OUT, text)
+    for pattern, _kind in TOKENS[1:]:
+        text = pattern.sub(LEFT_OUT, text)
+    return text
+
+
+def body_of(path, name, size):
+    """The searched text of an evidence file: a .md or .txt under BODY_MAX with no NUL; else ""."""
+    if name.endswith((".md", ".txt")) and size < BODY_MAX:
+        data = read_head(path, BODY_MAX)
+        if data is not None and b"\0" not in data:
+            return data.decode("utf-8", "replace")
+    return ""
+
+
+def file_hit(directory, space, line, wanted, body=None, first=None):
+    """first(body): the line to show when no line holds a word as it is (the index matches stems)."""
+    if body is None:
+        body = body_of(os.path.join(directory, "evidence", line["task"], line["file"]), os.path.basename(line["file"]),
+                       line["size"])
+    found = next((l.strip() for l in body.splitlines() if any(n in l.lower() for n in wanted)), "")
+    if not found and first:
+        found = first(body)
+    return dict(space, kind="file", id="{}/{}".format(line["task"], line["file"]), title=line["file"],
+                date=line["mtime"], text=line["what"], line=redact(found)[:LINE_MAX],
+                links={"tasks": [line["task"]], "evidence": ["evidence/{}/{}".format(line["task"], line["file"])]})
 
 
 def search_files(directory, space, wanted, lines):
     hits = []
     for line in lines:
-        name = os.path.basename(line["file"])
-        hay, body = "{} {}".format(line["file"], line["what"]), ""
-        if name.endswith((".md", ".txt")) and line["size"] < BODY_MAX:
-            data = read_head(os.path.join(directory, "evidence", line["task"], line["file"]), BODY_MAX)
-            if data is not None and b"\0" not in data:
-                body = data.decode("utf-8", "replace")
-        if not matches(hay + " " + body, wanted):
-            continue
-        found = next((l.strip() for l in body.splitlines() if any(n in l.lower() for n in wanted)), "")
-        hits.append(dict(space, kind="file", id="{}/{}".format(line["task"], line["file"]), title=line["file"],
-                         date=line["mtime"], text=line["what"], line=found[:LINE_MAX],
-                         links={"tasks": [line["task"]], "evidence": ["evidence/{}/{}".format(line["task"], line["file"])]}))
+        body = body_of(os.path.join(directory, "evidence", line["task"], line["file"]), os.path.basename(line["file"]),
+                       line["size"])
+        if matches("{} {} {}".format(line["file"], line["what"], body), wanted):
+            hits.append(file_hit(directory, space, line, wanted, body))
     return hits
 
 
@@ -1008,51 +1092,627 @@ def grouped(hits, limit):
     return out
 
 
-def search_here(directories, words, limit):
-    """(groups, [{id, why}] of the spaces not searched)."""
-    wanted, hits, skipped = needles(words), [], []
+def scan_here(directories, words, limit, leave=None):
+    """Today's scan of every space, used when this SQLite has no FTS5: (groups, [{id, why}] of the spaces not
+    searched)."""
+    hits, skipped = [], []
     for directory in directories:
-        space = space_of(directory)
         try:
-            lines = refresh(directory, os.path.basename(directory))
+            hits += scan_space(directory, words, leave)
         except Refused as e:
             skipped.append({"id": os.path.basename(directory), "why": str(e)})
-            continue
-        hits += search_questions(directory, space, wanted) + search_cards(directory, space, wanted)
-        hits += search_tasks(directory, space, wanted) + search_files(directory, space, wanted, lines)
     return grouped(hits, limit), skipped
 
 
+def scan_space(directory, words, leave=None):
+    """Every hit of one space by today's scan (every word required): the walk, evidence.jsonl, each body read."""
+    wanted, space = needles(words), space_of(directory)
+    lines = refresh(directory, os.path.basename(directory))
+    hits = [h for h in search_questions(directory, space, wanted) if not leave or leave != (space["space"]["id"], h["id"])]
+    hits += search_cards(directory, space, wanted) + search_tasks(directory, space, wanted)
+    return hits + search_files(directory, space, wanted, lines)
+
+
+def interleaved(lists):
+    """The first of each list, then the second of each, and so on."""
+    out = []
+    for i in range(max((len(l) for l in lists), default=0)):
+        out += [l[i] for l in lists if i < len(l)]
+    return out
+
+
+def search_here(directories, words, limit, deadline=None, leave=None):
+    """(groups, [{id, why[, partial]}] of the spaces not searched or partly searched): each space from its index, its
+    hits in bm25 order, the spaces' hits interleaved; today's scan when this SQLite has no FTS5."""
+    if not fts_ok():
+        return scan_here(directories, words, limit, leave)
+    found, skipped = [], []
+    for directory in directories:
+        sid = os.path.basename(directory)
+        try:
+            kinds, why, searched = indexed_search(directory, words, limit, deadline, leave)
+        except Refused as e:
+            skipped.append({"id": sid, "why": str(e)})
+            continue
+        if why:
+            skipped.append(dict({"id": sid, "why": why}, **({"partial": True} if searched else {})))
+        found.append(kinds)
+    groups = {}
+    for kind in KINDS:
+        hits = interleaved([f[kind][0] for f in found])[:limit]
+        groups[kind] = {"hits": hits, "more": sum(f[kind][1] for f in found) - len(hits)}
+    return groups, skipped
+
+
+# ---- the search index: knowledge/search.db -------------------------------------------------------------------------
+# One SQLite file per space, a cache of what search reads: delete it and the next search rebuilds it. docs holds one
+# row per known source with its signature (size and mtime, or a task's hash), so an unchanged source is never read
+# again; files and dirs hold the evidence tree as last seen, so a search stats folders, not files. The FTS5 tables are
+# contentless: the index holds terms, never the text.
+
+FTS_KINDS = tuple(k[:-1] for k in KINDS)
+_FTS = None
+
+
+class IndexUnusable(Exception):
+    pass
+
+
+def fts_ok():
+    """True when this Python's SQLite has FTS5 with contentless_delete (tried once)."""
+    global _FTS
+    if _FTS is None:
+        _FTS = False
+        if sqlite3 is not None:
+            try:
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.execute("CREATE VIRTUAL TABLE t USING fts5(a, content='', contentless_delete=1)")
+                    _FTS = True
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                pass
+    return _FTS
+
+
+SETUP = ["CREATE TABLE info(k TEXT PRIMARY KEY, v TEXT)",
+         "CREATE TABLE docs(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, sig TEXT, UNIQUE(kind, key))",
+         "CREATE TABLE files(id INTEGER PRIMARY KEY, dir TEXT NOT NULL, task TEXT, file TEXT, size INTEGER, "
+         "mtime_ns INTEGER, what TEXT)",
+         "CREATE INDEX files_dir ON files(dir)",
+         "CREATE INDEX files_mtime ON files(mtime_ns)",
+         "CREATE TABLE dirs(path TEXT PRIMARY KEY, parent TEXT, mtime_ns INTEGER)",
+         "CREATE INDEX dirs_parent ON dirs(parent)"] + [
+    "CREATE VIRTUAL TABLE fts_{} USING fts5(title, body, content='', contentless_delete=1, tokenize='{}')".format(k, TOKENIZE)
+    for k in FTS_KINDS]
+
+
+def index_files(folder):
+    path = os.path.join(folder, INDEX_DB)
+    return [path] + [path + s for s in ("-wal", "-shm", "-journal")]
+
+
+def drop_index(folder):
+    for path in index_files(folder):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+
+
+def patterns_sig(patterns):
+    return hashlib.sha256(json.dumps(patterns).encode("utf-8")).hexdigest()
+
+
+def connect_index(folder, sig, writer):
+    path = os.path.join(folder, INDEX_DB)
+    for p in index_files(folder):
+        if os.path.lexists(p) and not stat.S_ISREG(os.lstat(p).st_mode):
+            raise IndexUnusable("{} is not a regular file".format(p))
+    if writer and not os.path.lexists(path):
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600))
+    if not os.path.lexists(path):
+        raise IndexUnusable("no index yet")
+    conn = sqlite3.connect("file:{}?nofollow=1".format(urllib.parse.quote(path)), uri=True, timeout=BUSY_SECONDS,
+                           isolation_level=None)
+    try:
+        conn.execute("PRAGMA synchronous=NORMAL")
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+        if not names:
+            if not writer:
+                raise IndexUnusable("no index yet")
+            conn.execute("PRAGMA journal_mode=WAL")
+            with writing(conn):
+                for sql in SETUP:
+                    conn.execute(sql)
+                conn.executemany("INSERT INTO info VALUES (?, ?)", [("schema", SCHEMA), ("patterns", sig)])
+        info = dict(conn.execute("SELECT k, v FROM info"))
+        if info.get("schema") != SCHEMA or info.get("patterns") != sig:
+            raise IndexUnusable("built by another version or with other secret patterns")
+        if writer:
+            with writing(conn):  # a database some other connection keeps locked fails here, after BUSY_SECONDS
+                pass
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def open_index(folder, sig, writer):
+    """A connection to the space's index. A writer (it holds knowledge/.lock, so no other pa-know is using it) removes
+    and makes anew, once, an index that is not a database, is of another schema or secret patterns, is not a regular
+    file (a symlink), or is kept locked by some other connection."""
+    try:
+        return connect_index(folder, sig, writer)
+    except (sqlite3.Error, IndexUnusable, OSError):
+        if not writer:
+            raise
+    drop_index(folder)
+    return connect_index(folder, sig, writer)
+
+
+@contextlib.contextmanager
+def lock_until(folder, deadline):
+    """Yields True holding knowledge/.lock, or False when it was not free by the time.monotonic() deadline (None:
+    wait for it)."""
+    os.makedirs(folder, exist_ok=True)
+    fd = os.open(os.path.join(folder, LOCK), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        held = False
+        while not held:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if deadline is None else fcntl.LOCK_NB))
+                held = True
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        yield held
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def writing(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def indexed_text(text):
+    return redact(unicodedata.normalize("NFC", text))
+
+
+def put(conn, kind, key, sig, text, old):
+    """Records a source (old: its known id, or None) and indexes text, (title, body), unless it is None."""
+    if old is not None:
+        conn.execute("DELETE FROM fts_{} WHERE rowid = ?".format(kind), (old,))
+        conn.execute("UPDATE docs SET sig = ? WHERE id = ?", (sig, old))
+        doc = old
+    else:
+        doc = conn.execute("INSERT INTO docs(kind, key, sig) VALUES (?, ?, ?)", (kind, key, sig)).lastrowid
+    if text is not None:
+        conn.execute("INSERT INTO fts_{}(rowid, title, body) VALUES (?, ?, ?)".format(kind),
+                     (doc, indexed_text(text[0]), indexed_text(text[1])))
+    return doc
+
+
+def forget(conn, kind, doc):
+    conn.execute("DELETE FROM fts_{} WHERE rowid = ?".format(kind), (doc,))
+    conn.execute("DELETE FROM docs WHERE id = ?", (doc,))
+    conn.execute("DELETE FROM files WHERE id = ?", (doc,))
+
+
+def sync(conn, kind, current, text_of):
+    """Brings one kind up to date with current, {key: signature}; text_of(key) is (title, body) or None, called only
+    for a key that is new or whose signature changed."""
+    old = {key: (doc, sig) for doc, key, sig in conn.execute("SELECT id, key, sig FROM docs WHERE kind = ?", (kind,))}
+    changed = [k for k, sig in current.items() if k not in old or old[k][1] != sig]
+    gone = [doc for k, (doc, _sig) in old.items() if k not in current]
+    if changed or gone:
+        with writing(conn):
+            for key in changed:
+                put(conn, kind, key, current[key], text_of(key), old[key][0] if key in old else None)
+            for doc in gone:
+                forget(conn, kind, doc)
+
+
+def stat_sig(path):
+    st = os.lstat(path)
+    return "{}:{}:{}".format(stat.S_IFMT(st.st_mode), st.st_size, st.st_mtime_ns)
+
+
+def sync_questions(conn, directory):
+    folder = os.path.join(directory, KNOW)
+    current = {}
+    for name in os.listdir(folder) if os.path.isdir(folder) else []:
+        if QFILE.match(name):
+            with contextlib.suppress(OSError):
+                current[name[:-5]] = stat_sig(os.path.join(folder, name))
+
+    def text_of(qid):
+        try:
+            r = read_record(directory, qid)
+        except Refused:
+            return None
+        return str(r.get("words") or ""), " ".join(str(v.get("answer") or "") for v in r["versions"] if isinstance(v, dict))
+    sync(conn, "question", current, text_of)
+
+
+def sync_cards(conn, directory, files):
+    current = {}
+    for cid, paths in files.items():
+        with contextlib.suppress(OSError):
+            current[cid] = " ".join("{}={}".format(p, stat_sig(p)) for p in paths)
+
+    def text_of(cid):
+        card = answered_card(files[cid])
+        if card is None:
+            return None
+        return str(card.get("question") or ""), " ".join(str(card.get(k)) for k in ("context", "answer", "note") if card.get(k))
+    sync(conn, "card", current, text_of)
+
+
+def sync_tasks(conn, tasks):
+    current = {k: hashlib.sha256(json.dumps([str(t.get(f) or "") for f in ("id", "title", "goal")]).encode("utf-8")).hexdigest()
+               for k, t in tasks.items()}
+    sync(conn, "task", current, lambda k: ("{} {}".format(k, tasks[k].get("title") or ""), str(tasks[k].get("goal") or "")))
+
+
+def tasks_by_id(directory):
+    out = {}
+    for t in pa.all_tasks(directory):
+        if isinstance(t.get("id"), str) and t["id"] not in out:
+            out[t["id"]] = t
+    return out
+
+
+def needs_head(name):
+    """True when indexing the file reads its first bytes: its body is searched, or its `what` is its heading."""
+    return name.endswith((".md", ".txt")) or not (name in KNOWN or re.match(r"handoff-(.+)\.md\Z|run-.+\.out\Z", name))
+
+
+def index_file(conn, directory, rel, name, st, old):
+    """Indexes the evidence file evidence/<rel>/<name>, of stat st (old: its known id, or None)."""
+    task, _, sub = rel.partition("/")
+    file = (sub + "/" if sub else "") + name
+    path = os.path.join(directory, "evidence", rel, name)
+    data = read_head(path, BODY_MAX) if st.st_size < BODY_MAX and needs_head(name) else b""
+    if data is None:  # no longer a regular file
+        if old is not None:
+            forget(conn, "file", old)
+        return
+    what = describe(path, name, st.st_size, data)
+    body = data.decode("utf-8", "replace") if name.endswith((".md", ".txt")) and b"\0" not in data else ""
+    doc = put(conn, "file", task + "/" + file, "{}:{}".format(st.st_size, st.st_mtime_ns), (file + " " + what, body), old)
+    conn.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (doc, rel, task, file, st.st_size, st.st_mtime_ns, what))
+
+
+def drop_tree(conn, rel):
+    """Forgets the folder evidence/<rel> ("": evidence/ itself) and everything under it."""
+    if rel:
+        under = (rel, len(rel) + 1, rel + "/")
+        docs = conn.execute("SELECT id FROM files WHERE dir = ? OR substr(dir, 1, ?) = ?", under).fetchall()
+        conn.execute("DELETE FROM dirs WHERE path = ? OR substr(path, 1, ?) = ?", under)
+    else:
+        docs = conn.execute("SELECT id FROM files").fetchall()
+        conn.execute("DELETE FROM dirs")
+    for (doc,) in docs:
+        forget(conn, "file", doc)
+
+
+def list_folder(conn, directory, rel, st, patterns, deadline):
+    """Lists evidence/<rel>, whose mtime changed: indexes its new and changed files, forgets the ones gone and the
+    subfolders gone, and records its mtime. ([its subfolders], done): not done when the deadline came first, its
+    mtime then unrecorded so the next update lists it again."""
+    path = os.path.join(directory, "evidence", rel)
+    try:
+        entries = sorted(os.scandir(path), key=lambda e: e.name)
+    except OSError:
+        return [], True
+    subdirs, files = [], []
+    for e in entries:
+        if (not rel and e.name.startswith(".")) or secret(e.path, patterns):
+            continue
+        try:
+            if e.is_dir(follow_symlinks=False):
+                subdirs.append(rel + "/" + e.name if rel else e.name)
+            elif rel and e.is_file(follow_symlinks=False):
+                files.append((e.name, e.stat(follow_symlinks=False)))
+        except OSError:
+            continue
+    known = {f.rsplit("/", 1)[-1]: (doc, size, mtime) for doc, f, size, mtime in
+             conn.execute("SELECT id, file, size, mtime_ns FROM files WHERE dir = ?", (rel,))}
+    indexed = 0
+    with writing(conn):
+        for name, fst in files:
+            doc, size, mtime = known.pop(name, (None, None, None))
+            if (size, mtime) != (fst.st_size, fst.st_mtime_ns):
+                # counted in files indexed, not files seen, so listing it again goes past the ones done
+                if deadline is not None and indexed % 100 == 99 and time.monotonic() > deadline:
+                    return subdirs, False
+                index_file(conn, directory, rel, name, fst, doc)
+                indexed += 1
+        for doc, _size, _mtime in known.values():
+            forget(conn, "file", doc)
+        for (sub,) in conn.execute("SELECT path FROM dirs WHERE parent = ?", (rel,)).fetchall():
+            if sub not in subdirs:
+                drop_tree(conn, sub)
+        # a subfolder not listed yet is kept with no mtime, so an update stopped before it still lists it
+        conn.executemany("INSERT OR IGNORE INTO dirs VALUES (?, ?, NULL)", [(d, rel) for d in subdirs])
+        conn.execute("INSERT OR REPLACE INTO dirs VALUES (?, ?, ?)", (rel, rel.rpartition("/")[0] if rel else None,
+                                                                    st.st_mtime_ns))
+    return subdirs, True
+
+
+def check_files(conn, directory, rel, rows):
+    """Re-indexes or forgets the files rows, [(id, file, size, mtime_ns)] of evidence/<rel>, that changed."""
+    changed = []
+    for doc, file, size, mtime in rows:
+        name = file.rsplit("/", 1)[-1]
+        try:
+            st = os.lstat(os.path.join(directory, "evidence", rel, name))
+        except OSError:
+            st = None
+        if st is None or not stat.S_ISREG(st.st_mode) or (st.st_size, st.st_mtime_ns) != (size, mtime):
+            changed.append((doc, name, st))
+    if changed:
+        with writing(conn):
+            for doc, name, st in changed:
+                if st is None or not stat.S_ISREG(st.st_mode):
+                    forget(conn, "file", doc)
+                else:
+                    index_file(conn, directory, rel, name, st, doc)
+
+
+def sync_files(conn, directory, patterns, deadline, full, listed=None):
+    """Brings the evidence files' index up to date: every indexed folder is stat'ed; one whose mtime changed is
+    listed; the files of one modified in the last RECENT seconds, and every file modified then, are stat'ed (full:
+    every folder listed but those in the set listed, which gets each one listed added). True, or False when the
+    deadline came first (what was done is kept)."""
+    root = os.path.join(directory, "evidence")
+    dirs = dict(conn.execute("SELECT path, mtime_ns FROM dirs"))
+    if os.path.islink(root) or not os.path.isdir(root):
+        if dirs or conn.execute("SELECT 1 FROM files LIMIT 1").fetchone():
+            with writing(conn):
+                drop_tree(conn, "")
+        return True
+    recent = time.time_ns() - RECENT * 10 ** 9
+    hot = {}
+    if not full:
+        for row in conn.execute("SELECT dir, id, file, size, mtime_ns FROM files WHERE mtime_ns >= ?", (recent,)):
+            hot.setdefault(row[0], []).append(row[1:])
+    queue = collections.deque([""] + sorted(p for p in dirs if p))  # a folder before the folders in it
+    seen = set(listed or ())
+    while queue:
+        rel = queue.popleft()
+        if rel in seen:
+            continue
+        if deadline is not None and time.monotonic() > deadline:
+            return False
+        seen.add(rel)
+        try:
+            st = os.lstat(os.path.join(root, rel) if rel else root)
+        except OSError:
+            st = None
+        if st is None or not stat.S_ISDIR(st.st_mode):
+            if rel in dirs:
+                with writing(conn):
+                    drop_tree(conn, rel)
+            continue
+        if full or dirs.get(rel) != st.st_mtime_ns:
+            subdirs, done = list_folder(conn, directory, rel, st, patterns, deadline)
+            if not done:
+                return False
+            if listed is not None:
+                listed.add(rel)
+            queue.extend(d for d in subdirs if d not in seen)
+        elif st.st_mtime_ns >= recent:
+            check_files(conn, directory, rel, conn.execute(
+                "SELECT id, file, size, mtime_ns FROM files WHERE dir = ?", (rel,)).fetchall())
+        elif rel in hot:
+            check_files(conn, directory, rel, hot[rel])
+    return True
+
+
+def sync_records(conn, directory):
+    sync_questions(conn, directory)
+    sync_cards(conn, directory, card_files(directory))
+    sync_tasks(conn, tasks_by_id(directory))
+
+
+def update(conn, directory, patterns, deadline, full):
+    """Brings the space's index up to date: questions, cards and tasks, then the evidence files. False when the
+    deadline stopped it first."""
+    sync_records(conn, directory)
+    return sync_files(conn, directory, patterns, deadline, full)
+
+
+def phrases(words):
+    """One FTS5 phrase per search word: its letter-and-digit runs, quoted, so no word is ever FTS5 syntax."""
+    out = []
+    for w in words:
+        runs = re.findall(r"[^\W_]+", unicodedata.normalize("NFC", w))
+        phrase = '"{}"'.format(" ".join(runs)) if runs else None
+        if phrase and phrase not in out:
+            out.append(phrase)
+    return out
+
+
+def ranked(conn, kind, wanted, limit, leave=None):
+    """([doc ids] best first by bm25, at most limit, how many match) of one kind for any of the phrases wanted (leave:
+    a doc id left out). In a kind of over RANK_MAX documents a phrase in more than half of them is left out, unless
+    every one is, and only the newest RANK_MAX matches (highest rowids) are ranked."""
+    table = "fts_" + kind
+    match = "SELECT count(*) FROM {0} WHERE {0} MATCH ? AND rowid != ?".format(table)
+    counts = []
+    for p in wanted:
+        try:
+            counts.append((p, conn.execute(match, (p, 0)).fetchone()[0]))
+        except sqlite3.OperationalError:
+            continue
+    found = [p for p, n in counts if n]
+    rows = conn.execute("SELECT count(*) FROM {}".format(table)).fetchone()[0] if found else 0
+    keep = ([p for p, n in counts if n and (rows <= RANK_MAX or n * 2 <= rows)] or found)
+    if not keep:
+        return [], 0
+    query, other = " OR ".join(keep), leave or 0
+    total = conn.execute(match, (query, other)).fetchone()[0]
+    ids = [r[0] for r in conn.execute(
+        "SELECT id FROM (SELECT rowid AS id, bm25({0}, 2.0, 1.0) AS score FROM {0} WHERE {0} MATCH ? AND rowid != ? "
+        "ORDER BY rowid DESC LIMIT ?) ORDER BY score, id DESC LIMIT ?".format(table), (query, other, RANK_MAX, limit))]
+    return ids, total
+
+
+def index_hits(conn, directory, words, limit, leave_qid, tasks):
+    """{kind: ([hits] best first, how many match)} of one space from its index. A hit is built from its source as it
+    is now; a source gone since the update is no hit."""
+    space, wanted, said = space_of(directory), needles(words), phrases(words)
+
+    def first(body):
+        return stemmed_line(conn, body, " OR ".join(said))
+    leave = conn.execute("SELECT id FROM docs WHERE kind = 'question' AND key = ?", (leave_qid,)).fetchone() if leave_qid else None
+    cards, numbers = None, None
+    out = {}
+    for kind in KINDS:
+        k = kind[:-1]
+        ids, total = ranked(conn, k, said, limit + 20, leave[0] if leave and k == "question" else None)
+        keys = dict(conn.execute("SELECT id, key FROM docs WHERE id IN ({})".format(",".join("?" * len(ids))), ids)) if ids else {}
+        hits, gone = [], 0
+        for doc in ids:
+            if len(hits) == limit:
+                break
+            hit = None
+            if k == "question":
+                try:
+                    hit = question_hit(directory, space, read_record(directory, keys[doc]), ANSWER_SHOWN)
+                except Refused:
+                    pass
+            elif k == "card":
+                if cards is None:
+                    cards, numbers = card_files(directory), pa.card_index(directory)["numbers"]
+                card = answered_card(cards.get(keys[doc], []))
+                hit = card_hit(space, keys[doc], card, numbers) if card is not None else None
+            elif k == "task":
+                hit = task_hit(space, tasks[keys[doc]]) if keys[doc] in tasks else None
+            else:
+                row = conn.execute("SELECT task, file, size, mtime_ns, what FROM files WHERE id = ?", (doc,)).fetchone()
+                if row and os.path.isfile(os.path.join(directory, "evidence", row[0], row[1])):
+                    hit = file_hit(directory, space, {"task": row[0], "file": row[1], "size": row[2],
+                                                      "mtime": pa.iso_time(row[3] // 10 ** 9), "what": row[4]}, wanted,
+                                   first=first)
+            if hit is None:
+                gone += 1
+            else:
+                hits.append(hit)
+        out[kind] = (hits, max(len(hits), total - gone))
+    return out
+
+
+def stemmed_line(conn, body, query):
+    """The first line of body that the FTS5 query matches, tokenized as the index is, or ""."""
+    lines = body.splitlines()
+    try:
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.lines USING fts5(l, tokenize='{}')".format(TOKENIZE))
+        conn.execute("DELETE FROM temp.lines")
+        conn.executemany("INSERT INTO temp.lines(rowid, l) VALUES (?, ?)",
+                         ((i, unicodedata.normalize("NFC", l)) for i, l in enumerate(lines)))
+        row = conn.execute("SELECT min(rowid) FROM temp.lines WHERE lines MATCH ?", (query,)).fetchone()
+    except sqlite3.Error:
+        return ""
+    return lines[row[0]].strip() if row and row[0] is not None else ""
+
+
+def by_date(hits, limit):
+    return {kind: (sorted((h for h in hits if h.get("kind") == kind[:-1]), key=lambda h: str(h.get("date") or ""),
+                          reverse=True)[:limit], sum(1 for h in hits if h.get("kind") == kind[:-1])) for kind in KINDS}
+
+
+def indexed_search(directory, words, limit, deadline, leave):
+    """({kind: (hits, how many match)}, why it was not fully searched or None, searched) of one space: its index brought
+    up to date (as far as the deadline lets it), then searched; by today's scan when the index cannot be used."""
+    folder = know_folder(directory)
+    patterns = secret_patterns(directory)
+    sid = os.path.basename(directory)
+    leave_qid = leave[1] if leave and leave[0] == sid else None
+    held = False
+    try:
+        with lock_until(folder, deadline) as held:
+            conn = open_index(folder, patterns_sig(patterns), held)
+            try:
+                tasks = tasks_by_id(directory)
+                done = update(conn, directory, patterns, deadline, False) if held else False
+                why = None if done else ("its index is still being built (pa-know index finishes it)" if held else
+                                         "another pa-know is updating its index")
+                return index_hits(conn, directory, words, limit, leave_qid, tasks), why, True
+            finally:
+                conn.close()
+    except (sqlite3.Error, IndexUnusable, OSError):
+        if not held:
+            return {kind: ([], 0) for kind in KINDS}, "another pa-know is building its index; not searched now", False
+    return by_date(scan_space(directory, words, (sid, leave_qid) if leave_qid else None), limit), None, True
+
+
+def just_asked():
+    """(space id, q-id) of the caller's newest question when it has no answer and was asked under JUST_ASKED seconds
+    ago (its asked time against now, both UTC), else None."""
+    try:
+        directory = own_space()
+    except Refused:
+        return None
+    folder = os.path.join(directory, KNOW)
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        return None
+    numbers = [int(m.group(1)) for m in map(QFILE.match, os.listdir(folder)) if m]
+    if not numbers:
+        return None
+    qid = "q-{}".format(max(numbers))
+    try:
+        record = read_record(directory, qid)
+        asked = datetime.datetime.strptime(str(record.get("asked")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except (Refused, ValueError):
+        return None
+    age = (datetime.datetime.now(datetime.timezone.utc) - asked).total_seconds()
+    return (os.path.basename(directory), qid) if not record.get("versions") and age < JUST_ASKED else None
+
+
 def remote(machine, words, limit, deadline):
-    """(groups, None) of the search on another machine, or (None, why it was not searched), by time.monotonic() deadline."""
+    """(groups, None, [its spaces not fully searched]) of the search on another machine, or (None, why it did not
+    answer, []), by time.monotonic() deadline."""
     q64 = base64.urlsafe_b64encode(json.dumps(words).encode("utf-8")).decode("ascii").rstrip("=")
     argv = ["hc", "exec", "--on", machine, "--timeout", str(REMOTE_TIMEOUT), "--", "sh", "-c", REMOTE, "sh",
             "search", "--json", "--limit", str(limit), "--q64", q64]
+    allowed = max(0.1, min(REMOTE_TIMEOUT + 5, deadline - time.monotonic()))
+    late = "did not answer within {:g} s (timed out)"
     try:
-        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
-                           timeout=max(0.1, min(REMOTE_TIMEOUT + 15, deadline - time.monotonic())))
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=allowed)
     except subprocess.TimeoutExpired:
-        return None, "timed out"
+        return None, late.format(min(REMOTE_TIMEOUT, round(allowed, 1))), []
     except OSError as e:
-        return None, "hc did not run ({})".format(str(e)[:120])
+        return None, "hc did not run ({})".format(str(e)[:120]), []
     said = (r.stderr or r.stdout or "").strip().splitlines()
     if r.returncode == 127:
-        return None, "pa-know is not installed there: run pa-sync --on {}".format(machine)
+        return None, "pa-know is not installed there: run pa-sync --on {}".format(machine), []
     if r.returncode == 124:
-        return None, "timed out"
+        return None, late.format(REMOTE_TIMEOUT), []
     if r.returncode:
-        return None, "offline or failed ({})".format((said[-1] if said else "exit {}".format(r.returncode))[:160])
+        return None, "offline or failed ({})".format((said[-1] if said else "exit {}".format(r.returncode))[:160]), []
     try:
         doc = json.loads(r.stdout)
         groups = doc["groups"]
         assert all(isinstance(groups[k]["hits"], list) for k in KINDS)
     except (ValueError, KeyError, TypeError, AssertionError):
-        return None, "its answer is not a search result"
+        return None, "its answer is not a search result", []
     for k in KINDS:
         for h in groups[k]["hits"]:
             if isinstance(h, dict):
                 h["machine"] = machine
-    return groups, None
+    spaces = doc.get("spaces") if isinstance(doc.get("spaces"), list) else []
+    return groups, None, [dict(s, machine=machine) for s in spaces if isinstance(s, dict)]
 
 
 def machines(timeout):
@@ -1075,11 +1735,13 @@ def machines(timeout):
     return up, down
 
 
-def merge(into, groups, limit):
+def merge(into, others, limit):
+    """Adds the groups of other machines to this machine's: interleaved, this machine's first (scores of two indexes
+    do not compare)."""
     for kind in KINDS:
-        hits = into[kind]["hits"] + [h for h in groups[kind]["hits"] if isinstance(h, dict)]
-        more = into[kind]["more"] + (groups[kind].get("more") if type(groups[kind].get("more")) is int else 0)
-        hits.sort(key=lambda h: str(h.get("date") or ""), reverse=True)
+        lists = [into[kind]["hits"]] + [[h for h in g[kind]["hits"] if isinstance(h, dict)] for g in others]
+        more = into[kind]["more"] + sum(g[kind].get("more") for g in others if type(g[kind].get("more")) is int)
+        hits = interleaved(lists)
         into[kind] = {"hits": hits[:limit], "more": more + len(hits) - len(hits[:limit])}
 
 
@@ -1113,16 +1775,19 @@ def cmd_search(args):
         raise Refused("--machines is not for a search another machine asked for")
     directories = [space_ok(args.space)] if args.space is not None else all_spaces()
     deadline = time.monotonic() + SEARCH_BUDGET
+    leave = None if args.q64 is not None else just_asked()
     up, down = machines(min(20, SEARCH_BUDGET / 3)) if args.machines else ([], [])
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(up))) as pool:  # every machine at once, this Mac too
         asked = [(m, pool.submit(remote, m, words, limit, deadline)) for m in up]
-        groups, skipped = search_here(directories, words, limit)
-        searched = [{"name": None, "searched": True}]
+        groups, skipped = search_here(directories, words, limit, min(deadline, time.monotonic() + REFRESH_BUDGET), leave)
+        searched, others = [{"name": None, "searched": True}], []
         for m, future in asked:
-            found, why = future.result()
+            found, why, spaces = future.result()
             if found:
-                merge(groups, found, limit)
+                others.append(found)
+                skipped += spaces
             searched.append({"name": m, "searched": True} if found else {"name": m, "searched": False, "why": why})
+        merge(groups, others, limit)
     searched += down
     if args.json:
         print(json.dumps({"words": words, "groups": groups, "machines": searched, "spaces": skipped}, ensure_ascii=False))
@@ -1161,7 +1826,8 @@ def print_search(words, groups, searched, skipped):
         if not m.get("searched"):
             print("not searched: {}: {}".format(m.get("name") or "other machines", m.get("why")))
     for sp in skipped:
-        print("not searched: space {}: {}".format(sp["id"], sp["why"]))
+        print("{} searched: space {}{}: {}".format("partly" if sp.get("partial") else "not", sp.get("id"),
+                                                  " on " + sp["machine"] if sp.get("machine") else "", sp.get("why")))
 
 
 def record_for_gate(directory, qid):
