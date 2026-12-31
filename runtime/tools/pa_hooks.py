@@ -51,9 +51,11 @@ Selected by the name it is invoked as (symlinks in ~/.local/bin):
 A failing hook exits with code 2, which sends the agent back to fix it.
 """
 import argparse
+import bisect
 import contextlib
 import datetime
 import fnmatch
+import glob
 import hashlib
 import importlib.util
 import io
@@ -147,7 +149,9 @@ RECURSIVE = re.compile(r"(?<![\w.-])(rg|ag|ack|ugrep|ug|pt|sift|tar|gtar|bsdtar|
                        r"|(?<![\w.-])(diff|gdiff|colordiff)\s([^;&|]*\s)?(-[A-Za-z]*r|--recursive|--no-index)|(?<![\w.-])(grep|egrep|fgrep|zgrep|ggrep)\s([^;&|]*\s)?(-[A-Za-z]*[rR]|--recursive"
                        r"|--directories=recurse|-d\s*recurse|--no-index)|(?<![\w.-])(cp|gcp|scp)\s([^;&|]*\s)?(-[A-Za-z]*[rRa]"
                        r"|--recursive|--archive)|(?<![\w.-])find\s[^;&|]*(-exec|-execdir|-ok|-okdir|\|\s*xargs)")
-FOLDER_WORDS = ("cd", "pushd", "-C", "--directory")  # the next word is a folder the later words may be relative to
+FOLDER_WORDS = ("cd", "pushd", "-C", "--directory", "--chdir")  # the next word is a folder later words may be relative to
+CHDIR = re.compile(r"(?:\w+\.)*chdir")  # a script's chdir (os.chdir, Dir.chdir, process.chdir, perl's chdir)
+FOLDER_BASES = 32  # past this many folders a line's relative words may be read from, the line is not checked
 SLACK_SECRETS = "reading secrets (the Slack listener's folder slack-live/, which holds its tokens)"
 
 
@@ -203,20 +207,302 @@ def reaches_slack(words, bases, home, recursive=False):
     return False
 
 
-def slack_folder_refusal(line, starts, home):
-    """The refusal for a Bash line that reaches the listener's folder: its words with quote marks and backslashes
-    taken out, split at shell operators (and again with (...) groups read as globs); relative words are read from the
-    start folder and from each folder the line names after cd, pushd or -C."""
+SHELL_OPS = set("();<>|&")
+
+
+def substituted(folder):
+    """A folder word's folder as the shell tokenizer reads it holds a command substitution ($(...), `...`)."""
+    return "$(" in folder or "`" in folder or folder.endswith("$")
+
+
+# What the tokenizer does not read as bash does, wherever it sits in the line (quoted or not): a # at a word's start
+# (a comment), a here-document, a line continuation, a command substitution.
+UNMODELED = re.compile(r"(?:^|[\s;&|()<>])#|(?<!<)<<(?!<)|\\\n|\$\(|`")
+SHELL_DEPTH = 2  # a word holding a space or an operator this many readings deep is not read again: the line is unread
+UNREAD = "a comment, a here-document, a line continuation, a command substitution, an unclosed quote or bash -c three deep"
+
+
+def shell_words(line, depth=0):
+    """(words, folders, unread) of a line as a shell tokenizer reads its quotes and backslashes: its words; (where
+    its folder word starts in line, the folder) for each folder word; unread when the line cannot be tokenized, holds
+    what the tokenizer does not model (UNMODELED), or holds a word nested past SHELL_DEPTH. A word with a space or an
+    operator in it is read again as a line (bash -c 'cd ..', a script's chdir('..')); such a word that cannot be
+    tokenized is not a shell line, so it leaves the line read."""
+    # The tokenizer keeps the $ of $'..' and $"..", which the shell drops ($'..' with an escape is refused before this).
+    dollars = {m.start() for m in re.finditer(r"(?<!\\)\$(?=['\"])", line)}
+    in_line = [i for i in range(len(line) + 1) if i not in dollars]
+    lex = shlex.shlex("".join(c for i, c in enumerate(line) if i not in dollars), posix=True, punctuation_chars=True)
+    lex.whitespace_split, lex.commenters = True, ""  # a # at a word's start is UNMODELED
+    toks, unread = [], depth == 0 and bool(UNMODELED.search(line))
+    try:
+        while True:
+            # the stream's place less what the tokenizer read ahead: the next word starts there or past its blanks
+            p = in_line[lex.instream.tell() - len(lex._pushback_chars)]
+            t = lex.get_token()
+            if t is None:
+                break
+            while p < len(line) and line[p] in " \t\n\\'\"$":
+                p += 1
+            toks.append((p, t))
+    except ValueError:
+        unread |= depth == 0
+    words, folders = [], []
+    for k, (p, t) in enumerate(toks):
+        if not set(t) <= SHELL_OPS:
+            words.append(t)
+        chdir = CHDIR.fullmatch(t)
+        to = t.split("=", 1)[1] if t.startswith(("--chdir=", "--directory=")) else None
+        if t in FOLDER_WORDS or chdir:
+            skip = ("(", "q", "qq") if chdir else ()  # chdir(folder), perl's chdir q(folder)
+            to = next((u for u in (toks[i][1] for i in range(k + 1, len(toks))) if not u.startswith("-") and u not in skip), None)
+            to = None if to is None or set(to) <= SHELL_OPS else to
+        if to is not None:
+            unread |= substituted(to)
+            folders.append((p, to))
+        if not set(t) <= SHELL_OPS and re.search(r"[\s;&|<>()]", t):
+            if depth == SHELL_DEPTH:
+                unread = True
+                continue
+            inner, more, deep = shell_words(t, depth + 1)
+            words += inner
+            folders += [(p + q, f) for q, f in more]
+            unread |= deep
+    return words, folders, unread
+
+
+def line_words(line, starts):
+    """A Bash line with quote marks and backslashes taken out, its words split at shell operators (and again with
+    (...) groups read as globs) and as shell_words reads them, the folders relative words are read from (the start
+    folders and each folder the line names after cd, pushd or -C, past their options, read from every folder before
+    it), over: past FOLDER_BASES folders, so they are not all there, and unread (shell_words). A folder is read as
+    each split reads it and as the shell does: the first split cuts m:x/../mobile at ':', the second keeps it whole,
+    and only the shell's reading keeps 'm x/../mobile' whole."""
     text = re.sub(r"[\\'\"]", "", line)
-    words = re.split(r"[\s;&|<>()`=,:]+", text) + re.split(r"[\s;&|<>`]+", re.sub(r"\([^()\s]*\)", "*", text))
-    bases = [os.path.normpath(os.path.abspath(s)) for s in starts]
-    for k, w in enumerate(words[:-1]):
-        if w in FOLDER_WORDS and len(bases) < 16:
-            to = shell_path(words[k + 1])
-            bases += [os.path.normpath(os.path.join(b, to)) for b in ([""] if os.path.isabs(to) else bases[:8])]
+    in_line = [i for i, c in enumerate(line) if c not in "\\'\""]  # in_line[i]: where text[i] is in line
+    globbed, at = [], []  # at[i]: where text[i] is in globbed; a (...) group's characters are all at its *
+    for m in re.finditer(r"\([^()\s]*\)|[^(]+|\(", text):
+        group = len(m.group()) > 1 and m.group()[0] == "("
+        at += [len(globbed)] * len(m.group()) if group else range(len(globbed), len(globbed) + len(m.group()))
+        globbed += ["*"] if group else list(m.group())
+    globbed = "".join(globbed)
+    at.append(len(globbed))
+    shell, read, unread = shell_words(line)
+    words = re.split(r"[\s;&|<>()`=,:]+", text) + re.split(r"[\s;&|<>`]+", globbed) + shell
+    runs = {s: [m.span() for m in re.finditer(r"[^\s;&|<>`]+", s)] for s in (text, globbed)}
+    run_starts = {s: [r[0] for r in spans] for s, spans in runs.items()}
+
+    def whole(s, t, pe):
+        """The second split's word of s holding index t, from past index pe when the word holds pe (--chdir=x)."""
+        a, b = runs[s][bisect.bisect_right(run_starts[s], t) - 1]
+        return s[pe + 1 if pe > a else a:b]
+
+    # Each folder word's folders, by where the word starts in line: the readings of one word are each read from the
+    # folders before it, not from each other.
+    tos_at = {}
+    for p, to in read:
+        tos_at.setdefault(p, set()).add(to)
+    first = list(re.finditer(r"[^\s;&|<>()`=,:]+", text))
+    for k, m in enumerate(first):
+        w = m.group()
+        if w in FOLDER_WORDS or CHDIR.fullmatch(w):
+            skip = ("q", "qq") if CHDIR.fullmatch(w) else ()  # perl's chdir q(folder)
+            j = next((j for j in range(k + 1, len(first)) if not first[j].group().startswith("-")
+                      and first[j].group() not in skip), None)
+            if j is None:
+                continue
+            ts, pe = first[j].start(), first[j - 1].end()
+            raw = whole(text, ts, pe)
+            tos = {first[j].group(), raw, raw.rstrip(")")}  # os.chdir(folder)
+            if not (ts and at[ts] == at[ts - 1]):  # not inside a group the second split reads as one *
+                tos.add(whole(globbed, at[ts], at[pe]))
+            tos_at.setdefault(in_line[m.start()], set()).update(tos)
+    bases = list(dict.fromkeys(os.path.normpath(os.path.abspath(s)) for s in starts))
+    for _, tos in sorted(tos_at.items()):
+        moved = [os.path.normpath(os.path.join(b, to)) for to in map(shell_path, sorted(tos))
+                 for b in ([""] if os.path.isabs(to) else bases)]
+        bases = list(dict.fromkeys(bases + moved))
+        if len(bases) > FOLDER_BASES:
+            return text, words, bases, True, unread
+    return text, words, bases, False, unread
+
+
+def slack_folder_refusal(line, starts, home):
+    """The refusal for a Bash line that reaches the listener's folder (its words and folders as line_words reads
+    them), or whose folders are not all read, or, when a folder cannot be read (unread), that names the folder."""
+    text, words, bases, over, unread = line_words(line, starts)
+    if over:
+        return ("Blocked by the Project Agent safety hook: the guard could not check this line for {} (too many folder "
+                "changes to read), so it does not run: write fewer at a time. {}".format(SLACK_SECRETS, ROUTE))
+    if unread and any(literal(c) and fnmatch.fnmatchcase("slack-live", c) for w in words for c in shell_path(w).lower().split("/")):
+        return ("Blocked by the Project Agent safety hook: the guard could not check this line for {} (it does not "
+                "read it as the shell does: {}), so it does not run. {}".format(SLACK_SECRETS, UNREAD, ROUTE))
     recursive = bool(RECURSIVE.search(text))
     if reaches_slack(words + ["."] * recursive, bases, home, recursive=recursive):
         return "Blocked by the Project Agent safety hook: {}. {}".format(SLACK_SECRETS, ROUTE)
+    return None
+
+
+# Past these the paths a call names are not all read, and a names row refuses the call.
+GLOB_WORDS, GLOB_NAMES, PATH_WORDS = 64, 4096, 20000  # glob parts, names they match, words times folders
+GLOBBY = re.compile(r"[*?\[]")
+WALKERS = re.compile(r"(?<![\w.-])(find|gfind|fd|du|tree)(?![\w.-])|(?<![\w.-])ls\s([^;&|]*\s)?(-[A-Za-z]*R|--recursive)")
+
+
+def deny_patterns(profile):
+    """The profile's denyPatterns as (regex, names, folders, why, live) rows (regex None for a names row, live its with
+    regex or None); or None and why they are malformed."""
+    rows, found = (profile or {}).get("denyPatterns", []), []
+    if not isinstance(rows, list):
+        return None, "not a list"
+    texts = lambda v: isinstance(v, list) and bool(v) and all(isinstance(x, str) and x for x in v)
+    for k, row in enumerate(rows, 1):
+        keys = set(row) if isinstance(row, dict) else set()
+        if not (isinstance(row, dict) and isinstance(row.get("why"), str) and (
+                keys == {"match", "why"} and isinstance(row["match"], str) and row["match"]
+                or keys in ({"names", "why"}, {"names", "folders", "why"}) and texts(row["names"]) and texts(row.get("folders", ["~"]))
+                or keys == {"names", "with", "why"} and texts(row["names"]) and isinstance(row["with"], str) and row["with"])):
+            return None, ('entry {} is not {{"match": text, "why": text}}, {{"names": [text, ...], "folders": [path, ...], '
+                          '"why": text}} or {{"names": [text, ...], "with": text, "why": text}}'.format(k))
+        try:
+            regex = re.compile(row["match"], re.I) if "match" in row else None
+            live = re.compile(row["with"], re.I) if "with" in row else None
+        except re.error as e:
+            return None, "entry {}: {}".format(k, e)
+        found.append((regex, [n.lower() for n in row.get("names", [])], row.get("folders", []), row["why"], live))
+    return found, None
+
+
+def expanded(path):
+    """A path as the shell may expand it (shell_path), $XDG_STATE_HOME read as its default when unset."""
+    return shell_path(re.sub(r"\$\{?XDG_STATE_HOME\}?", lambda _m: os.environ.get("XDG_STATE_HOME") or "~/.local/state", path))
+
+
+def deny_reach(paths, bases, recursive, on_machine):
+    """(forms, globs, roots, over) of the paths. forms: each path expanded, read from each base when relative,
+    normalized, as written and with links resolved, and (on_machine) each glob part read as the names it matches here
+    with the rest of the path after it. globs: the glob parts, in lower case. roots: the folders a recursive read
+    starts from: every form when recursive, and the folder before a path's first glob part when recursive or the path
+    holds **. over: a bound was passed, so the forms are not all there."""
+    forms, globs, roots, left = set(), set(), set(), [GLOB_WORDS, GLOB_NAMES]
+    paths = list(dict.fromkeys(p for p in paths if p))
+    if len(paths) * len(bases) > PATH_WORDS:
+        return forms, globs, roots, True
+    for p in map(expanded, paths):
+        for f in {os.path.normpath(os.path.join(b, p)) for b in ([""] if os.path.isabs(p) else bases)}:
+            forms |= {f, os.path.realpath(f)}
+            parts = f.split("/")
+            marks = [k for k, part in enumerate(parts) if GLOBBY.search(part)]
+            globs |= {parts[k].lower() for k in marks}
+            if marks and (recursive or "**" in f):
+                top = "/".join(parts[:marks[0]]) or "/"
+                roots |= {top, os.path.realpath(top)}
+            for k in marks if on_machine else []:
+                left[0] -= 1
+                for g in glob.iglob("/".join(parts[:k + 1])) if left[0] >= 0 else []:
+                    left[1] -= 1
+                    if left[1] < 0:
+                        break
+                    forms |= {os.path.join(g, *parts[k + 1:]), os.path.join(os.path.realpath(g), *parts[k + 1:])}
+    return forms, globs, roots | (forms if recursive else set()), min(left) < 0
+
+
+def literal(part):
+    """A glob part has a literal character besides its extension (*.py, * and ? do not)."""
+    return bool(re.sub(r"\*|\?|\[[^\]]*\]?", "", re.sub(r"\.[^.*?\[\]]+$", "", part)))
+
+
+def worktree_root(folder):
+    """The worktree that holds folder, as written and with links resolved: the outermost of its task record's folder
+    and its git root (the nearest folder above it holding .git), else folder itself."""
+    real = os.path.realpath(folder)
+    found, up = [], real
+    task = find_task(folder)
+    if task:
+        found.append(os.path.realpath(task["root"]))
+    while not os.path.exists(os.path.join(up, ".git")) and os.path.dirname(up) != up:
+        up = os.path.dirname(up)
+    if os.path.exists(os.path.join(up, ".git")):
+        found.append(up)
+    root = min((f for f in found if (real + "/").startswith(f.rstrip("/") + "/")), key=len, default=real)
+    below = len(real.rstrip("/").split("/")) - len(root.rstrip("/").split("/"))
+    written = os.path.normpath(os.path.abspath(folder)).split("/")
+    return {root, "/".join(written[:len(written) - below]) or "/"}
+
+
+def deny_pattern_refusal(tool, tool_input, starts, profile):
+    """The refusal a profile's denyPatterns gives a call. A match row: its regex in a Bash line as written, with quote
+    marks and backslashes taken out, normalized, or as its words. A names row: one of its names in that text or in a
+    path the call names (a tool's path, Glob's pattern, Grep's glob, each Bash word, in each form deny_reach gives), a
+    glob part with a literal character that can match a name's last part, a path in one of its folders (glob parts
+    read as globs), or a recursive read (Glob, Grep, a ** path, a line RECURSIVE or WALKERS finds) starting at a folder
+    that holds one of them. A names row with a with regex counts only in a Bash line that regex also finds. The path of
+    the worktree that holds the start folder is not read for names, unless it is in one of the folders. With a names row that counts, a call
+    whose paths are not all read (a bound passed) is refused; a $'..' escape the guard does not read is refused before
+    this (ESCAPE)."""
+    rows, broken = deny_patterns(profile)
+    name = (profile or {}).get("name")
+    if broken:
+        return ("Blocked by the Project Agent safety hook: the {} profile's denyPatterns is malformed ({}), so no tool call "
+                "runs until the profile is fixed. {}".format(name, broken, ROUTE))
+    if not rows:
+        return None
+    refusal = lambda why: "Blocked by the Project Agent safety hook: {} ({} profile). {}".format(why, name, ROUTE)
+    guard, line = _load_guard(), tool_input.get("command") or ""
+    if tool == "Bash":
+        text, words, bases, folders_over, unread = line_words(line, starts[:1])
+        texts = [line, text, guard.normalized(line), " ".join(w for found in command_words(line) for w in found)]
+        recursive = bool(RECURSIVE.search(text) or WALKERS.search(text))
+        paths, given = words + ["."] * recursive, []
+    else:
+        path = tool_input.get("file_path") or tool_input.get("path") or tool_input.get("notebook_path") or ""
+        inner = tool_input.get("pattern") if tool == "Glob" else tool_input.get("glob") if tool == "Grep" else None
+        inner = inner if isinstance(inner, str) and inner else None
+        texts, bases, recursive, folders_over, unread = [], starts[:1], tool in ("Glob", "Grep"), False, False
+        paths = [path or "."] + ([inner if inner.startswith(("/", "~", "$")) else os.path.join(path or ".", inner)]
+                                 if tool == "Glob" and inner else [])
+        given = ["/" + inner.lower() + "/"] if tool == "Grep" and inner else []
+    for regex, _, _, why, _ in rows:
+        if regex and any(regex.search(t) for t in texts):
+            return refusal(why)
+    named = [row for row in rows if row[0] is None]
+    if not named:
+        return None
+    held = [{f.lower() + "/" for d in map(expanded, folders) for f in (os.path.normpath(os.path.abspath(d)), os.path.realpath(d))}
+            for _, _, folders, _, _ in named]
+    # The worktree's own path (it may be named after its task) is not read, and no folder below it is: a session folder
+    # or chdir inside the worktree would otherwise hide a name's folder part (mobile/ of mobile/install.sh).
+    start = {f.lower().rstrip("/") + "/" for f in worktree_root(starts[0])}
+    own = [] if any(s.startswith(d) for s in start for d in set().union(*held)) else sorted(start, key=len, reverse=True)
+    lowered = [t.lower() for t in texts]
+    for o in (o for o in own if len(o) > 1):
+        lowered = [t.replace(o[:-1], "") for t in lowered]
+    forms, globs, roots, over = deny_reach(paths, bases, recursive, tool not in ("Glob", "Grep"))
+    over = over or folders_over
+    forms = {f.lower() for f in forms}
+    seen = [next(((f + "/")[len(o):] for o in own if (f + "/").startswith(o)), f + "/") for f in forms] + given
+    # A with regex is read in the line and in what its globs match here (s*e is serve where a file serve exists).
+    live = [t for t in lowered + [" ".join(seen)] if tool == "Bash"]
+    kept = [(row, d) for row, d in zip(named, held) if row[4] is None or any(row[4].search(t) for t in live)]
+    if not kept:
+        return None
+    for (_, names, folders, why, _), _ in kept:
+        if any(n in t for n in names for t in lowered):
+            return refusal(why)
+    for (_, names, folders, why, _), _ in kept:
+        tops = {n.rstrip("/").rsplit("/", 1)[-1] for n in names + [expanded(d).lower() for d in folders]}
+        if unread and any(n in t for n in tops for t in lowered):
+            return refusal(why + ", in a line the guard does not read as the shell does ({})".format(UNREAD))
+    globs |= {g for t in given for g in t.split("/") if GLOBBY.search(g)}
+    roots = {r.lower().rstrip("/") + "/" for r in roots}
+    inside = lambda f, d: "in" in glob_reach(f.split("/"), d[:-1].split("/")) if GLOBBY.search(f) else (f + "/").startswith(d)
+    for (_, names, _, why, _), folders in kept:
+        tops = {n.rstrip("/").rsplit("/", 1)[-1] for n in names}
+        if (any(n in f for n in names for f in seen) or any(literal(g) and fnmatch.fnmatchcase(t, g) for g in globs for t in tops)
+                or any(inside(f, d) for f in forms for d in folders) or any(d.startswith(r) for r in roots for d in folders)):
+            return refusal(why)
+    if over:
+        return ("Blocked by the Project Agent safety hook: the {} profile's denyPatterns could not check this call (too many "
+                "globs, names or words to read), so it does not run: write fewer at a time. {}".format(name, ROUTE))
     return None
 
 
@@ -939,6 +1225,10 @@ def _hook_guard(data, _args):
             refusal = _load_guard().check_edit(path, os.path.join(pa.ROOT, "spaces"), cwd=starts, home=pa.ROOT)
             if refusal:
                 block(refusal)
+    if not tool.startswith("mcp__"):
+        refusal = deny_pattern_refusal(tool, tool_input, starts, profile)
+        if refusal:
+            block(refusal)
     return 0
 
 
@@ -952,7 +1242,7 @@ def hook_settings():
     run = lambda name: {"type": "command", "command": os.path.join("$HOME", ".local", "bin", "pa-hook") + " " + name}
     return {
         "PreToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [dict(run("test-file-lock"), timeout=10)]},
-                       {"matcher": "Bash|Read|Grep|Edit|Write|MultiEdit|NotebookEdit|mcp__.*", "hooks": [dict(run("guard"), timeout=10)]}],
+                       {"matcher": "Bash|Read|Glob|Grep|Edit|Write|MultiEdit|NotebookEdit|mcp__.*", "hooks": [dict(run("guard"), timeout=10)]}],
         "PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [dict(run("lint-after-edit"), timeout=150)]}],
         "TaskCompleted": [{"hooks": [dict(run("affected-tests"), timeout=AFFECTED_LIMIT + 30)]}],
         "Stop": [{"hooks": [dict(run("affected-tests --stop"), timeout=AFFECTED_LIMIT + 30)]}],

@@ -573,8 +573,8 @@ class AC10Unchanged(unittest.TestCase):
         settings = pa_hooks.hook_settings()["PreToolUse"]
         guard_entry = [e for e in settings if any("pa-hook guard" in h["command"] for h in e["hooks"])]
         self.assertEqual(len(guard_entry), 1)
-        self.assertEqual(set(guard_entry[0]["matcher"].split("|")), {"Bash", "Read", "Grep", "Edit", "Write", "MultiEdit", "NotebookEdit",
-                                                                    "mcp__.*"})
+        self.assertEqual(set(guard_entry[0]["matcher"].split("|")), {"Bash", "Read", "Glob", "Grep", "Edit", "Write", "MultiEdit",
+                                                                    "NotebookEdit", "mcp__.*"})
         with open(os.path.join(REPO, "tests", "run-all.sh")) as f:
             self.assertIn("runtime/tools/pa_guard.py", f.read())
         with open(os.path.join(TOOLS, "pa_guard.py")) as f:
@@ -1685,6 +1685,70 @@ class SlackListener(GuardTest):  # the person's Slack listener, its outbox and i
     def setUpClass(cls):
         HookGuard.setUpClass.__func__(cls)
 
+    def test_a_chain_of_folder_changes_does_not_hide_the_folder(self):
+        for line in ("cd . && cd . && cd . && cd . && cd ~/.config/herdr-pa && cat slack-live/tokens.json",
+                     "cd a; cd ..; cd b; cd ..; cd c; cd ..; cd ~/.config/herdr-pa; cat slack-live/tokens.json"):
+            with self.subTest(line=line):
+                code, err = self.bash(line)
+                self.assertEqual(code, 2)
+                self.assertTrue("reading secrets" in err or "could not check" in err, err)
+
+    def test_a_folder_with_a_separator_in_its_name_is_read_whole(self):
+        for sep in ":=,()":
+            for line in ("cd ~/.config/herdr-pa/q{}r/s/../.. && cat slack-live/tokens.json",
+                         "pushd ~/.config/herdr-pa/q{}r/../ && cat slack-live/tokens.json",
+                         "git -C ~/.config/herdr-pa/q{}r/.. show HEAD:slack-live/tokens.json"):
+                line = line.format(sep)
+                with self.subTest(line=line):
+                    code, err = self.bash(line)
+                    self.assertEqual(code, 2, err)
+                    self.assertIn("reading secrets", err)
+
+    def test_a_quoted_or_escaped_folder_is_read_whole(self):
+        h = os.path.expanduser("~")
+        lines = []
+        for sep in " ;&|<>`":
+            lines += [line.replace("@", sep) for line in (
+                "cd '{}/.config/herdr-pa/q@r/s/../..' && cat slack-live/tokens.json".format(h),
+                "cd ~/.config/herdr-pa/q\\@r/s/../.. && cat slack-live/tokens.json",
+                'pushd "{}/.config/herdr-pa/q@r/.." && cat slack-live/tokens.json'.format(h),
+                "git -C '{}/.config/herdr-pa/q@r/..' show HEAD:slack-live/tokens.json".format(h),
+                "env --chdir='{}/.config/herdr-pa/q@r/..' cat slack-live/tokens.json".format(h),
+                "bash -c \"cd '{}/.config/herdr-pa/q@r/..' && cat slack-live/tokens.json\"".format(h))]
+        lines += ["cd '{}/Library/Application Support/../../.config/herdr-pa' && cat slack-live/tokens.json".format(h),
+                  'cd "$(echo ~)/.config/herdr-pa" && cat slack-live/tokens.json',
+                  "cd `echo ~/.config/herdr-pa` && cat slack-live/tokens.json",
+                  "cd '{}/.config/herdr-pa && cat slack-live/tokens.json".format(h)]
+        for line in lines:
+            with self.subTest(line=line):
+                code, err = self.bash(line)
+                self.assertEqual(code, 2, err)
+                self.assertIn("reading secrets", err)
+        for line in ("cd 'src x' && ls", 'cd "$(git rev-parse --show-toplevel)" && git status', "cd 'a b/c' && ls && cd .. && ls",
+                     "echo 'it is && ls"):
+            with self.subTest(line=line):
+                self.assertEqual(self.bash(line), (0, ""))
+
+    def test_a_line_the_reader_does_not_model_is_refused(self):
+        go = "cd '{}/.config/herdr-pa/q r/s/../..' && cat slack-live/tokens.json".format(os.path.expanduser("~"))
+        deep = "bash -c " + shlex.quote("bash -c " + shlex.quote("bash -c " + shlex.quote(go)))
+        for line in ("echo hi #'\n{} #'".format(go), "cat >/dev/null <<'E'\n'\nE\n{}\n#'".format(go), "echo hi #\\\n" + go,
+                     "echo a \\\n'\n{} #'".format(go), deep):
+            with self.subTest(line=line):
+                code, err = self.bash(line)
+                self.assertEqual(code, 2, err)
+                self.assertIn("reading secrets", err)
+        for line in ("echo hi # it's here\ngit status", "cat >/dev/null <<'E'\ndon't\nE\nls", "ls \\\n  -la",
+                     "bash -c " + shlex.quote("bash -c " + shlex.quote("bash -c 'git status && ls'"))):
+            with self.subTest(line=line):
+                self.assertEqual(self.bash(line), (0, ""))
+
+    def test_shell_words_reads_the_tokenizer_place(self):
+        # shell_words reads shlex's private _pushback_chars to place each word in the line
+        self.assertTrue(hasattr(shlex.shlex("", posix=True, punctuation_chars=True), "_pushback_chars"))
+        self.assertEqual(pa_hooks.shell_words("cd  'a b' && cd x")[1], [(0, "a b"), (13, "x")])
+        self.assertEqual(pa_hooks.shell_words("echo $'x' && cd y")[1], [(13, "y")])
+
     def test_h17_token_file_lines_are_refused(self):
         for line in SLACK_SECRET_LINES:
             with self.subTest(line=line):
@@ -2624,6 +2688,370 @@ class ProfileRowsReadRedirects(unittest.TestCase):
                     self.assertEqual(self.bash(line), (0, ""))
         finally:
             write_json(path, OPT_PROFILE)
+
+
+# A made-up profile's denyPatterns: a phone app's names (its command, state folder, unit and server script) and the
+# folders they live in, a far link's folder, a local port 4410, a far machine reached through hc, and unit managers
+# given a glob.
+LOOP = r"(?<![\w.-])(?:localhost\.?|127(?:\.\d{1,3}){0,3}|0(?:\.0){0,3}|\[[0-9a-f:.]*\])(?![\w.-])"
+DENY_ROWS = [
+    {"names": ["/phone-app/", "systemd/user/phone-app.service", "tools-x/far-link", "answer_x"],
+     "folders": ["~/.local/state/phone-app", "~/.local/state/tools-x/far-link", "~/.config/systemd/user/phone-app.service"],
+     "why": "the phone app"},
+    {"names": ["phone-app", "phone-app.service", "app_server", "app_server.py"],
+     "with": r"(?<![\w-])(?:on|serve|import|__import__|systemctl|journalctl|tunnel)(?![\w.-])", "why": "running the phone app"},
+    {"names": ["phone-app.service"], "with": r"systemd/+(?:\.?/+)*user", "why": "installing the phone app's unit"},
+    {"names": ["app/setup.sh"], "with": r"(?<![\w.-])(?:sh|bash|source|chmod|then|do|else)(?![\w.-])|(?:^|[\s;&|(){}`!])\.(?:\s|$)"
+                                        r"|(?:^|[;&|(){}`!\n])\s*(?:\w+=\S*\s+)*[^\s;&|(){}<>]*setup\.sh(?=[\s;&|)}]|$)",
+     "why": "running the phone app's setup script"},
+    {"match": r"(?s)^(?=.*" + LOOP + r")(?=.*(?<![\w.])0*4410(?![\w.])|.*(?<![\w.-])\d{1,5}-\d{1,5}(?![\w.-]))",
+     "why": "the phone app's port"},
+    {"match": r"(?s)^(?=.*(?<![\w-])far-box(?![\w-]))(?=.*(?<![\w-])hc(?![\w-]))", "why": "the far machine"},
+    {"match": r"(?<![\w-])systemctl(?![\w-])[^;&|\n]*[*?\[]", "why": "a unit glob"},
+]
+DENY_PROFILE = {"name": "denyp", "claude": ["true"], "codex": ["true"], "denyPatterns": DENY_ROWS}
+CHECKED = "the denyp profile's denyPatterns could not check this call"
+
+
+class DenyPatterns(unittest.TestCase):
+    """A profile's denyPatterns: a match row searched in a Bash line (as written, unquoted, normalized, as its words);
+    a names row refused wherever a name is in a line or a path the call names, a glob part can match one, a path is in
+    one of its folders or a recursive read starts above one; a names row with `with` only in a Bash line its regex
+    also finds; a call it cannot check refused."""
+    run_hook = HookGuard.run_hook
+    bash = HookGuard.bash
+
+    @classmethod
+    def setUpClass(cls):
+        cls.space = "spdeny"
+        cls.state = pa.space_dir(cls.space)
+        write_json(os.path.join(cls.state, "agent.json"), {"terminal": PA, "profile": "denyp", "space": cls.space})
+        write_json(os.path.join(cls.state, "ledger.json"), {"tasks": []})
+        cls.profile = os.path.join(pa.ROOT, "profiles", "denyp", "profile.json")
+        write_json(cls.profile, DENY_PROFILE)
+        cls.wt = os.path.join(TMP, "deny-wt")
+        write_json(os.path.join(cls.wt, ".claude", "pa-task.json"), {"task": "t-1", "space": cls.space, "fix": False})
+        cls.home = os.path.join(TMP, "deny-home")
+        cls.app = os.path.join(cls.home, ".local", "state", "phone-app")
+        os.makedirs(cls.app, exist_ok=True)
+        os.makedirs(os.path.join(cls.home, ".local", "state", "other"), exist_ok=True)
+        os.makedirs(os.path.join(cls.wt, "src"), exist_ok=True)
+        open(os.path.join(cls.wt, "serve"), "w").close()  # a file a glob in the verb's place can match
+        cls.link = os.path.join(TMP, "deny-link")
+        if not os.path.lexists(cls.link):
+            os.symlink(os.path.join(cls.home, ".local", "state"), cls.link)
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ, {"HOME": self.home})
+        env.start()
+        os.environ.pop("XDG_STATE_HOME", None)
+        self.addCleanup(env.stop)
+
+    def refused(self, why, *calls):
+        for call in calls:
+            tool, given = call if isinstance(call, tuple) else ("Bash", {"command": call})
+            with self.subTest(tool=tool, given=given):
+                code, err = self.run_hook(tool, given)
+                self.assertEqual(code, 2, err)
+                self.assertIn(why, err)
+                self.assertTrue(err.strip().endswith(pa_hooks.ROUTE), err)
+
+    def allowed(self, *calls):
+        for call in calls:
+            tool, given = call if isinstance(call, tuple) else ("Bash", {"command": call})
+            with self.subTest(tool=tool, given=given):
+                self.assertEqual(self.run_hook(tool, given), (0, ""))
+
+    def test_a_name_anywhere_in_a_line(self):
+        self.refused("the phone app (denyp profile)", "cat ~/.local/state/phone-app/token", "cat /home/u/.local/state/phone-app/token",
+                     "curl --unix-socket ~/.local/state/phone-app/web.sock http://x/", "ls ~/.local/state/phone-app",
+                     "python3 -c \"import socket; socket.socket(socket.AF_UNIX).connect('/home/u/.local/state/phone-app')\"",
+                     "cat ${XDG_STATE_HOME:-$HOME/.local/state}/phone-app/token", "bash -c 'cat ~/.local/state/phone-app/t'",
+                     "python3 -c 'from m import answer_x'", "cp x ~/.config/systemd/user/phone-app.service",
+                     "cat ~/.local/state/tools-x/far-link/s.sock", "ln -s ~/.local/state/phone-app /tmp/l && cat /tmp/l/token")
+
+    def test_a_program_with_its_live_words(self):
+        self.refused("running the phone app (denyp profile)", "phone-app on", "sudo systemctl stop phone-app",
+                     "tunnel delete phone-app", "journalctl --user -u phone-app.service", "bash -c 'phone-app on'",
+                     "sh -c \"phone-app on\"", "eval phone-app on", "env X=1 phone-app on", "echo on | xargs phone-app",
+                     "PHONE-APP on", "phone-a''pp on", "phone-a\\pp on", "phone-a\\\npp on", "phone-a{p,}p on", "$'phone-app' on",
+                     "X=1 ./src/app_server.py serve", "if true; then ./src/app_server.py serve; fi", "! ./src/app_server.py serve",
+                     "for i in 1; do src/app_server.py serve; done", "watch ./src/app_server.py serve",
+                     "cat src/app_server.py | python3 - serve", "python3 - serve < src/app_server.py",
+                     "python3 -c 'import app_server'", "cd src && python3 -c 'import app_server as m; m.serve()'",
+                     "python3 src/app_serv?r.py serve", "cd src && python3 app_serv*.py serve",
+                     "ln -s $PWD/src/app_server.py /tmp/z.py && python3 /tmp/z.py serve",
+                     "python3 -c \"__import__('app_server')\"", "python3 src/app_server.py s*e", "python3 src/app_server.py se?ve")
+
+    def test_the_source_of_a_program_is_open(self):
+        src = os.path.join(self.wt, "src", "app_server.py")
+        self.allowed("git add mobile/phone-app.service src/app_server.py", "git diff -- src/app_server.py",
+                     "git log --oneline -- src/app_server.py", "cat src/app_server.py", "sed -n 1,20p src/app_server.py",
+                     "python3 tests/test_app_server.py", "python3 -m unittest tests.test_app_server", "sh tests/far-link.sh",
+                     "git commit -F msg", "cat mobile/phone-app.service", "git add docs/ON.md src/app_server.py",
+                     "python3 -m py_compile src/app_server.py", ("Read", {"file_path": src}), ("Edit", {"file_path": src}),
+                     ("Write", {"file_path": src}), ("Edit", {"file_path": os.path.join(self.wt, "mobile", "phone-app.service")}),
+                     ("Glob", {"pattern": "src/app_*.py"}), ("Grep", {"pattern": "x", "glob": "app_*.py"}),
+                     ("Grep", {"pattern": "serve", "path": os.path.join(self.wt, "src")}))
+
+    def test_a_with_regex_reads_the_folders_a_line_names(self):
+        units = os.path.join(self.home, ".config", "systemd", "user")
+        os.makedirs(os.path.join(units, "default.target.wants"), exist_ok=True)
+        wt_unit = os.path.join(self.wt, "mobile", "phone-app.service")
+        self.refused("installing the phone app's unit (denyp profile)", "cp mobile/phone-app.service ~/.config/systemd/user/",
+                     "mv /tmp/phone-app.service $HOME/.config/systemd/user", "ln -sf {} ~/.config/systemd/user/".format(wt_unit),
+                     "cp -t ~/.config/systemd/user mobile/phone-app.service", "cd ~/.config/systemd/user && cp {} .".format(wt_unit),
+                     "cd ~/.config/systemd && cp {} user/".format(wt_unit), "cp mobile/phone-app.service ~/.config/systemd//user/",
+                     "cp mobile/phone-app.service ~/.config/system?/us*/",
+                     "cp mobile/phone-app.service ~/.config/systemd/user/default.target.wants/")
+        self.allowed("cp mobile/phone-app.service /tmp/", "cp mobile/README.md ~/.config/systemd/user/",
+                     "git add mobile/phone-app.service", ("Edit", {"file_path": wt_unit}))
+
+    def test_a_script_run_from_its_source(self):
+        script = os.path.join(self.wt, "app", "setup.sh")
+        self.refused("running the phone app's setup script (denyp profile)", "sh app/setup.sh", "bash ./app/setup.sh",
+                     "cd app && sh setup.sh", ". app/setup.sh", "source app/setup.sh", "sh -c 'sh app/setup.sh'",
+                     "cat app/setup.sh | sh", "chmod +x app/setup.sh", "./app/setup.sh", "cd app && ./setup.sh",
+                     "X=1 app/setup.sh", "if true; then app/setup.sh; fi", "s''h app//setup.sh")
+        self.allowed("git add app/setup.sh", "git diff -- app/setup.sh", "git show HEAD:app/setup.sh", "cat app/setup.sh",
+                     ("Read", {"file_path": script}), ("Edit", {"file_path": script}))
+
+    def test_the_session_folder_does_not_hide_part_of_a_name(self):
+        """Only the worktree's own path is not read for names: a session folder below it (a cd that carried over), or a
+        folder a line changes to (cd, env --chdir, a script's chdir), still shows a name's folder part."""
+        for d in ("app", os.path.join("tools-x", "far-link")):
+            os.makedirs(os.path.join(self.wt, d), exist_ok=True)
+        open(os.path.join(self.wt, "app", "setup.sh"), "w").close()
+        app, tools = os.path.join(self.wt, "app"), os.path.join(self.wt, "tools-x")
+        script = "running the phone app's setup script (denyp profile)"
+        cases = [(app, script, l) for l in ("sh setup.sh", "sh ./setup.sh", "./setup.sh", "bash -x setup.sh", "source setup.sh",
+                                            ". ./setup.sh", "chmod +x setup.sh", "cat setup.sh | sh", "sh *.sh",
+                                            "sh {}/app/setup.sh".format(self.wt))]
+        cases += [(self.wt, script, l) for l in ("env --chdir app sh setup.sh", "env --chdir=app sh setup.sh",
+                                                 "env -C app sh setup.sh",
+                                                 "python3 -c \"import os; os.chdir('app'); os.system('sh setup.sh')\"",
+                                                 "perl -e 'chdir \"app\"; system \"sh setup.sh\"'",
+                                                 "perl -e 'chdir q(app); system q(sh setup.sh)'",
+                                                 "ruby -e 'Dir.chdir(\"app\"); system(\"sh setup.sh\")'")]
+        cases += [(tools, "the phone app (denyp profile)", l) for l in ("cat far-link/s.sock", "ls far-link")]
+        for cwd, why, line in cases:
+            with self.subTest(cwd=cwd, line=line):
+                code, err = self.bash(line, cwd)
+                self.assertEqual(code, 2, err)
+                self.assertIn(why, err)
+        named = os.path.join(TMP, "t-9-phone-app", "src", "P")
+        write_json(os.path.join(named, ".claude", "pa-task.json"), {"task": "t-1", "space": self.space, "fix": False})
+        os.makedirs(os.path.join(named, "src"), exist_ok=True)
+        for cwd, line in [(app, "git add setup.sh"), (app, "cat setup.sh"), (app, "git diff -- setup.sh"),
+                          (os.path.join(named, "src"), "cat x.py"), (os.path.join(named, "src"), "python3 -c 'import json'"),
+                          (named, "env --chdir src python3 -c 'import json'")]:
+            with self.subTest(cwd=cwd, line=line):
+                self.assertEqual(self.bash(line, cwd), (0, ""))
+
+    def test_a_chain_of_folder_changes_is_read_or_refused(self):
+        """Every folder a chain of cd's can reach is read; a chain past the bound is refused, not passed."""
+        os.makedirs(os.path.join(self.wt, "app"), exist_ok=True)
+        open(os.path.join(self.wt, "app", "setup.sh"), "w").close()
+        lines = ["cd . && cd . && cd . && cd . && cd app && sh setup.sh",
+                 "cd a; cd ..; cd b; cd ..; cd c; cd ..; cd app; sh setup.sh",
+                 "cd src && cd .. && cd app && sh setup.sh", "cd app && cd .. && cd app && cd .. && cd app && sh setup.sh",
+                 "cd src; cd ..; cd src; cd ..; cd src; cd ..; cd src; cd ..; cd src; cd ..; cd app; sh setup.sh"]
+        lines.append("cd x && " * 12 + "cd {}/app && sh setup.sh".format(self.wt))
+        for line in lines:
+            with self.subTest(line=line):
+                code, err = self.bash(line, self.wt)
+                self.assertEqual(code, 2, err)
+                self.assertTrue("setup script" in err or "could not check" in err, err)
+        self.allowed("cd src && git status && cd .. && git diff", "cd src; python3 -m unittest; cd ../tests; git log -1",
+                     "pushd src && cd .. && popd && git status", "cd src && ls && cd ../app && cat setup.sh && cd .. && git add app")
+
+    def test_a_folder_with_a_separator_in_its_name_is_read_whole(self):
+        """A folder word's folder is read as the shell reads it, past the characters the first split cuts at."""
+        os.makedirs(os.path.join(self.wt, "app"), exist_ok=True)
+        open(os.path.join(self.wt, "app", "setup.sh"), "w").close()
+        lines = []
+        for sep in ":=,()":
+            lines += [line.replace("@", sep) for line in (
+                "mkdir -p n@x/y && cd n@x/y/../../app && sh setup.sh", "cd 'm@x/y/../../app'; ./setup.sh",
+                "pushd m@x/../app && bash setup.sh", "env --chdir m@x/y/../../app sh setup.sh",
+                "env --chdir=m@x/../app sh setup.sh", "env -C m@x/../app sh setup.sh", "cd -P -- @/../app && sh setup.sh")]
+        lines += ["cd app/x && cd ../../a:b/../app && sh setup.sh", "cd mo(b|x)ile/../app && sh setup.sh"]
+        for line in lines:
+            with self.subTest(line=line):
+                code, err = self.bash(line, self.wt)
+                self.assertEqual(code, 2, err)
+                self.assertTrue("setup script" in err or "could not check" in err, err)
+        self.allowed("cd a:b && sh setup.sh", "cd src=x && cd .. && git status", "cd 'src (old)' && make && cd .. && git diff")
+
+    def test_a_quoted_or_escaped_folder_is_read_whole(self):
+        """A folder word's folder is read as the shell reads its quotes and backslashes; a line whose folders cannot be
+        read is refused when it names a fenced file."""
+        os.makedirs(os.path.join(self.wt, "app"), exist_ok=True)
+        open(os.path.join(self.wt, "app", "setup.sh"), "w").close()
+        lines = []
+        for sep in " ;&|<>`":
+            lines += [line.replace("@", sep) for line in (
+                "cd 'm@x/y/../../app' && sh setup.sh", 'cd "m@x/y/../../app" && sh setup.sh', "cd m\\@x/y/../../app && sh setup.sh",
+                "pushd 'm@x/../app' && bash setup.sh", "env --chdir='m@x/../app' sh setup.sh", 'env -C "m@x/../app" sh setup.sh',
+                "cd -P -- 'm@x/../app'; ./setup.sh", "bash -c \"cd 'm@x/../app' && sh setup.sh\"",
+                "python3 -c \"import os; os.chdir('m@x/../app'); os.system('sh setup.sh')\"")]
+        lines += ["cd '{}/Application Support/x/../../app' && sh setup.sh".format(self.wt),
+                  'cd "$(pwd)/app" && sh setup.sh', "cd `pwd`/app && sh setup.sh", "cd 'app && sh setup.sh"]
+        for line in lines:
+            with self.subTest(line=line):
+                code, err = self.bash(line, self.wt)
+                self.assertEqual(code, 2, err)
+                self.assertTrue("setup script" in err or "could not check" in err, err)
+        self.allowed("cd 'src x' && make", 'cd "$(git rev-parse --show-toplevel)" && git status',
+                     "cd 'a b/c' && ls && cd .. && git diff", "echo 'it is && cd src && make")
+
+    def test_a_line_the_reader_does_not_model_is_refused(self):
+        """A line holding a comment, a here-document, a line continuation, an unclosed quote, a substitution or bash -c
+        past the depth read is refused when it names a fenced file; such a line naming none runs."""
+        os.makedirs(os.path.join(self.wt, "app"), exist_ok=True)
+        open(os.path.join(self.wt, "app", "setup.sh"), "w").close()
+        go = "cd 'm x/y/../../app' && sh setup.sh"
+        lines = ["echo hi #'\n{} #'".format(go), "true #'\n{}\n#'".format(go), "echo hi #\\\n" + go,
+                 "cat >/dev/null <<E\ndon't\nE\n{} #'".format(go), "cat >/dev/null <<'E'\n'\nE\n{}\ncat >/dev/null <<'E'\n'\nE".format(go),
+                 "cat >/dev/null <<-'E'\n\t'\n\tE\n{}".format(go), "echo a \\\n'\n{} #'".format(go),
+                 "bash -c " + shlex.quote("bash -c " + shlex.quote("bash -c " + shlex.quote(go)))]
+        for line in lines:
+            with self.subTest(line=line):
+                code, err = self.bash(line, self.wt)
+                self.assertEqual(code, 2, err)
+                self.assertIn("setup script", err)
+        self.allowed("make # it's here\ngit status", "cat > notes.txt <<'E'\ndon't\nE", "ls \\\n  -la",
+                     "bash -c " + shlex.quote("bash -c " + shlex.quote("bash -c 'git status && ls'")))
+
+    def test_a_name_in_any_tool_path(self):
+        token = os.path.join(self.app, "token")
+        self.refused("the phone app (denyp profile)", ("Read", {"file_path": token}), ("Edit", {"file_path": token}),
+                     ("Write", {"file_path": token}), ("MultiEdit", {"file_path": token}), ("NotebookEdit", {"notebook_path": token}),
+                     ("Edit", {"file_path": "~/.config/systemd/user/phone-app.service"}),
+                     ("Write", {"file_path": "/home/u/.config/systemd/user/phone-app.service"}),
+                     ("Read", {"file_path": os.path.join(self.link, "phone-app", "token")}),
+                     ("Read", {"file_path": "$XDG_STATE_HOME/phone-app/token"}), ("Glob", {"pattern": "**/phone-app/**"}),
+                     ("Glob", {"pattern": "phone-app/*", "path": self.home}), ("Grep", {"pattern": "x", "path": self.app}),
+                     ("Grep", {"pattern": "x", "path": self.wt, "glob": "phone-app/*"}),
+                     ("Glob", {"pattern": "~/.local/state/phone-a*/*"}), ("Read", {"file_path": "~/.local/state/phon?-app/x"}))
+
+    def test_not_a_name(self):
+        self.allowed("cat my-phone.txt", "ls phone_ap", "echo 4410", "grep 4410 notes.md",
+                     "curl 127.0.0.1:44100", "curl localhost:14410", "curl https://example.com:4410", "hc ls",
+                     "hc exec --on near-box id", "hc send w9 'done'", "cat ~/.local/state/other/x", "ls ~/.local/state",
+                     "ls *.py", "find . -name '*.py'", "grep -r --include='*.py' x .", "rg -g '*.sh' x src",
+                     ("Grep", {"pattern": "phone-app", "path": self.wt}), ("Grep", {"pattern": "x", "glob": "*.py"}),
+                     ("Glob", {"pattern": "**/*.py"}), ("Read", {"file_path": os.path.join(self.wt, "README.md")}))
+
+    def test_a_glob_that_can_match_a_name(self):
+        self.refused("running the phone app (denyp profile)", "python3 src/app_serv?r.py serve", "bash ~/x/app_server.p? on",
+                     "cat src/app_serv?r.py | python3 - serve")
+        self.refused("the phone app (denyp profile)", "journalctl --user -u 'phone*'", "tunnel delete 'phone-a*'",
+                     "journalctl -u '*-app.service'", "cat ~/.local/state/phon?-app/x", "cat ~/.local/state/[p]hone-app/x",
+                     "ls ~/.local/state/tools-x/far-l*", "cat ~/.local/state/phone-a*/x", "cat /nowhere/.local/state/phone-a*/x",
+                     ("Glob", {"pattern": "**/phone-a*/**"}), ("Glob", {"pattern": "~/.local/state/phone-a*/*"}))
+        self.refused("a unit glob (denyp profile)", "systemctl --user stop '*'", "systemctl --user stop '*.service'",
+                     "systemctl --user stop 'phone-a*'", "systemctl --user restart '*-app.service'")
+
+    def test_a_glob_read_on_the_machine(self):
+        self.refused("the phone app (denyp profile)", "cat {}/*/token".format(self.link), "cat ~/.local/state/*/token",
+                     "cd ~/.local/state && cat */token", "cd -P ~/.local/state && cat */token",
+                     "cd -L ~/.local/state && cat */token", "cd -- ~/.local/state && cat */token",
+                     "pushd -n ~/.local/state && cat */token", "git -C ~/.local/state log -- */token",
+                     ("Read", {"file_path": os.path.join(self.link, "*", "token")}))
+
+    def test_a_recursive_read_above_a_folder(self):
+        self.refused("the phone app (denyp profile)", "grep -r . ~/.local/state", "rg -uu token ~/.local/state",
+                     "rg token ~/.local", "grep -R x ~", "find ~/.local/state -name 'token*'", "du -a ~/.local/state",
+                     "ls -R ~/.config", "tree ~/.local", "tar cf - -C ~/.local state", "cp -r ~/.local/state /tmp/s",
+                     "cd ~/.local && grep -r token", "cd -P ~/.local && rg token", "cat ~/.local/**/token", "grep -r x /",
+                     ("Grep", {"pattern": "token", "path": "~/.local/state"}), ("Grep", {"pattern": "x", "path": "~"}),
+                     ("Grep", {"pattern": "x", "path": self.home}), ("Glob", {"pattern": "**/token", "path": "~/.local"}),
+                     ("Glob", {"pattern": "~/.local/**/token"}), ("Glob", {"pattern": "*/token", "path": "~/.local/state"}),
+                     ("Grep", {"pattern": "x", "path": "~/.config/systemd"}))
+        self.allowed("grep -r x .", "rg x src", "find . -name x", "ls ~/.local/state", "du -sh src",
+                     ("Grep", {"pattern": "x", "path": self.wt}), ("Glob", {"pattern": "**/*.md", "path": self.wt}))
+
+    def test_what_it_cannot_check_is_refused(self):
+        many = os.path.join(TMP, "deny-many")
+        os.makedirs(many, exist_ok=True)
+        for k in range(pa_hooks.GLOB_NAMES + 1):
+            open(os.path.join(many, "f%05d" % k), "w").close()
+        self.refused(CHECKED, " ".join("ls /nonexistent-%d*;" % k for k in range(pa_hooks.GLOB_WORDS)) + " cat ~/.local/state/x*/t",
+                     "ls {}/*".format(many), " ".join("w%d" % k for k in range(pa_hooks.PATH_WORDS + 1)))
+        self.assertEqual(self.bash("echo $'\\x70hone-app' on")[0], 2)
+        self.allowed(" ".join("ls /nonexistent-%d*;" % k for k in range(pa_hooks.GLOB_WORDS - 1)))
+
+    def test_the_start_folder_is_not_read_for_names(self):
+        named = os.path.join(TMP, "t-9-phone-app")
+        write_json(os.path.join(named, ".claude", "pa-task.json"), {"task": "t-9", "space": self.space, "fix": False})
+        os.makedirs(os.path.join(named, "src"), exist_ok=True)
+        for call in ["git status", "ls src", "cat src/x.py", "grep -r x .", ("Read", {"file_path": os.path.join(named, "src", "x.py")}),
+                     ("Edit", {"file_path": os.path.join(named, "README.md")}), ("Grep", {"pattern": "x", "path": named}),
+                     ("Glob", {"pattern": "**/*.py"})]:
+            tool, given = call if isinstance(call, tuple) else ("Bash", {"command": call})
+            with self.subTest(tool=tool, given=given):
+                self.assertEqual(self.run_hook(tool, given, cwd=named), (0, ""))
+        for call in ["cat src/app_server.py", "cd {} && python3 -c 'import json'".format(named),
+                     "python3 {}/src/x.py serve".format(named), ("Read", {"file_path": os.path.join(named, "src", "app_server.py")})]:
+            tool, given = call if isinstance(call, tuple) else ("Bash", {"command": call})
+            with self.subTest(tool=tool, given=given):
+                self.assertEqual(self.run_hook(tool, given, cwd=named), (0, ""))
+        for call in ["cat src/app_server.py | python3 - serve", "cd {} && phone-app on".format(named),
+                     "cat ~/.local/state/phone-app/token"]:
+            with self.subTest(call=call):
+                self.assertEqual(self.bash(call, cwd=named)[0], 2)
+        for line in ["cat token", "ls", "cat ./token"]:
+            with self.subTest(line=line), mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.wt}):
+                self.assertEqual(self.bash(line, cwd=self.app)[0], 2)
+
+    def test_a_port_on_any_loopback_spelling_in_any_order(self):
+        self.refused("the phone app's port (denyp profile)", "curl http://127.0.0.1:4410", "curl localhost:4410",
+                     "curl http://[::1]:4410/x", "curl 127.1:4410", "curl 0.0.0.0:4410", "nc 127.0.0.1 4410",
+                     "exec 3<>/dev/tcp/127.0.0.1/4410", "curl LOCALHOST:04410", "curl 127.0.0.1:44''10",
+                     "python3 -c \"socket.create_connection(('localhost', 4410))\"", "sh -c 'curl 127.0.0.1:4410'",
+                     "curl --resolve x:4410:127.0.0.1 http://x:4410/", "curl --connect-to ::127.0.0.1: http://x:4410/",
+                     "curl --connect-to x:4410:localhost: http://x:4410/", "nc -v 4410 127.0.0.1", "nc -z 127.0.0.1 4400-4420")
+        self.allowed("curl localhost:3000 -d 2026-12-31", "cut -f1-3 x; curl localhost:3000")
+
+    def test_a_machine_in_an_hc_line(self):
+        self.refused("the far machine (denyp profile)", "hc exec --on far-box id", "hc run --on far-box x",
+                     "hc send far-box/t7 hi", "hc exec --on=far-box id", "/usr/local/bin/hc read far-box/t1",
+                     "echo '{\"m\":\"far-box\"}' | hc connect", "bash -c 'hc exec --on far-box id'")
+        self.allowed("ssh far-box", "echo far-box", "hc exec --on far-boxes id")
+
+    def test_glob_reaches_the_guard(self):
+        self.assertIn("Glob", pa_hooks.hook_settings()["PreToolUse"][1]["matcher"].split("|"))
+
+    def test_older_refusals_come_first(self):
+        code, err = self.bash("git push --force origin phone-app")
+        self.assertEqual(code, 2)
+        self.assertIn("a force push", err)
+
+    def test_malformed_rows_refuse_every_call(self):
+        for rows, why in [({"match": "x"}, "not a list"), (["x"], "entry 1"), ([{"match": "x"}], "entry 1"),
+                          ([{"match": "x", "why": 1}], "entry 1"), ([{"match": "", "why": "y"}], "entry 1"),
+                          ([{"match": "(", "why": "y"}], "entry 1"), ([{"match": "x", "why": "y", "paths": True}], "entry 1"),
+                          ([{"names": [], "why": "y"}], "entry 1"), ([{"names": ["a", ""], "why": "y"}], "entry 1"),
+                          ([{"names": ["a"], "folders": "~/a", "why": "y"}], "entry 1"),
+                          ([{"names": ["a"], "match": "a", "why": "y"}], "entry 1"), ([{"folders": ["~/a"], "why": "y"}], "entry 1"),
+                          ([{"names": ["a"], "with": "", "why": "y"}], "entry 1"), ([{"names": ["a"], "with": "(", "why": "y"}], "entry 1"),
+                          ([{"names": ["a"], "with": "x", "folders": ["~/a"], "why": "y"}], "entry 1"),
+                          ([DENY_ROWS[0], {"match": "[", "why": "y"}], "entry 2")]:
+            write_json(self.profile, dict(DENY_PROFILE, denyPatterns=rows))
+            try:
+                for call in [("Bash", {"command": "ls"}), ("Read", {"file_path": "/x/a"}), ("Glob", {"pattern": "*"})]:
+                    with self.subTest(rows=rows, call=call):
+                        code, err = self.run_hook(*call)
+                        self.assertEqual(code, 2)
+                        self.assertIn("the denyp profile's denyPatterns is malformed ({}".format(why), err)
+            finally:
+                write_json(self.profile, DENY_PROFILE)
+        write_json(self.profile, dict(DENY_PROFILE, denyPatterns=[]))
+        try:
+            self.allowed("phone-app on")
+        finally:
+            write_json(self.profile, DENY_PROFILE)
 
 
 if __name__ == "__main__":

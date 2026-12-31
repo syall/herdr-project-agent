@@ -271,6 +271,31 @@ be one of its `flags` or one of its `values` options followed by a word its rege
 anything else (another spelling, an abbreviation, a cluster, `--opt=value`) is refused with the list. Each entry is
 `{"program": <bare name>, "flags": [<option>, ...], "values": {<option>: <regex>}}`; an entry of another shape refuses
 every line naming its program, and a field naming no program refuses every line that does more than read.
+A profile's `denyPatterns` refuses calls, with each entry's `why` in the message, in any letter case. An entry
+`{"match": <regex>, "why": <text>}` refuses a Bash line whose text (as written, with quote marks and backslashes
+taken out, normalized, or as its words) the regex finds. An entry `{"names": [<text>, ...], "folders": [<path>,
+...]?, "why": <text>}` refuses a call that names one of the names anywhere: in a Bash line, or in a path the call
+names (a Read, Edit, Write, MultiEdit, NotebookEdit, Glob or Grep path, Glob's pattern, Grep's glob, and each Bash
+word, from the start folder and each folder after `cd`, `pushd` or `-C`, past their options, with `~`, `$HOME` and
+`$XDG_STATE_HOME` expanded, links resolved and globs matched on the machine). It also refuses a glob part with a
+literal character besides its extension that can match a name's last part (`pa-x*`, `*-x.service`; `*.py` is
+matched on the machine only), a path in one of `folders` (its glob parts read as globs), and a recursive read (Glob,
+Grep, `grep -r`, `rg`, `find`, `du`, `tar`, `cp -r`, a script, a `**` path) that starts at a folder holding one of
+them. An entry `{"names": [...], "with": <regex>, "why": <text>}` reads its names the same way, but only in a Bash
+line the regex also finds: a program's name beside the words that run it (`serve`, `import`, `systemctl`), so its
+source can still be read, edited, tested and committed. The start folder's own path (a worktree may be named after
+its task) is not read for names. A folder after `cd`, `pushd`, `-C`, `--chdir`, `bash -c` or a script's `chdir` is
+read as the shell reads its quotes and backslashes (`cd 'm x/../mobile'`), and as the guard's own splits read it. A
+line the guard does not read as the shell does (a `#` comment, a here-document, a line continuation, a command
+substitution, an unclosed quote, `bash -c` three deep) is refused when it names a name's last part or a folder's
+(`cd "$(pwd)/x" && sh install.sh`). The cost: such a line that only names one, as a commit message with a `#`, may
+not run either (write the message to a file). A call with more globs, names, words or folders than the guard reads is
+refused: each relative `cd` is read from every folder before it, so six of them to different folders in one line are
+too many, or four to folders with a space or a quoted operator in their names.
+Data of another shape, or a regex that does not compile, refuses every call. It is a fence: a name, path or port
+built at run time is not seen, nor a program that names no word of its `with`, nor a folder a runner sets by its own
+spelling (`cwd=`, `sudo -D`, `find -execdir`), nor one the shell takes from its own variables (`CDPATH=x cd tests`,
+`HOME=x cd`, `OLDPWD=x cd -`).
 
 ## The merge queue (`pa-queue`)
 
@@ -671,7 +696,11 @@ listener posts that card again, with its buttons, where the space's texts go (an
 ended). A channel that refuses the post (the app left it, it was archived) sends it to the DM with the reason; the
 link stays until you unlink it. Every Slack post and update is at least 1.1 seconds after the one before. The worker
 guard refuses workers every line that runs, stops or signals the listener, every line that names its folder
-`slack-live/` in any spelling (globs, links, `..`) and every recursive read of a folder that holds it.
+`slack-live/` in any spelling (globs, links, `..`, a quoted or escaped folder), every recursive read of a folder
+that holds it, and a line that names `slack-live` and holds what it does not read as the shell does (a `#` comment, a
+here-document, a line continuation, a command substitution, an unclosed quote, `bash -c` three deep). In every
+profile it also refuses a line with more folder changes than it reads (six relative `cd`'s to different folders,
+four to folders with a space in their names), and says so, though the line may have nothing to do with the listener.
 
 Rotate the tokens every 90 days: regenerate the app-level token under Socket Mode, reinstall the app for a new bot
 token, run `pa-slack-live setup` again (it replaces the file) and restart the listener. From day 80 it reminds you
