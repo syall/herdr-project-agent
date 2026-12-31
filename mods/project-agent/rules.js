@@ -10,9 +10,9 @@
 // space's machine and read both again. Holders are shown only: changed in the person's terminal.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { home } from "herdr";
-import { loadRules, changeRules, touched, reorder, newRuleId, exportRules, importRules, oneLine } from "./store.js";
+import { loadRules, changeRules, touched, reorder, newRuleId, exportRules, importRules, oneLine, ownWords } from "./store.js";
 import { readAllow, readWorktreeAllow, runPermission } from "./push.js";
 import { Copier, sel } from "./copy.js";
 
@@ -59,14 +59,22 @@ export function ruleIdProblem(id, rules) {
 export const ARM_WAIT = 10000;
 export const arm = (id, spaceId) => ({ id, space: spaceId, at: Date.now() });
 export const armHolds = (a, spaceId, shown) => Boolean(a && a.space === spaceId && shown && Date.now() - a.at < ARM_WAIT);
-// A text field whose focus calls onFocus(event, cx) (t-028: focus in a panel field drops an armed Delete).
-export function fieldState(options, onFocus) { const s = InputState.new(options); s.on?.("focus", onFocus); return s; }
+// A text field whose focus calls onFocus(event, cx). With grow ([min rows, max rows]) a multi-line one: Enter adds a
+// line, long lines wrap, it grows with its words between the two row counts and scrolls inside past the last.
+export function fieldState(options, onFocus, grow) {
+  const s = grow ? TextareaState.new(options) : InputState.new(options);
+  if (grow) { s.set_auto_grow(...grow); s.set_soft_wrap(true); }
+  s.on?.("focus", onFocus);
+  return s;
+}
 
 const FIELDS = [["title", "Title"], ["text", "The rule, in plain language"], ["why", "Why (so later edits keep the intent)"], ["appliesTo", "Applies to: all, a phase, a task type or a worker role"]];
+const RULE_GROW = { text: [3, 12], why: [3, 12] }; // the multi-line fields; the title, applies-to and id stay one line
 
 export class RulesPane {
-  constructor(field = (options) => InputState.new(options)) {
-    this.field = field; // makes the view's text fields (main.js: focus in one drops an armed Delete)
+  constructor(field = (options, grow) => fieldState(options, () => {}, grow)) {
+    this.field = field; // field(options, grow): makes the view's text fields (main.js: focus in one drops an armed Delete)
+    this.blocks = null; // (t, text, selId, color): text with line breaks as rows (main.js blocks)
     this.data = null; // loadRules() result
     this.open = new Set(); // expanded rule ids
     this.form = null; // { id | null, approve, space, inputs: { title, text, why, appliesTo, and id for a new rule (t-085) } }
@@ -225,7 +233,7 @@ export class RulesPane {
   edit(rule, approve, typed, spaceId) {
     for (const s of Object.values(this.form?.inputs ?? {})) s.release?.();
     const inputs = {};
-    for (const [key, placeholder] of FIELDS) inputs[key] = this.field({ placeholder, value: String(typed?.[key] ?? rule?.[key] ?? (key === "appliesTo" ? "all" : "")) });
+    for (const [key, placeholder] of FIELDS) inputs[key] = this.field({ placeholder, value: String(typed?.[key] ?? rule?.[key] ?? (key === "appliesTo" ? "all" : "")) }, RULE_GROW[key]);
     if (!rule) inputs.id = this.field({ placeholder: "Id (optional): r-lowercase-words; empty makes one from the title", ...(typed?.id ? { value: typed.id } : {}) }); // t-085: fixed once made
     this.form = { id: rule?.id ?? null, approve: Boolean(approve), space: spaceId ?? null, inputs };
   }
@@ -235,7 +243,7 @@ export class RulesPane {
   submit(space, cx, onDecided) {
     const f = this.form;
     if (!f || f.space !== space.id) { this.closeForm(); cx.notify(); return; } // t-134: a form opened for another space never writes this one
-    const v = Object.fromEntries(FIELDS.map(([k]) => [k, f.inputs[k].value().trim()]));
+    const v = Object.fromEntries(FIELDS.map(([k]) => [k, RULE_GROW[k] ? ownWords(f.inputs[k].value()) : f.inputs[k].value().trim()]));
     if (!v.title || !v.text) { this.error = "A rule needs a title and its text."; cx.notify(); return; }
     v.appliesTo ||= "all";
     const id = f.id, approve = f.approve, named = f.id ? "" : (f.inputs.id?.value() ?? "").trim();
@@ -284,10 +292,15 @@ export class RulesPane {
     return v_flex().id("rule-form").flex_none().p(10).gap(6).rounded(7).border(1).border_color(t.accent).bg(t.surface)
       .child(div().text_size(12).font_semibold().child(f.id ? (f.approve ? `Edit, then approve ${f.id}` : `Edit ${f.id}`) : "New rule"))
       .when(Boolean(f.id), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(`Id: ${f.id} (can't be changed)`)))
-      .children([...FIELDS.map(([key]) => key), ...(f.inputs.id ? ["id"] : [])].map((key) => Input.new(f.inputs[key]).h(30).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
+      .children([...FIELDS.map(([key]) => key), ...(f.inputs.id ? ["id"] : [])].map((key) => (RULE_GROW[key] ? Textarea.new(f.inputs[key]).w_full().py(6) : Input.new(f.inputs[key]).h(30)).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
       .child(h_flex().gap(6)
         .child(this.button(t, "rule-save", f.approve ? "Save and approve" : f.id ? "Save" : "Add rule", (_e, cx) => this.submit(space, cx, onDecided)))
         .child(this.button(t, "rule-cancel", "Cancel", (_e, cx) => { this.closeForm(); cx.notify(); }, t.muted)));
+  }
+
+  // An open rule's text or why: as rows when it holds a line break (the person's own lines), else one row.
+  lines(t, selId, text, color) {
+    return text.includes("\n") && this.blocks ? this.blocks(t, text, selId, color) : div().text_color(color).child(sel(selId, text));
   }
 
   // A rule as plain text lines (its Copy, t-026): what its open row shows.
@@ -325,8 +338,8 @@ export class RulesPane {
         .when(!on && rule.status !== "off", (el) => el.child(this.chip(t, rule.status, tone))))
       .when(open, (el) => el.child(v_flex().px(10).pb(9).gap(6).text_size(12).text_color(t.muted)
         // Selectable (t-026): the open rule's text rows; never its head (it folds the rule).
-        .child(div().text_color(t.foreground).child(sel(`sel-rule-${rule.id}`, String(rule.text ?? ""))))
-        .when(Boolean(rule.why), (e) => e.child(div().child(sel(`sel-rule-why-${rule.id}`, `Why: ${rule.why}`))))
+        .child(this.lines(t, `sel-rule-${rule.id}`, String(rule.text ?? ""), t.foreground))
+        .when(Boolean(rule.why), (e) => e.child(this.lines(t, `sel-rule-why-${rule.id}`, `Why: ${rule.why}`, t.muted)))
         .when(Boolean(rule.needsAttention), (e) => e.child(div().text_color(t.blocked).child(sel(`sel-rule-att-${rule.id}`, `The Project Agent can't follow this: ${rule.needsAttention}`))))
         .child(div().text_size(11).text_color(t.dim).child(sel(`sel-rule-meta-${rule.id}`, `${rule.id} · from ${rule.source ?? "?"} · order ${rule.order ?? 0} · ${(rule.history ?? []).length} changes`)))
         .child(h_flex().gap(6).flex_wrap()

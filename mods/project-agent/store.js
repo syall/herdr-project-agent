@@ -175,8 +175,20 @@ export function cardOrder(entries, index) {
 }
 // c93 for a card with a number, else its id.
 export const cardLabel = (entry, index) => { const n = index?.numbers?.get(entry.id); return n ? `c${n}` : entry.id; };
+// What the person typed, as the words sent or stored (pa.py own_words is the same): every line break form is \n,
+// every other control character (tab, DEL and C1 included) a space, each line's trailing spaces dropped, the whole
+// trimmed of spaces and breaks. "" when nothing was typed.
+export const ownWords = (value) => String(value ?? "").replace(/\r\n?|[\u2028\u2029]/g, "\n").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, " ")
+  .replace(/ +$/gm, "").replace(/^[ \n]+|[ \n]+$/g, "");
+// The words in a notice: a JSON string, so a quote, a backslash or a line break never ends them or the message line.
+export const quoteWords = (words) => JSON.stringify(String(words));
+// The words cut at `max` code points with the card tail (pa.py cut_words); the card keeps them whole.
+export const cutWords = (words, max = 400) => { const c = Array.from(words); return c.length > max ? `${c.slice(0, max - 1).join("")}… (the rest is on the card)` : words; };
 // The person's question about an open card (pa.py card_ask_notice gives the same string): never an answer.
-export const cardAskNotice = (name, words) => `card ${name}: the person asks a question about it (not an answer), in their own words: "${words}"`;
+export const cardAskNotice = (name, words) => `card ${name}: the person asks a question about it (not an answer), in their own words: ${quoteWords(words)}`;
+// An Other answer's words as its notice carries them (pa.py other_words), and that notice (pa.py panel_notice).
+export const otherWords = (note) => quoteWords(cutWords(ownWords(note)));
+export const otherNotice = (name, note) => `card ${name} answered Other, in the person's own words: ${otherWords(note)}`;
 
 // Worker places (places.js, t-083 J2): the Project Agent's waiting.json (pa-places is its only writer) and the person's
 // start-order.json (this panel is its only writer, writeStartOrder). One keyed, capped read each; a give-up returns

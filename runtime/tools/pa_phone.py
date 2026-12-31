@@ -594,8 +594,8 @@ def push_notice(name, card, label, note, code, out, said):
         if label == PUSH:
             return "card {} answered Push; result: {}".format(name, what), False
         if label == pa.OTHER:
-            return 'card {} answered Other (nothing was pushed), in the person\'s own words: "{}"'.format(
-                name, pa.words_cut(note, 400)), False
+            return "card {} answered Other (nothing was pushed), in the person's own words: {}".format(
+                name, pa.other_words(note)), False
         return "card {} answered Not now".format(name), False
     error = str(pa.as_dict(out.get("refusal")).get("message") or out.get("message") or said
                 or "pa-push-main run exited with {}".format(code))

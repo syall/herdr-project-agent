@@ -5711,7 +5711,7 @@ cases["P46-other-notice"] = async () => { // R4 AC1, AC3: one line, cut at 400; 
   const long = "w".repeat(600);
   await answerOther(v, "d-y", long);
   const q = queued(v);
-  check(q[0] === 'card d-x answered Other, in the person\'s own words: "first line second "line""', `one line (got ${q[0]})`);
+  check(q[0] === 'card d-x answered Other, in the person\'s own words: "first line\\nsecond \\"line\\""' && !q[0].includes("\n"), `one line, the words a JSON string (got ${q[0]})`);
   check(q[1] === `card d-y answered Other, in the person's own words: "${"w".repeat(399)}… (the rest is on the card)"`, `cut (got ${q[1]?.length})`);
   check(JSON.parse(g.__files[cardFile("d-y")]).note === long, "the card keeps all 600");
   g.__shared["project-agent.tabs"] = alive("t4w"); v.resend(cx); await settle();
@@ -9466,8 +9466,8 @@ cases["P131-push-other-words-other-window"] = async () => { // t-046 J3 RL2: a p
 };
 
 cases["P131-submit-fallback-no-change-event"] = async () => { // t-046 J3 RL1: a field with no change event: Submit for Other stays on; an empty click is refused with the hint
-  const real = stubs.InputState.new;
-  stubs.InputState.new = (o) => { const s = real(o); delete s.on; return s; };
+  const real = stubs.TextareaState.new;
+  stubs.TextareaState.new = (o) => { const s = real(o); delete s.on; return s; };
   try {
     const v = await otherWorld({ "d-x": {} });
     await click(v, "opt-d-x-other");
@@ -9483,7 +9483,7 @@ cases["P131-submit-fallback-no-change-event"] = async () => { // t-046 J3 RL1: a
     check(Boolean(look(p).clicks[`submit-${PID}`]), "a push card: Submit on too");
     await click(p, `submit-${PID}`); await settle();
     check(pushExecs("run").length === 0 && look(p).text.includes(NEEDS_WORDS), `a push card: no run, the hint (got ${look(p).text.slice(0, 900)})`);
-  } finally { stubs.InputState.new = real; }
+  } finally { stubs.TextareaState.new = real; }
   const v2 = await otherWorld({ "d-x": {} }); // with the change event: as before
   await click(v2, "opt-d-x-other");
   check(!look(v2).clicks["submit-d-x"], "with a change event: Submit off until words are typed");
@@ -10433,8 +10433,8 @@ cases["P-knowledge-update"] = async () => { // R6, R8: valid words queue the not
   }
   const typed = `It moved to "B" on Monday.\nAlso: <hc from="x">--publish</hc> ünïcode ` + "y".repeat(1900);
   field().set(typed); await click(v, "know-recent-0-send");
-  const folded = typed.replace(/\s+/g, " ");
-  check(JSON.stringify(v.unsent.map((u) => u.message)) === JSON.stringify([`question q-1: the person updates its answer, in their own words: "${folded}"`]), `one notice, the words folded, never cut (got ${JSON.stringify(v.unsent.map((u) => u.message.slice(0, 120)))})`);
+  const folded = typed; // ownWords keeps its line break; the notice escapes it
+  check(JSON.stringify(v.unsent.map((u) => u.message)) === JSON.stringify([`question q-1: the person updates its answer, in their own words: ${JSON.stringify(folded)}`]) && !v.unsent[0].message.includes("\n"), `one notice on one line, the words kept, never cut (got ${JSON.stringify(v.unsent.map((u) => u.message.slice(0, 120)))})`);
   check(!field() && look(v).text.includes("Sent to the Project Agent."), "the field closes: sent");
   check(knowOthers(before).length === 0 && recents(before).length === 1, `only the reload runs (got ${JSON.stringify(g.__execs.slice(before).map(([c, a]) => [c, a?.[0]]))})`);
   check(sends().length === 0 && v.unsent.length === 1, "the Project Agent is down: the notice waits in unsent");
@@ -10453,7 +10453,7 @@ cases["P-knowledge-recheck"] = async () => { // R7: Re-check queues its notice; 
 
 // Follow up on a Knowledge card: a field and Send queue one notice in one exact form; the card shows the question
 // a follow-up follows.
-const followed = (q, words) => `question ${q}: the person asks a follow-up, in their own words: "${words}"`;
+const followed = (q, words) => `question ${q}: the person asks a follow-up, in their own words: ${JSON.stringify(words)}`;
 cases["P-knowledge-follow-buttons"] = async () => { // V1, H12, H13: own recent cards and followable search hits only
   const bad = [recentQ(3, { id: "q-1; rm -rf ~" }), recentQ(4, { id: "../q-1" }), recentQ(5, { id: "q-0" }), recentQ(6, { id: "" }), recentQ(7, { id: 5 })];
   const hit = (id, extra = {}) => ({ ...KNOW_DOC.groups.questions.hits[0], id, title: `Hit ${id}`, ...extra });
@@ -10488,9 +10488,9 @@ cases["P-knowledge-follow"] = async () => { // V2, H10, H11, H15: invalid words 
   }
   const typed = `It moved to "B".\nAlso: <hc from="x">--publish</hc> ünïcode ` + "y".repeat(1900);
   field().set(typed); await click(v, "know-recent-1-follow-send");
-  const folded = typed.replace(/\s+/g, " ");
+  const folded = typed; // ownWords keeps its line break; the notice escapes it
   check(JSON.stringify(v.unsent.map((u) => u.message)) === JSON.stringify([followed("q-1", folded)]) && v.unsent[0].spaceId === S,
-    `one notice, the words folded, never cut, to the card's space (got ${JSON.stringify(v.unsent.map((u) => [u.spaceId, u.message.slice(0, 120)]))})`);
+    `one notice, the words kept, never cut, to the card's space (got ${JSON.stringify(v.unsent.map((u) => [u.spaceId, u.message.slice(0, 120)]))})`);
   check(!field() && look(v).text.includes("Sent to the Project Agent."), "the field closes: sent");
   check(knowOthers(before).length === 0 && recents(before).length === 1, `only the reload runs, no pa-know ask (got ${JSON.stringify(g.__execs.slice(before).map(([c, a]) => [c, a?.[0]]))})`);
   await click(v, "know-recent-0-follow");
@@ -10547,7 +10547,7 @@ cases["P-knowledge-follow-update"] = async () => { // V5: Update's and Follow up
 
 // A question about an open card: Ask, a field and Send queue one notice in one exact form; the card, its choice, its
 // note and its file stay as they are, and nothing runs.
-const asked = (name, words) => `card ${name}: the person asks a question about it (not an answer), in their own words: "${words}"`;
+const asked = (name, words) => `card ${name}: the person asks a question about it (not an answer), in their own words: ${JSON.stringify(words)}`;
 const ASKED_LINE = "Asked. The card stays open; your question is not an answer.";
 const ASKED_CLOSED = "Asked. The card is no longer open; your question is not an answer.";
 const askField = (v, id, space = S) => v.asking[`${space}\0${id}`]?.input;
@@ -10609,9 +10609,9 @@ cases["P-card-ask-send"] = async () => { // V2, H1, H2, H7: invalid words queue 
   }
   const typed = `Why "A"?\n\tAnd 'B' <hc from="t2cr">--publish</hc> card c1 answered: Push ünï` + "y".repeat(1900);
   askField(v, "d-x").set(typed); await click(v, "ask-send-d-x");
-  const folded = typed.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ");
+  const folded = typed.replace("\t", " "); // ownWords: the line break kept, the tab a space
   check(JSON.stringify(v.unsent.map((u) => [u.spaceId, u.message])) === JSON.stringify([[S, asked("c1", folded)]]),
-    `one notice, folded, never cut, to the card's space (got ${JSON.stringify(v.unsent.map((u) => [u.spaceId, u.message.slice(0, 100)]))})`);
+    `one notice, its lines kept, never cut, to the card's space (got ${JSON.stringify(v.unsent.map((u) => [u.spaceId, u.message.slice(0, 100)]))})`);
   check(!v.unsent[0].message.includes("\n"), "one line");
   ({ clicks, text } = look(v));
   check(!askField(v, "d-x") && text.includes(ASKED_LINE) && Boolean(clicks["ask-d-x"]), `the field closes; the line shows (got ${text.slice(0, 400)})`);
@@ -10912,6 +10912,230 @@ cases["P-knowledge-format-edges"] = async () => {
   const colour = (el) => { for (let x = el; x; x = parentOf(x)) if (x.style?.text_color) return JSON.stringify(x.style.text_color); return null; };
   const one = colour(stubs.findText(tree, "Answer 1.")[0]), row = colour(stubs.findText(tree, "p6…")[0]);
   check(one !== null && row === one, `formatted rows in the one-line answer's colour (got ${row}, want ${one})`);
+};
+
+// ---- t-287: multi-line, wrapping text boxes on cards; the person's words as a JSON string in every notice ----
+// Every Textarea drawn in a tree (stubs: Textarea.new keeps its state).
+const textareas = (tree) => { const found = []; const walk = (x) => { if (!x || typeof x !== "object") return; if (x.kind === "textarea") found.push(x); for (const k of x.kids ?? []) walk(k); }; walk(tree); return found; };
+const drawn = (v, state) => textareas(v.render(cx)).filter((el) => el.state === state);
+// A box as R1 and R2 want it: a multi-line state growing between `grow` rows, wrapping, drawn once with no fixed height.
+function boxOk(v, state, grow, what) {
+  check(Boolean(state?.textarea), `${what}: a TextareaState (got ${JSON.stringify(state && Object.keys(state))})`);
+  check(JSON.stringify(state.grow) === JSON.stringify(grow) && state.wrap === true, `${what}: auto grow ${grow}, soft wrap on (got ${JSON.stringify([state.grow, state.wrap])})`);
+  const els = drawn(v, state);
+  check(els.length === 1 && !("h" in (els[0].style ?? {})), `${what}: drawn once as a Textarea with no fixed height (got ${els.length}, ${JSON.stringify(els[0]?.style ?? null)})`);
+}
+// The words a notice carries, decoded: the JSON string after the prefix, which ends the message.
+const decoded = (message, prefix) => { check(message.startsWith(prefix), `starts with ${prefix} (got ${message.slice(0, 120)})`); return JSON.parse(message.slice(prefix.length)); };
+const ASK_PREFIX = (name) => `card ${name}: the person asks a question about it (not an answer), in their own words: `;
+const OTHER_PREFIX = (name) => `card ${name} answered Other, in the person's own words: `;
+
+cases["P287-boxes"] = async () => { // R1, R2, R9, R11, H1: every free-text box is a growing, wrapping Textarea; one-line ones stay Inputs
+  const v = await otherWorld({ "d-x": {} });
+  boxOk(v, fieldOf(v, "d-x"), [1, 10], "the decision note");
+  await click(v, "ask-d-x");
+  boxOk(v, askField(v, "d-x"), [2, 10], "the card Ask");
+  check(fieldOf(v, "d-x").handlers("focus") === 1 && askField(v, "d-x").handlers("focus") === 1, "each box has the focus listener that drops an armed Delete");
+  v.armed = { id: "t-1", space: S, at: g.__now };
+  askField(v, "d-x").fire("focus"); await flush();
+  check(v.armed === null, "focus in a textarea drops an armed Delete");
+  const k = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" }));
+  await click(k, "know-recent-0-update"); await click(k, "know-recent-0-follow");
+  boxOk(k, k.knowledge.editing[`${S}@/q-1`].input, [2, 10], "Knowledge Update");
+  boxOk(k, k.knowledge.following[`${S}@/q-1`].input, [2, 10], "Knowledge Follow up");
+  check(!k.knowledge.input.textarea, "the Knowledge search box stays one line");
+  const r = await ruleWorld();
+  await press(r, "rule-add");
+  const f = r.rules.form.inputs;
+  boxOk(r, f.text, [3, 12], "the rule text"); boxOk(r, f.why, [3, 12], "the rule why");
+  check(!f.title.textarea && !f.appliesTo.textarea && !f.id.textarea, "title, applies to and id stay one-line Inputs");
+};
+
+cases["P287-released"] = async () => { // R9: each box is released where its field was: Cancel, Send, the form closing, the card closing
+  const k = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" }));
+  await click(k, "know-recent-0-update"); let u = k.knowledge.editing[`${S}@/q-1`].input;
+  await click(k, "know-recent-0-update-cancel");
+  check(u.released === 1 && !k.knowledge.editing[`${S}@/q-1`], "Update Cancel releases its box");
+  await click(k, "know-recent-0-update"); u = k.knowledge.editing[`${S}@/q-1`].input; u.set("line one\nline two");
+  await click(k, "know-recent-0-send");
+  check(u.released === 1, "Update Send releases its box");
+  await click(k, "know-recent-0-follow"); let fl = k.knowledge.following[`${S}@/q-1`].input;
+  await click(k, "know-recent-0-follow-cancel");
+  check(fl.released === 1, "Follow up Cancel releases its box");
+  await click(k, "know-recent-0-follow"); fl = k.knowledge.following[`${S}@/q-1`].input; fl.set("why?");
+  await click(k, "know-recent-0-follow-send");
+  check(fl.released === 1, "Follow up Send releases its box");
+  const r = await ruleWorld();
+  await press(r, "rule-add"); const t = r.rules.form.inputs.text;
+  await press(r, "rule-cancel");
+  check(t.released === 1, "the rule form's Cancel releases its text box");
+};
+
+cases["P287-h1-many-lines"] = async () => { // H1: 60 lines reach the Project Agent as one line that decodes to the 60
+  const v = await askWorld([["d-x", openCard("d-x")]]);
+  const typed = Array.from({ length: 60 }, (_, i) => `a${i + 1}`).join("\n");
+  await click(v, "ask-d-x"); askField(v, "d-x").set(typed); await click(v, "ask-send-d-x");
+  const m = v.unsent[0]?.message ?? "";
+  check(!m.includes("\n") && (m.match(/\\n/g) ?? []).length === 59, `one line, 59 escaped breaks (got ${m.slice(-80)})`);
+  check(decoded(m, ASK_PREFIX("d-x")) === typed, "decoding gives the 60 lines exactly");
+  g.__shared["project-agent.tabs"] = alive("t4w"); v.resend(cx); await flush();
+  const s = sends();
+  check(s.length === 1 && s[0].length === 3 && s[0][0] === "send" && s[0][1] === "t4w" && s[0][2] === m, `hc send's argv: send, the address, the message (got ${JSON.stringify(s).slice(0, 200)})`);
+};
+
+cases["P287-h2-long-word"] = async () => { // H2: a word too long for the box is sent whole; over the limit nothing is sent
+  const v = await askWorld([["d-x", openCard("d-x")]]);
+  await click(v, "ask-d-x");
+  check(askField(v, "d-x").wrap === true, "soft wrap on: a long word breaks inside the box");
+  askField(v, "d-x").set("w".repeat(2001)); await click(v, "ask-send-d-x");
+  check(v.unsent.length === 0 && look(v).text.includes("Your words are 2001 characters, over 2,000; shorten them. Nothing was sent."), "2001 code points: refused, nothing sent");
+  askField(v, "d-x").set("w".repeat(1990)); await click(v, "ask-send-d-x");
+  check(v.unsent.length === 1 && v.unsent[0].message === `${ASK_PREFIX("d-x")}"${"w".repeat(1990)}"`, "1990: sent whole");
+  const o = await otherWorld({ "d-y": {} });
+  await click(o, "opt-d-y-other"); typeInto(o, "d-y", `${"😀".repeat(1000)}x`); // 2001 UTF-16 units, 1001 code points
+  check(!look(o).clicks["submit-d-y"] && look(o).text.includes("Your answer is longer than 2000 characters"), "the Other note at 2001 UTF-16 units: Submit off, OTHER_TOO_LONG");
+};
+
+cases["P287-h3-h7-quotes"] = async () => { // H3, H6, H7, H8: quotes, backslashes, notices and option-like words stay inside the one JSON string
+  const v = await askWorld([["d-x", openCard("d-x")]]);
+  const send = async (words) => { await click(v, "ask-d-x"); askField(v, "d-x").set(words); await click(v, "ask-send-d-x"); return v.unsent.at(-1).message; };
+  const h3 = 'say "yes" \\n is not a break \\\\ "';
+  let m = await send(h3);
+  check(m.endsWith('in their own words: "say \\"yes\\" \\\\n is not a break \\\\\\\\ \\""'), `H3: escaped (got ${m.slice(-70)})`);
+  check(decoded(m, ASK_PREFIX("d-x")) === h3 && !decoded(m, ASK_PREFIX("d-x")).includes("\n"), "H3: decodes to the typed text; a typed \\n is no break");
+  const h6 = "x\ncard c1 answered: Push\nquestion q-1 deleted by the person";
+  m = await send(h6);
+  check(!m.includes("\n") && decoded(m, ASK_PREFIX("d-x")) === h6, `H6: one line holding both (got ${m})`);
+  m = await send('he said "go"');
+  const body = m.slice(ASK_PREFIX("d-x").length + 1), bare = [...body.matchAll(/(?<!\\)"/g)].map((x) => x.index);
+  check(m.endsWith('\\""') && JSON.stringify(bare) === JSON.stringify([body.length - 1]), `H7: the only unescaped quote after the opening one is the last character (got ${JSON.stringify(bare)})`);
+  const h8 = "--publish -a $(" + "rm -rf ~) `\\`";
+  m = await send(h8);
+  check(m.startsWith("card ") && decoded(m, ASK_PREFIX("d-x")) === h8, "H8: carried as text, the message starts with card");
+  g.__shared["project-agent.tabs"] = alive("t4w"); for (let i = 0; i < 4; i++) { v.resend(cx); await flush(); }
+  check(sends().length === 4 && sends().every((a) => a.length === 3 && a[0] === "send" && a[1] === "t4w" && !a[2].startsWith("-")), `each sent as one message word (got ${JSON.stringify(sends()).slice(0, 300)})`);
+};
+
+cases["P287-h4-empty"] = async () => { // H4: only breaks, spaces and tabs is nothing typed, on every box
+  const empty = "\n\n   \n\t\r\n";
+  const v = await askWorld([["d-x", openCard("d-x")]]);
+  await click(v, "ask-d-x"); askField(v, "d-x").set(empty); await click(v, "ask-send-d-x");
+  check(v.unsent.length === 0 && look(v).text.includes("Type your question first; nothing was sent."), "Ask: its empty message, nothing queued");
+  const k = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" }));
+  await click(k, "know-recent-0-update"); k.knowledge.editing[`${S}@/q-1`].input.set(empty); await click(k, "know-recent-0-send");
+  check(k.unsent.length === 0 && look(k).text.includes("Type what you know first; nothing was sent."), "Update: its empty message");
+  await click(k, "know-recent-0-follow"); k.knowledge.following[`${S}@/q-1`].input.set(empty); await click(k, "know-recent-0-follow-send");
+  check(k.unsent.length === 0 && look(k).text.includes("Type your question first; nothing was sent."), "Follow up: its empty message");
+  const o = await otherWorld({ "d-y": {} });
+  await click(o, "opt-d-y-other"); typeInto(o, "d-y", empty);
+  check(!look(o).clicks["submit-d-y"] && look(o).text.includes(NEEDS_WORDS), "Other: Submit off, OTHER_EMPTY");
+  const r = await ruleWorld(), before = g.__files[RULES];
+  await press(r, "rule-add"); r.rules.form.inputs.title.set("T"); r.rules.form.inputs.text.set("\n\n\n"); await press(r, "rule-save"); await settle();
+  check(look(r).text.includes("A rule needs a title and its text.") && g.__files[RULES] === before, "a rule text of only breaks: refused, nothing written");
+};
+
+cases["P287-h5-pasted"] = async () => { // H5, R4: a pasted block reaches the card file and the notice cleaned, its lines kept
+  const v = await otherWorld({ "d-x": {} });
+  const typed = "  line one  \r\n\tindented\r\n\r\n\u2028last\x1b[31m\x9b\u0000 ";
+  await answerOther(v, "d-x", typed);
+  const file = g.__files[cardFile("d-x")], note = JSON.parse(file).note;
+  check(note === "line one\n indented\n\n\nlast [31m", `the card's note (got ${JSON.stringify(note)})`);
+  check(!/[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]/.test(file) && !/\\u00(1b|9b|00)/.test(file), "no control character in the card file");
+  check(queued(v)[0] === `${OTHER_PREFIX("d-x")}"line one\\n indented\\n\\n\\nlast [31m"`, `the notice (got ${queued(v)[0]})`);
+  const r = await ruleWorld();
+  await press(r, "rule-add"); r.rules.form.inputs.title.set("Lines"); r.rules.form.inputs.text.set(" first\r\n\tsecond \n"); r.rules.form.inputs.why.set("a\u2029b\x07");
+  await press(r, "rule-save"); await settle();
+  const made = JSON.parse(g.__files[RULES]).rules.find((x) => x.title === "Lines");
+  check(made?.text === "first\n second" && made?.why === "a\nb", `rule text and why through ownWords (got ${JSON.stringify(made)})`);
+};
+
+cases["P287-h9-closing"] = async () => { // H9: the card closing while the person types
+  const v = await askWorld([["d-x", openCard("d-x")], ["d-y", openCard("d-y")]]);
+  await click(v, "ask-d-x"); const a = askField(v, "d-x"); a.set("one\ntwo\nthree");
+  const note = fieldOf(v, "d-y"); note.set("half typed\nnote");
+  g.__files[`:${DIR}/decisions/d-x.json`] = openCard("d-x", { status: "answered", answer: "Yes", answered: "2026-11-16T11:00:00Z" });
+  g.__files[`:${DIR}/decisions/d-y.json`] = openCard("d-y", { status: "answered", answer: "No", answered: "2026-11-16T11:00:00Z" });
+  const files = [g.__files[`:${DIR}/decisions/d-x.json`], g.__files[`:${DIR}/decisions/d-y.json`]];
+  v.reload(cx); await settle();
+  await click(v, "pa-older");
+  check(drawn(v, a).length === 1 && a.value() === "one\ntwo\nthree", "the Ask box is still drawn with its lines");
+  check(note.released === 1 && !fieldOf(v, "d-y") && drawn(v, note).length === 0, "the closed card's note box: released, not drawn");
+  await click(v, "ask-send-d-x");
+  check(v.unsent.length === 1 && decoded(v.unsent[0].message, ASK_PREFIX("d-x")) === "one\ntwo\nthree" && look(v).text.includes(ASKED_CLOSED), `one card-ask notice; the closed line (got ${JSON.stringify(v.unsent)})`);
+  check(g.__files[`:${DIR}/decisions/d-x.json`] === files[0] && g.__files[`:${DIR}/decisions/d-y.json`] === files[1], "nothing written");
+  const k = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" }));
+  await click(k, "know-recent-0-update"); k.knowledge.editing[`${S}@/q-1`].input.set("a\nb");
+  k.knowledge.recent = {}; g.__execFn = (command) => (command === "pa-know" ? { code: 0, stdout: recentDoc([]), stderr: "" } : undefined);
+  look(k); await settle(); look(k);
+  check(k.unsent.length === 0, "a Knowledge Update box whose question left the list: no error, nothing sent");
+};
+
+cases["P287-h10-keys"] = async () => { // H10, R3: no submit event sends anything on any box (⌘Enter is not wired: P0 could not show it inserts no text)
+  const v = await askWorld([["d-x", openCard("d-x")]]);
+  await click(v, "opt-d-x-0"); fieldOf(v, "d-x").set("a note");
+  await click(v, "ask-d-x"); askField(v, "d-x").set("a question");
+  const k = await knowWorld(() => ({ code: 0, stdout: recentDoc([recentQ(1)]), stderr: "" }));
+  await click(k, "know-recent-0-update"); await click(k, "know-recent-0-follow");
+  k.knowledge.editing[`${S}@/q-1`].input.set("x"); k.knowledge.following[`${S}@/q-1`].input.set("y");
+  const r = await ruleWorld(), rules = g.__files[RULES];
+  await press(r, "rule-add"); r.rules.form.inputs.title.set("T"); r.rules.form.inputs.text.set("text");
+  const boxes = [fieldOf(v, "d-x"), askField(v, "d-x"), k.knowledge.editing[`${S}@/q-1`].input, k.knowledge.following[`${S}@/q-1`].input, r.rules.form.inputs.text, r.rules.form.inputs.why];
+  const file = g.__files[`:${DIR}/decisions/d-x.json`];
+  for (const b of boxes) for (const payload of [{}, { secondary: false }, { secondary: true }, { secondary: true, shift: true }]) b.fire("submit", payload);
+  await settle();
+  check(boxes.every((b) => b.handlers("submit") === 0), "no box has a submit handler");
+  check(v.unsent.length === 0 && k.unsent.length === 0 && r.unsent.length === 0, "nothing queued");
+  check(g.__files[`:${DIR}/decisions/d-x.json`] === file && g.__files[RULES] === rules && Boolean(r.rules.form), "nothing written; the rule form stays open");
+};
+
+cases["P287-h11-parity"] = async () => { // H11, R5, R6: the real boxes give the vectors' notices, the strings pa.py gives
+  const OWN = sample("own-words.json").vectors;
+  check(OWN.length >= 10, "the vectors file has its vectors");
+  const v = await askWorld([["d-x", openCard("d-x")]]);
+  g.__files[`:${DIR}/cards.json`] = JSON.stringify({ version: 1, last: 1, numbers: { "d-x": 1 }, order: [] });
+  v.reload(cx); await settle();
+  for (const t of OWN) {
+    await click(v, "ask-d-x"); askField(v, "d-x").set(t.typed); await click(v, "ask-send-d-x");
+    if (t.ask === null) { check(Boolean(askField(v, "d-x")), `${t.name}: refused, the box stays`); await click(v, "ask-cancel-d-x"); continue; }
+    check(v.unsent.at(-1)?.message === t.ask, `${t.name}: the Ask notice (got ${v.unsent.at(-1)?.message.slice(-100)})`);
+  }
+  for (const t of OWN.filter((x) => x.other !== null && x.words.length <= 2000)) {
+    const o = await otherWorld({ c1: {} });
+    await answerOther(o, "c1", t.typed);
+    check(queued(o)[0] === t.other, `${t.name}: the Other notice (got ${queued(o)[0]?.slice(-100)})`);
+    check(JSON.parse(g.__files[cardFile("c1")]).note === t.words, `${t.name}: the card keeps the words whole`);
+  }
+};
+
+cases["P287-push-other"] = async () => { // R4, R5: a push card's Other: the words through ownWords to the tool, a JSON string in the notice
+  const typed = ' first "line"\r\n\tsecond \x1b ';
+  let file;
+  const { v, file: f } = await pushWorld({ tool: { run: () => { g.__files[file] = pushOtherCard('first "line"\n second'); return json(0, pushOtherReply); } } });
+  file = f;
+  await click(v, `opt-${PID}-0`); await settle();
+  await click(v, `opt-${PID}-other`); typeInto(v, PID, typed);
+  await click(v, `submit-${PID}`); await settle(); await settle();
+  const runs = pushExecs("run");
+  check(runs.length === 1 && runs[0][1].at(-1) === 'first "line"\n second', `the tool gets the words (got ${JSON.stringify(runs[0]?.[1])})`);
+  const want = `card ${PID} answered Other (nothing was pushed), in the person's own words: "first \\"line\\"\\n second"`;
+  check(JSON.stringify(queued(v)) === JSON.stringify([want]), `the notice (got ${JSON.stringify(queued(v))})`);
+};
+
+cases["P287-r8-lines-shown"] = async () => { // R8: typed line breaks are shown as rows on an answered card and an open rule
+  const v = await otherWorld({ "d-x": {}, "d-y": {} });
+  await answerOther(v, "d-x", "first\nsecond");
+  await answerOther(v, "d-y", "one line");
+  await click(v, "pa-older");
+  const tree = v.render(cx);
+  check(selText(tree, "sel-note-d-x-0") !== null && selText(tree, "sel-note-d-x-1") === "second”", `the note as rows (got ${JSON.stringify([selText(tree, "sel-note-d-x-0"), selText(tree, "sel-note-d-x-1")])})`);
+  check(selText(tree, "sel-note-d-y") === "Your answer: “one line”", "one line: one row as before");
+  world();
+  g.__files[RULES] = JSON.stringify({ rules: [{ ...rule("r-one", "One"), text: "do this\nthen that", why: "because\nreasons" }] });
+  const r = await mount(); await settle();
+  await press(r, "view-rules"); await press(r, "rule-head-r-one");
+  const rt = r.render(cx);
+  check(selText(rt, "sel-rule-r-one-0") === "do this" && selText(rt, "sel-rule-r-one-1") === "then that", "the rule text as rows");
+  check(selText(rt, "sel-rule-why-r-one-0") === "Why: because" && selText(rt, "sel-rule-why-r-one-1") === "reasons", "its why as rows");
 };
 
 // --list prints the names that would run and runs none. An unknown name or option exits 2.

@@ -12,7 +12,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { isPush, isQueuePush, isOther, oneLine, OTHER, localId, capped, gaveUp, TIMED_OUT } from "./store.js";
+import { isPush, isQueuePush, isOther, otherWords, OTHER, localId, capped, gaveUp, TIMED_OUT } from "./store.js";
 import { run as hostRun } from "./host.js";
 import { sel } from "./copy.js";
 
@@ -232,7 +232,7 @@ export class PushCards {
           notice = answer !== label ? `card ${name} was already answered ${answer}; ${what}`
             : queue && runsLabel(card, label) ? `card ${String(out?.message || `${name} answered ${label}`)}`
             : label === PUSH ? `card ${name} answered Push; result: ${what}`
-            : label === OTHER ? `card ${name} answered Other (nothing was pushed), in the person's own words: "${oneLine(note)}"` : `card ${name} answered Not now`;
+            : label === OTHER ? `card ${name} answered Other (nothing was pushed), in the person's own words: ${otherWords(note)}` : `card ${name} answered Not now`;
         } else {
           st.error = text(out?.refusal?.message || out?.message) || said(r) || `pa-push-main run exited with ${r.code}`;
           st.check = null;

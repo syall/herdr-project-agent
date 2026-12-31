@@ -1988,6 +1988,30 @@ cases["S255-load-card-index"] = async () => { // one keyed read, as loadQueue; a
   g.__hang = [];
 };
 
+// The person's own words in notices (store.js ownWords, quoteWords, cutWords, cardAskNotice, otherNotice): the
+// vectors tests/test_own_words.py runs through pa.own_words, pa.card_ask_notice and pa.panel_notice.
+cases["S287-own-words-shared"] = async () => {
+  check(["ownWords", "quoteWords", "cutWords", "cardAskNotice", "otherNotice"].every((n) => typeof store[n] === "function"), "store.js exports the own-words functions");
+  const doc = JSON.parse(fs.readFileSync(path.join(here, "..", "samples", "own-words.json"), "utf8"));
+  check(doc.vectors.length >= 10, "the vectors file has its vectors");
+  const controls = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]/;
+  for (const v of doc.vectors) {
+    const words = store.ownWords(v.typed);
+    check(words === v.words, `${v.name}: ownWords ${JSON.stringify(v.words).slice(0, 120)} (got ${JSON.stringify(words).slice(0, 120)})`);
+    check(store.ownWords(words) === words && !controls.test(words), `${v.name}: applied twice the same, no control left`);
+    if (v.ask !== null) {
+      const ask = store.cardAskNotice("c1", words);
+      check(ask === v.ask && !ask.includes("\n"), `${v.name}: the Ask notice (got ${ask.slice(-120)})`);
+    }
+    if (v.other !== null) {
+      const other = store.otherNotice("c1", v.typed);
+      check(other === v.other && !other.includes("\n"), `${v.name}: the Other notice (got ${other.slice(-120)})`);
+    }
+  }
+  check(store.ownWords(null) === "" && store.ownWords(undefined) === "", "nothing: empty words");
+  check(store.cutWords("x".repeat(400)) === "x".repeat(400) && store.cutWords("😀".repeat(401)) === `${"😀".repeat(399)}… (the rest is on the card)`, "the cut counts code points");
+};
+
 const pick = process.argv.slice(2);
 let failed = 0;
 for (const [name, fn] of Object.entries(cases)) {

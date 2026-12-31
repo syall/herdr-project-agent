@@ -483,7 +483,7 @@ class Flows(unittest.TestCase):
         app.card_screen(row, row["cards"][0])
         c = json.loads(text_of("d-1"))
         self.assertEqual((c["answer"], c["other"], c["note"]), ("Other", True, "keep both   please"))
-        self.assertEqual(rec.sends(), [["send", "t9", "--", 'card {} answered Other, in the person\'s own words: "keep both please"'.format(card_find.label(d, "d-1"))]])
+        self.assertEqual(rec.sends(), [["send", "t9", "--", 'card {} answered Other, in the person\'s own words: "keep both   please"'.format(card_find.label(d, "d-1"))]])
 
     def test_v7_decisive_cards_need_the_code(self):
         for kind in ({"worktree": "/x/wt"}, {"kind": "worktrees"}, {"kind": "leftovers"}):
@@ -560,7 +560,7 @@ class Flows(unittest.TestCase):
         self.assertEqual(n("d-p", c, "Not now", None, 0, {"ok": True, "answer": "Not now", "result": None}, ""),
                          ("card d-p answered Not now", False))
         self.assertEqual(n("d-p", c, "Other", "my  words", 0, {"ok": True, "answer": "Other", "result": None}, ""),
-                         ('card d-p answered Other (nothing was pushed), in the person\'s own words: "my words"', False))
+                         ('card d-p answered Other (nothing was pushed), in the person\'s own words: "my  words"', False))
         self.assertEqual(n("d-p", c, "Push", None, 1, {"ok": False, "refusal": {"message": "moved"}}, ""),
                          ("card d-p answered Push; refused: moved (the card stays open)", False))
         self.assertTrue(n("d-p", c, "Push", None, 0, {"ok": True}, "")[1])

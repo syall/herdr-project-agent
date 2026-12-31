@@ -242,6 +242,19 @@ export const InputState = { new: (o = {}) => {
     fire(event) { for (const fn of on[event] ?? []) fn({}, cx); }, handlers: (event) => (on[event] ?? []).length };
 } };
 export const Input = { new: () => make("input") };
+// A multi-line field: an InputState's calls, and fire(event, payload) for a submit's modifiers ({ secondary: true });
+// set_auto_grow / set_soft_wrap / set_rows are kept (grow, wrap, rows), release() counts its calls (released).
+// Textarea.new keeps the state it draws (el.state), so a case can find the box on screen.
+export const TextareaState = { new: (o = {}) => {
+  let v = o.value ?? ""; const on = {};
+  const s = { textarea: true, options: o, grow: null, wrap: null, rows: o.rows ?? null, released: 0,
+    value: () => v, set: (x) => { v = x; }, set_value: (x) => { v = x; }, release() { s.released += 1; return true; },
+    on(event, fn) { (on[event] ??= []).push(fn); return true; },
+    fire(event, payload = {}) { for (const fn of on[event] ?? []) fn(payload, cx); }, handlers: (event) => (on[event] ?? []).length,
+    set_auto_grow(min, max) { s.grow = [min, max]; }, set_soft_wrap(w) { s.wrap = w; }, set_rows(n) { s.rows = n; }, focus() {}, blur() {} };
+  return s;
+} };
+export const Textarea = { new: (state) => { const el = make("textarea"); el.state = state; return el; } };
 // t-160: a handle keeps the indexes it was asked to scroll to (calls), in order.
 export const ScrollHandle = { new: () => { const calls = []; return { calls, scroll_to_item(i) { calls.push(i); } }; } };
 // TextView (t-026): selectable text. Its html is kept, its text is the html without the one <span> and with

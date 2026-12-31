@@ -14,11 +14,11 @@
 // space's machine, with --by panel. The panel no longer asks for a fresh context itself (the tool still can).
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Textarea, ScrollHandle } from "gpui-base";
 import { spaces, panes, agents, terminals, machines, theme, run, props, home, notify, shared, setShared, closeOverlay, openOverlay, window, layout } from "herdr";
 import { Host, gaveUp, read as hostRead, run as hostRun, watch, refusalLine, QUIET_MS } from "./host.js";
-import { loadCardIndex, cardOrder, cardLabel, CARD_ID, cardAskNotice } from "./store.js"; // card numbers and the Project Agent's card order (cards.json)
-import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadSettings, writeSettings, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, readCard, mergeCards, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, oneLine, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
+import { loadCardIndex, cardOrder, cardLabel, CARD_ID, cardAskNotice, otherNotice, ownWords } from "./store.js"; // card numbers and the Project Agent's card order (cards.json)
+import { loadSpace, loadLedger, loadQueue, loadWaiting, loadStartOrder, writeStartOrder, loadSettings, writeSettings, loadMachines, loadTaskOrder, writeTaskOrder, loadProfile, loadDecisions, readCard, mergeCards, loadRules, TIMED_OUT, READ_LIMIT, answerDecision, notifyOrchestrator, changeRules, touched, localId, paHome, stateDir, taskActions, taskLinks, evidenceTasks, cardEvidence, staleInstructions, liveTarget, lookAlike, OPEN_REQUESTS, keeperJudging, startingLabels, OTHER, OTHER_MAX, OTHER_TOO_LONG, isOther, codeState, codeBadge, swapState, loadCode, restartArgs, runRestart, restartOutcome, endTerminalLine, RESTART_MARK, RESTART_MARK_TTL, RESTARTED_FOR, RESTART_TIMEOUT, DRY_TIMEOUT, contextSettings, loadContext, contextLine, contextAt, contextArgs, runContext, contextOutcome, resetLine, CONTEXT_FOR } from "./store.js";
 import { RulesPane, arm, armHolds, fieldState, noticeText as rulesNotice, mergeNotices as mergeRuleNotices } from "./rules.js"; // arm, armHolds: the two-click Delete (ARM_WAIT, 10 s)
 import { queueRows, queueLabel, renderQueue, at as atZone } from "./queue.js"; // t-055: the Queue view (read only)
 import { loadReviews, reviewRows, reviewsOf, reviewMatcher, renderReviews, reviewLine, runReviews, firstLine, REVIEWS_BUSY } from "./reviews.js"; // the Reviews section
@@ -29,7 +29,7 @@ import { Keeper, idleShell } from "./keeper.js";
 import { WorkerPane } from "./worker.js";
 import { PushCards, isPush, shownOnly, PUSH, pushOptions, runsLabel, RUN_TIMEOUT, GRACE } from "./push.js";
 import { CostsPane } from "./costs.js";
-import { KnowledgePane, spaceFor, updateWords } from "./knowledge.js"; // the Knowledge view: this space's question cards and one search of every space
+import { KnowledgePane, spaceFor, updateWords, ASK_GROW } from "./knowledge.js"; // the Knowledge view: this space's question cards and one search of every space
 import { Copier, sel } from "./copy.js";
 import { cardBlocks, cardLinks } from "./cardtext.js";
 import { tick, cadence, holdReason, setSchedule, requestPass, PRESETS, MIN_MINUTES } from "./timer.js";
@@ -65,6 +65,7 @@ const PARTS = { ledger: ["ledger"], profile: ["profile", "profileDir"], schedule
 // A card file the watch can read alone: a card name (not starting with ".") right under decisions/.
 const CARD_FILE = /^(?!\.)[A-Za-z0-9_.-]+\.json$/;
 const NOTE = "Note for the Project Agent (optional)";
+const NOTE_GROW = [1, 10]; // the note box: one row while empty, as many as its lines up to ten, then it scrolls
 // t-046: the Other row every card has, and the hints under Submit while it is picked (the field is the answer then).
 const OTHER_DETAIL = "Your own answer, in your words. The Project Agent acts on it as written; no tool's action runs on it.";
 const OTHER_EMPTY = "Write your answer above to submit Other.", OTHER_HINT = "Write your answer above; it is sent as your own words.";
@@ -202,12 +203,13 @@ export default class ProjectAgent extends View {
     this.profiles = {}; // space id -> { at, busy, done, profile }: its profile, read once per session (a full load's counts)
     this.asleep = false; // not on screen: only the open-card count is read
     this.view = null; // "decisions" | "tasks" | "knowledge" | "queue" | "rules" | "costs"; null: decisions when any is open
-    this.knowledge = new KnowledgePane((options) => this.field(options));
+    this.knowledge = new KnowledgePane((options, grow) => this.field(options, grow));
     this.viewShown = null; // the view the last render drew (this.view, or the one picked for null)
-    this.rules = new RulesPane((options) => this.field(options));
+    this.rules = new RulesPane((options, grow) => this.field(options, grow));
     this.rules.host = this.host;
     this.rules.at = () => ({ space: this.space, view: this.view }); // t-134: a rules form keeps to its own space
     this.rules.changed = (space, ids, cx) => this.rulesChanged(space, ids, cx); // t-101: the person's rule changes
+    this.rules.blocks = (t, text, selId, color) => this.blocks(t, text, selId, color);
     this.copier = new Copier(); // the Copy controls of cards and tasks (copy.js, t-026)
     // push cards: the last pa-push-main check and run of each (push.js); its runs take the shared mark (t-045 round 2)
     this.push = new PushCards((spaceId, id, label, running, unknown, note) => this.sharePush(spaceId, id, label, running, unknown, note), (spaceId, id, asked) => this.openedPush(spaceId, id, asked), this.host);
@@ -416,7 +418,7 @@ export default class ProjectAgent extends View {
       for (const k of Object.keys(this.asked)) if (k.startsWith(noteKey(space.id, "")) && !listed.has(k)) delete this.asked[k];
     }
     // change: Submit for Other follows the typed words (t-046); the placeholder cannot change once made (the hint says it).
-    for (const k of open) if (!this.notes[k]) { this.notes[k] = this.field({ placeholder: NOTE }); this.notes[k].on?.("change", (_e, cx) => cx.notify()); }
+    for (const k of open) if (!this.notes[k]) { this.notes[k] = this.field({ placeholder: NOTE }, NOTE_GROW); this.notes[k].on?.("change", (_e, cx) => cx.notify()); }
     return open.size;
   }
 
@@ -1060,7 +1062,7 @@ export default class ProjectAgent extends View {
   answer(space, entry, label, cx) {
     if (isPush(entry.card)) { this.answerPush(space, entry, label, cx); return; } // never answerDecision
     if (this.busy[entry.id] || !label || this.mark(space, entry)) return; // answered here or in another copy: never again
-    const note = (this.notes[noteKey(space.id, entry.id)]?.value() ?? "").trim();
+    const note = ownWords(this.notes[noteKey(space.id, entry.id)]?.value());
     // t-046: Other's words are the answer; Submit is off without them, and a stale click never writes an empty one.
     const other = label === OTHER;
     if (other && (!note || note.length > OTHER_MAX)) { this.failed[entry.id] = !note ? OTHER_EMPTY : OTHER_TOO_LONG; cx.notify(); return; }
@@ -1083,7 +1085,7 @@ export default class ProjectAgent extends View {
           try { await changeRules(space, (rules) => rules.map((r) => (r.id === entry.card.rule && r.status === "proposed" ? touched({ ...r, status: decided }, decided === "active" ? "approved" : "declined") : r))); }
           catch (e) { this.failed[entry.id] = `The answer was saved; the rule was not changed: ${String(e.message ?? e)}`; }
         }
-        this.unsent.push({ spaceId: space.id, message: other ? `card ${name} answered Other, in the person's own words: "${oneLine(saved.card.note)}"` : `card ${name} answered: ${label}` });
+        this.unsent.push({ spaceId: space.id, message: other ? otherNotice(name, saved.card.note) : `card ${name} answered: ${label}` });
         this.resend(cx);
       }
       delete this.busy[entry.id];
@@ -1208,7 +1210,7 @@ export default class ProjectAgent extends View {
   // its result, reloads and tells the orchestrator.
   answerPush(space, entry, label, cx) {
     if (this.mark(space, entry)) return; // answered in another panel window: never a run from here (t-045 round 2)
-    const note = (this.notes[noteKey(space.id, entry.id)]?.value() ?? "").trim();
+    const note = ownWords(this.notes[noteKey(space.id, entry.id)]?.value());
     if (label === OTHER && (!note || note.length > OTHER_MAX)) { this.failed[entry.id] = !note ? OTHER_EMPTY : OTHER_TOO_LONG; cx.notify(); return; } // t-131: never an empty run
     // told() runs when the tool's run has ended, long after this click: it gets the run task's cx
     // (a cx is valid only for the call that gave it; this click's would throw "stale context").
@@ -1497,8 +1499,9 @@ export default class ProjectAgent extends View {
 
   // Drops every armed Delete: the task's and the Rules view's.
   disarm() { this.armed = null; this.rules.armed = null; this.knowledge.armed = null; }
-  // A panel text field (t-028): focus in it drops an armed Delete, whether or not the Input stops the press.
-  field(options) { return fieldState(options, (_e, cx) => { if (this.armed || this.rules.armed || this.knowledge.armed) { this.disarm(); cx.notify(); } }); }
+  // A panel text field: focus in it drops an armed Delete, whether or not the Input stops the press. With grow
+  // ([min rows, max rows]) a multi-line one (rules.js fieldState).
+  field(options, grow) { return fieldState(options, (_e, cx) => { if (this.armed || this.rules.armed || this.knowledge.armed) { this.disarm(); cx.notify(); } }, grow); }
 
   // Opens a link on this computer (wherever the space lives).
   openLink(url, cx) {
@@ -1738,6 +1741,11 @@ export default class ProjectAgent extends View {
       : div().text_size(12).text_color(color).when(b.depth > 0, (d) => d.pl(12 * b.depth)).child(shown(b, i))));
   }
 
+  // A closing line with the person's words: rows when they hold a line break, else one row.
+  said(t, selId, text) {
+    return text.includes("\n") ? this.blocks(t, text, selId) : div().text_size(12).text_color(t.muted).child(sel(selId, text));
+  }
+
   card(t, entry, space) {
     let c = entry.card;
     if (!c) {
@@ -1762,7 +1770,7 @@ export default class ProjectAgent extends View {
     // A refused or unknown run has neither, and answerPush cleared the choice: nothing chosen, as before.
     const picked = !open ? null : (push && (running ?? this.push.answeredHere(space.id, entry.id))) || (this.choice[entry.id] ?? null);
     // Other (t-046): the field is the answer; Submit needs words, at most OTHER_MAX.
-    const words = picked === OTHER ? (this.notes[noteKey(space.id, entry.id)]?.value() ?? "").trim() : "";
+    const words = picked === OTHER ? ownWords(this.notes[noteKey(space.id, entry.id)]?.value()) : "";
     // t-131: a field with no change event (the host's InputState without `on`) cannot turn Submit on as the person types:
     // Submit stays on for Other and an empty click is refused with the hint (answer(), answerPush()).
     const live = typeof this.notes[noteKey(space.id, entry.id)]?.on === "function";
@@ -1820,7 +1828,7 @@ export default class ProjectAgent extends View {
             : div().flex_1().min_w(0).text_size(12).text_color(t.muted).child(String(o.detail ?? "")))
           .when(recommended, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("recommended")));
       }))
-      .when(open && !pushAnswered && Boolean(this.notes[noteKey(space.id, entry.id)]), (el) => el.child(Input.new(this.notes[noteKey(space.id, entry.id)]).h(30).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground))
+      .when(open && !pushAnswered && Boolean(this.notes[noteKey(space.id, entry.id)]), (el) => el.child(Textarea.new(this.notes[noteKey(space.id, entry.id)]).w_full().px(8).py(6).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground))
         .child(h_flex().gap(8).items_center()
           .child(div().id(`submit-${entry.id}`).flex_none().px(12).h(28).flex().items_center().rounded(7).text_size(12.5).font_semibold()
             .bg(ready ? t.solid : t.raised).text_color(ready ? t.solid_foreground : t.dim)
@@ -1831,21 +1839,21 @@ export default class ProjectAgent extends View {
             : picked ? "Add a note above if you want; it is sent with the answer." : "Pick an option, add a note if you want, then submit."))
           .when(canAsk, (r) => r.child(small(`ask-${entry.id}`, "Ask about this card…", (_e, cx) => {
             delete this.asked[k];
-            this.asking[k] = { input: this.field({ placeholder: "Your question; the card stays open", value: "" }), error: null };
+            this.asking[k] = { input: this.field({ placeholder: "Your question; the card stays open", value: "" }, ASK_GROW), error: null };
             cx.notify();
           })))))
       // Drawn until Send or Cancel, also once the card closed, so the typed words are not lost.
-      .when(Boolean(asking), (el) => el.child(h_flex().gap(6).items_center()
-        .child(div().flex_1().min_w(0).child(Input.new(asking.input).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
-        .child(small(`ask-send-${entry.id}`, "Send", (_e, cx) => this.ask(space, entry, cx), t.foreground))
-        .child(small(`ask-cancel-${entry.id}`, "Cancel", (_e, cx) => { this.asking[k]?.input.release?.(); delete this.asking[k]; cx.notify(); })))
+      .when(Boolean(asking), (el) => el.child(Textarea.new(asking.input).w_full().px(8).py(6).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground))
+        .child(h_flex().gap(6).items_center()
+          .child(small(`ask-send-${entry.id}`, "Send", (_e, cx) => this.ask(space, entry, cx), t.foreground))
+          .child(small(`ask-cancel-${entry.id}`, "Cancel", (_e, cx) => { this.asking[k]?.input.release?.(); delete this.asking[k]; cx.notify(); })))
         .when(Boolean(asking.error), (e) => e.child(div().text_size(11.5).text_color(t.blocked).child(asking.error))))
       .when(Boolean(this.asked[k]), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(open && !pushAnswered && !m ? "Asked. The card stays open; your question is not an answer." : "Asked. The card is no longer open; your question is not an answer.")))
       // Closed from the conversation: say so, with the words that decided it (or why it was withdrawn).
       .when(!open && Boolean(c.answeredBy), (el) => el.child(div().text_size(11).text_color(t.dim).child(sel(`sel-by-${entry.id}`, c.status === "withdrawn" ? "Closed by the Project Agent as no longer needed" : `Answered by the ${c.answeredBy}`))))
-      .when(!open && Boolean(c.note), (el) => el.child(div().text_size(12).text_color(t.muted).child(sel(`sel-note-${entry.id}`, noteLine(c)))))
+      .when(!open && Boolean(c.note), (el) => el.child(this.said(t, `sel-note-${entry.id}`, noteLine(c))))
       // t-131: a push card answered Other here or in another window, before this copy reads it answered: the person's words.
-      .when(pushAnswered === OTHER && Boolean(pushWords), (el) => el.child(div().text_size(12).text_color(t.muted).child(sel(`sel-note-${entry.id}`, `Your answer: “${pushWords}”`))))
+      .when(pushAnswered === OTHER && Boolean(pushWords), (el) => el.child(this.said(t, `sel-note-${entry.id}`, `Your answer: “${pushWords}”`)))
       .when(Boolean(earlier), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(sel(`sel-earlier-${entry.id}`, earlier))))
       .when(!open && c.status === "answered" && Boolean(c.rule) && isOther(c), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(RULE_STAYS)))
       .when(Boolean(markLine), (el) => el.child(div().text_size(11.5).text_color(m?.state === "unsure" ? t.blocked : t.dim).child(markLine)))

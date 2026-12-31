@@ -6,16 +6,17 @@
 // which records the answer itself. Times are shown in this panel's zone, with the date.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, Input, Textarea } from "gpui-base";
 import { run } from "./host.js";
 import { zone } from "./zone.js";
-import { taskLinks, localId } from "./store.js";
-import { arm, armHolds } from "./rules.js";
+import { taskLinks, localId, ownWords, quoteWords } from "./store.js";
+import { arm, armHolds, fieldState } from "./rules.js";
 import { Copier, sel } from "./copy.js";
 
 export const SEARCH_TIMEOUT = 60000;
 export const RECENT_TIMEOUT = 30000, RECENT_FRESH = 60000, RECENT_STEP = 10, RECENT_MAX = 200;
 export const ANSWER_SHOWN = 300, PREVIEW_LINES = 6, UPDATE_MAX = 2000;
+export const ASK_GROW = [2, 10]; // an Update or Follow up box: rows while empty, rows before it scrolls
 export const NO_QUESTIONS = "No questions recorded yet. Ask the Project Agent; each question and its answer is kept here.";
 const GROUPS = [["questions", "Questions"], ["cards", "Cards"], ["tasks", "Tasks"], ["files", "Evidence files"]];
 const QID = /^q-[1-9][0-9]{0,6}$/;
@@ -55,9 +56,10 @@ export function parseRecent(stdout) {
   return { questions, total: Number.isInteger(doc.total) && doc.total >= questions.length ? doc.total : questions.length };
 }
 
-// The person's words for an update, folded to one line and never cut: { words } or { error } (nothing is sent).
+// The person's words for an update or a question (ownWords: their lines kept), never cut: { words } or { error }
+// (nothing is sent).
 export function updateWords(value, empty = "Type what you know first; nothing was sent.") {
-  const words = String(value ?? "").replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ").trim();
+  const words = ownWords(value);
   if (!words) return { error: empty };
   const n = Array.from(words).length;
   if (n > UPDATE_MAX) return { error: `Your words are ${n} characters, over ${UPDATE_MAX.toLocaleString("en-US")}; shorten them. Nothing was sent.` };
@@ -78,9 +80,9 @@ export function preview(answer) {
 }
 
 export const deleteNotice = (q) => `question ${q} deleted by the person`;
-export const updateNotice = (q, words) => `question ${q}: the person updates its answer, in their own words: "${words}"`;
+export const updateNotice = (q, words) => `question ${q}: the person updates its answer, in their own words: ${quoteWords(words)}`;
 export const recheckNotice = (q) => `question ${q}: the person asks to re-check it`;
-export const followNotice = (q, words) => `question ${q}: the person asks a follow-up, in their own words: "${words}"`;
+export const followNotice = (q, words) => `question ${q}: the person asks a follow-up, in their own words: ${quoteWords(words)}`;
 export const deleteText = (q) => `Delete ${q}? Its question and every version of its answer leave the Knowledge page, search and the Project Agent's memory of it. A copy stays in this space's trash until the trash is emptied (pa-task purge). Evidence files from an investigation stay.`;
 
 const text = (v) => (typeof v === "string" ? v : "");
@@ -97,8 +99,8 @@ export function followLine(f) {
 }
 
 export class KnowledgePane {
-  // field(options): the panel's text fields (main.js: focus in one drops an armed Delete)
-  constructor(field = (options) => InputState.new(options)) {
+  // field(options, grow): the panel's text fields (main.js: focus in one drops an armed Delete)
+  constructor(field = (options, grow) => fieldState(options, () => {}, grow)) {
     this.field = field;
     this.input = field({ placeholder: "Search questions, answers, cards, tasks and evidence", value: "" });
     this.input.on?.("submit", (_e, cx) => this.search(cx)); // an older Herdr field has no events: the Search button still works
@@ -188,6 +190,7 @@ export class KnowledgePane {
     const e = this.editing[k];
     const u = updateWords(e?.input.value());
     if (u.error) { if (e) e.error = u.error; cx.notify(); return; }
+    e.input.release?.();
     delete this.editing[k];
     this.notify(space, k, updateNotice(q, u.words), cx);
   }
@@ -196,6 +199,7 @@ export class KnowledgePane {
     const f = this.following[k];
     const u = updateWords(f?.input.value(), "Type your question first; nothing was sent.");
     if (u.error) { if (f) f.error = u.error; cx.notify(); return; }
+    f.input.release?.();
     delete this.following[k];
     this.notify(space, k, followNotice(q, u.words), cx);
   }
@@ -325,25 +329,25 @@ export class KnowledgePane {
       }, armed ? t.blocked : t.muted)))
         .when(armed, (e) => e.child(keep(button(`know-${key}-delete-cancel`, "Cancel", (_e, cx) => { cx.stop_propagation(); this.armed = null; cx.notify(); }))))
         .when(!editing, (e) => e.child(button(`know-${key}-update`, "Update…", (_e, cx) => {
-          this.editing[k] = { input: this.field({ placeholder: "What you know, in your own words", value: "" }), error: null }; cx.notify();
+          this.editing[k] = { input: this.field({ placeholder: "What you know, in your own words", value: "" }, ASK_GROW), error: null }; cx.notify();
         })))
         .child(h.state === "investigating"
           ? div().id(`know-${key}-recheck`).flex_none().px(8).h(24).flex().items_center().text_size(11.5).text_color(t.dim).child("Re-check under way")
           : button(`know-${key}-recheck`, "Re-check", (_e, cx) => this.notify(space, k, recheckNotice(q), cx))))
       .when(!following, (e) => e.child(button(`know-${key}-follow`, "Follow up…", (_e, cx) => {
-        this.following[k] = { input: this.field({ placeholder: "Your follow-up question", value: "" }), error: null }; cx.notify();
+        this.following[k] = { input: this.field({ placeholder: "Your follow-up question", value: "" }, ASK_GROW), error: null }; cx.notify();
       })));
     card.child(row);
     if (armed) card.child(div().text_size(11.5).text_color(t.blocked).child(deleteText(q)));
     const entry = (f, send, cancel, onSend, onCancel) => {
-      card.child(h_flex().gap(6).items_center()
-        .child(div().flex_1().min_w(0).child(Input.new(f.input).h(26).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
-        .child(button(send, "Send", onSend, t.foreground))
-        .child(button(cancel, "Cancel", onCancel)));
+      card.child(Textarea.new(f.input).w_full().px(8).py(6).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground))
+        .child(h_flex().gap(6).items_center()
+          .child(button(send, "Send", onSend, t.foreground))
+          .child(button(cancel, "Cancel", onCancel)));
       if (f.error) card.child(div().text_size(11.5).text_color(t.blocked).child(f.error));
     };
-    if (editing) entry(editing, `know-${key}-send`, `know-${key}-update-cancel`, (_e, cx) => this.sendUpdate(space, q, k, cx), (_e, cx) => { delete this.editing[k]; cx.notify(); });
-    if (following) entry(following, `know-${key}-follow-send`, `know-${key}-follow-cancel`, (_e, cx) => this.sendFollow(space, q, k, cx), (_e, cx) => { delete this.following[k]; cx.notify(); });
+    if (editing) entry(editing, `know-${key}-send`, `know-${key}-update-cancel`, (_e, cx) => this.sendUpdate(space, q, k, cx), (_e, cx) => { editing.input.release?.(); delete this.editing[k]; cx.notify(); });
+    if (following) entry(following, `know-${key}-follow-send`, `know-${key}-follow-cancel`, (_e, cx) => this.sendFollow(space, q, k, cx), (_e, cx) => { following.input.release?.(); delete this.following[k]; cx.notify(); });
     if (this.sent[k]) card.child(div().text_size(11.5).text_color(t.dim).child(this.sent[k]));
     if (this.failed[k]) card.child(div().text_size(11.5).text_color(t.blocked).child(this.failed[k]));
   }

@@ -7180,18 +7180,48 @@ def decide_rule(directory, rule_id, decided, change, at=None):
         write_json(rules_path, rules)
 
 
+OWN_BREAKS = re.compile("\r\n?|[\u2028\u2029]")
+OWN_CONTROLS = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+OWN_TRAILING = re.compile(" +$", re.M)
+OWN_ENDS = re.compile(r"^[ \n]+|[ \n]+$")
+
+
+def own_words(text):
+    """What the person typed, as the words sent or stored (the panel's ownWords): every line break form is \\n, every
+    other control character (tab, DEL and C1 included) a space, each line's trailing spaces dropped, the whole trimmed
+    of spaces and breaks. "" when nothing was typed."""
+    text = OWN_CONTROLS.sub(" ", OWN_BREAKS.sub("\n", str(text or "")))
+    return OWN_ENDS.sub("", OWN_TRAILING.sub("", text))
+
+
+def quote_words(words):
+    """The words in a notice as a JSON string (the panel's quoteWords): one line, ending at its one unescaped quote."""
+    return json.dumps(str(words), ensure_ascii=False)
+
+
+def cut_words(words, limit=400):
+    """The words cut at `limit` code points with the card tail (the panel's cutWords); the card keeps them whole."""
+    return words if len(words) <= limit else words[:limit - 1] + "… (the rest is on the card)"
+
+
+def other_words(note):
+    """An Other answer's words as its notice carries them: own_words, cut at 400, quoted."""
+    return quote_words(cut_words(own_words(note)))
+
+
 def panel_notice(name, card):
     """The notice the panel sends the Project Agent after it writes an answer (not a push card's), naming the card as
-    the person does (`name`: card_name's c<n>); the words on one line, cut at 400 characters (the panel's oneLine)."""
+    the person does (`name`: card_name's c<n>); an Other answer's words as other_words gives them."""
     if is_other(card):
-        return 'card {} answered Other, in the person\'s own words: "{}"'.format(name, words_cut(card.get("note"), 400))
+        return "card {} answered Other, in the person's own words: {}".format(name, other_words(card.get("note")))
     return "card {} answered: {}".format(name, words_cut(card.get("answer"), 400))
 
 
 def card_ask_notice(name, words):
     """The notice for the person's question about an open card (the panel's cardAskNotice, the same string): never an
-    answer. `words` are already folded to one line, and are not cut or escaped."""
-    return 'card {}: the person asks a question about it (not an answer), in their own words: "{}"'.format(name, words)
+    answer. `words`: own_words of what was typed, never cut."""
+    return "card {}: the person asks a question about it (not an answer), in their own words: {}".format(
+        name, quote_words(words))
 
 
 PHONE_BY = "person, in the panel (pa-phone)"
