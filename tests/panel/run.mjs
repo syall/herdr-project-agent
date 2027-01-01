@@ -10636,6 +10636,40 @@ cases["P-card-ask-send"] = async () => { // V2, H1, H2, H7: invalid words queue 
   check(JSON.parse(g.__files[`:${DIR}/decisions/d-x.json`]).status === "open", "the card stays open");
 };
 
+cases["P296-kept-card-place"] = async () => { // a card closed while its Ask field is open keeps its place among the open ones
+  const at = (h) => ({ created: `2026-11-16T${h}:00Z` });
+  const v = await askWorld([["d-a", openCard("d-a", at("10:00"))], ["d-b", openCard("d-b", at("11:00"))], ["d-c", openCard("d-c", at("12:00"))]]);
+  await click(v, "ask-d-b");
+  g.__files[`:${DIR}/decisions/d-b.json`] = openCard("d-b", { ...at("11:00"), status: "answered", answer: "Yes", answered: "2026-11-16T13:00:00Z" });
+  v.reload(cx); await settle();
+  const text = look(v).text, pos = (id) => text.indexOf(`Question ${id}?`);
+  check(v.cards.find((c) => c.id === "d-b")?.card?.status === "answered" && Boolean(askField(v, "d-b")), "d-b read answered, its field open");
+  check(pos("d-a") >= 0 && pos("d-a") < pos("d-b") && pos("d-b") < pos("d-c"), `drawn d-a, d-b, d-c (got ${[pos("d-a"), pos("d-b"), pos("d-c")]})`);
+};
+
+cases["P296-half-written-in-place"] = async () => { // a card caught half-written keeps its place and its last good copy
+  const at = (h) => ({ created: `2026-11-16T${h}:00Z` });
+  const v = await askWorld([["d-a", openCard("d-a", at("10:00"))], ["d-b", openCard("d-b", at("11:00"))], ["d-c", openCard("d-c", at("12:00"))]]);
+  g.__files[`:${DIR}/decisions/d-b.json`] = '{"id": "d-b", "quest';
+  v.reload(cx); await settle();
+  const text = look(v).text, pos = (id) => text.indexOf(`Question ${id}?`);
+  check(pos("d-a") >= 0 && pos("d-a") < pos("d-b") && pos("d-b") < pos("d-c"), `drawn d-a, d-b, d-c (got ${[pos("d-a"), pos("d-b"), pos("d-c")]})`);
+  check(!text.includes("not a decision card"), `no "not a decision card" (got ${text.slice(0, 400)})`);
+};
+
+cases["P296-showcard-kept-ahead"] = async () => { // showCard scrolls to the card's place in the list drawn, kept cards included
+  const at = (h) => ({ created: `2026-11-16T${h}:00Z` });
+  const v = await askWorld([["d-a", openCard("d-a", at("10:00"))], ["d-b", openCard("d-b", at("11:00"))], ["d-c", openCard("d-c", at("12:00"))]]);
+  await click(v, "ask-d-b");
+  g.__files[`:${DIR}/decisions/d-b.json`] = openCard("d-b", { ...at("11:00"), status: "answered", answer: "Yes", answered: "2026-11-16T13:00:00Z" });
+  v.reload(cx); await settle();
+  const text = look(v).text, pos = (id) => text.indexOf(`Question ${id}?`);
+  check(pos("d-a") < pos("d-b") && pos("d-b") < pos("d-c"), `drawn d-a, d-b, d-c (got ${[pos("d-a"), pos("d-b"), pos("d-c")]})`);
+  v.cardScroll.calls.length = 0;
+  v.showCard("d-c", cx);
+  check(JSON.stringify(v.cardScroll.calls) === "[2]", `scrolls to item 2, where d-c is drawn (got ${JSON.stringify(v.cardScroll.calls)})`);
+};
+
 cases["P-card-ask-closed-meanwhile"] = async () => { // V3, H4: the field outlives the card's answer; a load without the card drops it
   const v = await askWorld([["d-x", openCard("d-x")], ["d-y", openCard("d-y")]]);
   await click(v, "ask-d-x");

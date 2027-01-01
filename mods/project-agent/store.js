@@ -764,6 +764,7 @@ export function capCards(list) {
   return out;
 }
 
+const isCardValue = (value) => Boolean(value) && typeof value === "object" && typeof value.question === "string" && Array.isArray(value.options);
 // Cards from [{ name, path, text }] (text null: the file is gone, skipped):
 // [{ id, path, text, card | null, error | null }], open first, newest first.
 export function parseCards(files) {
@@ -772,15 +773,42 @@ export function parseCards(files) {
     if (text === null || text === undefined) continue;
     let value = null, error = null;
     try { value = JSON.parse(text); } catch (e) { error = String(e.message ?? e); }
-    const valid = value && typeof value === "object" && typeof value.question === "string" && Array.isArray(value.options);
+    const valid = isCardValue(value);
     // A push card's id is its file name (t-028): the panel checks and runs that id, never the file's own `id`.
     // mismatch: its own id when that differs (shown only, never checked or run); dash: a name that reads as an option.
     const fileId = name.replace(/\.json$/, ""), push = Boolean(valid && isPush(value));
     const flags = !push ? {} : { ...(value.id !== undefined && String(value.id) !== fileId ? { mismatch: String(value.id) } : {}), ...(fileId.startsWith("-") ? { dash: true } : {}) };
     cards.push({ id: push ? fileId : value?.id ?? fileId, path, text, card: valid ? value : null, error: error ?? (valid ? null : "not a decision card (needs question and options)"), ...flags, ...(fallback ? { fallback: true } : {}) });
   }
-  const when = (c) => String(c.card?.created ?? "");
+  const when = (c) => String((c.card?.status !== "open" && typeof c.card?.answered === "string" ? c.card.answered : c.card?.created) ?? "");
   return cards.sort((a, b) => Number(b.card?.status === "open") - Number(a.card?.status === "open") || when(b).localeCompare(when(a)) || b.id.localeCompare(a.id));
+}
+
+// `<machine>:<path>` -> { text: the last text of that card file that parsed as a card, bad: when a read after it first
+// failed to parse, or null }.
+const goodCards = new Map();
+const HALF_WRITTEN_FOR = 10000; // ms after the first bad read that the last good copy is still shown
+// A file whose text is not JSON (caught half-written) and that was read as a card before: its last good copy, with
+// fallback: true (not a read made now), for HALF_WRITTEN_FOR; after that the copy is dropped and the file is its error
+// entry. A text that parses replaces or drops the copy.
+function goodCopy(on, file) {
+  if (typeof file.text !== "string") return file;
+  const k = `${on ?? ""}:${file.path}`, good = goodCards.get(k);
+  let value;
+  try { value = JSON.parse(file.text); } catch {
+    if (!good) return file;
+    good.bad ??= Date.now();
+    if (Date.now() - good.bad < HALF_WRITTEN_FOR) return { ...file, text: good.text, fallback: true };
+    goodCards.delete(k);
+    return file;
+  }
+  if (isCardValue(value)) goodCards.set(k, { text: file.text, bad: null }); else goodCards.delete(k);
+  return file;
+}
+// After a listing of `dir` on `on`: the copies of card files not in `names` are dropped.
+function forgetUnlisted(on, dir, names) {
+  const prefix = `${on ?? ""}:${dir}/`, listed = new Set(names);
+  for (const k of goodCards.keys()) if (k.startsWith(prefix) && !listed.has(k.slice(prefix.length))) goodCards.delete(k);
 }
 
 // A file's key on its machine: dev:ino:mtime_ns:ctime_ns:size (symlinks followed). ctime is in it because no user
@@ -875,11 +903,12 @@ export async function loadDecisions(space, { cx, batchOnly = false, live, known 
   let r = null;
   try { r = await capped(cx, () => run("python3", ["-c", CARDS_SCRIPT, dir, lines.join("\n")], { on, timeout: READ_LIMIT }), { key: `batch:${on ?? ""}:${dir}`, what: "the decision cards read" }); } catch { r = null; }
   if (r?.busy) { out.busy = true; return null; } // the last batch is still pending: skipped, quietly
-  if (r && !gaveUp(r) && r.code === 3 && !r.stdout) { cardCache.delete(at); return []; } // no decisions folder: no cards (as a failing ls)
+  if (r && !gaveUp(r) && r.code === 3 && !r.stdout) { cardCache.delete(at); forgetUnlisted(on, dir, []); return []; } // no decisions folder: no cards (as a failing ls)
   const files = r && !gaveUp(r) && r.code === 0 ? splitBatch(r.stdout, snap) : null;
   if (files) {
     cardCache.set(at, new Map(files.map((f) => [f.name, { key: f.key, text: f.text }])));
-    return Object.assign(capCards(parseCards(files.sort((a, b) => byteOrder(a.name, b.name)).map((f) => ({ name: f.name, text: f.text, path: `${dir}/${f.name}` })))), { missing: 0 });
+    forgetUnlisted(on, dir, files.map((f) => f.name));
+    return Object.assign(capCards(parseCards(files.sort((a, b) => byteOrder(a.name, b.name)).map((f) => goodCopy(on, { name: f.name, text: f.text, path: `${dir}/${f.name}` })))), { missing: 0 });
   }
   if (batchOnly || (live && !live())) return null;
   let names = [];
@@ -889,6 +918,7 @@ export async function loadDecisions(space, { cx, batchOnly = false, live, known 
     if (gaveUp(ls)) return null;
     if (ls.code === 0) names = ls.stdout.split("\n").filter((n) => CARD_NAME.test(n));
   } catch { return null; }
+  forgetUnlisted(on, dir, names);
   const last = new Map((known ?? []).filter((c) => c?.path && typeof c.text === "string").map((c) => [c.path, c.text]));
   // Every name is read (t-061); those whose last known copy is answered or withdrawn last, so that within READ_LIMIT
   // the reads that can show an open card come first.
@@ -906,7 +936,7 @@ export async function loadDecisions(space, { cx, batchOnly = false, live, known 
     }
   };
   await Promise.all(Array.from({ length: Math.min(CARD_READS, picked.length) }, worker));
-  const list = capCards(parseCards(picked.map((name, i) => ({ name, path: `${dir}/${name}`, text: texts[i], fallback: unread.has(`${dir}/${name}`) && texts[i] !== null }))));
+  const list = capCards(parseCards(picked.map((name, i) => goodCopy(on, { name, path: `${dir}/${name}`, text: texts[i], fallback: unread.has(`${dir}/${name}`) && texts[i] !== null }))));
   list.unread = unread; // t-045: a card's mark is resolved only by a read made now (main.js resolveMarks)
   list.missing = texts.filter((x, i) => x === null && unread.has(`${dir}/${picked[i]}`)).length; // t-131: not read now, no known copy: said, never silent
   return list;
@@ -919,7 +949,7 @@ export async function readCard(space, path, cx) {
   let text;
   try { text = await capped(cx, () => read(path, { on }), { key: `read:${on ?? ""}:${path}`, what: `the ${path.split("/").pop()} read` }); } catch { return TIMED_OUT; }
   if (gaveUp(text)) return text;
-  return text === null ? null : parseCards([{ name: path.split("/").pop(), path, text }])[0];
+  return text === null ? null : parseCards([goodCopy(on, { name: path.split("/").pop(), path, text })])[0];
 }
 
 // `list` (a capped card list) with `patches` (Map path -> entry, or null: gone) replacing, adding or removing cards by

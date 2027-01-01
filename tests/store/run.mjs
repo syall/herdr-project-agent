@@ -1787,23 +1787,23 @@ cases["S249-archive-store"] = async () => { // R9 H11: loadSpace reads the archi
 cases["S249-r2-unreadable-card"] = async () => { // R12 H2: a card listed but not readable is an error entry, as today's cat failure was
   world();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t249-unread-")), d = path.join(tmp, "decisions");
-  fs.mkdirSync(d); fs.writeFileSync(path.join(d, "a.json"), card("a")); fs.writeFileSync(path.join(d, "b.json"), card("b"));
-  fs.chmodSync(path.join(d, "b.json"), 0o000);
+  fs.mkdirSync(d); fs.writeFileSync(path.join(d, "a.json"), card("a")); fs.writeFileSync(path.join(d, "unread-b.json"), card("b"));
+  fs.chmodSync(path.join(d, "unread-b.json"), 0o000);
   let readable = true;
-  try { fs.readFileSync(path.join(d, "b.json")); } catch { readable = false; }
+  try { fs.readFileSync(path.join(d, "unread-b.json")); } catch { readable = false; }
   const now = py(store.CARDS_SCRIPT, d, ""), old = spawnSyncP("sh", ["-c", OLD_CARDS, "sh", d]);
   const t = triples(now.stdout.toString("utf8"));
   const again = py(store.CARDS_SCRIPT, d, t.map((x) => `${x.name}:${x.key}`).join("\n"));
-  fs.chmodSync(path.join(d, "b.json"), 0o644);
+  fs.chmodSync(path.join(d, "unread-b.json"), 0o644);
   fs.rmSync(tmp, { recursive: true, force: true });
   if (readable) return; // as root the file reads: nothing to compare
   check(now.status === 0 && old.status === 0, `both exit 0 (got ${now.status} ${now.stderr} / ${old.status})`);
-  check(t.find((x) => x.name === "b.json")?.body === "+", `b.json listed with no text (got ${JSON.stringify(t.map((x) => [x.name, x.body.slice(0, 5)]))})`);
+  check(t.find((x) => x.name === "unread-b.json")?.body === "+", `unread-b.json listed with no text (got ${JSON.stringify(t.map((x) => [x.name, x.body.slice(0, 5)]))})`);
   const a = await viaStore(now.stdout.toString("utf8")), b = await viaStore(old.stdout.toString("utf8").split("\0").reduce((acc, x, i, all) => (i % 2 === 0 && i + 1 < all.length ? acc + `${x}\0${stubs.fileKey(all[i + 1])}\0+${all[i + 1]}\0` : acc), ""));
   check(norm(a) === norm(b), `the same entries as today's script\n  now ${norm(a)}\n  old ${norm(b)}`);
-  const e = a.find((c) => c.path.endsWith("/b.json"));
+  const e = a.find((c) => c.path.endsWith("/unread-b.json"));
   check(e && e.card === null && e.error, `an error entry (got ${JSON.stringify(e)})`);
-  check(triples(again.stdout.toString("utf8")).find((x) => x.name === "b.json")?.body === "=", "unchanged: the same answer from the cache");
+  check(triples(again.stdout.toString("utf8")).find((x) => x.name === "unread-b.json")?.body === "=", "unchanged: the same answer from the cache");
 };
 
 cases["S249-r2-merge-omitted"] = async () => { // R3 R10: a patch of a card the cap had left out keeps `omitted` equal to a full load's
@@ -2010,6 +2010,100 @@ cases["S287-own-words-shared"] = async () => {
   }
   check(store.ownWords(null) === "" && store.ownWords(undefined) === "", "nothing: empty words");
   check(store.cutWords("x".repeat(400)) === "x".repeat(400) && store.cutWords("😀".repeat(401)) === `${"😀".repeat(399)}… (the rest is on the card)`, "the cut counts code points");
+};
+
+cases["S296-answered-by-answer-time"] = async () => { // the answered list: newest answer first (else created), then by id
+  const at = (h) => `2026-11-16T${h}:00Z`;
+  const closedCard = (id, created, extra = {}) => ({ name: `${id}.json`, path: `/d/${id}.json`, text: JSON.stringify({ id, status: "answered", answer: "A", question: "Q?", options: [{ label: "A" }], created, ...extra }) });
+  const list = store.parseCards([
+    closedCard("x", at("10:00"), { answered: at("13:00") }),
+    closedCard("y", at("12:00"), { answered: at("11:00") }),
+    closedCard("z", at("11:30")),
+    closedCard("w", at("09:00"), { answered: 5 }),
+    closedCard("n", at("08:00"), { answered: null }),
+    closedCard("p", at("09:00"), { answered: at("14:00") }),
+    closedCard("q", at("08:00"), { answered: at("14:00") }),
+    { name: "o.json", path: "/d/o.json", text: JSON.stringify({ id: "o", status: "open", question: "Q?", options: [{ label: "A" }], created: at("07:00") }) },
+  ]);
+  const ids = list.map((c) => c.id).join(",");
+  check(ids === "o,q,p,x,z,y,w,n", `open first, then by answer time (a non-string one: created), equal ones by id (got ${ids})`);
+};
+
+cases["S296-half-written-keeps-good-copy"] = async () => { // a card caught half-written shows its last good copy in its place
+  for (const space of [remote, local]) {
+    world();
+    const at = (h) => `2026-11-16T${h}:00Z`;
+    const good = card("d-296b", { created: at("11:00") });
+    cards({ "d-296a.json": card("d-296a", { created: at("10:00") }), "d-296b.json": good, "d-296c.json": card("d-296c", { created: at("12:00") }), "d-296n.json": "{ never good" });
+    const where = space.machine ? "remote" : "local", bPath = `${space.machine ? rdir : ldir}/decisions/d-296b.json`;
+    const first = await store.loadDecisions(space, { cx });
+    const order = first.map((c) => c.id).join(",");
+    check(first.find((c) => c.id === "d-296b")?.card && !first.find((c) => c.id === "d-296b").fallback, `${where}: a good read (got ${order})`);
+    g.__files[keyOf(space, "/decisions/d-296b.json")] = '{"id": "d-296b", "quest';
+    const half = await store.loadDecisions(space, { cx }), b = half.find((c) => c.id === "d-296b");
+    check(half.map((c) => c.id).join(",") === order, `${where}: the same place (got ${half.map((c) => c.id)} for ${order})`);
+    check(b?.text === good && b.card?.question === "Q d-296b?" && b.error === null && b.fallback === true, `${where}: the last good copy, marked fallback (got ${JSON.stringify(b)})`);
+    const one = await store.readCard(space, bPath, cx);
+    check(one?.text === good && one.card && one.error === null && one.fallback === true, `${where}: readCard gives the good copy too (got ${JSON.stringify(one)})`);
+    g.__files[keyOf(space, "/decisions/d-296b.json")] = "";
+    const empty = (await store.loadDecisions(space, { cx })).find((c) => c.id === "d-296b");
+    check(empty?.text === good && empty.fallback === true, `${where}: an empty text is the good copy (got ${JSON.stringify(empty)})`);
+    const n = half.find((c) => c.id === "d-296n");
+    check(n && n.card === null && n.error && !n.fallback, `${where}: a file never read good stays an error (got ${JSON.stringify(n)})`);
+    const newer = card("d-296b", { created: at("11:00"), question: "New Q?" });
+    g.__files[keyOf(space, "/decisions/d-296b.json")] = newer;
+    const fresh = (await store.loadDecisions(space, { cx })).find((c) => c.id === "d-296b");
+    check(fresh?.text === newer && fresh.card?.question === "New Q?" && !fresh.fallback, `${where}: a good new text replaces it (got ${JSON.stringify(fresh)})`);
+    g.__files[keyOf(space, "/decisions/d-296b.json")] = JSON.stringify({ id: "d-296b", question: "no options" });
+    const notCard = (await store.loadDecisions(space, { cx })).find((c) => c.id === "d-296b");
+    check(notCard?.card === null && notCard.error === "not a decision card (needs question and options)" && !notCard.fallback, `${where}: whole JSON that is not a card is not replaced (got ${JSON.stringify(notCard)})`);
+    g.__files[keyOf(space, "/decisions/d-296b.json")] = "{ half";
+    const after = (await store.loadDecisions(space, { cx })).find((c) => c.id === "d-296b");
+    check(after?.card === null && after.error && !after.fallback, `${where}: after a whole non-card read, no older copy comes back (got ${JSON.stringify(after)})`);
+  }
+};
+
+cases["S296-good-copy-expires"] = async () => { // the last good copy is for a card caught half-written, not one that stays broken
+  for (const space of [remote, local]) {
+    world();
+    const good = card("d-296b");
+    cards({ "d-296a.json": card("d-296a"), "d-296b.json": good });
+    const where = space.machine ? "remote" : "local", bPath = `${space.machine ? rdir : ldir}/decisions/d-296b.json`;
+    await store.loadDecisions(space, { cx });
+    g.__files[keyOf(space, "/decisions/d-296b.json")] = '{"id": "d-296b", "quest';
+    const half = (await store.loadDecisions(space, { cx })).find((c) => c.id === "d-296b");
+    check(half?.text === good && half.fallback === true, `${where}: a transient bad read keeps the good copy (got ${JSON.stringify(half)})`);
+    g.__now += 9_000;
+    const soon = await store.readCard(space, bPath, cx);
+    check(soon?.text === good && soon.fallback === true, `${where}: still the copy soon after (got ${JSON.stringify(soon)})`);
+    g.__now += 2_000;
+    const later = (await store.loadDecisions(space, { cx })).find((c) => c.id === "d-296b");
+    check(later?.card === null && later.error && !later.fallback, `${where}: a file still broken later is an error entry (got ${JSON.stringify(later)})`);
+    const one = await store.readCard(space, bPath, cx);
+    check(one?.card === null && one.error && !one.fallback, `${where}: readCard too (got ${JSON.stringify(one)})`);
+    g.__files[keyOf(space, "/decisions/d-296b.json")] = good;
+    const back = (await store.loadDecisions(space, { cx })).find((c) => c.id === "d-296b");
+    check(back?.card && !back.fallback, `${where}: a good read again (got ${JSON.stringify(back)})`);
+    g.__files[keyOf(space, "/decisions/d-296b.json")] = "";
+    const again = (await store.loadDecisions(space, { cx })).find((c) => c.id === "d-296b");
+    check(again?.text === good && again.fallback === true, `${where}: a new bad read after a good one keeps the copy again (got ${JSON.stringify(again)})`);
+  }
+};
+
+cases["S296-good-copy-forgotten-when-gone"] = async () => { // a card file no longer listed drops its last good copy
+  for (const space of [remote, local]) {
+    world();
+    cards({ "d-296a.json": card("d-296a"), "d-296b.json": card("d-296b") });
+    const where = space.machine ? "remote" : "local";
+    await store.loadDecisions(space, { cx });
+    delete g.__files[keyOf(space, "/decisions/d-296b.json")];
+    cards({ "d-296a.json": card("d-296a") });
+    const gone = await store.loadDecisions(space, { cx });
+    check(!gone.some((c) => c.id === "d-296b"), `${where}: d-296b not listed (got ${gone.map((c) => c.id)})`);
+    cards({ "d-296a.json": card("d-296a"), "d-296b.json": "{ half" });
+    const b = (await store.loadDecisions(space, { cx })).find((c) => c.id === "d-296b");
+    check(b?.card === null && b.error && !b.fallback, `${where}: back half-written, no copy from before it went (got ${JSON.stringify(b)})`);
+  }
 };
 
 const pick = process.argv.slice(2);

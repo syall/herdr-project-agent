@@ -1046,15 +1046,22 @@ export default class ProjectAgent extends View {
     run("tab.new", { space: space.id, folder, argv: ["pa-session", "--space", localId(space.id), "--project", folder, ...(props()?.profile ? ["--profile", props().profile] : [])] });
   }
 
-  // The open cards (and those that are not cards) in the Project Agent's order (cards.json; store.js cardOrder).
-  openInOrder(data) {
-    return cardOrder(this.cards.filter((c) => !c.card || c.card.status === "open"), data?.cardIndex);
+  // A push card pushed from here stays with the open ones, answered, until the person leaves it (push.js kept).
+  // So is a card closed while its Ask field is open, until Send or Cancel.
+  keptCard(spaceId, c) {
+    return Boolean(c.card) && c.card.status !== "open" && (this.push.kept(spaceId, c.id) || Boolean(this.asking[noteKey(spaceId, c.id)]));
+  }
+
+  // The Decisions list as drawn: open cards, those that are not cards and kept ones, in the Project Agent's order
+  // (cards.json; store.js cardOrder).
+  listedCards(spaceId, data) {
+    return cardOrder(this.cards.filter((c) => !c.card || c.card.status === "open" || this.keptCard(spaceId, c)), data?.cardIndex);
   }
 
   // From a task to its open decision card.
   showCard(id, cx) {
     this.view = "decisions"; this.spotlight = id; this.disarm();
-    const at = this.openInOrder(this.data).findIndex((c) => c.id === id);
+    const at = this.listedCards(this.space, this.data).findIndex((c) => c.id === id);
     if (at >= 0) this.cardScroll.scroll_to_item(at);
     cx.notify();
   }
@@ -1939,11 +1946,8 @@ export default class ProjectAgent extends View {
     const current = tasks.filter((x) => x.state !== "parked" && x.state !== "done").length;
     const passesOn = Boolean(data.schedule) && cadence(data.schedule) > 0 && !data.schedule.paused; // t-145: the pass number only then
     const openCards = this.cards.filter((c) => !c.card || (c.card.status === "open" && !this.mark(space, c))); // one answered here is not counted (t-045)
-    // A push card pushed from here stays with the open ones, answered, until the person leaves it (push.js kept).
-    // So is a card closed while its Ask field is open, until Send or Cancel.
-    const kept = (c) => Boolean(c.card) && c.card.status !== "open" && (this.push.kept(space.id, c.id) || Boolean(this.asking[noteKey(space.id, c.id)]));
-    const listed = this.openInOrder(data).concat(this.cards.filter((c) => c.card && c.card.status !== "open" && kept(c)));
-    const answered = this.cards.filter((c) => c.card && c.card.status !== "open" && !kept(c));
+    const listed = this.listedCards(space.id, data);
+    const answered = this.cards.filter((c) => c.card && c.card.status !== "open" && !this.keptCard(space.id, c));
     // Another mod asked to show a task (shared "project-agent.show": { space, task, at, copy? }): once. t-160: one naming a
     // copy (this mod's task links: Costs, Queue, Places) is for that copy only; one without, for a copy showing its space.
     const ask = shared("project-agent.show");
