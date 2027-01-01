@@ -138,6 +138,7 @@ GIT_PLAIN = ("add", "commit", "log", "diff", "show", "status", "grep", "ls-files
              "checkout", "switch", "stash", "tag", "fetch", "rev-parse", "branch")  # with a rewritten word, git runs only these
 OPEN, COMMA, CLOSE = "\ue000", "\ue001", "\ue002"  # unquoted { , }, held apart from quoted ones while a word is read
 BRACE, UNBRACE = {"{": OPEN, ",": COMMA, "}": CLOSE}, {ord(OPEN): "{", ord(COMMA): ",", ord(CLOSE): "}"}
+BRACE_MARKS = re.compile("[" + OPEN + COMMA + CLOSE + "]")
 WRITE_TEXT = {t: re.compile(r"(?<![\w-])pa[-_]{0}(\.py)?(\s+-\S*)*\s+({1})(?![\w-])|pa_{0}(?![\w-]|\.py(\s|$))\S.*?(?<![\w-])({1})(?![\w-])".format(t, w)) for t, w in (("places", "add|block|unblock|drop|start"), ("know", "ask|answer|told|link|investigating|outdated|delete"))}  # normalized text, a runner's command too
 PROTECTED = ("gh", "pa-decide", "git-push", "git-send-pack", "git-http-push")  # with git push, what a rewritten word may not be near
 
@@ -202,30 +203,67 @@ def span(body):
 
 def group(w):
     """(start, end, words) of the first {..} in w that brace expansion expands (a list or a range), or None."""
-    for s in [i for i, ch in enumerate(w) if ch == OPEN]:
-        depth, parts, last = 0, [], s + 1
-        for k in range(s + 1, len(w)):
-            if w[k] == CLOSE and not depth:
-                parts.append(w[last:k])
-                found = parts if len(parts) > 1 else span(parts[0].translate(UNBRACE))
-                if found is not None:
-                    return s, k, found
+    # One pass over its braces, each { with the commas at its own depth and its }: a scan from each { to its } grows
+    # with the square of a word of many {. A pair that closes later and starts earlier holds the best one so far.
+    opened, best = [], None
+    for m in BRACE_MARKS.finditer(w):
+        k, ch = m.start(), m.group()
+        if ch == OPEN:
+            if opened:
+                opened[-1][2] = True
+            opened.append([k, [], False])  # where, its commas, holds a {
+        elif ch == COMMA:
+            if opened:
+                opened[-1][1].append(k)
+        elif opened:
+            s, commas, nested = opened.pop()
+            if best is None or s < best[0]:
+                found = None if commas or nested else span(w[s + 1:k].translate(UNBRACE))  # a range holds no {
+                best = (s, k, commas, found) if commas or found is not None else best
+            if best and not opened:
                 break
-            depth += (w[k] == OPEN) - (w[k] == CLOSE)
-            if w[k] == COMMA and not depth:
-                parts.append(w[last:k])
-                last = k + 1
-    return None
+    if best is None:
+        return None
+    s, k, commas, found = best
+    cuts = [s] + commas + [k]
+    return s, k, [w[a + 1:b] for a, b in zip(cuts, cuts[1:])] if commas else found
+
+
+def live(word):
+    """word with each { that brace expansion never expands made a plain { (and its } a plain }): one with no }, and one
+    with no comma, no group it expands inside and no range. Expanding a group keeps these as they are, so the words
+    made of word need no scan past them."""
+    chars, opened = list(word), []  # opened: [where, has a comma, holds a {, holds one that expands]
+    for m in BRACE_MARKS.finditer(word):
+        k, ch = m.start(), m.group()
+        if ch == OPEN:
+            if opened:
+                opened[-1][2] = True
+            opened.append([k, False, False, False])
+        elif ch == COMMA:
+            if opened:
+                opened[-1][1] = True
+        elif opened:
+            s, comma, holds, holds_live = opened.pop()
+            if comma or holds_live or not holds and span(word[s + 1:k].translate(UNBRACE)) is not None:
+                if opened:
+                    opened[-1][3] = True
+            else:
+                chars[s], chars[k] = "{", "}"
+    for s, _, _, _ in opened:
+        chars[s] = "{"
+    return "".join(chars)
 
 
 def braces(word):
     """The words brace expansion makes of word, its unquoted { , } held as OPEN, COMMA, CLOSE: outermost first, empty
-    words dropped (bash). Past 256 words it stays as written, which GLOB finds."""
+    words dropped (bash). Past 256 words, or 2**20 characters read in them, it stays as written, which GLOB finds."""
     if OPEN not in word:
         return [word.translate(UNBRACE) if COMMA in word or CLOSE in word else word]
-    todo, done = [word], []
-    while todo and len(done) + len(todo) <= 256:
+    todo, done, read = [live(word)], [], 0
+    while todo and len(done) + len(todo) <= 256 and read <= 1 << 20:
         w = todo.pop(0)
+        read += len(w)
         found = group(w)
         if found is None:
             done.append(w)

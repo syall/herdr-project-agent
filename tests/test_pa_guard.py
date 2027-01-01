@@ -18,6 +18,8 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -432,8 +434,9 @@ class T025Removed(unittest.TestCase):  # AC1.1, AC2.1, AC3.1, AC4.4, R10
         # $'..' decoded, braces expanded, a word the shell rewrites refused beside a publisher, zsh glob groups: 605;
         # $'..' escapes but \\n and \\t refused, a line that is not plain refused when it names a publisher: 650;
         # the pa-space close and open row: 652; the pa-worktree reviewed row: 654; the pa-know write row, sharing
-        # the pa-places row's function: 660)
-        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 660)
+        # the pa-places row's function: 660; brace groups found in one pass over a word's braces, the braces that never
+        # expand read as plain ones first: 698)
+        self.assertLessEqual(len(source("pa_guard.py").splitlines()), 698)
 
 
 class HookGuard(unittest.TestCase):
@@ -2564,6 +2567,16 @@ class ProgramOptions(unittest.TestCase):
         cls.wt = os.path.join(TMP, "opt-wt")
         write_json(os.path.join(cls.wt, ".claude", "pa-task.json"), {"task": "t-1", "space": cls.space, "fix": False})
 
+    def test_a_long_line_gets_its_verdict_in_time(self):
+        for size in LONG_SIZES:
+            for line in long_lines(size):
+                for prefix, code in (("", 0), ("rv -x; ", 2)):
+                    with self.subTest(size=size, line=line[:20], prefix=prefix):
+                        got, err, seconds = timed(self, prefix + line)
+                        self.assertEqual(got, code, err)
+                        self.assertTrue(not code or "`-x` is not on the list" in err, err)
+                        self.assertLess(seconds, LONG_SECONDS)
+
     def test_listed_options_run(self):
         for line in ["rv", "rv --new", "rv -r RV-123", "rv -r rv-123 --title x --new --publish", "rv --title 'a -x --merge'",
                      "rv --title --merge", "rv --title ''", "rv --title 'two\nlines'", "/x/bin/rv --new", "echo rv",
@@ -3052,6 +3065,355 @@ class DenyPatterns(unittest.TestCase):
             self.allowed("phone-app on")
         finally:
             write_json(self.profile, DENY_PROFILE)
+
+
+# A heredoc whose text holds a word Python 3.9's fnmatch reads as a reversed range.
+HEREDOC_RANGES = ("python3 - <<'EOF'\nimport re\np = 'tests/store/run.mjs'\ns = open(p).read()\n"
+                  "s = s.replace('x', '[\"d-a\", \"d-b\", \"d-c\"]')\nopen(p, 'w').write(s)\nEOF")
+BRACKET_TEXTS = ['echo ["d-a", "d-b", "d-c"]', "echo [z-a]", "ls x[z-a]y", "cat '[z-a]'", "echo [!z-a]", "echo [^z-a]",
+                 "echo []z-a]", "echo [\\z-a]", "echo [z-a-]", "echo [x-a-c]", "git status [z-a]", "cat src/[z-a]/f.py",
+                 "ls ./[9-0]*", "echo [", "echo ]", "echo [[", "echo ]]", "echo []", "echo [!]", "echo [!", "echo [a-",
+                 "echo [-]", "echo [a-b-c]", "echo []]", "echo a[b[c]", "echo a\\[z-a]", "echo '[\\]'", "echo '[&&]'",
+                 "echo '[~~]'", "echo '[||]'", "echo [a--b]"]
+
+
+# Words whose bracket holds a character the shell reads literally because it is quoted or escaped (-, !, ^, ]): each
+# names the folder in bash and zsh, where the same word with its quote marks taken out does not, or names less.
+QUOTED_SLACK = ["sl[z\\-a]ck-live", "slack[\\-]live", "slack[]\\-a]live", "slack[a\\]\\-]live", 'sl[z"-"a]ck-live',
+                "sl[z'-'a]ck-live", "sl[\\!a]ck-live", "slack-[!a\\-z]ive", 'slack[" "-]live', "slack-liv[e\\]x]",
+                'sl[z"\\-"a]ck-live']
+QUOTED_NAMES = ["phone-[p\\-a]pp", "ph[z\\-o]ne-app", "phone-[!b\\-z]pp", "phone-ap[p\\]x]", "phone-[\\^b]pp"]
+# A ^ at a bracket's start negates it in bash and zsh, as ! does; fnmatch reads it as a literal ^.
+CARET_SLACK = ["sl[^b]ck-live", "slack[^a]live", "sl[^]b]ck-live", "slack-liv[^a-d]", "sl[^-]ck-live"]
+CARET_NAMES = ["phone-[^b]pp", "ph[^a-n]ne-app"]
+
+
+# zsh reads a [!] or [^] with no ] after it in the word as any one character; bash and fnmatch read the [ literally.
+ZSH_SLACK = ["sl[!]ck-live", "slack[!]live", "slack-liv[!]"]
+ZSH_NAMES = ["phone-[!]pp"]
+
+
+def shell_expands(word, name, shell="/bin/bash"):
+    """What shell expands word to in a folder that holds only name."""
+    folder = tempfile.mkdtemp(dir=TMP)
+    os.mkdir(os.path.join(folder, name))
+    return subprocess.run([shell, "-c", "cd {} && echo {}".format(shlex.quote(folder), word)],
+                          stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+
+
+def long_lines(size):
+    """Lines of about size characters, of the shapes whose reading could grow faster than the line: [ and quote marks
+    with no ] after them, [^ with no ], [!], a path part of [, a bracket of reversed ranges, { with no }, {a, with no
+    }, nested {} and {a,}, groups behind many { or {x}, $HOME, many simple commands."""
+    return ["echo " + "['" * (size // 2), "echo " + "[" * (size // 2) + "'" * (size // 2), "echo " + '[x"y ' * (size // 5),
+            "echo " + "[^" * (size // 2), "echo " + "[!]" * (size // 3), "cat x/" + "[" * size,
+            "cat x/[" + "z-y-" * (size // 4) + "]", "echo " + "{" * size, "echo " + "{a," * (size // 3),
+            "echo " + "{" * (size // 2) + "}" * (size // 2), "echo " + "{a," * (size // 4) + "}" * (size // 4),
+            "echo " + "{" * size + "{a,b}" * 8, "echo " + "{x}" * (size // 3) + "{a,b}" * 8,
+            "echo " + "$HOME" * (size // 5), "a;" * (size // 2)]
+
+
+LONG_SIZES, LONG_SECONDS = (10000, 100000), 3.0  # the installed hook is stopped after 10 s
+
+
+def timed(test, call):
+    """(code, err, seconds) of the guard hook on a Bash line, stopped after 5 s (it then reads as unavailable)."""
+    began = time.monotonic()
+
+    def stop(*_):
+        raise TimeoutError("stopped after 5 s")
+    old = signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, 5)
+    try:
+        code, err = test.bash(call)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    return code, err, time.monotonic() - began
+
+
+class BracketGlobs(unittest.TestCase):
+    """Command text and tool paths with bracket expressions, reversed ranges among them, never make the guard
+    unavailable, and a refused path spelled with them is still refused."""
+    run_hook = HookGuard.run_hook
+    bash = HookGuard.bash
+    refused = DenyPatterns.refused
+    allowed = DenyPatterns.allowed
+
+    @classmethod
+    def setUpClass(cls):
+        DenyPatterns.setUpClass.__func__(cls)
+
+    def setUp(self):
+        DenyPatterns.setUp(self)
+
+    def test_a_heredoc_holding_a_reversed_range_gets_a_verdict(self):
+        self.allowed(HEREDOC_RANGES)
+
+    def test_bracket_texts_get_a_verdict(self):
+        lines = BRACKET_TEXTS + ["bash -c '{}'".format(t.replace("'", "")) for t in BRACKET_TEXTS]
+        lines += ["cat <<'E'\n{}\nE".format(t) for t in BRACKET_TEXTS] + ['echo "{}"'.format(re.sub("[\"']", "", t.split(" ", 1)[1])) for t in BRACKET_TEXTS]
+        lines += ["cd [z-a] && ls", "cd 'x[z-a]y' && ls"]
+        self.allowed(*lines)
+        self.allowed(("Read", {"file_path": "/x/[z-a]/f"}), ("Edit", {"file_path": os.path.join(self.wt, "[z-a]", "f")}),
+                     ("Glob", {"pattern": "[z-a]*"}), ("Glob", {"pattern": "src/[!z-a]*", "path": self.wt}),
+                     ("Grep", {"pattern": "x", "glob": "[z-a]*.py"}))
+
+    def test_a_name_spelled_with_brackets_is_refused(self):
+        self.refused("the phone app (denyp profile)", "cat ~/.local/state/phone-[z-aa]pp/token",
+                     "cat ~/.local/state/phone-ap[p-p]/t", "cat ~/.local/state/[!x]hone-app/t",
+                     "cat ~/.local/state/ph[z-ao]ne-*/token", "cat /nowhere/.local/state/phone-[z-aa]pp/t",
+                     ("Glob", {"pattern": "~/.local/state/phone-[z-aa]pp/*"}),
+                     ("Read", {"file_path": "~/.local/state/phone-[z-aa]pp/token"}), "phone-[z-aa]pp on")
+        self.refused("running the phone app (denyp profile)", "python3 src/app_serv[z-ae]r.py serve")
+
+    def test_a_name_with_a_quoted_bracket_character_is_refused(self):
+        for word in QUOTED_NAMES[:4]:
+            self.assertEqual(shell_expands(word, "phone-app"), "phone-app", word)
+        self.assertEqual(shell_expands(QUOTED_NAMES[4], "phone-app"), QUOTED_NAMES[4].replace("\\", ""))  # {^, b}
+        self.refused("the phone app (denyp profile)", *["cat ~/.local/state/{}/token".format(w) for w in QUOTED_NAMES[:4]],
+                     *["cd ~/.local/state/{} && cat token".format(w) for w in QUOTED_NAMES[:4]],
+                     "bash -c 'cat ~/.local/state/{}/token'".format(QUOTED_NAMES[2]),
+                     'bash -c "cat ~/.local/state/{}/token"'.format(QUOTED_NAMES[2]),
+                     ("Glob", {"pattern": "~/.local/state/{}/*".format(QUOTED_NAMES[2])}),
+                     ("Grep", {"pattern": "x", "glob": "{}/*".format(QUOTED_NAMES[2])}))
+
+    def test_a_name_with_zshs_any_character_bracket_is_refused(self):
+        for word in ZSH_NAMES if os.path.exists("/bin/zsh") else []:
+            self.assertEqual(shell_expands(word, "phone-app", "/bin/zsh"), "phone-app", word)
+        self.refused("the phone app (denyp profile)", *["cat ~/.local/state/{}/token".format(w) for w in ZSH_NAMES],
+                     *["cd ~/.local/state/{} && cat token".format(w) for w in ZSH_NAMES])
+
+    def test_a_name_with_a_caret_bracket_is_refused(self):
+        for word in CARET_NAMES:
+            self.assertEqual(shell_expands(word, "phone-app"), "phone-app", word)
+        self.refused("the phone app (denyp profile)", *["cat ~/.local/state/{}/token".format(w) for w in CARET_NAMES],
+                     *["cd ~/.local/state/{} && cat token".format(w) for w in CARET_NAMES],
+                     ("Glob", {"pattern": "~/.local/state/{}/*".format(CARET_NAMES[0])}),
+                     ("Grep", {"pattern": "x", "glob": "{}/*".format(CARET_NAMES[0])}))
+
+    def test_a_long_line_gets_its_verdict_in_time(self):
+        for size in LONG_SIZES:
+            # Not a run of [!]: the names row's with regex (a profile's) backtracks on it, not the guard's reading.
+            for line in [line for line in long_lines(size) if "[!]" not in line]:
+                for prefix, code in (("", 0), ("cat ~/.local/state/phone-app/token; ", 2)):
+                    with self.subTest(size=size, line=line[:20], prefix=prefix):
+                        got, err, seconds = timed(self, prefix + line)
+                        self.assertEqual(got, code, err)
+                        self.assertTrue(not code or "the phone app (denyp profile)" in err, err)
+                        self.assertLess(seconds, LONG_SECONDS)
+
+    def test_the_bracket_gate_and_its_widening_read_as_their_patterns(self):
+        import itertools
+        gate, bracket = re.compile(r"\[(\^.*\]|!\]|.*[\\'\"].*\])", re.S), re.compile(r"\[[^/]*\]")
+        for size in range(6):
+            for text in map("".join, itertools.product("[]^!'\"\\a/", repeat=size)):
+                self.assertEqual(pa_hooks.unmatched_bracket(text), bool(gate.search(text)), text)
+                self.assertEqual(pa_hooks.widened(text), bracket.sub("*", text), text)
+
+    def test_glob_match_is_fnmatch_on_long_brackets(self):
+        import fnmatch
+        import random
+        rand, names = random.Random(297), ["", "a", "b", "z", "-", "]", "^", "!", "ab", "a-z", "za"]
+        for _ in range(20000):
+            pat = "[" + "".join(rand.choice("az-!^]\\") for _ in range(rand.randrange(1, 16))) + "]" + rand.choice(["", "*", "a"])
+            try:
+                fnmatch._compile_pattern(pat)
+            except re.error:
+                continue
+            for name in names:
+                self.assertEqual(pa_hooks.glob_match(name, pat), fnmatch.fnmatchcase(name, pat), (name, pat))
+
+    def test_brace_groups_read_as_a_scan_from_each_brace(self):
+        import itertools
+
+        def scanned(w):  # from each { in turn to its }, as bash reads the first group it expands
+            for s in [i for i, ch in enumerate(w) if ch == guard.OPEN]:
+                depth, parts, last = 0, [], s + 1
+                for k in range(s + 1, len(w)):
+                    if w[k] == guard.CLOSE and not depth:
+                        parts.append(w[last:k])
+                        found = parts if len(parts) > 1 else guard.span(parts[0].translate(guard.UNBRACE))
+                        if found is not None:
+                            return s, k, found
+                        break
+                    depth += (w[k] == guard.OPEN) - (w[k] == guard.CLOSE)
+                    if w[k] == guard.COMMA and not depth:
+                        parts.append(w[last:k])
+                        last = k + 1
+            return None
+
+        def expanded(word):  # braces with that scan
+            todo, done = [word], []
+            while todo and len(done) + len(todo) <= 256:
+                w = todo.pop(0)
+                found = scanned(w)
+                if found is None:
+                    done.append(w)
+                else:
+                    todo[:0] = [x for x in (w[:found[0]] + a + w[found[1] + 1:] for a in found[2]) if x]
+            return [word.translate(guard.UNBRACE)] if todo else [w.translate(guard.UNBRACE) for w in done]
+        for size in range(8):
+            for w in map("".join, itertools.product(guard.OPEN + guard.COMMA + guard.CLOSE + "a.", repeat=size)):
+                self.assertEqual(guard.group(w), scanned(w), w.translate(guard.UNBRACE))
+                self.assertEqual(guard.braces(w), expanded(w), w.translate(guard.UNBRACE))
+        for w in ("{1..3}", "{a..c}{x,y}", "{{1..2}}", "{x{1..2}y,z}", "{a,b}{1..2}", "{{a,b}..c}", "{x}{a,{1..2}}{",
+                  "{{x}..{y}}{a,b}", "a{b{c}d,e}f", "{,}{a,}"):
+            w = w.translate(str.maketrans(guard.BRACE))
+            self.assertIsNotNone(scanned(w), w)
+            self.assertEqual(guard.group(w), scanned(w), w)
+            self.assertEqual(guard.braces(w), expanded(w), w)
+
+    def test_expand_vars_is_expandvars(self):
+        import itertools
+        with mock.patch.dict(os.environ, {"a": "$a}", "ab": "{b", "b": ""}):
+            for size in range(7):
+                for word in map("".join, itertools.product("${}ab/", repeat=size)):
+                    if all("}" in word[i:] for i in range(len(word)) if word.startswith("${", i)):  # as 3.9 reads it too
+                        self.assertEqual(pa_hooks.expand_vars(word), os.path.expandvars(word), word)
+            for word, expanded in (("${$a", "${$a"), ("$a${b", "$a}${b"), ("${", "${"), ("${a}${$b", "$a}${$b")):
+                self.assertEqual(pa_hooks.expand_vars(word), expanded, word)
+
+    def test_real_path_is_realpath(self):
+        import itertools
+        root = os.path.join(TMP, "real-tree")
+        os.makedirs(os.path.join(root, "a", "b"), exist_ok=True)
+        open(os.path.join(root, "f"), "w").close()
+        for name, to in (("l", "a"), ("d", "gone"), ("u", ".."), ("lb", "a/b/../b"), ("lf", "f"), ("self", "self")):
+            if not os.path.lexists(os.path.join(root, name)):
+                os.symlink(to, os.path.join(root, name))
+        for size in range(1, 4):
+            for parts in itertools.product(["a", "b", "f", "l", "d", "u", "lb", "lf", "self", "x", ".."], repeat=size):
+                for path in (os.path.normpath(os.path.join(root, *parts)), os.path.relpath(os.path.join(root, *parts))):
+                    self.assertEqual(pa_hooks.real_path(os.path.normpath(path)), os.path.realpath(path), path)
+        self.assertEqual(pa_hooks.real_path("/"), "/")
+
+    def test_glob_match_is_fnmatch_where_fnmatch_compiles(self):
+        import fnmatch
+        import itertools
+        alphabet = "[]!^-\\*?abz"
+        names = ["", "a", "b", "z", "-", "]", "[", "!", "^", "\\", "ab", "az", "a-", "[a", "ba]", "a]b", "zz", "-a", "b-z", "aaa"]
+        for size in range(5):
+            for pat in map("".join, itertools.product(alphabet, repeat=size)):
+                try:
+                    fnmatch._compile_pattern(pat)
+                except re.error:
+                    for name in names:
+                        pa_hooks.glob_match(name, pat)  # never raises
+                    continue
+                for name in names:
+                    if pa_hooks.glob_match(name, pat) != fnmatch.fnmatchcase(name, pat):
+                        self.fail("{!r} {!r}: {} where fnmatch gives {}".format(name, pat, pa_hooks.glob_match(name, pat),
+                                                                              fnmatch.fnmatchcase(name, pat)))
+
+    def test_a_reversed_range_matches_no_character(self):  # as bash 3.2 reads them on this Mac
+        for pat, matched in (("[z-a]", ""), ("[z-ax]", "x"), ("[!z-a]", "xazc-]b"), ("[x-a-c]", "c-"), ("[z-a-]", "-"),
+                             ("[!z-ax]", "azc-]b"), ("[a-]", "a-"), ("x[z-a]y", "")):
+            with self.subTest(pat=pat):
+                self.assertEqual("".join(n for n in "xazc-]b" if pa_hooks.glob_match(n, pat)), matched)
+        self.assertTrue(pa_hooks.glob_match("slack-live", "slack-[z-al]ive"))
+
+    def test_glob_paths_is_iglob(self):
+        import glob
+        import itertools
+        root = os.path.join(TMP, "bracket-tree")
+        for d in ("a", "b-c", ".h", "a/ab", "z]"):
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+        for f in ("a/x", "a/.y", "ab", "[a", "a-", "!b", "^z", "a\\b", "b-c/zz"):
+            open(os.path.join(root, f), "w").close()
+        if not os.path.lexists(os.path.join(root, "l")):
+            os.symlink(os.path.join(root, "a"), os.path.join(root, "l"))
+            os.symlink(os.path.join(root, "gone"), os.path.join(root, "dead"))
+        parts = ["".join(p) for size in range(1, 4) for p in itertools.product("[]!^-\\*?abz.", repeat=size)]
+        for part in parts:
+            try:
+                fnmatch_ok = bool(glob.fnmatch._compile_pattern(part))
+            except re.error:
+                fnmatch_ok = False
+            for path in (part, part + "/x", part + "/", "*/" + part, "l/" + part, part + "/*"):
+                path = os.path.join(root, path)
+                got = sorted(pa_hooks.glob_paths(path))
+                if fnmatch_ok:
+                    self.assertEqual(got, sorted(glob.iglob(path)), path)
+        self.assertEqual(sorted(pa_hooks.glob_paths(os.path.join(root, "[z-aa]"))), [os.path.join(root, "a")])
+        self.assertEqual(list(pa_hooks.glob_paths(os.path.join(root, "[z-a]"))), [])
+
+
+class BracketSlack(GuardTest):
+    """The Slack listener's folder spelled with brackets and reversed ranges is still refused, with its own message."""
+    run_hook = HookGuard.run_hook
+    bash = HookGuard.bash
+
+    @classmethod
+    def setUpClass(cls):
+        HookGuard.setUpClass.__func__(cls)
+
+    def test_the_folder_spelled_with_brackets(self):
+        lines = ["cat ~/.config/herdr-pa/slack-[z-al]ive/tokens.json", "cat ~/.config/herdr-pa/[r-t]lack-live/x",
+                 "cat ~/.config/herdr-pa/[!a]lack-live/x", "cat ~/.config/herdr-pa/slack-liv[z-ae]/x",
+                 "cd ~/.config/herdr-pa && cat slack-[z-al]ive/tokens.json"]
+        lines += ["cat <<'E'\n{}\nE".format(line) for line in lines[:4]]
+        for line in lines:
+            with self.subTest(line=line):
+                code, err = self.bash(line)
+                self.assertEqual(code, 2, err)
+                self.assertIn("reading secrets", err)
+                self.assertNotIn("guard unavailable", err)
+
+    def test_the_folder_spelled_with_a_quoted_bracket_character(self):
+        for word in QUOTED_SLACK:
+            self.assertEqual(shell_expands(word, "slack-live"), "slack-live", word)
+        lines = ["cat ~/.config/herdr-pa/{}/tokens.json".format(w) for w in QUOTED_SLACK]
+        lines += ["cd ~/.config/herdr-pa/{} && cat tokens.json".format(w) for w in QUOTED_SLACK]
+        lines += ["cd ~/.config/herdr-pa && cat {}/tokens.json".format(w) for w in QUOTED_SLACK]
+        lines += ["ls ~/.config/herdr-pa/{}".format(w) for w in QUOTED_SLACK]
+        lines += ["bash -c 'cat ~/.config/herdr-pa/{}/x'".format(w) for w in QUOTED_SLACK if "'" not in w]
+        for line in lines:
+            with self.subTest(line=line):
+                code, err = self.bash(line)
+                self.assertEqual(code, 2, err)
+                self.assertIn("reading secrets", err)
+
+    def test_the_folder_spelled_with_zshs_any_character_bracket(self):
+        for word in ZSH_SLACK if os.path.exists("/bin/zsh") else []:
+            self.assertEqual(shell_expands(word, "slack-live", "/bin/zsh"), "slack-live", word)
+        lines = ["cat ~/.config/herdr-pa/{}/tokens.json".format(w) for w in ZSH_SLACK]
+        lines += ["cd ~/.config/herdr-pa/{} && cat tokens.json".format(w) for w in ZSH_SLACK]
+        lines += ["cd ~/.config/herdr-pa && cat {}/tokens.json".format(w) for w in ZSH_SLACK]
+        lines += ["zsh -c 'ls ~/.config/herdr-pa/{}'".format(w) for w in ZSH_SLACK]
+        for line in lines:
+            with self.subTest(line=line):
+                code, err = self.bash(line)
+                self.assertEqual(code, 2, err)
+                self.assertIn("reading secrets", err)
+
+    def test_the_folder_spelled_with_a_caret_bracket(self):
+        for word in CARET_SLACK:
+            self.assertEqual(shell_expands(word, "slack-live"), "slack-live", word)
+        lines = ["cat ~/.config/herdr-pa/{}/tokens.json".format(w) for w in CARET_SLACK]
+        lines += ["cd ~/.config/herdr-pa/{} && cat tokens.json".format(w) for w in CARET_SLACK]
+        lines += ["cd ~/.config/herdr-pa && cat {}/tokens.json".format(w) for w in CARET_SLACK]
+        lines += ["bash -c 'ls ~/.config/herdr-pa/{}'".format(w) for w in CARET_SLACK]
+        for line in lines:
+            with self.subTest(line=line):
+                code, err = self.bash(line)
+                self.assertEqual(code, 2, err)
+                self.assertIn("reading secrets", err)
+
+    def test_a_long_line_gets_its_verdict_in_time(self):
+        for size in LONG_SIZES:
+            for line in long_lines(size):
+                for prefix, code in (("", 0), ("cat ~/.config/herdr-pa/slack-live/tokens.json; ", 2)):
+                    with self.subTest(size=size, line=line[:20], prefix=prefix):
+                        got, err, seconds = timed(self, prefix + line)
+                        self.assertEqual(got, code, err)
+                        self.assertTrue(not code or "reading secrets" in err, err)
+                        self.assertLess(seconds, LONG_SECONDS)
+
+    def test_bracket_texts_get_a_verdict(self):
+        for line in [HEREDOC_RANGES] + BRACKET_TEXTS:
+            with self.subTest(line=line):
+                self.assertEqual(self.bash(line), (0, ""))
 
 
 if __name__ == "__main__":

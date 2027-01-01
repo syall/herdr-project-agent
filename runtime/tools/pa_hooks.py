@@ -52,10 +52,11 @@ A failing hook exits with code 2, which sends the agent back to fix it.
 """
 import argparse
 import bisect
+import collections
 import contextlib
 import datetime
 import fnmatch
-import glob
+import functools
 import hashlib
 import importlib.util
 import io
@@ -165,6 +166,118 @@ def slack_folders(home):
     return found
 
 
+def glob_regex(pat):
+    """fnmatch.translate(pat) as Python 3.12 reads it: a reversed range in brackets ([z-a]) matches no character,
+    where Python 3.9's translation fails to compile. The result compiles for every string."""
+    star, res, i, n, last = object(), [], 0, len(pat), pat.rfind("]")
+    while i < n:
+        c, i = pat[i], i + 1
+        if c == "*":
+            if not res or res[-1] is not star:
+                res.append(star)
+        elif c == "?":
+            res.append(".")
+        elif c == "[":
+            j = i + (i < n and pat[i] == "!")
+            j += j < n and pat[j] == "]"
+            j = pat.find("]", j) if j <= last else n  # past the last ], so each [ with no ] after it costs no scan
+            if j >= n:
+                res.append("\\[")
+                continue
+            if "-" not in pat[i:j]:
+                stuff = pat[i:j].replace("\\", r"\\")
+            else:
+                chunks, k = [], i + 2 if pat[i] == "!" else i + 1
+                while True:  # split at each hyphen that makes a range
+                    k = pat.find("-", k, j)
+                    if k < 0:
+                        break
+                    chunks.append(pat[i:k])
+                    i, k = k + 1, k + 3
+                if pat[i:j]:
+                    chunks.append(pat[i:j])
+                else:
+                    chunks[-1] += "-"
+                kept, right = [], collections.deque(chunks[-1])
+                for chunk in reversed(chunks[:-1]):  # drop each empty range, from the right
+                    if chunk[-1] > right[0]:
+                        right.popleft()
+                        right.extendleft(reversed(chunk[:-1]))
+                    else:
+                        kept.append("".join(right))
+                        right = collections.deque(chunk)
+                chunks = ["".join(right)] + kept[::-1]
+                stuff = "-".join(s.replace("\\", r"\\").replace("-", r"\-") for s in chunks)
+            stuff = re.sub(r"([&~|])", r"\\\1", stuff)
+            i = j + 1
+            if not stuff:
+                res.append("(?!)")
+            elif stuff == "!":
+                res.append(".")
+            else:
+                res.append("[" + ("^" + stuff[1:] if stuff[0] == "!" else "\\" + stuff if stuff[0] in "^[" else stuff) + "]")
+        else:
+            res.append(re.escape(c))
+    out, k = [], 0
+    while k < len(res) and res[k] is not star:
+        out.append(res[k])
+        k += 1
+    while k < len(res):  # each inner * fixed pair as a lookahead, so the match does not backtrack (as fnmatch does)
+        k += 1
+        fixed = []
+        while k < len(res) and res[k] is not star:
+            fixed.append(res[k])
+            k += 1
+        fixed = "".join(fixed)
+        if k == len(res):
+            out.append(".*" + fixed)
+        else:
+            out.append("(?=(?P<g{0}>.*?{1}))(?P=g{0})".format(len(out), fixed))
+    return r"(?s:{})\Z".format("".join(out))
+
+
+@functools.lru_cache(maxsize=256)
+def _glob_compiled(pat):
+    return re.compile(glob_regex(pat))
+
+
+def glob_match(name, pat):
+    """fnmatch.fnmatchcase(name, pat), with a reversed range matching no character (glob_regex)."""
+    return _glob_compiled(pat).match(name) is not None
+
+
+def _listed(folder, dirs_only):
+    found = []
+    try:
+        with os.scandir(folder or os.curdir) as it:
+            for entry in it:
+                try:
+                    if not dirs_only or entry.is_dir():
+                        found.append(entry.name)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return found
+
+
+def glob_paths(path, dirs_only=False):
+    """glob.iglob(path) (not recursive: ** is *), each glob part matched with glob_match."""
+    folder, name = os.path.split(path)
+    if not GLOBBY.search(path):
+        if os.path.lexists(path) if name else os.path.isdir(folder):
+            yield path
+        return
+    for d in glob_paths(folder, True) if folder != path and GLOBBY.search(folder) else [folder]:
+        if GLOBBY.search(name):
+            hidden = name.startswith(".")
+            names = [n for n in _listed(d, dirs_only) if (hidden or not n.startswith(".")) and glob_match(n, name)]
+        else:
+            names = [name] if (os.path.lexists(os.path.join(d, name)) if name else os.path.isdir(d)) else []
+        for n in names:
+            yield os.path.join(d, n)
+
+
 def glob_reach(pats, comps):
     """What a glob path (its components pats; ** for any number of them) can name, seen from the folder comps: "in"
     (the folder or a path in it) and "above" (a folder that holds it)."""
@@ -180,25 +293,71 @@ def glob_reach(pats, comps):
             found.add("above")
         elif pats[i] == "**":
             todo += [(i + 1, j), (i, j + 1)]
-        elif fnmatch.fnmatchcase(comps[j], pats[i]):
+        elif glob_match(comps[j], pats[i]):
             todo.append((i + 1, j + 1))
     return found
 
 
 def shell_path(word):
     """A word as the shell may expand it: $NAME and ~ expanded, a {a,b} group as *."""
-    return re.sub(r"\{[^{}]*\}", "*", os.path.expanduser(os.path.expandvars(word)))
+    return re.sub(r"\{[^{}]*\}", "*", os.path.expanduser(expand_vars(word)))
+
+
+def expand_vars(word):
+    """os.path.expandvars(word) as newer Pythons read it (3.12.16 has it), in one pass: 3.9's loop
+    copies the word at each variable and scans to the end from each ${ with no } after it, which is left as written."""
+    def value(m):
+        name = m.group(1)
+        if name[0] == "{" and name[-1] != "}":
+            return m.group()
+        return os.environ.get(name[1:-1] if name[0] == "{" else name, m.group())
+    return re.sub(r"\$(\w+|\{[^}]*\}?)", value, word, flags=re.A)
+
+
+def real_path(path):
+    """os.path.realpath of a normalized path. Past its first part that is not there no part can be a link, so the
+    rest is joined as written: a path of many parts costs a look-up for each part that is there, not for each part."""
+    parts = path.split("/")
+    for k in range(1 if path.startswith("/") else 0, len(parts)):
+        head = "/".join(parts[:k + 1])
+        if not os.path.lexists(head):
+            return os.path.join(os.path.realpath(head), *parts[k + 1:])
+    return os.path.realpath(path)
+
+
+# Brackets the guard's matcher does not read as the shell does: a quote mark or backslash between a [ and a later ]
+# (the shell may read a -, !, ^ or ] there literally, which the text with them taken out reads as a range, a
+# negation or the bracket's end), a [^ (a negation to bash and zsh, a literal ^ to fnmatch) and a [!] (any character
+# to zsh when no ] follows, a literal [ to fnmatch).
+def unmatched_bracket(text):
+    """text holds a [ with a quote mark or backslash after it and a ] after that, a [^ with a ] after it, or a [!]."""
+    first, last = text.find("["), text.rfind("]")
+    if first < 0 or last < first:
+        return False
+    caret = text.find("[^")
+    quoted = [i for i in (text.find(c, first + 1) for c in "\\'\"") if i >= 0]
+    return "[!]" in text or 0 <= caret < last - 1 or bool(quoted) and min(quoted) < last
+
+
+def widened(word):
+    """word with each path part's span from its first [ to its last ] read as *: it matches whatever the bracket can."""
+    parts = word.split("/")
+    for k, part in enumerate(parts):
+        a, b = part.find("["), part.rfind("]")
+        if 0 <= a < b:
+            parts[k] = part[:a] + "*" + part[b + 1:]
+    return "/".join(parts)
 
 
 def reaches_slack(words, bases, home, recursive=False):
     """True when a word names the listener's folder or a path in it (or, with recursive, a folder above it): read
     from each base when relative, normalized, as written and with links resolved. An absolute path with
     herdr-pa/slack-live in it is the folder too (another home's)."""
-    folders, bases = slack_folders(home), list(dict.fromkeys(bases + [os.path.realpath(b) for b in bases]))
+    folders, bases = slack_folders(home), list(dict.fromkeys(bases + [real_path(b) for b in bases]))
     for word in dict.fromkeys(w for w in words if w):
         path = shell_path(word)
         forms = {os.path.normpath(os.path.join(base, path)) for base in ([""] if os.path.isabs(path) else bases)}
-        forms |= {os.path.realpath(f) for f in forms if "/" in path}
+        forms |= {real_path(f) for f in forms if "/" in path}
         for pats in (f.lower().split("/") for f in forms if os.path.isabs(f)):
             if os.path.isabs(path) and any(pats[k:k + 2] == ["herdr-pa", "slack-live"] for k in range(len(pats) - 1)):
                 return True
@@ -316,6 +475,9 @@ def line_words(line, starts):
             if not (ts and at[ts] == at[ts - 1]):  # not inside a group the second split reads as one *
                 tos.add(whole(globbed, at[ts], at[pe]))
             tos_at.setdefault(in_line[m.start()], set()).update(tos)
+    if unmatched_bracket(line):
+        words += [widened(w) for w in words]
+        tos_at = {p: tos | set(map(widened, tos)) for p, tos in tos_at.items()}
     bases = list(dict.fromkeys(os.path.normpath(os.path.abspath(s)) for s in starts))
     for _, tos in sorted(tos_at.items()):
         moved = [os.path.normpath(os.path.join(b, to)) for to in map(shell_path, sorted(tos))
@@ -333,7 +495,7 @@ def slack_folder_refusal(line, starts, home):
     if over:
         return ("Blocked by the Project Agent safety hook: the guard could not check this line for {} (too many folder "
                 "changes to read), so it does not run: write fewer at a time. {}".format(SLACK_SECRETS, ROUTE))
-    if unread and any(literal(c) and fnmatch.fnmatchcase("slack-live", c) for w in words for c in shell_path(w).lower().split("/")):
+    if unread and any(literal(c) and glob_match("slack-live", c) for w in words for c in shell_path(w).lower().split("/")):
         return ("Blocked by the Project Agent safety hook: the guard could not check this line for {} (it does not "
                 "read it as the shell does: {}), so it does not run. {}".format(SLACK_SECRETS, UNREAD, ROUTE))
     recursive = bool(RECURSIVE.search(text))
@@ -389,16 +551,16 @@ def deny_reach(paths, bases, recursive, on_machine):
         return forms, globs, roots, True
     for p in map(expanded, paths):
         for f in {os.path.normpath(os.path.join(b, p)) for b in ([""] if os.path.isabs(p) else bases)}:
-            forms |= {f, os.path.realpath(f)}
+            forms |= {f, real_path(f)}
             parts = f.split("/")
             marks = [k for k, part in enumerate(parts) if GLOBBY.search(part)]
             globs |= {parts[k].lower() for k in marks}
             if marks and (recursive or "**" in f):
                 top = "/".join(parts[:marks[0]]) or "/"
-                roots |= {top, os.path.realpath(top)}
+                roots |= {top, real_path(top)}
             for k in marks if on_machine else []:
                 left[0] -= 1
-                for g in glob.iglob("/".join(parts[:k + 1])) if left[0] >= 0 else []:
+                for g in glob_paths("/".join(parts[:k + 1])) if left[0] >= 0 else []:
                     left[1] -= 1
                     if left[1] < 0:
                         break
@@ -458,9 +620,10 @@ def deny_pattern_refusal(tool, tool_input, starts, profile):
         inner = tool_input.get("pattern") if tool == "Glob" else tool_input.get("glob") if tool == "Grep" else None
         inner = inner if isinstance(inner, str) and inner else None
         texts, bases, recursive, folders_over, unread = [], starts[:1], tool in ("Glob", "Grep"), False, False
-        paths = [path or "."] + ([inner if inner.startswith(("/", "~", "$")) else os.path.join(path or ".", inner)]
-                                 if tool == "Glob" and inner else [])
-        given = ["/" + inner.lower() + "/"] if tool == "Grep" and inner else []
+        inners = [inner, widened(inner)] if inner and unmatched_bracket(inner) else [inner] if inner else []
+        paths = [path or "."] + ([i if i.startswith(("/", "~", "$")) else os.path.join(path or ".", i) for i in inners]
+                                 if tool == "Glob" else [])
+        given = ["/" + i.lower() + "/" for i in inners] if tool == "Grep" else []
     for regex, _, _, why, _ in rows:
         if regex and any(regex.search(t) for t in texts):
             return refusal(why)
@@ -497,7 +660,7 @@ def deny_pattern_refusal(tool, tool_input, starts, profile):
     inside = lambda f, d: "in" in glob_reach(f.split("/"), d[:-1].split("/")) if GLOBBY.search(f) else (f + "/").startswith(d)
     for (_, names, _, why, _), folders in kept:
         tops = {n.rstrip("/").rsplit("/", 1)[-1] for n in names}
-        if (any(n in f for n in names for f in seen) or any(literal(g) and fnmatch.fnmatchcase(t, g) for g in globs for t in tops)
+        if (any(n in f for n in names for f in seen) or any(literal(g) and glob_match(t, g) for g in globs for t in tops)
                 or any(inside(f, d) for f in forms for d in folders) or any(d.startswith(r) for r in roots for d in folders)):
             return refusal(why)
     if over:
@@ -1002,16 +1165,16 @@ def publish_word(record, check):
 SPLITS = re.compile(r"[\s;&|()<>]")  # a blank or a character that ends a simple command or starts a redirect
 
 
-def command_words(line, depth=0):
+def command_words(line, depth=0, guard=None):
     """The simple commands of a line as word lists, each redirect target as a word list of its own (a program may read
     its script from it), then those of each word or redirect target holding a blank or a separator, read as a line of
     its own (the script of sh -c, eval, ssh or a here-string), 4 levels deep."""
-    redirects = []
-    commands = _load_guard().simple_commands(line, redirects)
+    redirects, guard = [], guard or _load_guard()
+    commands = guard.simple_commands(line, redirects)
     found = list(commands) + [[t] for _, t in redirects if t]
     for text in [w for words in commands for w in words] + [t for _, t in redirects if t] if depth < 4 else []:
         if SPLITS.search(text):
-            found += command_words(text, depth + 1)
+            found += command_words(text, depth + 1, guard)
     return found
 
 
@@ -1123,11 +1286,11 @@ def compiles(pattern):
         return False
 
 
-def options_reason(words, program, flags, values):
+def options_reason(words, program, flags, values, named):
     """Why a simple command breaks a profile's programOptions entry, or None. Every word naming its program, wherever
     it stands (after a launcher, eval, find -exec), starts a use: each later word must be one of its flags, or one of
-    its values options followed by a word its regex takes whole; each option once."""
-    for start in [k for k, word in enumerate(words) if _load_guard().program(word) == program]:
+    its values options followed by a word its regex takes whole; each option once. named: the guard's program()."""
+    for start in [k for k, word in enumerate(words) if named(word) == program]:
         seen, k = set(), start + 1
         while k < len(words):
             word = words[k]
@@ -1169,11 +1332,12 @@ def _hook_guard(data, _args):
             if name is None and not _load_guard().reads_only(command):
                 block("Blocked by the Project Agent safety hook: the {} profile's programOptions is malformed ({}), so only lines "
                       "that read run until the profile is fixed. {}".format(profile.get("name"), why, ROUTE))
-            if name and any(_load_guard().program(word) == name for words in lines for word in words):
+            if name and name in map(_load_guard().program, (word for words in lines for word in words)):
                 block("Blocked by the Project Agent safety hook: the {} profile's programOptions entry for {} is malformed ({}), so "
                       "{} does not run until the profile is fixed. {}".format(profile.get("name"), name, why, name, ROUTE))
         for name, flags, values in options:
-            why = next(filter(None, (options_reason(words, name, flags, values) for words in lines)), None)
+            named = _load_guard().program
+            why = next(filter(None, (options_reason(words, name, flags, values, named) for words in lines)), None)
             if why:
                 listed = flags + ["{} <value>".format(o) for o in values]
                 block("Blocked by the Project Agent safety hook: {}. {} runs only with these options, each at most once, spelled "
